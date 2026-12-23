@@ -1,0 +1,1797 @@
+/// Clean-room Apple Core Audio Format (CAF v1) demuxer, streaming demuxer, and muxer.
+///
+/// Uses full signed 64-bit chunk sizes (`i64` BE, no 4 GiB limit) and supports `-1`
+/// unknown-length final `data` chunks, `desc`, `data`, `pakt` (CBR/VBR packet tables
+/// with priming/remainder gapless padding and overflow-safe BE 7-bit varints), `kuki`
+/// (magic cookie -> `extradata`), `chan` (CoreAudio `AudioChannelLayout`), `info`
+/// (UTF-8 key/value tags), `free` (zero-alloc skip), `strg`/`mark` chapters, `ldsc`,
+/// and `uuid` side-data preservation, plus `MuxOptions.fast_start` (`pakt` before `data`).
+namespace media.container
+
+/// Parsed 12-byte CAF v1 chunk header (`mChunkType` + signed 64-bit `mChunkSize`).
+///
+/// `size == -1` is valid only on the final `data` chunk and denotes "extends to EOF".
+@derive(Copy, Eq, Show)
+pub struct CafChunkHeader {
+    pub chunk_type: u32
+    pub size: i64
+}
+
+/// Parses the 8-byte CAF v1 file header (`"caff"`, version `1`, flags `0`).
+/// Fails `.Truncated` if `bytes.len() < 8`, `.Malformed` on wrong magic, and
+/// `.Unsupported` on unknown version or non-zero flags.
+pub fn caf_parse_file_header(bytes: [u8]) fails { media.core.Error } {
+    if bytes.len() < 8 {
+        fail .Truncated
+    }
+    if std.bytes.load_u32_be(bytes, 0) != CAF_TAG_CAFF {
+        fail .Malformed
+    }
+    let version = std.bytes.load_u16_be(bytes, 4)
+    let flags = std.bytes.load_u16_be(bytes, 6)
+    if version != 1 || flags != 0 {
+        fail .Unsupported
+    }
+}
+
+/// Parses a 12-byte CAF v1 chunk header from `bytes[0..12]`.
+/// Fails `.Truncated` if `bytes.len() < 12` and `.Malformed` if `size < -1` or if
+/// `size == -1` is attached to any chunk type other than `"data"`.
+pub fn caf_parse_chunk_header(bytes: [u8]) -> CafChunkHeader fails { media.core.Error } {
+    if bytes.len() < 12 {
+        fail .Truncated
+    }
+    let chunk_type = std.bytes.load_u32_be(bytes, 0)
+    let size = std.bytes.load_i64_be(bytes, 4)
+    if size < -1 {
+        fail .Malformed
+    }
+    if size == -1 && chunk_type != CAF_TAG_DATA {
+        fail .Malformed
+    }
+    CafChunkHeader { chunk_type, size }
+}
+
+/// Parsed 32-byte `CAFAudioFormat` (`desc` chunk) plus resolved `CodecId`.
+@derive(Copy, Eq, Show)
+priv struct CafDesc {
+    pub sample_rate_exact: f64
+    pub sample_rate_u32: u32
+    pub format_id: u32
+    pub format_flags: u32
+    pub bytes_per_packet: u32
+    pub frames_per_packet: u32
+    pub channels_per_frame: u32
+    pub bits_per_channel: u32
+    pub codec: media.core.CodecId
+}
+
+/// Compact per-packet entry decoded from a CAF `pakt` chunk (32 bytes).
+@derive(Copy, Eq, Show)
+priv struct CafPacketEntry {
+    pub rel_offset: u64
+    pub size: u32
+    pub pts: i64
+    pub duration: u64
+}
+
+priv struct CafStringEntry {
+    pub id: u32
+    pub value: str
+}
+
+@derive(Copy, Eq, Show)
+priv struct CafRawMarker {
+    pub marker_id: u32
+    pub frame_position: i64
+}
+
+/// Accumulated metadata parsed from CAF header/trailer chunks prior to finalizing a demuxer.
+priv struct CafHeaderState {
+    pub have_desc: bool = false
+    pub desc: CafDesc
+    pub have_data: bool = false
+    pub data_start: u64 = 0
+    pub data_len: u64 = 0
+    pub unknown_data_size: bool = false
+    pub have_pakt: bool = false
+    pub pakt_valid_frames: i64 = 0
+    pub pakt_priming: u32 = 0
+    pub pakt_remainder: u32 = 0
+    pub pakt_total_bytes: u64 = 0
+    pub pakt_total_frames: i64 = 0
+    pub pakt_entries: Vec<CafPacketEntry>
+    pub have_kuki: bool = false
+    pub extradata: Vec<u8>
+    pub have_chan: bool = false
+    pub parsed_layout: CafParsedLayout
+    pub raw_chan: Vec<u8>
+    pub tags: Vec<media.core.Tag>
+    pub tag_bytes: u64 = 0
+    pub strings: Vec<CafStringEntry>
+    pub string_bytes: u64 = 0
+    pub markers: Vec<CafRawMarker>
+    pub side_data: Vec<media.core.SideData>
+    pub sd_bytes: u64 = 0
+}
+
+priv fn caf_header_state_new() -> CafHeaderState {
+    CafHeaderState {
+        desc: CafDesc {
+            sample_rate_exact: 0.0
+            sample_rate_u32: 0
+            format_id: 0
+            format_flags: 0
+            bytes_per_packet: 0
+            frames_per_packet: 0
+            channels_per_frame: 0
+            bits_per_channel: 0
+            codec: .Unknown
+        }
+        pakt_entries: []
+        extradata: []
+        parsed_layout: CafParsedLayout { layout: .Unspecified { channels: 0 }, is_canonical: true }
+        raw_chan: []
+        tags: []
+        strings: []
+        markers: []
+        side_data: []
+    }
+}
+
+priv fn caf_pakt_entry_limit(limits: media.core.Limits) -> u64 {
+    let table_cap = limits.max_packet_bytes / SEEK_ENTRY_ACCOUNTING_BYTES
+    caf_min_u64(limits.max_index_entries, table_cap)
+}
+
+priv fn caf_decode_desc_codec(
+    format_id: u32,
+    flags: u32,
+    bpp: u32,
+    fpp: u32,
+    cpf: u32,
+    bpc: u32,
+) -> media.core.CodecId fails { media.core.Error } {
+    if format_id == CAF_FMT_LPCM {
+        if (flags & 0xFFFF_FFFC) != 0 {
+            fail .Unsupported
+        }
+        if fpp != 1 || bpp == 0 || bpc == 0 || bpp % cpf != 0 {
+            fail .Malformed
+        }
+        let sample_bytes = bpp / cpf
+        let is_float = (flags & 1) != 0
+        let is_le = (flags & 2) != 0
+        if is_float {
+            if sample_bytes == 4 && bpc == 32 {
+                return if is_le { .PcmF32Le } else { .PcmF32Be }
+            }
+            if sample_bytes == 8 && bpc == 64 {
+                return if is_le { .PcmF64Le } else { .PcmF64Be }
+            }
+            fail .Unsupported
+        }
+        if sample_bytes == 1 && bpc <= 8 {
+            return .PcmS8
+        }
+        if sample_bytes == 2 && bpc <= 16 {
+            return if is_le { .PcmS16Le } else { .PcmS16Be }
+        }
+        if sample_bytes == 3 && bpc <= 24 {
+            return if is_le { .PcmS24Le } else { .PcmS24Be }
+        }
+        if sample_bytes == 4 && bpc <= 32 {
+            return if is_le { .PcmS32Le } else { .PcmS32Be }
+        }
+        fail .Unsupported
+    }
+    if format_id == CAF_FMT_ALAC { return .Alac }
+    if format_id == CAF_FMT_AAC {
+        if flags == 5 { return .HeAac }
+        if flags == 29 { return .HeAacV2 }
+        return .Aac
+    }
+    if format_id == CAF_FMT_AACL { return .Aac }
+    if format_id == CAF_FMT_OPUS { return .Opus }
+    if format_id == CAF_FMT_FLAC { return .Flac }
+    if format_id == CAF_FMT_MP3 || format_id == CAF_FMT_MP3_SP { return .Mp3 }
+    if format_id == CAF_FMT_MP2 || format_id == CAF_FMT_MP2_SP { return .Mp2 }
+    if format_id == CAF_FMT_MP1 || format_id == CAF_FMT_MP1_SP { return .Mp1 }
+    if format_id == CAF_COMP_ULAW_LO || format_id == CAF_COMP_ULAW_UP {
+        if bpp == 0 || fpp == 0 {
+            fail .Malformed
+        }
+        return .PcmMulaw
+    }
+    if format_id == CAF_COMP_ALAW_LO || format_id == CAF_COMP_ALAW_UP {
+        if bpp == 0 || fpp == 0 {
+            fail .Malformed
+        }
+        return .PcmAlaw
+    }
+    if format_id == CAF_COMP_IMA4 {
+        if bpp == 0 || fpp == 0 {
+            fail .Malformed
+        }
+        return .AdpcmIma
+    }
+    if format_id == CAF_FMT_AC3 { return .Ac3 }
+    if format_id == CAF_FMT_EC3 { return .Eac3 }
+    fail .Unsupported
+}
+
+priv fn caf_parse_desc_chunk(body: [u8], limits: media.core.Limits) -> CafDesc fails { media.core.Error } {
+    if body.len() != 32 {
+        fail .Malformed
+    }
+    let sr_exact = std.f64.from_bits(std.bytes.load_u64_be(body, 0))
+    let sr_u32 = caf_sample_rate_to_u32(sr_exact, limits)?
+    let format_id = std.bytes.load_u32_be(body, 8)
+    let format_flags = std.bytes.load_u32_be(body, 12)
+    let bpp = std.bytes.load_u32_be(body, 16)
+    let fpp = std.bytes.load_u32_be(body, 20)
+    let cpf = std.bytes.load_u32_be(body, 24)
+    let bpc = std.bytes.load_u32_be(body, 28)
+    if cpf == 0 {
+        fail .Malformed
+    }
+    if cpf > limits.max_channels.to_u32() {
+        fail .LimitExceeded
+    }
+    let codec = caf_decode_desc_codec(format_id, format_flags, bpp, fpp, cpf, bpc)?
+    CafDesc {
+        sample_rate_exact: sr_exact
+        sample_rate_u32: sr_u32
+        format_id
+        format_flags
+        bytes_per_packet: bpp
+        frames_per_packet: fpp
+        channels_per_frame: cpf
+        bits_per_channel: bpc
+        codec
+    }
+}
+
+priv fn caf_parse_pakt_chunk(mut state: CafHeaderState, body: [u8], limits: media.core.Limits) fails { media.core.Error } {
+    if !state.have_desc || state.have_pakt {
+        fail .Malformed
+    }
+    if body.len() < 24 {
+        fail .Malformed
+    }
+    let num_packets_i64 = std.bytes.load_i64_be(body, 0)
+    let valid_frames = std.bytes.load_i64_be(body, 8)
+    let priming_i32 = std.bytes.load_i32_be(body, 16)
+    let remainder_i32 = std.bytes.load_i32_be(body, 20)
+    if num_packets_i64 < 0 || valid_frames < 0 || priming_i32 < 0 || remainder_i32 < 0 {
+        fail .Malformed
+    }
+    let num_packets = num_packets_i64.to_u64()
+    let max_entries = caf_pakt_entry_limit(limits)
+    if num_packets > max_entries {
+        fail .LimitExceeded
+    }
+
+    let var_size = state.desc.bytes_per_packet == 0
+    let var_frames = state.desc.frames_per_packet == 0
+    if !var_size && !var_frames {
+        if body.len() > 24 && num_packets != 0 {
+            fail .Malformed
+        }
+        state.pakt_valid_frames = valid_frames
+        state.pakt_priming = priming_i32.to_u32()
+        state.pakt_remainder = remainder_i32.to_u32()
+        state.have_pakt = true
+        return
+    }
+
+    let per_pkt: u64 = (if var_size { 1 } else { 0 }) + (if var_frames { 1 } else { 0 })
+    let min_bytes = caf_checked_mul_u64(num_packets, per_pkt)?
+    if min_bytes > body.len() - 24 {
+        fail .Truncated
+    }
+
+    let entries: Vec<CafPacketEntry> = Vec.with_capacity(num_packets)
+    let pos: u64 = 24
+    let rel_off: u64 = 0
+    let cur_pts: i64 = 0
+    for _ in 0..num_packets {
+        let pkt_size: u64 = if var_size {
+            caf_read_varint_u64(body, mut pos)?
+        } else {
+            state.desc.bytes_per_packet.to_u64()
+        }
+        let pkt_frames: u64 = if var_frames {
+            caf_read_varint_u64(body, mut pos)?
+        } else {
+            state.desc.frames_per_packet.to_u64()
+        }
+        media.core.check_byte_limit(pkt_size, limits.max_packet_bytes)?
+        if pkt_size > std.u32.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+        let dur_i64 = caf_checked_u64_to_i64(pkt_frames)?
+        let next_pts = caf_checked_add_i64(cur_pts, dur_i64)?
+        let next_off = caf_checked_add_u64(rel_off, pkt_size)?
+        entries.push(CafPacketEntry {
+            rel_offset: rel_off
+            size: pkt_size.to_u32()
+            pts: cur_pts
+            duration: pkt_frames
+        })
+        rel_off = next_off
+        cur_pts = next_pts
+    }
+
+    state.pakt_valid_frames = valid_frames
+    state.pakt_priming = priming_i32.to_u32()
+    state.pakt_remainder = remainder_i32.to_u32()
+    state.pakt_total_bytes = rel_off
+    state.pakt_total_frames = cur_pts
+    state.pakt_entries = move entries
+    state.have_pakt = true
+}
+
+priv fn caf_parse_info_chunk(mut state: CafHeaderState, body: [u8], options: DemuxOptions) fails { media.core.Error } {
+    if body.len() < 4 {
+        fail .Malformed
+    }
+    let count = std.bytes.load_u32_be(body, 0).to_u64()
+    if caf_checked_add_u64(state.tags.len(), count)? > options.limits.max_tags {
+        fail .LimitExceeded
+    }
+    if caf_checked_mul_u64(count, 2)? > body.len() - 4 {
+        fail .Truncated
+    }
+    let pos: u64 = 4
+    let end = body.len()
+    for _ in 0..count {
+        let knul = std.bytes.find_byte(body, pos, end, 0)
+        if knul >= end {
+            fail .Malformed
+        }
+        let key = caf_decode_utf8_strict(body[pos..knul])?
+        pos = knul + 1
+        let vnul = std.bytes.find_byte(body, pos, end, 0)
+        if vnul >= end {
+            fail .Malformed
+        }
+        let value = caf_decode_utf8_strict(body[pos..vnul])?
+        pos = vnul + 1
+        if options.read_tags {
+            caf_push_tag_checked(mut state.tags, key, value, mut state.tag_bytes, options.limits)?
+        }
+    }
+}
+
+priv fn caf_parse_strg_chunk(mut state: CafHeaderState, body: [u8], limits: media.core.Limits) fails { media.core.Error } {
+    if body.len() < 4 {
+        fail .Malformed
+    }
+    let count = std.bytes.load_u32_be(body, 0).to_u64()
+    let max_strings = limits.max_tags.saturating_add(limits.max_chapters.to_u64())
+    if caf_checked_add_u64(state.strings.len(), count)? > max_strings {
+        fail .LimitExceeded
+    }
+    let table_bytes = caf_checked_mul_u64(count, 12)?
+    let strings_base = caf_checked_add_u64(4, table_bytes)?
+    if strings_base > body.len() {
+        fail .Truncated
+    }
+    let end = body.len()
+    for i in 0..count {
+        let entry_off = 4 + i * 12
+        let sid = std.bytes.load_u32_be(body, entry_off)
+        let soff_i64 = std.bytes.load_i64_be(body, entry_off + 4)
+        if soff_i64 < 0 {
+            fail .Malformed
+        }
+        let start = caf_checked_add_u64(strings_base, soff_i64.to_u64())?
+        if start >= end {
+            fail .Malformed
+        }
+        let remaining = limits.max_side_data_bytes - state.string_bytes
+        let scan_end = caf_min_u64(end, start.saturating_add(remaining.saturating_add(1)))
+        let nul = std.bytes.find_byte(body, start, scan_end, 0)
+        if nul >= scan_end {
+            if scan_end < end {
+                fail .LimitExceeded
+            }
+            fail .Malformed
+        }
+        let slen = nul - start
+        if slen > remaining {
+            fail .LimitExceeded
+        }
+        let val = caf_decode_utf8_strict(body[start..nul])?
+        state.string_bytes += slen
+        state.strings.push(CafStringEntry { id: sid, value: val })
+    }
+}
+
+priv fn caf_parse_mark_chunk(mut state: CafHeaderState, body: [u8], limits: media.core.Limits) fails { media.core.Error } {
+    if body.len() < 8 {
+        fail .Malformed
+    }
+    let _smpte_type = std.bytes.load_u32_be(body, 0)
+    let count = std.bytes.load_u32_be(body, 4).to_u64()
+    if caf_checked_add_u64(state.markers.len(), count)? > limits.max_chapters.to_u64() {
+        fail .LimitExceeded
+    }
+    let table_bytes = caf_checked_mul_u64(count, 28)?
+    if caf_checked_add_u64(8, table_bytes)? > body.len() {
+        fail .Truncated
+    }
+    for i in 0..count {
+        let off = 8 + i * 28
+        let _mtype = std.bytes.load_u32_be(body, off)
+        let fpos = std.f64.from_bits(std.bytes.load_u64_be(body, off + 4))
+        if !std.f64.is_finite(fpos) || fpos < 0.0 || fpos > CAF_MAX_SAFE_I64_F64 {
+            fail .Malformed
+        }
+        let mid = std.bytes.load_u32_be(body, off + 12)
+        // off + 16..24: CAF_SMPTE_Time (8 bytes); off + 24..28: mChannel (4 bytes)
+        state.markers.push(CafRawMarker {
+            marker_id: mid
+            frame_position: std.f64.round(fpos).to_i64()
+        })
+    }
+}
+
+priv fn caf_lookup_string(strings: [CafStringEntry], id: u32) -> Option<view str> {
+    for i in 0..strings.len() {
+        if strings[i].id == id {
+            return .Some(strings[i].value)
+        }
+    }
+    .None
+}
+
+priv fn caf_dispatch_meta_chunk(
+    mut state: CafHeaderState,
+    chunk_type: u32,
+    body: [u8],
+    options: DemuxOptions,
+) fails { media.core.Error } {
+    let limits = options.limits
+    if chunk_type == CAF_TAG_DESC {
+        if state.have_desc {
+            fail .Malformed
+        }
+        state.desc = caf_parse_desc_chunk(body, limits)?
+        state.have_desc = true
+    } else if chunk_type == CAF_TAG_PAKT {
+        caf_parse_pakt_chunk(mut state, body, limits)?
+    } else if chunk_type == CAF_TAG_KUKI {
+        if state.have_kuki {
+            fail .Malformed
+        }
+        media.core.check_byte_limit(body.len(), limits.max_extradata_bytes)?
+        state.extradata = caf_copy_slice(body)
+        state.have_kuki = true
+    } else if chunk_type == CAF_TAG_CHAN_LO {
+        if state.have_chan {
+            fail .Malformed
+        }
+        media.core.check_byte_limit(body.len(), limits.max_side_data_bytes)?
+        state.parsed_layout = caf_parse_channel_layout(body, limits)?
+        if !state.parsed_layout.is_canonical && options.preserve_unknown_side_data {
+            state.raw_chan = caf_copy_slice(body)
+        }
+        state.have_chan = true
+    } else if chunk_type == CAF_TAG_INFO {
+        media.core.check_byte_limit(body.len(), limits.max_side_data_bytes)?
+        caf_parse_info_chunk(mut state, body, options)?
+    } else if chunk_type == CAF_TAG_STRG {
+        if options.read_chapters {
+            media.core.check_byte_limit(body.len(), limits.max_side_data_bytes)?
+            caf_parse_strg_chunk(mut state, body, limits)?
+        }
+    } else if chunk_type == CAF_TAG_MARK_LO {
+        if options.read_chapters {
+            media.core.check_byte_limit(body.len(), limits.max_side_data_bytes)?
+            caf_parse_mark_chunk(mut state, body, limits)?
+        }
+    } else if chunk_type == CAF_TAG_LDSC {
+        caf_push_side_data_checked(mut state.side_data, .LoudnessInfo, CAF_SD_LDSC, body, mut state.sd_bytes, limits)?
+    } else if chunk_type == CAF_TAG_UUID {
+        if body.len() < 16 {
+            fail .Malformed
+        }
+        caf_push_side_data_checked(mut state.side_data, .Opaque, CAF_SD_UUID, body, mut state.sd_bytes, limits)?
+    }
+}
+
+/// Core playback/index state shared between `CafDemuxer` (memory) and `CafStreamDemuxer` (`Source`).
+priv struct CafCoreState {
+    pub meta: Info
+    pub desc: CafDesc
+    pub data_start: u64
+    pub data_len: u64
+    pub unknown_data_size: bool
+    pub uses_pakt: bool
+    pub packets: Vec<CafPacketEntry>
+    pub seek_table: SeekTable
+    pub total_units: u64
+    pub units_per_packet: u64
+    pub cur_index: u64 = 0
+}
+
+priv fn caf_finalize_state(
+    move state: CafHeaderState,
+    options: DemuxOptions,
+    seekable: bool,
+    size_known: bool,
+) -> CafCoreState fails { media.core.Error } {
+    let limits = options.limits
+    if !state.have_desc || !state.have_data {
+        fail .Malformed
+    }
+    let desc = state.desc
+    let uses_pakt = desc.bytes_per_packet == 0 || desc.frames_per_packet == 0
+    if uses_pakt && !state.have_pakt {
+        fail .Malformed
+    }
+    if uses_pakt && size_known && state.pakt_total_bytes > state.data_len {
+        fail .Truncated
+    }
+
+    let total_units: u64 = 0
+    let units_per_packet: u64 = 1
+    let duration_opt: Option<i64> = .None
+    let bit_rate_opt: Option<u64> = .None
+
+    if uses_pakt {
+        total_units = state.pakt_entries.len()
+        if state.pakt_valid_frames > 0 || state.pakt_entries.is_empty() {
+            duration_opt = .Some(state.pakt_valid_frames)
+        } else if state.pakt_total_frames > 0 {
+            let pad_sum = caf_checked_add_u64(state.pakt_priming.to_u64(), state.pakt_remainder.to_u64())?
+            let tot = state.pakt_total_frames.to_u64()
+            let valid = if tot >= pad_sum { tot - pad_sum } else { 0 }
+            duration_opt = .Some(valid.to_i64())
+        }
+    } else {
+        let bpp = desc.bytes_per_packet.to_u64()
+        let fpp = desc.frames_per_packet.to_u64()
+        if bpp > limits.max_packet_bytes {
+            fail .LimitExceeded
+        }
+        let target: u64 = if fpp == 1 {
+            CAF_DEFAULT_PCM_PACKET_FRAMES
+        } else if fpp < 1_024 {
+            1_024 / fpp
+        } else {
+            1
+        }
+        units_per_packet = caf_min_u64(target, limits.max_packet_bytes / bpp)
+        if units_per_packet == 0 {
+            fail .LimitExceeded
+        }
+        if size_known {
+            if !state.unknown_data_size && state.data_len % bpp != 0 {
+                fail .Truncated
+            }
+            total_units = state.data_len / bpp
+            let raw_frames = caf_checked_mul_u64(total_units, fpp)?
+            if state.have_pakt && state.pakt_valid_frames > 0 {
+                duration_opt = .Some(state.pakt_valid_frames)
+            } else {
+                duration_opt = .Some(caf_checked_u64_to_i64(raw_frames)?)
+            }
+        } else if state.have_pakt && state.pakt_valid_frames > 0 {
+            duration_opt = .Some(state.pakt_valid_frames)
+        }
+        let bpp_bits = caf_checked_mul_u64(bpp, 8)?
+        let sr64 = desc.sample_rate_u32.to_u64()
+        if bpp_bits <= std.u64.MAX / sr64 {
+            bit_rate_opt = .Some((bpp_bits * sr64) / fpp)
+        }
+    }
+
+    let layout = if state.have_chan {
+        let lch = state.parsed_layout.layout.channels_checked()
+        if lch != 0 && lch != desc.channels_per_frame {
+            fail .Malformed
+        }
+        if lch == 0 { caf_default_layout(desc.channels_per_frame.to_u16()) } else { state.parsed_layout.layout }
+    } else {
+        caf_default_layout(desc.channels_per_frame.to_u16())
+    }
+
+    if state.have_chan && !state.raw_chan.is_empty() && options.preserve_unknown_side_data {
+        caf_push_side_data_checked(mut state.side_data, .Opaque, CAF_SD_CHAN, state.raw_chan, mut state.sd_bytes, limits)?
+    }
+
+    let tb = media.core.Rational { num: 1, den: desc.sample_rate_u32.to_i64() }
+    let ap = media.core.AudioParams {
+        sample_rate: desc.sample_rate_u32
+        format: caf_sample_format_for_codec(desc.codec)
+        layout
+        bits_per_coded_sample: if desc.bits_per_channel > std.u16.MAX.to_u32() { 0 } else { desc.bits_per_channel.to_u16() }
+        initial_padding: state.pakt_priming
+        trailing_padding: state.pakt_remainder
+        frame_size: desc.frames_per_packet
+    }
+
+    let stream = StreamBuilder.new(0, .Audio, desc.codec)
+        .with_codec_tag(desc.format_id)
+        .with_time_base(tb)
+        .with_start_time(0)
+        .with_default(true)
+        .with_audio(ap)
+        .with_extradata(move state.extradata)
+        .finish_checked(limits)?
+    stream.duration = duration_opt
+    stream.bit_rate = bit_rate_opt
+    if desc.format_id == CAF_FMT_AACL {
+        stream.profile = "LD"
+    }
+
+    let meta = Info.new(.Caf, "caf", "audio/x-caf")
+    meta.seekable = seekable && (uses_pakt || size_known) && (!uses_pakt || options.build_index)
+    meta.start_time_us = .Some(0)
+    if duration_opt is .Some(dur) {
+        meta.duration_us = caf_frames_to_us(dur, desc.sample_rate_u32)
+    }
+    meta.bit_rate = bit_rate_opt
+    meta.streams.push(move stream)
+    meta.tags = move state.tags
+    meta.side_data = move state.side_data
+
+    let chapter_title_bytes: u64 = 0
+    for i in 0..state.markers.len() {
+        let mk = state.markers[i]
+        let ctags: Vec<media.core.Tag> = []
+        if caf_lookup_string(state.strings, mk.marker_id) is .Some(title) {
+            if !title.is_empty() {
+                let next_ctb = caf_checked_add_u64(chapter_title_bytes, title.len())?
+                media.core.check_byte_limit(next_ctb, limits.max_side_data_bytes)?
+                chapter_title_bytes = next_ctb
+                ctags.push(media.core.Tag { key: "title", value: title.to_owned() })
+            }
+        }
+        meta.chapters.push(media.core.Chapter {
+            id: mk.marker_id.to_i64()
+            time_base: tb
+            start: mk.frame_position
+            end: mk.frame_position
+            tags: move ctags
+        })
+    }
+
+    validate_info(meta, limits)?
+
+    let seek_table = SeekTable.from_limits(limits)
+    if uses_pakt && options.build_index {
+        for i in 0..state.pakt_entries.len() {
+            let e = state.pakt_entries[i]
+            let abs_pos = caf_checked_add_u64(state.data_start, e.rel_offset)?
+            seek_table.push(SeekEntry {
+                stream_index: 0
+                pts: e.pts
+                dts: e.pts
+                pos: abs_pos
+                size: e.size
+                is_keyframe: true
+            })?
+        }
+        seek_table.sort()
+    }
+
+    CafCoreState {
+        meta: move meta
+        desc
+        data_start: state.data_start
+        data_len: state.data_len
+        unknown_data_size: state.unknown_data_size
+        uses_pakt
+        packets: move state.pakt_entries
+        seek_table: move seek_table
+        total_units
+        units_per_packet
+        cur_index: 0
+    }
+}
+
+priv fn caf_find_packet_index(packets: [CafPacketEntry], data_start: u64, target_pts: i64, target_pos: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = packets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let e = packets[mid]
+        let abs_pos = data_start + e.rel_offset
+        if e.pts < target_pts || (e.pts == target_pts && abs_pos < target_pos) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < packets.len() {
+        let e = packets[lo]
+        if e.pts == target_pts && data_start + e.rel_offset == target_pos {
+            return .Some(lo)
+        }
+    }
+    .None
+}
+
+priv fn caf_core_seek(core: CafCoreState, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) -> u64 fails { media.core.Error } {
+    if !core.meta.seekable {
+        fail .Unsupported
+    }
+    if stream_index is .Some(si) && si != 0 {
+        fail .InvalidArgument
+    }
+    if core.uses_pakt {
+        let entry_opt: Option<SeekEntry> = if flags.byte_offset {
+            if timestamp < 0 {
+                fail .InvalidArgument
+            }
+            core.seek_table.find_by_pos(.Some(0), timestamp.to_u64(), flags)
+        } else {
+            let target_pts = caf_resolve_seek_frame(stream_index, timestamp, core.desc.sample_rate_u32, flags)?
+            core.seek_table.find_by_pts(0, target_pts, flags)?
+        }
+        let .Some(entry) = entry_opt else {
+            fail .NotFound
+        }
+        let .Some(idx) = caf_find_packet_index(core.packets, core.data_start, entry.pts, entry.pos) else {
+            fail .NotFound
+        }
+        return idx
+    }
+    caf_seek_cbr_unit(
+        stream_index
+        timestamp
+        flags
+        core.desc.sample_rate_u32
+        core.data_start
+        core.desc.bytes_per_packet.to_u64()
+        core.desc.frames_per_packet.to_u64()
+        core.total_units
+    )?
+}
+
+/// Pure, in-memory Apple CAF v1 demuxer implementing `Demuxer` and `MemoryDemuxer`.
+///
+/// Supports CBR packet chunking, VBR `pakt`-indexed packets, `-1` unknown-size trailing
+/// `data` chunks, `kuki`, `chan`, `info`, `strg`/`mark`, `ldsc`, `uuid`, and `free`.
+pub struct CafDemuxer {
+    priv cursor: media.io.MemoryCursor
+    priv core: CafCoreState
+}
+
+/// Returns the exact `f64` sample rate from the `desc` chunk.
+pub fn CafDemuxer.sample_rate_f64(d: CafDemuxer) -> f64 {
+    d.core.desc.sample_rate_exact
+}
+
+/// Returns `true` when the `data` chunk carried sentinel size `-1` (extends to EOF).
+pub fn CafDemuxer.is_unknown_data_size(d: CafDemuxer) -> bool {
+    d.core.unknown_data_size
+}
+
+/// Opens a `CafDemuxer` from an owned `media.io.MemoryCursor` (reset to byte 0).
+pub fn CafDemuxer.from_cursor(move cursor: media.io.MemoryCursor, options: DemuxOptions) -> CafDemuxer fails { media.core.Error } {
+    media.core.check_byte_limit(cursor.len(), options.limits.max_frame_bytes)?
+    let _ = cursor.seek(.Start(0))?
+    caf_open_cursor(move cursor, options)?
+}
+
+impl MemoryDemuxer for CafDemuxer {
+    fn from_bytes(data: [u8], options: DemuxOptions) -> CafDemuxer fails { media.core.Error } {
+        let cursor = cursor_from_slice(data, options.limits.max_frame_bytes)?
+        caf_open_cursor(move cursor, options)?
+    }
+}
+
+impl Demuxer for CafDemuxer {
+    fn info(d: CafDemuxer) -> view Info {
+        d.core.meta
+    }
+
+    fn read_packet(mut d: CafDemuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+        let tb = d.core.meta.streams[0].time_base
+        if d.core.uses_pakt {
+            if d.core.cur_index >= d.core.packets.len() {
+                return .None
+            }
+            let e = d.core.packets[d.core.cur_index]
+            let start = caf_checked_add_u64(d.core.data_start, e.rel_offset)?
+            let end = caf_checked_add_u64(start, e.size.to_u64())?
+            if end > d.cursor.data.len() {
+                fail .Truncated
+            }
+            let payload = caf_copy_slice(d.cursor.data[start..end])
+            d.core.cur_index += 1
+            return .Some(media.core.Packet {
+                stream_index: 0
+                timing: media.core.Timestamp {
+                    pts: .Some(e.pts)
+                    dts: .Some(e.pts)
+                    duration: .Some(e.duration.to_i64())
+                    time_base: tb
+                }
+                pos: .Some(start)
+                keyframe: true
+                data: move payload
+                side_data: []
+            })
+        }
+
+        let bpp = d.core.desc.bytes_per_packet.to_u64()
+        let fpp = d.core.desc.frames_per_packet.to_u64()
+        if d.core.cur_index >= d.core.total_units {
+            if d.core.data_len % bpp != 0 {
+                fail .Truncated
+            }
+            return .None
+        }
+        let rem = d.core.total_units - d.core.cur_index
+        let take = caf_min_u64(d.core.units_per_packet, rem)
+        let start = caf_checked_add_u64(d.core.data_start, caf_checked_mul_u64(d.core.cur_index, bpp)?)?
+        let byte_len = caf_checked_mul_u64(take, bpp)?
+        let end = caf_checked_add_u64(start, byte_len)?
+        if end > d.cursor.data.len() {
+            fail .Truncated
+        }
+        let pts = caf_checked_u64_to_i64(caf_checked_mul_u64(d.core.cur_index, fpp)?)?
+        let dur = caf_checked_u64_to_i64(caf_checked_mul_u64(take, fpp)?)?
+        let payload = caf_copy_slice(d.cursor.data[start..end])
+        d.core.cur_index += take
+        .Some(media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp { pts: .Some(pts), dts: .Some(pts), duration: .Some(dur), time_base: tb }
+            pos: .Some(start)
+            keyframe: true
+            data: move payload
+            side_data: []
+        })
+    }
+
+    fn seek(mut d: CafDemuxer, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error } {
+        let next = caf_core_seek(d.core, stream_index, timestamp, flags)?
+        d.core.cur_index = next
+    }
+}
+
+priv fn caf_open_cursor(move cursor: media.io.MemoryCursor, options: DemuxOptions) -> CafDemuxer fails { media.core.Error } {
+    let limits = options.limits
+    let file_len = cursor.data.len()
+    if file_len < 8 {
+        fail .Truncated
+    }
+    caf_parse_file_header(cursor.data[0..8])?
+
+    let state = caf_header_state_new()
+    let pos: u64 = 8
+    let chunk_count: u64 = 0
+    let max_chunks = caf_chunk_limit(limits)
+
+    while pos < file_len {
+        if file_len - pos < 12 {
+            fail .Truncated
+        }
+        let hdr = caf_parse_chunk_header(cursor.data[pos..(pos + 12)])?
+        if chunk_count == 0 && hdr.chunk_type != CAF_TAG_DESC {
+            fail .Malformed
+        }
+        chunk_count += 1
+        if chunk_count > max_chunks {
+            fail .LimitExceeded
+        }
+        pos += 12
+
+        if hdr.chunk_type == CAF_TAG_DATA {
+            if state.have_data {
+                fail .Malformed
+            }
+            if hdr.size == -1 {
+                if file_len - pos < 4 {
+                    fail .Truncated
+                }
+                let _edit_count = std.bytes.load_u32_be(cursor.data, pos)
+                state.data_start = pos + 4
+                state.data_len = file_len - state.data_start
+                state.unknown_data_size = true
+                state.have_data = true
+                break
+            }
+            let csize = hdr.size.to_u64()
+            if csize < 4 {
+                fail .Malformed
+            }
+            let pend = caf_checked_add_u64(pos, csize)?
+            if pend > file_len {
+                fail .Truncated
+            }
+            let _edit_count = std.bytes.load_u32_be(cursor.data, pos)
+            state.data_start = pos + 4
+            state.data_len = csize - 4
+            state.unknown_data_size = false
+            state.have_data = true
+            pos = pend
+            continue
+        }
+
+        let csize = hdr.size.to_u64()
+        let pend = caf_checked_add_u64(pos, csize)?
+        if pend > file_len {
+            if hdr.chunk_type == CAF_TAG_PAKT && csize > limits.max_packet_bytes {
+                fail .LimitExceeded
+            }
+            if hdr.chunk_type == CAF_TAG_KUKI && csize > limits.max_extradata_bytes {
+                fail .LimitExceeded
+            }
+            if (hdr.chunk_type == CAF_TAG_INFO || hdr.chunk_type == CAF_TAG_CHAN_LO
+                || hdr.chunk_type == CAF_TAG_STRG || hdr.chunk_type == CAF_TAG_MARK_LO
+                || hdr.chunk_type == CAF_TAG_LDSC || hdr.chunk_type == CAF_TAG_UUID)
+                && csize > limits.max_side_data_bytes {
+                fail .LimitExceeded
+            }
+            fail .Truncated
+        }
+        if hdr.chunk_type != CAF_TAG_FREE {
+            if hdr.chunk_type == CAF_TAG_PAKT {
+                media.core.check_byte_limit(csize, limits.max_packet_bytes)?
+            }
+            let body = cursor.data[pos..pend]
+            caf_dispatch_meta_chunk(mut state, hdr.chunk_type, body, options)?
+        }
+        pos = pend
+    }
+
+    if chunk_count == 0 {
+        fail .Truncated
+    }
+    let core = caf_finalize_state(move state, options, true, true)?
+    CafDemuxer { cursor: move cursor, core: move core }
+}
+
+// --- Streaming `media.io.Source`-backed CAF v1 demuxer (64-bit / > 4 GiB & pipes) ---
+
+/// Streaming CAF v1 demuxer backed by `media.io.Source`.
+///
+/// Reuses the exact same chunk parsers as `CafDemuxer` without buffering the whole file,
+/// supporting `> 4 GiB` 64-bit `data`/`free` chunks (via `Source.seek`) and non-seekable
+/// streams carrying a `-1` unknown-length `data` chunk (for CBR or fast-start VBR).
+pub struct CafStreamDemuxer {
+    priv core: CafCoreState
+    priv size_known: bool
+    priv max_packet_bytes: u64
+    priv cur_source_pos: u64 = 0
+    priv eof: bool = false
+}
+
+priv fn caf_source_probe_seekable() -> bool needs { media.io.Source } fails { media.core.Error } {
+    try {
+        let _ = media.io.Source.seek(.Current(0))?
+        true
+    } catch {
+        media.core.Error.Unsupported => false
+        media.core.Error.Truncated => fail .Truncated
+        media.core.Error.Malformed => fail .Malformed
+        media.core.Error.LimitExceeded => fail .LimitExceeded
+        media.core.Error.InvalidArgument => fail .InvalidArgument
+        media.core.Error.Io => fail .Io
+        media.core.Error.Canceled => fail .Canceled
+        media.core.Error.Eof => fail .Truncated
+        media.core.Error.Again => fail .Again
+        media.core.Error.ChecksumMismatch => fail .ChecksumMismatch
+        media.core.Error.BufferTooSmall => fail .BufferTooSmall
+        media.core.Error.NotFound => fail .NotFound
+    }
+}
+
+priv fn caf_source_skip(len: u64) -> bool needs { media.io.Source } fails { media.core.Error } {
+    if len == 0 {
+        return true
+    }
+    let seek_ok = if len <= std.i64.MAX.to_u64() {
+        try {
+            let _ = media.io.Source.seek(.Current(len.to_i64()))?
+            true
+        } catch {
+            media.core.Error.Unsupported => false
+            media.core.Error.Truncated => fail .Truncated
+            media.core.Error.Malformed => fail .Malformed
+            media.core.Error.LimitExceeded => fail .LimitExceeded
+            media.core.Error.InvalidArgument => fail .Truncated
+            media.core.Error.Io => fail .Io
+            media.core.Error.Canceled => fail .Canceled
+            media.core.Error.Eof => fail .Truncated
+            media.core.Error.Again => fail .Again
+            media.core.Error.ChecksumMismatch => fail .ChecksumMismatch
+            media.core.Error.BufferTooSmall => fail .BufferTooSmall
+            media.core.Error.NotFound => fail .NotFound
+        }
+    } else {
+        fail .LimitExceeded
+    }
+    seek_ok
+}
+
+priv fn caf_source_discard_bytes(len: u64) needs { media.io.Source } fails { media.core.Error } {
+    let rem = len
+    let scratch = std.bytes.Bytes.with_capacity(caf_min_u64(rem, 8_192))
+    while rem > 0 {
+        scratch.clear()
+        let take = caf_min_u64(rem, 8_192)
+        let got = media.io.Source.read_some(take, mut scratch)?
+        if got == 0 {
+            fail .Truncated
+        }
+        if got > take {
+            fail .Io
+        }
+        rem -= got
+    }
+}
+
+priv fn caf_source_read_exact_vec(len: u64, limit: u64) -> Vec<u8> needs { media.io.Source } fails { media.core.Error } {
+    media.core.check_byte_limit(len, limit)?
+    let buf = std.bytes.Bytes.with_capacity(caf_min_u64(len, CAF_MAX_INITIAL_RESERVE))
+    media.io.read_exact(len, limit, mut buf)?
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Opens a `CafStreamDemuxer` from the active `media.io.Source` starting at offset 0.
+pub fn CafStreamDemuxer.open(options: DemuxOptions) -> CafStreamDemuxer needs { media.io.Source } fails { media.core.Error } {
+    let limits = options.limits
+    let can_seek = caf_source_probe_seekable()?
+    let total_size = media.io.Source.size()
+    if total_size is .Some(ts) && ts < 8 {
+        fail .Truncated
+    }
+    let fhdr = caf_source_read_exact_vec(8, 8)?
+    caf_parse_file_header(fhdr)?
+
+    let state = caf_header_state_new()
+    let pos: u64 = 8
+    let chunk_count: u64 = 0
+    let max_chunks = caf_chunk_limit(limits)
+    let size_known = true
+    let hdr_buf = std.bytes.Bytes.with_capacity(12)
+
+    while true {
+        hdr_buf.clear()
+        let got = media.io.Source.read_some(12, mut hdr_buf)?
+        if got == 0 {
+            break
+        }
+        if got > 12 {
+            fail .Io
+        }
+        while hdr_buf.len() < 12 {
+            let need = 12 - hdr_buf.len()
+            let more = media.io.Source.read_some(need, mut hdr_buf)?
+            if more == 0 {
+                fail .Truncated
+            }
+            if more > need {
+                fail .Io
+            }
+        }
+        let hdr = caf_parse_chunk_header(hdr_buf.view_of())?
+        if chunk_count == 0 && hdr.chunk_type != CAF_TAG_DESC {
+            fail .Malformed
+        }
+        chunk_count += 1
+        if chunk_count > max_chunks {
+            fail .LimitExceeded
+        }
+        pos = caf_checked_add_u64(pos, 12)?
+
+        if hdr.chunk_type == CAF_TAG_DATA {
+            if state.have_data {
+                fail .Malformed
+            }
+            if hdr.size != -1 && hdr.size.to_u64() < 4 {
+                fail .Malformed
+            }
+            let dstart = caf_checked_add_u64(pos, 4)?
+            if total_size is .Some(ts) {
+                if dstart > ts {
+                    fail .Truncated
+                }
+                if hdr.size != -1 && caf_checked_add_u64(pos, hdr.size.to_u64())? > ts {
+                    fail .Truncated
+                }
+            }
+            let _edit = caf_source_read_exact_vec(4, 4)?
+            if hdr.size == -1 {
+                state.data_start = dstart
+                state.unknown_data_size = true
+                state.have_data = true
+                match total_size {
+                    .Some(ts) => {
+                        state.data_len = ts - dstart
+                        size_known = true
+                    }
+                    .None => {
+                        state.data_len = 0
+                        size_known = false
+                    }
+                }
+                pos = dstart
+                break
+            }
+            let payload_len = hdr.size.to_u64() - 4
+            let next_pos = caf_checked_add_u64(dstart, payload_len)?
+            state.data_start = dstart
+            state.data_len = payload_len
+            state.unknown_data_size = false
+            state.have_data = true
+            if !can_seek {
+                pos = dstart
+                break
+            }
+            let skipped = caf_source_skip(payload_len)?
+            if !skipped {
+                can_seek = false
+                pos = dstart
+                break
+            }
+            pos = next_pos
+            continue
+        }
+
+        let csize = hdr.size.to_u64()
+        let is_needed = hdr.chunk_type == CAF_TAG_DESC
+            || hdr.chunk_type == CAF_TAG_PAKT
+            || hdr.chunk_type == CAF_TAG_KUKI
+            || hdr.chunk_type == CAF_TAG_CHAN_LO
+            || hdr.chunk_type == CAF_TAG_INFO
+            || (hdr.chunk_type == CAF_TAG_STRG && options.read_chapters)
+            || (hdr.chunk_type == CAF_TAG_MARK_LO && options.read_chapters)
+            || hdr.chunk_type == CAF_TAG_LDSC
+            || hdr.chunk_type == CAF_TAG_UUID
+        if !is_needed {
+            let next_pos = caf_checked_add_u64(pos, csize)?
+            if total_size is .Some(ts) && next_pos > ts {
+                fail .Truncated
+            }
+            if !can_seek {
+                media.core.check_byte_limit(csize, limits.max_frame_bytes)?
+                caf_source_discard_bytes(csize)?
+            } else {
+                let skipped = caf_source_skip(csize)?
+                if !skipped {
+                    can_seek = false
+                    media.core.check_byte_limit(csize, limits.max_frame_bytes)?
+                    caf_source_discard_bytes(csize)?
+                }
+            }
+            pos = next_pos
+            continue
+        }
+        if hdr.chunk_type == CAF_TAG_DESC && csize != 32 {
+            fail .Malformed
+        }
+        let body_limit: u64 = if hdr.chunk_type == CAF_TAG_DESC {
+            32
+        } else if hdr.chunk_type == CAF_TAG_PAKT {
+            limits.max_packet_bytes
+        } else if hdr.chunk_type == CAF_TAG_KUKI {
+            limits.max_extradata_bytes
+        } else {
+            limits.max_side_data_bytes
+        }
+        media.core.check_byte_limit(csize, body_limit)?
+        let next_pos = caf_checked_add_u64(pos, csize)?
+        if total_size is .Some(ts) && next_pos > ts {
+            fail .Truncated
+        }
+        let body = caf_source_read_exact_vec(csize, body_limit)?
+        caf_dispatch_meta_chunk(mut state, hdr.chunk_type, body, options)?
+        pos = next_pos
+    }
+
+    if chunk_count == 0 {
+        fail .Truncated
+    }
+    let data_start = state.data_start
+    let core = caf_finalize_state(move state, options, can_seek, size_known)?
+    let cur_pos = if can_seek && pos != data_start {
+        media.io.Source.seek(.Start(data_start))?
+    } else {
+        pos
+    }
+    CafStreamDemuxer {
+        core: move core
+        size_known
+        max_packet_bytes: limits.max_packet_bytes
+        cur_source_pos: cur_pos
+        eof: false
+    }
+}
+
+/// Borrows the parsed container metadata.
+pub fn CafStreamDemuxer.info(d: CafStreamDemuxer) -> view Info {
+    d.core.meta
+}
+
+/// Reads the next packet from `media.io.Source`, returning `.None` at clean EOF.
+pub fn CafStreamDemuxer.read_packet(mut d: CafStreamDemuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    if d.eof {
+        return .None
+    }
+    let tb = d.core.meta.streams[0].time_base
+    if d.core.uses_pakt {
+        if d.core.cur_index >= d.core.packets.len() {
+            d.eof = true
+            return .None
+        }
+        let e = d.core.packets[d.core.cur_index]
+        let want_pos = caf_checked_add_u64(d.core.data_start, e.rel_offset)?
+        if d.cur_source_pos != want_pos {
+            d.cur_source_pos = media.io.Source.seek(.Start(want_pos))?
+        }
+        let payload = caf_source_read_exact_vec(e.size.to_u64(), d.max_packet_bytes)?
+        d.cur_source_pos = caf_checked_add_u64(d.cur_source_pos, e.size.to_u64())?
+        d.core.cur_index += 1
+        return .Some(media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp { pts: .Some(e.pts), dts: .Some(e.pts), duration: .Some(e.duration.to_i64()), time_base: tb }
+            pos: .Some(want_pos)
+            keyframe: true
+            data: move payload
+            side_data: []
+        })
+    }
+
+    let bpp = d.core.desc.bytes_per_packet.to_u64()
+    let fpp = d.core.desc.frames_per_packet.to_u64()
+    let want_pos = caf_checked_add_u64(d.core.data_start, caf_checked_mul_u64(d.core.cur_index, bpp)?)?
+    if d.size_known {
+        if d.core.cur_index >= d.core.total_units {
+            d.eof = true
+            if d.core.data_len % bpp != 0 {
+                fail .Truncated
+            }
+            return .None
+        }
+        if d.cur_source_pos != want_pos {
+            d.cur_source_pos = media.io.Source.seek(.Start(want_pos))?
+        }
+        let take = caf_min_u64(d.core.units_per_packet, d.core.total_units - d.core.cur_index)
+        let byte_len = caf_checked_mul_u64(take, bpp)?
+        let payload = caf_source_read_exact_vec(byte_len, d.max_packet_bytes)?
+        d.cur_source_pos = caf_checked_add_u64(d.cur_source_pos, byte_len)?
+        let pts = caf_checked_u64_to_i64(caf_checked_mul_u64(d.core.cur_index, fpp)?)?
+        let dur = caf_checked_u64_to_i64(caf_checked_mul_u64(take, fpp)?)?
+        d.core.cur_index += take
+        return .Some(media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp { pts: .Some(pts), dts: .Some(pts), duration: .Some(dur), time_base: tb }
+            pos: .Some(want_pos)
+            keyframe: true
+            data: move payload
+            side_data: []
+        })
+    }
+
+    // Unknown-size CBR streaming until EOF
+    let want_bytes = caf_checked_mul_u64(d.core.units_per_packet, bpp)?
+    let buf = std.bytes.Bytes.with_capacity(caf_min_u64(want_bytes, CAF_MAX_INITIAL_RESERVE))
+    while buf.len() < want_bytes {
+        let need = want_bytes - buf.len()
+        let got = media.io.Source.read_some(need, mut buf)?
+        if got == 0 {
+            d.eof = true
+            break
+        }
+        if got > need {
+            fail .Io
+        }
+    }
+    if buf.is_empty() {
+        return .None
+    }
+    if buf.len() % bpp != 0 {
+        fail .Truncated
+    }
+    let units = buf.len() / bpp
+    d.cur_source_pos = caf_checked_add_u64(d.cur_source_pos, buf.len())?
+    let pts = caf_checked_u64_to_i64(caf_checked_mul_u64(d.core.cur_index, fpp)?)?
+    let dur = caf_checked_u64_to_i64(caf_checked_mul_u64(units, fpp)?)?
+    d.core.cur_index += units
+    .Some(media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp { pts: .Some(pts), dts: .Some(pts), duration: .Some(dur), time_base: tb }
+        pos: .Some(want_pos)
+        keyframe: true
+        data: std.bytes.Bytes.into_vec(move buf)
+        side_data: []
+    })
+}
+
+/// Seeks inside a `CafStreamDemuxer`. Fails `.Unsupported` on non-seekable or unknown-size
+/// CBR sources.
+pub fn CafStreamDemuxer.seek(
+    mut d: CafStreamDemuxer,
+    stream_index: Option<u32>,
+    timestamp: i64,
+    flags: SeekFlags,
+) needs { media.io.Source } fails { media.core.Error } {
+    if !d.core.uses_pakt && !d.size_known {
+        fail .Unsupported
+    }
+    let next = caf_core_seek(d.core, stream_index, timestamp, flags)?
+    let target_pos: u64 = if d.core.uses_pakt {
+        caf_checked_add_u64(d.core.data_start, d.core.packets[next].rel_offset)?
+    } else {
+        caf_checked_add_u64(d.core.data_start, caf_checked_mul_u64(next, d.core.desc.bytes_per_packet.to_u64())?)?
+    }
+    d.cur_source_pos = media.io.Source.seek(.Start(target_pos))?
+    d.core.cur_index = next
+    d.eof = false
+}
+
+// --- CAF v1 Muxer ---
+
+@derive(Copy, Eq, Show)
+priv struct CafMuxFormatSpec {
+    pub format_id: u32
+    pub format_flags: u32
+    pub bpp: u32
+    pub fpp: u32
+    pub bpc: u32
+    pub is_vbr: bool
+}
+
+priv fn caf_encode_mux_format(
+    codec: media.core.CodecId,
+    codec_tag: u32,
+    channels: u32,
+    sample_rate: u32,
+    frame_size: u32,
+) -> CafMuxFormatSpec fails { media.core.Error } {
+    match codec {
+        .PcmS8 => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 0, bpp: channels, fpp: 1, bpc: 8, is_vbr: false }
+        .PcmS16Be => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 0, bpp: caf_mul_u32_checked(channels, 2)?, fpp: 1, bpc: 16, is_vbr: false }
+        .PcmS16Le => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 2, bpp: caf_mul_u32_checked(channels, 2)?, fpp: 1, bpc: 16, is_vbr: false }
+        .PcmS24Be => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 0, bpp: caf_mul_u32_checked(channels, 3)?, fpp: 1, bpc: 24, is_vbr: false }
+        .PcmS24Le => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 2, bpp: caf_mul_u32_checked(channels, 3)?, fpp: 1, bpc: 24, is_vbr: false }
+        .PcmS32Be => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 0, bpp: caf_mul_u32_checked(channels, 4)?, fpp: 1, bpc: 32, is_vbr: false }
+        .PcmS32Le => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 2, bpp: caf_mul_u32_checked(channels, 4)?, fpp: 1, bpc: 32, is_vbr: false }
+        .PcmF32Be => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 1, bpp: caf_mul_u32_checked(channels, 4)?, fpp: 1, bpc: 32, is_vbr: false }
+        .PcmF32Le => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 3, bpp: caf_mul_u32_checked(channels, 4)?, fpp: 1, bpc: 32, is_vbr: false }
+        .PcmF64Be => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 1, bpp: caf_mul_u32_checked(channels, 8)?, fpp: 1, bpc: 64, is_vbr: false }
+        .PcmF64Le => CafMuxFormatSpec { format_id: CAF_FMT_LPCM, format_flags: 3, bpp: caf_mul_u32_checked(channels, 8)?, fpp: 1, bpc: 64, is_vbr: false }
+        .PcmMulaw => CafMuxFormatSpec { format_id: CAF_COMP_ULAW_LO, format_flags: 0, bpp: channels, fpp: 1, bpc: 8, is_vbr: false }
+        .PcmAlaw => CafMuxFormatSpec { format_id: CAF_COMP_ALAW_LO, format_flags: 0, bpp: channels, fpp: 1, bpc: 8, is_vbr: false }
+        .AdpcmIma => CafMuxFormatSpec { format_id: CAF_COMP_IMA4, format_flags: 0, bpp: caf_mul_u32_checked(channels, 34)?, fpp: 64, bpc: 0, is_vbr: false }
+        .Alac => CafMuxFormatSpec { format_id: CAF_FMT_ALAC, format_flags: 0, bpp: 0, fpp: if frame_size > 0 { frame_size } else { 4_096 }, bpc: 0, is_vbr: true }
+        .Aac => {
+            let fid = if codec_tag == CAF_FMT_AACL { CAF_FMT_AACL } else { CAF_FMT_AAC }
+            CafMuxFormatSpec { format_id: fid, format_flags: 0, bpp: 0, fpp: if frame_size > 0 { frame_size } else { 1_024 }, bpc: 0, is_vbr: true }
+        }
+        .HeAac => CafMuxFormatSpec { format_id: CAF_FMT_AAC, format_flags: 5, bpp: 0, fpp: if frame_size > 0 { frame_size } else { 2_048 }, bpc: 0, is_vbr: true }
+        .HeAacV2 => CafMuxFormatSpec { format_id: CAF_FMT_AAC, format_flags: 29, bpp: 0, fpp: if frame_size > 0 { frame_size } else { 2_048 }, bpc: 0, is_vbr: true }
+        .Opus => CafMuxFormatSpec { format_id: CAF_FMT_OPUS, format_flags: 0, bpp: 0, fpp: if frame_size > 0 { frame_size } else { 960 }, bpc: 0, is_vbr: true }
+        .Flac => CafMuxFormatSpec { format_id: CAF_FMT_FLAC, format_flags: 0, bpp: 0, fpp: frame_size, bpc: 0, is_vbr: true }
+        .Mp3 => {
+            let fid = if codec_tag == CAF_FMT_MP3_SP { CAF_FMT_MP3_SP } else { CAF_FMT_MP3 }
+            let def_fpp: u32 = if sample_rate < 32_000 { 576 } else { 1_152 }
+            CafMuxFormatSpec { format_id: fid, format_flags: 0, bpp: 0, fpp: if frame_size > 0 { frame_size } else { def_fpp }, bpc: 0, is_vbr: true }
+        }
+        .Mp2 => {
+            let fid = if codec_tag == CAF_FMT_MP2_SP { CAF_FMT_MP2_SP } else { CAF_FMT_MP2 }
+            CafMuxFormatSpec { format_id: fid, format_flags: 0, bpp: 0, fpp: if frame_size > 0 { frame_size } else { 1_152 }, bpc: 0, is_vbr: true }
+        }
+        .Mp1 => {
+            let fid = if codec_tag == CAF_FMT_MP1_SP { CAF_FMT_MP1_SP } else { CAF_FMT_MP1 }
+            CafMuxFormatSpec { format_id: fid, format_flags: 0, bpp: 0, fpp: if frame_size > 0 { frame_size } else { 384 }, bpc: 0, is_vbr: true }
+        }
+        .Ac3 => CafMuxFormatSpec { format_id: CAF_FMT_AC3, format_flags: 0, bpp: 0, fpp: if frame_size > 0 { frame_size } else { 1_536 }, bpc: 0, is_vbr: true }
+        .Eac3 => CafMuxFormatSpec { format_id: CAF_FMT_EC3, format_flags: 0, bpp: 0, fpp: if frame_size > 0 { frame_size } else { 1_536 }, bpc: 0, is_vbr: true }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn caf_mul_u32_checked(a: u32, b: u32) -> u32 fails { media.core.Error } {
+    let prod = caf_checked_mul_u64(a.to_u64(), b.to_u64())?
+    if prod > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    prod.to_u32()
+}
+
+priv fn caf_write_chunk(mut sink: media.io.MemorySink, chunk_type: u32, body: [u8]) fails { media.core.Error } {
+    if body.len() > std.i64.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    caf_write_u32_be(mut sink, chunk_type)?
+    caf_write_u64_be(mut sink, body.len())?
+    sink.write_all(body)?
+}
+
+priv fn caf_collect_mux_side_data(
+    items: [media.core.SideData],
+    strict: bool,
+    mut raw_chan: Option<Vec<u8>>,
+    mut ldsc_list: Vec<Vec<u8>>,
+    mut uuid_list: Vec<Vec<u8>>,
+) fails { media.core.Error } {
+    for i in 0..items.len() {
+        let sd = items[i]
+        if sd.kind is .LoudnessInfo && (sd.tag == CAF_SD_LDSC || sd.tag.is_empty()) {
+            ldsc_list.push(caf_copy_slice(sd.data))
+        } else if sd.kind is .Opaque && sd.tag == CAF_SD_UUID {
+            if sd.data.len() < 16 {
+                fail .InvalidArgument
+            }
+            uuid_list.push(caf_copy_slice(sd.data))
+        } else if sd.kind is .Opaque && sd.tag == CAF_SD_CHAN {
+            if sd.data.len() < 12 {
+                fail .InvalidArgument
+            }
+            raw_chan = .Some(caf_copy_slice(sd.data))
+        } else if strict {
+            fail .Unsupported
+        }
+    }
+}
+
+/// Pure, in-memory Apple CAF v1 muxer implementing `Muxer` and `MemoryMuxer`.
+///
+/// Writes `caff`, `desc`, optional `chan`/`kuki`/`info`/`ldsc`/`uuid`/`strg`/`mark`,
+/// and `data` (plus `pakt` for VBR codecs or streams with priming/remainder padding).
+/// Patches `data` chunk size in `write_trailer`; when `MuxOptions.fast_start` is `true`,
+/// relocates `pakt` immediately ahead of `data`.
+pub struct CafMuxer {
+    priv options: MuxOptions
+    priv sink: media.io.MemorySink
+    priv header_written: bool = false
+    priv finalized: bool = false
+    priv sample_rate: u32 = 0
+    priv stream_tb: media.core.Rational = media.core.Rational { num: 1, den: 1 }
+    priv bpp: u32 = 0
+    priv fpp: u32 = 0
+    priv is_vbr: bool = false
+    priv initial_padding: u32 = 0
+    priv trailing_padding: u32 = 0
+    priv data_chunk_pos: u64 = 0
+    priv data_size_pos: u64 = 0
+    priv data_bytes: u64 = 0
+    priv total_coded_frames: u64 = 0
+    priv pkt_sizes: Vec<u64>
+    priv pkt_frames: Vec<u64>
+}
+
+/// Creates a new `CafMuxer` with default options.
+pub fn CafMuxer.new() -> CafMuxer {
+    let options = MuxOptions.default()
+    let max_out = options.limits.max_output_bytes
+    CafMuxer {
+        options: move options
+        sink: media.io.MemorySink.with_limit(max_out)
+        pkt_sizes: []
+        pkt_frames: []
+    }
+}
+
+impl MemoryMuxer for CafMuxer {
+    fn from_options(options: MuxOptions) -> CafMuxer fails { media.core.Error } {
+        let max_out = options.limits.max_output_bytes
+        CafMuxer {
+            options: options.clone()
+            sink: media.io.MemorySink.with_limit(max_out)
+            pkt_sizes: []
+            pkt_frames: []
+        }
+    }
+
+    fn as_bytes(m: CafMuxer) -> [u8] {
+        m.sink.as_slice()
+    }
+
+    fn into_bytes(move m: CafMuxer) -> Vec<u8> {
+        m.sink.into_bytes()
+    }
+}
+
+priv fn caf_build_pakt_chunk(m: CafMuxer) -> Vec<u8> fails { media.core.Error } {
+    let body = std.bytes.Bytes.new()
+    let num_pkts: u64 = if m.is_vbr { m.pkt_sizes.len() } else { 0 }
+    let pad_sum = caf_checked_add_u64(m.initial_padding.to_u64(), m.trailing_padding.to_u64())?
+    let valid_u64 = if m.total_coded_frames >= pad_sum { m.total_coded_frames - pad_sum } else { 0 }
+    let valid_i64 = caf_checked_u64_to_i64(valid_u64)?
+
+    body.push_u64_be(num_pkts)
+    body.push_u64_be(valid_i64.to_u64())
+    body.push_u32_be(m.initial_padding)
+    body.push_u32_be(m.trailing_padding)
+
+    if m.is_vbr {
+        for i in 0..m.pkt_sizes.len() {
+            caf_write_varint_u64(mut body, m.pkt_sizes[i])
+            if m.fpp == 0 {
+                caf_write_varint_u64(mut body, m.pkt_frames[i])
+            }
+        }
+    }
+
+    let raw = std.bytes.Bytes.into_vec(move body)
+    let out = std.bytes.Bytes.with_capacity(12 + raw.len())
+    out.push_u32_be(CAF_TAG_PAKT)
+    out.push_u64_be(raw.len())
+    out.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+impl Muxer for CafMuxer {
+    fn write_header(mut m: CafMuxer, info: Info) fails { media.core.Error } {
+        if m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_info(info, m.options.limits)?
+        if info.streams.len() != 1 {
+            fail .Unsupported
+        }
+        let s = info.streams[0]
+        if !(s.kind is .Audio) {
+            fail .Unsupported
+        }
+        let .Audio(ap) = s.params else {
+            fail .InvalidArgument
+        }
+        let ch = ap.layout.channels_checked()
+        if ch == 0 {
+            fail .InvalidArgument
+        }
+        if ch > m.options.limits.max_channels.to_u32() {
+            fail .LimitExceeded
+        }
+        if ap.sample_rate == 0 {
+            fail .InvalidArgument
+        }
+        if ap.sample_rate > m.options.limits.max_sample_rate {
+            fail .LimitExceeded
+        }
+        if ap.initial_padding > std.i32.MAX.to_u32() || ap.trailing_padding > std.i32.MAX.to_u32() {
+            fail .InvalidArgument
+        }
+        if m.options.strict_side_data && m.options.write_attachments && !info.attachments.is_empty() {
+            fail .Unsupported
+        }
+
+        let raw_chan: Option<Vec<u8>> = .None
+        let ldsc_list: Vec<Vec<u8>> = []
+        let uuid_list: Vec<Vec<u8>> = []
+        caf_collect_mux_side_data(info.side_data, m.options.strict_side_data, mut raw_chan, mut ldsc_list, mut uuid_list)?
+        caf_collect_mux_side_data(s.side_data, m.options.strict_side_data, mut raw_chan, mut ldsc_list, mut uuid_list)?
+
+        let spec = caf_encode_mux_format(s.codec, s.codec_tag, ch, ap.sample_rate, ap.frame_size)?
+
+        // 8-byte file header
+        caf_write_u32_be(mut m.sink, CAF_TAG_CAFF)?
+        caf_write_u16_be(mut m.sink, 1)?
+        caf_write_u16_be(mut m.sink, 0)?
+
+        // 32-byte desc chunk (required first chunk)
+        let desc_buf = std.bytes.Bytes.with_capacity(32)
+        desc_buf.push_u64_be(std.f64.to_bits(ap.sample_rate.to_f64()))
+        desc_buf.push_u32_be(spec.format_id)
+        desc_buf.push_u32_be(spec.format_flags)
+        desc_buf.push_u32_be(spec.bpp)
+        desc_buf.push_u32_be(spec.fpp)
+        desc_buf.push_u32_be(ch)
+        desc_buf.push_u32_be(spec.bpc)
+        caf_write_chunk(mut m.sink, CAF_TAG_DESC, desc_buf)?
+
+        // Optional chan chunk
+        if raw_chan is .Some(cb) {
+            caf_write_chunk(mut m.sink, CAF_TAG_CHAN_LO, cb)?
+        } else if caf_encode_channel_layout(ap.layout) is .Some(cb) {
+            caf_write_chunk(mut m.sink, CAF_TAG_CHAN_LO, cb)?
+        }
+
+        // Optional kuki chunk
+        if !s.extradata.is_empty() {
+            caf_write_chunk(mut m.sink, CAF_TAG_KUKI, s.extradata)?
+        }
+
+        // Optional info chunk
+        if m.options.write_tags && !info.tags.is_empty() {
+            if info.tags.len() > m.options.limits.max_tags || info.tags.len() > std.u32.MAX.to_u64() {
+                fail .LimitExceeded
+            }
+            let ib = std.bytes.Bytes.new()
+            ib.push_u32_be(info.tags.len().to_u32())
+            for i in 0..info.tags.len() {
+                let t = info.tags[i]
+                if caf_contains_nul(t.key) || caf_contains_nul(t.value) {
+                    fail .InvalidArgument
+                }
+                ib.push_str(t.key)
+                ib.push_byte(0)
+                ib.push_str(t.value)
+                ib.push_byte(0)
+            }
+            caf_write_chunk(mut m.sink, CAF_TAG_INFO, ib)?
+        }
+
+        // Preserved ldsc and uuid chunks
+        for i in 0..ldsc_list.len() {
+            caf_write_chunk(mut m.sink, CAF_TAG_LDSC, ldsc_list[i])?
+        }
+        for i in 0..uuid_list.len() {
+            caf_write_chunk(mut m.sink, CAF_TAG_UUID, uuid_list[i])?
+        }
+
+        // Optional strg + mark chunks for chapters
+        if m.options.write_chapters && !info.chapters.is_empty() {
+            if info.chapters.len() > std.u32.MAX.to_u64() {
+                fail .LimitExceeded
+            }
+            let dst_tb = media.core.Rational { num: 1, den: ap.sample_rate.to_i64() }
+            let str_ids: Vec<u32> = []
+            let str_offsets: Vec<u64> = []
+            let str_blob = std.bytes.Bytes.new()
+            let mb = std.bytes.Bytes.with_capacity(8 + info.chapters.len() * 28)
+            mb.push_u32_be(0) // mSMPTE_TimeType
+            mb.push_u32_be(info.chapters.len().to_u32())
+
+            for i in 0..info.chapters.len() {
+                let c = info.chapters[i]
+                if c.id < 0 || c.id.to_u64() > std.u32.MAX.to_u64() {
+                    fail .InvalidArgument
+                }
+                let mid = c.id.to_u32()
+                let frame = media.core.rescale_ts(c.start, c.time_base, dst_tb, .NearHalfUp)?
+                if frame < 0 {
+                    fail .InvalidArgument
+                }
+                mb.push_u32_be(0) // mType = generic
+                mb.push_u64_be(std.f64.to_bits(frame.to_f64()))
+                mb.push_u32_be(mid)
+                // CAF_SMPTE_Time (8 zero bytes) + mChannel (4 zero bytes)
+                mb.push_u64_be(0)
+                mb.push_u32_be(0)
+
+                if find_tag(c.tags, "title") is .Some(tv) {
+                    if !tv.is_empty() {
+                        if caf_contains_nul(tv) {
+                            fail .InvalidArgument
+                        }
+                        str_ids.push(mid)
+                        str_offsets.push(str_blob.len())
+                        str_blob.push_str(tv)
+                        str_blob.push_byte(0)
+                    }
+                }
+            }
+
+            if !str_ids.is_empty() {
+                let sb = std.bytes.Bytes.with_capacity(4 + str_ids.len() * 12 + str_blob.len())
+                sb.push_u32_be(str_ids.len().to_u32())
+                for i in 0..str_ids.len() {
+                    sb.push_u32_be(str_ids[i])
+                    sb.push_u64_be(str_offsets[i])
+                }
+                sb.push_bytes(str_blob)
+                caf_write_chunk(mut m.sink, CAF_TAG_STRG, sb)?
+            }
+            caf_write_chunk(mut m.sink, CAF_TAG_MARK_LO, mb)?
+        }
+
+        // data chunk header (size initially -1 sentinel, patched in write_trailer)
+        m.data_chunk_pos = m.sink.len()
+        caf_write_u32_be(mut m.sink, CAF_TAG_DATA)?
+        m.data_size_pos = m.sink.len()
+        caf_write_u64_be(mut m.sink, 0xFFFF_FFFF_FFFF_FFFFu64)?
+        caf_write_u32_be(mut m.sink, 0)? // mEditCount
+
+        m.sample_rate = ap.sample_rate
+        m.stream_tb = media.core.Rational { num: 1, den: ap.sample_rate.to_i64() }
+        m.bpp = spec.bpp
+        m.fpp = spec.fpp
+        m.is_vbr = spec.is_vbr
+        m.initial_padding = ap.initial_padding
+        m.trailing_padding = ap.trailing_padding
+        m.header_written = true
+    }
+
+    fn write_packet(mut m: CafMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_packet(packet, 1, m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        let n = packet.data.len()
+        let new_data = caf_checked_add_u64(m.data_bytes, n)?
+        if caf_checked_add_u64(4, new_data)? > std.i64.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+
+        if m.is_vbr {
+            let max_entries = caf_pakt_entry_limit(m.options.limits)
+            if m.pkt_sizes.len() >= max_entries {
+                fail .LimitExceeded
+            }
+            let pkt_f: u64 = if m.fpp == 0 {
+                let raw_d = packet.timing.duration ?? 0
+                if raw_d < 0 {
+                    fail .InvalidArgument
+                }
+                let scaled = if packet.timing.time_base.is_positive() {
+                    media.core.rescale_ts(raw_d, packet.timing.time_base, m.stream_tb, .NearHalfUp)?
+                } else {
+                    raw_d
+                }
+                if scaled < 0 {
+                    fail .InvalidArgument
+                }
+                scaled.to_u64()
+            } else {
+                m.fpp.to_u64()
+            }
+            let next_frames = caf_checked_add_u64(m.total_coded_frames, pkt_f)?
+            m.sink.write_all(packet.data)?
+            m.pkt_sizes.push(n)
+            if m.fpp == 0 {
+                m.pkt_frames.push(pkt_f)
+            }
+            m.data_bytes = new_data
+            m.total_coded_frames = next_frames
+        } else {
+            if n == 0 {
+                return
+            }
+            let bpp = m.bpp.to_u64()
+            if n % bpp != 0 {
+                fail .InvalidArgument
+            }
+            let units = n / bpp
+            let added = caf_checked_mul_u64(units, m.fpp.to_u64())?
+            let next_frames = caf_checked_add_u64(m.total_coded_frames, added)?
+            m.sink.write_all(packet.data)?
+            m.data_bytes = new_data
+            m.total_coded_frames = next_frames
+        }
+    }
+
+    fn flush(mut m: CafMuxer) fails { media.core.Error } {
+        if m.finalized {
+            fail .InvalidArgument
+        }
+        m.sink.flush()
+    }
+
+    fn write_trailer(mut m: CafMuxer) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        let data_chunk_size = caf_checked_add_u64(4, m.data_bytes)?
+        if data_chunk_size > std.i64.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+        let end_pos = m.sink.len()
+        let _ = m.sink.seek(.Start(m.data_size_pos))?
+        caf_write_u64_be(mut m.sink, data_chunk_size)?
+        let _ = m.sink.seek(.Start(end_pos))?
+
+        let need_pakt = m.is_vbr || m.initial_padding > 0 || m.trailing_padding > 0
+        if need_pakt {
+            let pakt = caf_build_pakt_chunk(m)?
+            if m.options.fast_start {
+                let total = caf_checked_add_u64(m.sink.len(), pakt.len())?
+                media.core.check_byte_limit(total, m.options.limits.max_output_bytes)?
+                let rebuilt = media.io.MemorySink.with_capacity_and_limit(total, m.options.limits.max_output_bytes)?
+                let old = m.sink.as_slice()
+                rebuilt.write_all(old[0..m.data_chunk_pos])?
+                rebuilt.write_all(pakt)?
+                rebuilt.write_all(old[m.data_chunk_pos..old.len()])?
+                m.sink = move rebuilt
+            } else {
+                m.sink.write_all(pakt)?
+            }
+        }
+        m.finalized = true
+    }
+}
