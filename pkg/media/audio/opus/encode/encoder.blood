@@ -1,0 +1,1643 @@
+/// Public Opus single-stream and multistream encoders (RFC 6716, RFC 7845, RFC 8486).
+///
+/// Emits valid, clean-room CELT-only Opus bitstreams for 2.5/5/10/20 ms frames across
+/// 8/12/16/24/48 kHz input rates (with exact-ratio linear-phase polyphase upsampling to
+/// 48 kHz), NB/WB/SWB/FB bandwidths (`Mediumband` maps honestly to CELT `Wideband` since
+/// RFC 6716 Table 2 has no CELT-only Mediumband configuration), CBR and VBR, mono and
+/// stereo (M/S, dual-stereo, and intensity stereo), and multistream mapping families
+/// 0 (RTP), 1 (Vorbis 1..8 ch), 2 (Ambisonics ACN/SN3D), 3 (Ambisonics Q15 matrix), and
+/// 255 (discrete 1..255 ch). SILK and Hybrid mode encoding are not emitted.
+///
+/// Non-finite (`NaN` / `Inf`) input samples are rejected with `.InvalidArgument` before
+/// mutating encoder state; extreme finite magnitudes above `1e6` are clamped to prevent
+/// intermediate overflow. All `encode_frame`, `encode_audio_frame`, and `flush` calls are
+/// atomic with respect to encoder state on error.
+namespace media.audio.opus
+
+priv const ENC_MIN_BITRATE_BPS: u64 = 6_000
+priv const ENC_MAX_STREAM_BITRATE_BPS: u64 = 510_000
+priv const ENC_MAX_SAMPLE_MAG: f64 = 1.0e6
+priv const ENC_HEAD_VERSION: u8 = 1
+
+/// Target coded audio bandwidth for `EncodeOptions`.
+/// `Auto` derives bandwidth from input `sample_rate` and `bitrate_bps`.
+/// Because CELT-only mode has no Mediumband TOC config, `Mediumband` codes as `Wideband`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum EncodeBandwidth {
+    Auto
+    Narrowband
+    Mediumband
+    Wideband
+    Superwideband
+    Fullband
+}
+
+/// Configuration options for `Encoder` and `MultistreamEncoder`.
+///
+/// Leave `channel_layout` as `.Unspecified { channels: 0 }` (default) to derive the
+/// canonical layout from `channels` and `mapping_family`.
+@derive(Eq, Show)
+pub struct EncodeOptions {
+    pub sample_rate: u32 = 48_000
+    pub channels: u8 = 2
+    pub channel_layout: media.core.ChannelLayout = .Unspecified { channels: 0 }
+    pub bitrate_bps: u32 = 128_000
+    pub frame_duration_us: u32 = 20_000
+    pub bandwidth: EncodeBandwidth = .Auto
+    pub vbr: bool = true
+    pub complexity: u8 = 10
+    pub mapping_family: u8 = 0
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Returns default 48 kHz stereo 128 kbps 20 ms VBR `EncodeOptions`.
+pub fn EncodeOptions.default() -> EncodeOptions {
+    EncodeOptions {}
+}
+
+@derive(Copy, Eq, Show)
+priv struct EncCommonMeta {
+    priv lm: u8
+    priv ratio: u64
+    priv frame_samples: u32
+    priv frame_samples_48k: u32
+    priv pre_skip: u16
+    priv layout: media.core.ChannelLayout
+}
+
+priv struct EncStreamQueue {
+    priv pending_pcm: Vec<f64>
+    priv pending_side_data: Vec<media.core.SideData>
+    priv next_pts: Option<i64>
+    priv next_dts: Option<i64>
+    priv total_in_48k: u64
+    priv emitted_48k: u64
+    priv output_bytes_written: u64
+    priv ended: bool
+}
+
+priv fn enc_queue_new() -> EncStreamQueue {
+    EncStreamQueue {
+        pending_pcm: []
+        pending_side_data: []
+        next_pts: .None
+        next_dts: .None
+        total_in_48k: 0
+        emitted_48k: 0
+        output_bytes_written: 0
+        ended: false
+    }
+}
+
+priv fn enc_queue_reset(mut q: EncStreamQueue) {
+    q.pending_pcm.clear()
+    q.pending_side_data.clear()
+    q.next_pts = .None
+    q.next_dts = .None
+    q.total_in_48k = 0
+    q.emitted_48k = 0
+    q.output_bytes_written = 0
+    q.ended = false
+}
+
+priv fn enc_clone_side_data_list(items: [media.core.SideData]) -> Vec<media.core.SideData> {
+    let out = Vec.with_capacity<media.core.SideData>(items.len())
+    for i in 0..items.len() {
+        out.push(media.core.SideData {
+            kind: items[i].kind
+            tag: items[i].tag.clone()
+            data: items[i].data.clone()
+        })
+    }
+    out
+}
+
+priv fn enc_queue_clone(q: EncStreamQueue) -> EncStreamQueue {
+    EncStreamQueue {
+        pending_pcm: q.pending_pcm.clone()
+        pending_side_data: enc_clone_side_data_list(q.pending_side_data)
+        next_pts: q.next_pts
+        next_dts: q.next_dts
+        total_in_48k: q.total_in_48k
+        emitted_48k: q.emitted_48k
+        output_bytes_written: q.output_bytes_written
+        ended: q.ended
+    }
+}
+
+priv fn enc_add_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn enc_mul_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a != 0 && b > std.u64.MAX / a {
+        fail .LimitExceeded
+    }
+    a * b
+}
+
+priv fn enc_add_i64(a: i64, b: i64) -> i64 fails { media.core.Error } {
+    if b > 0 && a > std.i64.MAX - b {
+        fail .LimitExceeded
+    }
+    if b < 0 && a < std.i64.MIN - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn enc_check_side_data_cumulative(
+    existing: [media.core.SideData],
+    incoming: [media.core.SideData],
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    let total_items = enc_add_u64(existing.len(), incoming.len())?
+    if total_items > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let total_bytes: u64 = 0
+    for i in 0..existing.len() {
+        let entry_bytes = enc_add_u64(existing[i].data.len(), existing[i].tag.len())?
+        total_bytes = enc_add_u64(total_bytes, entry_bytes)?
+        if total_bytes > limits.max_side_data_bytes {
+            fail .LimitExceeded
+        }
+    }
+    for i in 0..incoming.len() {
+        let entry_bytes = enc_add_u64(incoming[i].data.len(), incoming[i].tag.len())?
+        total_bytes = enc_add_u64(total_bytes, entry_bytes)?
+        if total_bytes > limits.max_side_data_bytes {
+            fail .LimitExceeded
+        }
+    }
+}
+
+priv fn enc_sanitize_sample(v: f64) -> f64 fails { media.core.Error } {
+    if !std.f64.is_finite(v) {
+        fail .InvalidArgument
+    }
+    if v > ENC_MAX_SAMPLE_MAG {
+        ENC_MAX_SAMPLE_MAG
+    } else if v < -ENC_MAX_SAMPLE_MAG {
+        -ENC_MAX_SAMPLE_MAG
+    } else {
+        v
+    }
+}
+
+priv fn enc_read_u16_le(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn enc_read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+priv fn enc_read_u64_le(data: [u8], at: u64) -> u64 {
+    let lo = enc_read_u32_le(data, at).to_u64()
+    let hi = enc_read_u32_le(data, at + 4).to_u64()
+    lo | (hi << 32)
+}
+
+/// Validates and unpacks `frame` into newly allocated interleaved sanitized `f64` samples.
+priv fn enc_unpack_audio_frame(
+    frame: media.core.AudioFrame,
+    expected_rate: u32,
+    expected_channels: u8,
+    limits: media.core.Limits,
+) -> Vec<f64> fails { media.core.Error } {
+    if frame.sample_rate != expected_rate {
+        fail .InvalidArgument
+    }
+    let ch = expected_channels.to_u64()
+    if frame.layout.channels_checked() != expected_channels.to_u32() {
+        fail .InvalidArgument
+    }
+    if !(frame.format is .F32 | .F32p | .F64 | .F64p | .S16 | .S16p | .S32 | .S32p) {
+        fail .Unsupported
+    }
+    let ns = frame.sample_count.to_u64()
+    let bps = frame.format.bytes_per_sample().to_u64()
+    if bps == 0 {
+        fail .Unsupported
+    }
+    let planar = frame.format.is_planar()
+    let expected_planes: u64 = if planar { ch } else { 1 }
+    if frame.planes.len() != expected_planes {
+        fail .InvalidArgument
+    }
+    let total_samples = enc_mul_u64(ns, ch)?
+    let raw_bytes = enc_mul_u64(total_samples, bps)?
+    media.core.check_byte_limit(raw_bytes, limits.max_frame_bytes)?
+    let f64_bytes = enc_mul_u64(total_samples, 8)?
+    media.core.check_byte_limit(f64_bytes, limits.max_frame_bytes)?
+
+    let need_plane = if planar { enc_mul_u64(ns, bps)? } else { raw_bytes }
+    for p in 0..expected_planes {
+        if frame.planes[p].len() < need_plane {
+            fail .InvalidArgument
+        }
+    }
+    if ns == 0 {
+        return []
+    }
+
+    let out = celt_zeros_f64(total_samples)
+    match frame.format {
+        .F32 => {
+            let plane = frame.planes[0].view_of()
+            for i in 0..total_samples {
+                let v = std.f32.from_bits(enc_read_u32_le(plane, i * 4)).to_f64()
+                out[i] = enc_sanitize_sample(v)?
+            }
+        }
+        .F32p => {
+            for c in 0..ch {
+                let plane = frame.planes[c].view_of()
+                for t in 0..ns {
+                    let v = std.f32.from_bits(enc_read_u32_le(plane, t * 4)).to_f64()
+                    out[t * ch + c] = enc_sanitize_sample(v)?
+                }
+            }
+        }
+        .F64 => {
+            let plane = frame.planes[0].view_of()
+            for i in 0..total_samples {
+                let v = std.f64.from_bits(enc_read_u64_le(plane, i * 8))
+                out[i] = enc_sanitize_sample(v)?
+            }
+        }
+        .F64p => {
+            for c in 0..ch {
+                let plane = frame.planes[c].view_of()
+                for t in 0..ns {
+                    let v = std.f64.from_bits(enc_read_u64_le(plane, t * 8))
+                    out[t * ch + c] = enc_sanitize_sample(v)?
+                }
+            }
+        }
+        .S16 => {
+            let plane = frame.planes[0].view_of()
+            let inv = 1.0 / 32_768.0
+            for i in 0..total_samples {
+                out[i] = enc_read_u16_le(plane, i * 2).to_i16().to_f64() * inv
+            }
+        }
+        .S16p => {
+            let inv = 1.0 / 32_768.0
+            for c in 0..ch {
+                let plane = frame.planes[c].view_of()
+                for t in 0..ns {
+                    out[t * ch + c] = enc_read_u16_le(plane, t * 2).to_i16().to_f64() * inv
+                }
+            }
+        }
+        .S32 => {
+            let plane = frame.planes[0].view_of()
+            let inv = 1.0 / 2_147_483_648.0
+            for i in 0..total_samples {
+                out[i] = enc_read_u32_le(plane, i * 4).to_i32().to_f64() * inv
+            }
+        }
+        .S32p => {
+            let inv = 1.0 / 2_147_483_648.0
+            for c in 0..ch {
+                let plane = frame.planes[c].view_of()
+                for t in 0..ns {
+                    out[t * ch + c] = enc_read_u32_le(plane, t * 4).to_i32().to_f64() * inv
+                }
+            }
+        }
+        _ => fail .Unsupported
+    }
+    out
+}
+
+priv fn enc_resolve_bandwidth(
+    bw: EncodeBandwidth,
+    sample_rate: u32,
+    bitrate_bps: u32,
+    channels: u8,
+    frame_duration_us: u32,
+) -> Bandwidth {
+    match bw {
+        .Narrowband => .Narrowband
+        .Mediumband | .Wideband => .Wideband
+        .Superwideband => .Superwideband
+        .Fullband => .Fullband
+        .Auto => {
+            let by_rate: Bandwidth = match sample_rate {
+                8_000 => .Narrowband
+                12_000 | 16_000 => .Wideband
+                24_000 => .Superwideband
+                _ => .Fullband
+            }
+            if sample_rate == 48_000 {
+                let ch = if channels == 0 { 1u64 } else { channels.to_u64() }
+                let payload_per_ch = enc_base_payload_bytes(bitrate_bps, frame_duration_us).to_u64() / ch
+                if bitrate_bps < 12_000 || payload_per_ch < 16 {
+                    .Narrowband
+                } else if bitrate_bps < 20_000 || payload_per_ch < 24 {
+                    .Wideband
+                } else if bitrate_bps < 28_000 || payload_per_ch < 36 {
+                    .Superwideband
+                } else {
+                    .Fullband
+                }
+            } else {
+                by_rate
+            }
+        }
+    }
+}
+
+priv fn enc_toc_byte(bw: Bandwidth, lm: u8, stereo: bool) -> u8 {
+    let base: u8 = match bw {
+        .Narrowband => 16
+        .Mediumband | .Wideband => 20
+        .Superwideband => 24
+        .Fullband => 28
+    }
+    let config = base + lm
+    let sbit: u8 = if stereo { 4 } else { 0 }
+    (config << 3) | sbit
+}
+
+priv fn enc_push_frame_size(mut out: std.bytes.Bytes, len: u64) {
+    if len < 252 {
+        out.push_byte(len.to_u8())
+    } else {
+        let first = 252 + ((len - 252) & 3)
+        let second = (len - first) >> 2
+        out.push_byte(first.to_u8())
+        out.push_byte(second.to_u8())
+    }
+}
+
+priv fn enc_base_payload_bytes(bitrate_bps: u32, frame_duration_us: u32) -> u32 {
+    let total = (bitrate_bps.to_u64() * frame_duration_us.to_u64()) / 8_000_000
+    let payload = if total >= 3 { total - 1 } else { 2 }
+    if payload > MAX_FRAME_BYTES {
+        ENC_MAX_PAYLOAD_BYTES
+    } else if payload < 2 {
+        ENC_MIN_PAYLOAD_BYTES
+    } else {
+        payload.to_u32()
+    }
+}
+
+priv fn enc_make_celt_params(
+    lm: u8,
+    bw: Bandwidth,
+    bitrate_bps: u32,
+    frame_duration_us: u32,
+    vbr: bool,
+    complexity: u8,
+) -> EncCeltParams {
+    let base = enc_base_payload_bytes(bitrate_bps, frame_duration_us)
+    let max_vbr = (base.to_u64() * 3) / 2
+    let max_payload: u32 = if !vbr {
+        base
+    } else if max_vbr > MAX_FRAME_BYTES {
+        ENC_MAX_PAYLOAD_BYTES
+    } else if max_vbr < base.to_u64() {
+        base
+    } else {
+        max_vbr.to_u32()
+    }
+    EncCeltParams {
+        lm
+        end_band: bw.celt_end_band().to_i32()
+        bitrate_bps
+        base_payload: base
+        max_payload
+        vbr
+        complexity
+    }
+}
+
+priv fn enc_serialize_opus_head(hdr: Header) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(21 + hdr.channel_mapping.len() + hdr.demixing_matrix.len() * 2)
+    b.push_str("OpusHead")
+    b.push_byte(hdr.version)
+    b.push_byte(hdr.channels)
+    b.push_u16_le(hdr.pre_skip)
+    b.push_u32_le(hdr.input_sample_rate)
+    b.push_u16_le(hdr.output_gain_q78.to_u16())
+    b.push_byte(hdr.mapping_family.code())
+    if !(hdr.mapping_family is .Rtp) {
+        b.push_byte(hdr.stream_count)
+        b.push_byte(hdr.coupled_count)
+        if hdr.mapping_family is .AmbisonicsMatrix {
+            for i in 0..hdr.demixing_matrix.len() {
+                b.push_u16_le(hdr.demixing_matrix[i].to_u16())
+            }
+        } else {
+            for i in 0..hdr.channel_mapping.len() {
+                b.push_byte(hdr.channel_mapping[i])
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn enc_validate_common(
+    options: EncodeOptions,
+    family: MappingFamily,
+    stream_count: u8,
+    coupled_count: u8,
+    head_bytes: u64,
+) -> EncCommonMeta fails { media.core.Error } {
+    let ratio: u64 = match options.sample_rate {
+        48_000 => 1
+        24_000 => 2
+        16_000 => 3
+        12_000 => 4
+        8_000 => 6
+        _ => fail .InvalidArgument
+    }
+    if options.sample_rate > options.limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    let lm: u8 = match options.frame_duration_us {
+        2_500 => 0
+        5_000 => 1
+        10_000 => 2
+        20_000 => 3
+        _ => fail .InvalidArgument
+    }
+    if options.complexity > 10 {
+        fail .InvalidArgument
+    }
+    if options.channels == 0 {
+        fail .InvalidArgument
+    }
+    if options.channels.to_u16() > options.limits.max_channels {
+        fail .LimitExceeded
+    }
+    if stream_count == 0 || coupled_count > stream_count {
+        fail .InvalidArgument
+    }
+    let decoded_ch = stream_count.to_u64() + coupled_count.to_u64()
+    if decoded_ch > 255 {
+        fail .InvalidArgument
+    }
+    if stream_count.to_u32() > options.limits.max_streams {
+        fail .LimitExceeded
+    }
+    if decoded_ch > options.limits.max_channels.to_u64() {
+        fail .LimitExceeded
+    }
+    let max_br = ENC_MAX_STREAM_BITRATE_BPS * stream_count.to_u64()
+    let br = options.bitrate_bps.to_u64()
+    if br < ENC_MIN_BITRATE_BPS || br > max_br {
+        fail .InvalidArgument
+    }
+    media.core.check_byte_limit(head_bytes, options.limits.max_extradata_bytes)?
+    if head_bytes > OPUS_HEAD_MAX_BYTES {
+        fail .LimitExceeded
+    }
+    let frame_48k = 120u32 << lm.to_u32()
+    let f48_u = frame_48k.to_u64()
+    media.core.check_byte_limit(enc_mul_u64(f48_u * options.channels.to_u64(), 8)?, options.limits.max_frame_bytes)?
+    media.core.check_byte_limit(enc_mul_u64(f48_u * decoded_ch, 8)?, options.limits.max_frame_bytes)?
+
+    let layout: media.core.ChannelLayout = match options.channel_layout {
+        .Unspecified { channels: 0 } => {
+            let tmp = Header {
+                version: ENC_HEAD_VERSION
+                channels: options.channels
+                pre_skip: 0
+                input_sample_rate: options.sample_rate
+                output_gain_q78: 0
+                mapping_family: family
+                stream_count
+                coupled_count
+                channel_mapping: []
+                demixing_matrix: []
+            }
+            tmp.channel_layout()
+        }
+        other => {
+            if other.channels_checked() != options.channels.to_u32() {
+                fail .InvalidArgument
+            }
+            if other is .Ambisonic { ordering, norm, .. } {
+                if !(ordering is .Acn && norm is .Sn3d) {
+                    fail .Unsupported
+                }
+            }
+            other
+        }
+    }
+    let frame_in = (f48_u / ratio).to_u32()
+    let resamp_delay: u16 = if ratio <= 1 { 0 } else { (ENC_RESAMP_HALF * ratio).to_u16() }
+    let pre_skip = CELT_OVERLAP.to_u16() + resamp_delay
+    EncCommonMeta {
+        lm
+        ratio
+        frame_samples: frame_in
+        frame_samples_48k: frame_48k
+        pre_skip
+        layout
+    }
+}
+
+priv fn enc_anchor_timing(
+    mut q: EncStreamQueue,
+    timing: media.core.Timestamp,
+    pending_in_samples: u64,
+    ratio: u64,
+) fails { media.core.Error } {
+    let tb_48k = media.core.Rational { num: 1, den: SAMPLE_RATE.to_i64() }
+    let shift_u = enc_mul_u64(pending_in_samples, ratio)?
+    if shift_u > std.i64.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let shift_48k = shift_u.to_i64()
+    if q.next_pts is .None {
+        if timing.pts is .Some(p) {
+            let p48 = if timing.time_base.is_positive() {
+                media.core.rescale_ts(p, timing.time_base, tb_48k, .NearHalfUp)?
+            } else {
+                p
+            }
+            q.next_pts = .Some(enc_add_i64(p48, -shift_48k)?)
+        }
+    }
+    if q.next_dts is .None {
+        if timing.dts is .Some(d) {
+            let d48 = if timing.time_base.is_positive() {
+                media.core.rescale_ts(d, timing.time_base, tb_48k, .NearHalfUp)?
+            } else {
+                d
+            }
+            q.next_dts = .Some(enc_add_i64(d48, -shift_48k)?)
+        }
+    }
+}
+
+priv fn enc_build_packet(
+    stream_index: u32,
+    mut q: EncStreamQueue,
+    frame_48k: u32,
+    max_output_bytes: u64,
+    move data: Vec<u8>,
+    move side_data: Vec<media.core.SideData>,
+) -> media.core.Packet fails { media.core.Error } {
+    for i in 0..side_data.len() {
+        let entry = enc_add_u64(side_data[i].data.len(), side_data[i].tag.len())?
+        q.output_bytes_written = enc_add_u64(q.output_bytes_written, entry)?
+        media.core.check_byte_limit(q.output_bytes_written, max_output_bytes)?
+    }
+    let dur = frame_48k.to_i64()
+    let pts = q.next_pts
+    let dts = if q.next_dts is .Some(_) { q.next_dts } else { pts }
+    if q.next_pts is .Some(p) {
+        q.next_pts = .Some(enc_add_i64(p, dur)?)
+    }
+    if q.next_dts is .Some(d) {
+        q.next_dts = .Some(enc_add_i64(d, dur)?)
+    }
+    media.core.Packet {
+        stream_index
+        timing: media.core.Timestamp {
+            pts
+            dts
+            duration: .Some(dur)
+            time_base: media.core.Rational { num: 1, den: SAMPLE_RATE.to_i64() }
+        }
+        keyframe: true
+        data: move data
+        side_data: move side_data
+    }
+}
+
+priv fn enc_default_mapping(family: MappingFamily, channels: u8) -> (u8, u8, Vec<u8>, Vec<i16>) fails { media.core.Error } {
+    match family {
+        .Rtp => {
+            if channels != 1 && channels != 2 {
+                fail .InvalidArgument
+            }
+            let m: Vec<u8> = if channels == 1 { [0] } else { [0, 1] }
+            let cc: u8 = if channels == 2 { 1 } else { 0 }
+            (1, cc, move m, [])
+        }
+        .Vorbis => {
+            // RFC 7845 §5.1.1.2 canonical Vorbis-order coupling tables.
+            match channels {
+                1 => (1, 0, [0], [])
+                2 => (1, 1, [0, 1], [])
+                3 => (2, 1, [0, 2, 1], [])
+                4 => (2, 2, [0, 1, 2, 3], [])
+                5 => (3, 2, [0, 4, 1, 2, 3], [])
+                6 => (4, 2, [0, 4, 1, 2, 3, 5], [])
+                7 => (5, 2, [0, 4, 1, 2, 3, 5, 6], [])
+                8 => (5, 3, [0, 6, 1, 2, 3, 4, 5, 7], [])
+                _ => fail .InvalidArgument
+            }
+        }
+        .Ambisonics => {
+            let .Some((_, has_nd)) = ambisonic_channel_info(channels) else { fail .InvalidArgument }
+            let cc: u8 = if has_nd { 1 } else { 0 }
+            let sc = channels - cc
+            let cu = channels.to_u64()
+            let m = Vec.with_capacity<u8>(cu)
+            if has_nd {
+                let acn = cu - 2
+                for i in 0..acn {
+                    m.push((i + 2).to_u8())
+                }
+                m.push(0)
+                m.push(1)
+            } else {
+                for i in 0..cu {
+                    m.push(i.to_u8())
+                }
+            }
+            (sc, cc, move m, [])
+        }
+        .AmbisonicsMatrix => {
+            let .Some((_, has_nd)) = ambisonic_channel_info(channels) else { fail .InvalidArgument }
+            let cc: u8 = if has_nd { 1 } else { 0 }
+            let sc = channels - cc
+            let cu = channels.to_u64()
+            let entries = cu * cu
+            let mat = Vec.with_capacity<i16>(entries)
+            for _ in 0..entries {
+                mat.push(0)
+            }
+            // Column-major Q15 permutation/identity matrix matching RFC 8486 §3.2.
+            if has_nd {
+                let acn = cu - 2
+                for row in 0..acn {
+                    let col = row + 2
+                    mat[col * cu + row] = 32_767
+                }
+                mat[0 * cu + acn] = 32_767
+                mat[1 * cu + acn + 1] = 32_767
+            } else {
+                for i in 0..cu {
+                    mat[i * cu + i] = 32_767
+                }
+            }
+            (sc, cc, [], move mat)
+        }
+        .Discrete => {
+            let cu = channels.to_u64()
+            let m = Vec.with_capacity<u8>(cu)
+            for i in 0..cu {
+                m.push(i.to_u8())
+            }
+            (channels, 0, move m, [])
+        }
+    }
+}
+
+priv fn enc_family_from_byte(code: u8) -> MappingFamily fails { media.core.Error } {
+    match code {
+        0 => .Rtp
+        1 => .Vorbis
+        2 => .Ambisonics
+        3 => .AmbisonicsMatrix
+        255 => .Discrete
+        _ => fail .Unsupported
+    }
+}
+
+/// Inverts a square column-major Q15 demixing matrix `D` (`c x c`) into a row-major `f64`
+/// mixing matrix `M` (`c x c`) such that `(D / 32768) * M = I`. Fails `.InvalidArgument` if singular.
+priv fn enc_invert_demixing_matrix(demix: [i16], c: u64) -> Vec<f64> fails { media.core.Error } {
+    let a = celt_zeros_f64(c * c)
+    let inv = celt_zeros_f64(c * c)
+    let inv_q15 = 1.0 / 32_768.0
+    for row in 0..c {
+        inv[row * c + row] = 1.0
+        for col in 0..c {
+            a[row * c + col] = demix[col * c + row].to_f64() * inv_q15
+        }
+    }
+    for col in 0..c {
+        let piv = col
+        let piv_abs = std.f64.abs(a[col * c + col])
+        for r in (col + 1)..c {
+            let v = std.f64.abs(a[r * c + col])
+            if v > piv_abs {
+                piv_abs = v
+                piv = r
+            }
+        }
+        if piv_abs < 1.0e-9 || !std.f64.is_finite(piv_abs) {
+            fail .InvalidArgument
+        }
+        if piv != col {
+            for j in 0..c {
+                let ta = a[col * c + j]
+                a[col * c + j] = a[piv * c + j]
+                a[piv * c + j] = ta
+                let ti = inv[col * c + j]
+                inv[col * c + j] = inv[piv * c + j]
+                inv[piv * c + j] = ti
+            }
+        }
+        let diag = 1.0 / a[col * c + col]
+        for j in 0..c {
+            a[col * c + j] *= diag
+            inv[col * c + j] *= diag
+        }
+        for r in 0..c {
+            if r != col {
+                let factor = a[r * c + col]
+                if factor != 0.0 {
+                    for j in 0..c {
+                        a[r * c + j] -= factor * a[col * c + j]
+                        inv[r * c + j] -= factor * inv[col * c + j]
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..(c * c) {
+        if !std.f64.is_finite(inv[i]) {
+            fail .InvalidArgument
+        }
+    }
+    inv
+}
+
+/// Stateful single-stream Opus encoder (1 or 2 channels, mapping family 0, CELT-only mode).
+pub struct Encoder {
+    /// Range coder final state (`rng`) of the most recently encoded frame (matches `Decoder.final_range`).
+    pub final_range: u32
+    priv options: EncodeOptions
+    priv meta: EncCommonMeta
+    priv header_val: Header
+    priv toc: u8
+    priv params: EncCeltParams
+    priv plans: EncCeltPlans
+    priv celt: EncCeltState
+    priv resamp_plan: EncResamplerPlan
+    priv resamp_state: EncResamplerState
+    priv queue: EncStreamQueue
+}
+
+/// Creates a new single-stream Opus encoder (mapping family 0, 1 or 2 channels).
+pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error } {
+    if options.mapping_family != 0 {
+        fail .InvalidArgument
+    }
+    if options.channels != 1 && options.channels != 2 {
+        fail .InvalidArgument
+    }
+    let coupled: u8 = if options.channels == 2 { 1 } else { 0 }
+    let meta = enc_validate_common(options, .Rtp, 1, coupled, OPUS_HEAD_MIN_BYTES)?
+    let resamp_plan = enc_resampler_plan_new(options.sample_rate)?
+    let plans = enc_celt_plans_new(meta.lm, options.limits)?
+    let bw = enc_resolve_bandwidth(
+        options.bandwidth, options.sample_rate, options.bitrate_bps, options.channels, options.frame_duration_us,
+    )
+    let toc = enc_toc_byte(bw, meta.lm, options.channels == 2)
+    let params = enc_make_celt_params(meta.lm, bw, options.bitrate_bps, options.frame_duration_us, options.vbr, options.complexity)
+    let mapping: Vec<u8> = if options.channels == 2 { [0, 1] } else { [0] }
+    let header_val = Header {
+        version: ENC_HEAD_VERSION
+        channels: options.channels
+        pre_skip: meta.pre_skip
+        input_sample_rate: options.sample_rate
+        output_gain_q78: 0
+        mapping_family: .Rtp
+        stream_count: 1
+        coupled_count: coupled
+        channel_mapping: move mapping
+        demixing_matrix: []
+    }
+    let resamp_state = enc_resampler_state_new(resamp_plan, options.channels.to_u64())
+    Encoder {
+        final_range: 0
+        options: options.clone()
+        meta
+        header_val: move header_val
+        toc
+        params
+        plans: move plans
+        celt: enc_celt_state_new(options.channels)
+        resamp_plan: move resamp_plan
+        resamp_state: move resamp_state
+        queue: enc_queue_new()
+    }
+}
+
+/// Returns the 19-byte RFC 7845 `OpusHead` extradata with exact `pre_skip` at 48 kHz.
+pub fn Encoder.extradata(enc: Encoder) -> Vec<u8> {
+    enc_serialize_opus_head(enc.header_val)
+}
+
+/// Returns the structured `Header` matching `extradata`.
+pub fn Encoder.header(enc: Encoder) -> Header {
+    enc.header_val.clone()
+}
+
+/// Returns the exact encoder algorithmic delay in 48 kHz samples (`120` at 48 kHz; includes upsampler delay below 48 kHz).
+pub fn Encoder.pre_skip(enc: Encoder) -> u16 {
+    enc.meta.pre_skip
+}
+
+/// Returns the number of input samples per channel per frame at `options.sample_rate`.
+pub fn Encoder.frame_samples(enc: Encoder) -> u32 {
+    enc.meta.frame_samples
+}
+
+/// Returns the coded frame duration in 48 kHz samples (`120`, `240`, `480`, or `960`).
+pub fn Encoder.frame_samples_48k(enc: Encoder) -> u32 {
+    enc.meta.frame_samples_48k
+}
+
+/// Resets all dynamic encoder, resampler, buffering, and timestamp state.
+pub fn Encoder.reset(mut enc: Encoder) {
+    enc.final_range = 0
+    enc_celt_state_reset(mut enc.celt)
+    enc_resampler_state_reset(mut enc.resamp_state)
+    enc_queue_reset(mut enc.queue)
+}
+
+priv fn enc_single_encode_chunk(
+    enc: Encoder,
+    mut st_celt: EncCeltState,
+    mut st_resamp: EncResamplerState,
+    sanitized_in: [f64],
+    written_so_far: u64,
+) -> (Vec<u8>, u32, u64) fails { media.core.Error } {
+    let ch = enc.options.channels.to_u64()
+    let n_in = enc.meta.frame_samples.to_u64()
+    let n_48k = enc.meta.frame_samples_48k.to_u64()
+    media.core.check_byte_limit(enc_mul_u64(n_48k * ch, 8)?, enc.options.limits.max_frame_bytes)?
+    let pcm_48k = celt_zeros_f64(n_48k * ch)
+    enc_resampler_process(enc.resamp_plan, mut st_resamp, sanitized_in, n_in, mut pcm_48k)
+    let (payload, rng) = enc_celt_encode_frame(enc.plans, mut st_celt, pcm_48k, enc.params)?
+    let pkt_len = 1u64 + payload.len()
+    media.core.check_byte_limit(pkt_len, enc.options.limits.max_packet_bytes)?
+    let next_written = enc_add_u64(written_so_far, pkt_len)?
+    media.core.check_byte_limit(next_written, enc.options.limits.max_output_bytes)?
+    let pkt = Vec.with_capacity<u8>(pkt_len)
+    pkt.push(enc.toc)
+    for i in 0..payload.len() {
+        pkt.push(payload[i])
+    }
+    (move pkt, rng, next_written)
+}
+
+/// Encodes one interleaved `f64` frame of `frame_samples() * channels` samples into a raw
+/// RFC 6716 Opus packet (`TOC || payload`). Atomic on error.
+pub fn Encoder.encode_frame(mut enc: Encoder, pcm: [f64]) -> Vec<u8> fails { media.core.Error } {
+    if enc.queue.ended || !enc.queue.pending_pcm.is_empty() {
+        fail .InvalidArgument
+    }
+    let ch = enc.options.channels.to_u64()
+    let n_in = enc.meta.frame_samples.to_u64()
+    let expected = n_in * ch
+    if pcm.len() != expected {
+        fail .InvalidArgument
+    }
+    media.core.check_byte_limit(expected * 8, enc.options.limits.max_frame_bytes)?
+    let clean = Vec.with_capacity<f64>(expected)
+    for i in 0..expected {
+        clean.push(enc_sanitize_sample(pcm[i])?)
+    }
+    let st_celt = enc_celt_state_clone(enc.celt)
+    let st_resamp = enc_resampler_state_clone(enc.resamp_state)
+    let (pkt, rng, next_written) = enc_single_encode_chunk(enc, mut st_celt, mut st_resamp, clean, enc.queue.output_bytes_written)?
+    let f48 = enc.meta.frame_samples_48k.to_u64()
+    let next_in = enc_add_u64(enc.queue.total_in_48k, f48)?
+    let next_em = enc_add_u64(enc.queue.emitted_48k, f48)?
+    enc.celt = move st_celt
+    enc.resamp_state = move st_resamp
+    enc.queue.output_bytes_written = next_written
+    enc.queue.total_in_48k = next_in
+    enc.queue.emitted_48k = next_em
+    enc.final_range = rng
+    pkt
+}
+
+/// Buffers and encodes one `media.core.AudioFrame` (`.F32p`, `.F32`, `.F64p`, `.F64`,
+/// `.S16p`, `.S16`, `.S32p`, `.S32`), emitting one `Packet` per complete frame and preserving
+/// `timing` (in `1/48000` time base) and `side_data`. Atomic on error.
+pub fn Encoder.encode_audio_frame(
+    mut enc: Encoder,
+    stream_index: u32,
+    frame: media.core.AudioFrame,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if enc.queue.ended {
+        fail .InvalidArgument
+    }
+    enc_check_side_data_cumulative(enc.queue.pending_side_data, frame.side_data, enc.options.limits)?
+    let incoming = enc_unpack_audio_frame(frame, enc.options.sample_rate, enc.options.channels, enc.options.limits)?
+    let ch = enc.options.channels.to_u64()
+    let combined_len = enc_add_u64(enc.queue.pending_pcm.len(), incoming.len())?
+    media.core.check_byte_limit(enc_mul_u64(combined_len, 8)?, enc.options.limits.max_frame_bytes)?
+
+    let st_q = enc_queue_clone(enc.queue)
+    let pending_in_samples = st_q.pending_pcm.len() / ch
+    enc_anchor_timing(mut st_q, frame.timing, pending_in_samples, enc.meta.ratio)?
+    for i in 0..frame.side_data.len() {
+        st_q.pending_side_data.push(media.core.SideData {
+            kind: frame.side_data[i].kind
+            tag: frame.side_data[i].tag.clone()
+            data: frame.side_data[i].data.clone()
+        })
+    }
+    for i in 0..incoming.len() {
+        st_q.pending_pcm.push(incoming[i])
+    }
+    let add_48k = enc_mul_u64(frame.sample_count.to_u64(), enc.meta.ratio)?
+    st_q.total_in_48k = enc_add_u64(st_q.total_in_48k, add_48k)?
+
+    let chunk_elems = enc.meta.frame_samples.to_u64() * ch
+    let st_celt = enc_celt_state_clone(enc.celt)
+    let st_resamp = enc_resampler_state_clone(enc.resamp_state)
+    let rng = enc.final_range
+    let out: Vec<media.core.Packet> = []
+    let cursor: u64 = 0
+    while st_q.pending_pcm.len() - cursor >= chunk_elems {
+        let slice = st_q.pending_pcm.view_of()[cursor..(cursor + chunk_elems)]
+        let (pkt_bytes, next_rng, next_written) = enc_single_encode_chunk(
+            enc, mut st_celt, mut st_resamp, slice, st_q.output_bytes_written,
+        )?
+        st_q.output_bytes_written = next_written
+        st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, enc.meta.frame_samples_48k.to_u64())?
+        rng = next_rng
+        let sd = if st_q.pending_side_data.is_empty() {
+            []
+        } else {
+            let taken = enc_clone_side_data_list(st_q.pending_side_data)
+            st_q.pending_side_data.clear()
+            taken
+        }
+        out.push(enc_build_packet(stream_index, mut st_q, enc.meta.frame_samples_48k, enc.options.limits.max_output_bytes, move pkt_bytes, move sd)?)
+        cursor += chunk_elems
+    }
+    if cursor > 0 {
+        let rem_len = st_q.pending_pcm.len() - cursor
+        let rem = Vec.with_capacity<f64>(rem_len)
+        for i in cursor..st_q.pending_pcm.len() {
+            rem.push(st_q.pending_pcm[i])
+        }
+        st_q.pending_pcm = move rem
+    }
+    enc.celt = move st_celt
+    enc.resamp_state = move st_resamp
+    enc.queue = move st_q
+    enc.final_range = rng
+    out
+}
+
+/// Flushes any trailing buffered samples (zero-padded to a full frame) plus the encoder's
+/// `pre_skip` delay tail. Subsequent calls return `[]` until `reset()`. Atomic on error.
+pub fn Encoder.flush(mut enc: Encoder, stream_index: u32) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if enc.queue.ended {
+        return []
+    }
+    if enc.queue.total_in_48k == 0 && enc.queue.pending_pcm.is_empty() {
+        enc.queue.ended = true
+        enc.queue.pending_side_data.clear()
+        return []
+    }
+    let ch = enc.options.channels.to_u64()
+    let chunk_elems = enc.meta.frame_samples.to_u64() * ch
+    let st_q = enc_queue_clone(enc.queue)
+    let st_celt = enc_celt_state_clone(enc.celt)
+    let st_resamp = enc_resampler_state_clone(enc.resamp_state)
+    let rng = enc.final_range
+    let out: Vec<media.core.Packet> = []
+    let f48 = enc.meta.frame_samples_48k.to_u64()
+
+    if !st_q.pending_pcm.is_empty() {
+        let padded = celt_zeros_f64(chunk_elems)
+        for i in 0..st_q.pending_pcm.len() {
+            padded[i] = st_q.pending_pcm[i]
+        }
+        let (pkt_bytes, next_rng, next_written) = enc_single_encode_chunk(
+            enc, mut st_celt, mut st_resamp, padded, st_q.output_bytes_written,
+        )?
+        st_q.output_bytes_written = next_written
+        st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, f48)?
+        rng = next_rng
+        let sd = enc_clone_side_data_list(st_q.pending_side_data)
+        st_q.pending_side_data.clear()
+        st_q.pending_pcm.clear()
+        out.push(enc_build_packet(stream_index, mut st_q, enc.meta.frame_samples_48k, enc.options.limits.max_output_bytes, move pkt_bytes, move sd)?)
+    }
+
+    let need_48k = enc_add_u64(st_q.total_in_48k, enc.meta.pre_skip.to_u64())?
+    let zeros = celt_zeros_f64(chunk_elems)
+    while st_q.emitted_48k < need_48k {
+        let (pkt_bytes, next_rng, next_written) = enc_single_encode_chunk(
+            enc, mut st_celt, mut st_resamp, zeros, st_q.output_bytes_written,
+        )?
+        st_q.output_bytes_written = next_written
+        st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, f48)?
+        rng = next_rng
+        let sd = if st_q.pending_side_data.is_empty() {
+            []
+        } else {
+            let taken = enc_clone_side_data_list(st_q.pending_side_data)
+            st_q.pending_side_data.clear()
+            taken
+        }
+        out.push(enc_build_packet(stream_index, mut st_q, enc.meta.frame_samples_48k, enc.options.limits.max_output_bytes, move pkt_bytes, move sd)?)
+    }
+
+    st_q.ended = true
+    st_q.pending_side_data.clear()
+    enc.celt = move st_celt
+    enc.resamp_state = move st_resamp
+    enc.queue = move st_q
+    enc.final_range = rng
+    out
+}
+
+/// Stateful multistream Opus encoder supporting mapping families 0, 1 (Vorbis 1..8 ch),
+/// 2 (Ambisonics ACN/SN3D), 3 (Ambisonics Q15 matrix), and 255 (discrete 1..255 ch).
+pub struct MultistreamEncoder {
+    /// When `true` (default), reorders family 1 inputs from canonical SMPTE layout order
+    /// to RFC 7845 Vorbis channel order before coupling, matching `MultistreamDecoder`.
+    pub remap_smpte_to_vorbis: bool
+    /// XOR of the `final_range` values across all elementary streams for the most recent packet.
+    pub final_range: u32
+    priv options: EncodeOptions
+    priv meta: EncCommonMeta
+    priv header_val: Header
+    priv mixing_matrix: Vec<f64>
+    priv tocs: Vec<u8>
+    priv stream_params: Vec<EncCeltParams>
+    priv plans: EncCeltPlans
+    priv streams: Vec<EncCeltState>
+    priv resamp_plan: EncResamplerPlan
+    priv resamp_state: EncResamplerState
+    priv queue: EncStreamQueue
+}
+
+priv fn enc_distribute_bitrates(
+    options: EncodeOptions,
+    family: MappingFamily,
+    stream_count: u8,
+    coupled_count: u8,
+    mapping: [u8],
+) -> (Vec<u32>, Vec<Bandwidth>) {
+    let sc = stream_count.to_u64()
+    let cc = coupled_count.to_u64()
+    let lfe_stream: u64 = if family is .Vorbis && options.channels >= 6 && mapping.len() == options.channels.to_u64() {
+        let map_idx = mapping[options.channels.to_u64() - 1].to_u64()
+        if map_idx >= 2 * cc && map_idx < sc + cc { cc + (map_idx - 2 * cc) } else { sc }
+    } else {
+        sc
+    }
+    let weights = Vec.with_capacity<u64>(sc)
+    let total_w: u64 = 0
+    for s in 0..sc {
+        let w: u64 = if s < cc {
+            16
+        } else if s == lfe_stream {
+            4
+        } else {
+            10
+        }
+        weights.push(w)
+        total_w += w
+    }
+    let total_br = options.bitrate_bps.to_u64()
+    let rates = Vec.with_capacity<u32>(sc)
+    let bws = Vec.with_capacity<Bandwidth>(sc)
+    let assigned: u64 = 0
+    for s in 0..sc {
+        let share = (total_br * weights[s]) / total_w
+        let clamped = if share < ENC_MIN_BITRATE_BPS {
+            ENC_MIN_BITRATE_BPS
+        } else if share > ENC_MAX_STREAM_BITRATE_BPS {
+            ENC_MAX_STREAM_BITRATE_BPS
+        } else {
+            share
+        }
+        rates.push(clamped.to_u32())
+        assigned += clamped
+        let ch_s: u8 = if s < cc { 2 } else { 1 }
+        let bw = if s == lfe_stream && options.bandwidth is .Auto {
+            Bandwidth.Narrowband
+        } else {
+            enc_resolve_bandwidth(options.bandwidth, options.sample_rate, clamped.to_u32(), ch_s, options.frame_duration_us)
+        }
+        bws.push(bw)
+    }
+    if assigned < total_br && sc > 0 {
+        let extra = total_br - assigned
+        let bumped = rates[0].to_u64() + extra
+        rates[0] = if bumped > ENC_MAX_STREAM_BITRATE_BPS {
+            ENC_MAX_STREAM_BITRATE_BPS.to_u32()
+        } else {
+            bumped.to_u32()
+        }
+    }
+    (move rates, move bws)
+}
+
+priv fn enc_ms_build(
+    options: EncodeOptions,
+    family: MappingFamily,
+    stream_count: u8,
+    coupled_count: u8,
+    move channel_mapping: Vec<u8>,
+    move demixing_matrix: Vec<i16>,
+    move mixing_matrix: Vec<f64>,
+) -> MultistreamEncoder fails { media.core.Error } {
+    let extra_len: u64 = if family is .Rtp {
+        0
+    } else if family is .AmbisonicsMatrix {
+        2 + demixing_matrix.len() * 2
+    } else {
+        2 + channel_mapping.len()
+    }
+    let head_len = OPUS_HEAD_MIN_BYTES + extra_len
+    let meta = enc_validate_common(options, family, stream_count, coupled_count, head_len)?
+    let resamp_plan = enc_resampler_plan_new(options.sample_rate)?
+    let plans = enc_celt_plans_new(meta.lm, options.limits)?
+    let (rates, bws) = enc_distribute_bitrates(options, family, stream_count, coupled_count, channel_mapping)
+    let sc = stream_count.to_u64()
+    let cc = coupled_count.to_u64()
+    let tocs = Vec.with_capacity<u8>(sc)
+    let stream_params = Vec.with_capacity<EncCeltParams>(sc)
+    let streams = Vec.with_capacity<EncCeltState>(sc)
+    for s in 0..sc {
+        let is_stereo = s < cc
+        let ch_s: u8 = if is_stereo { 2 } else { 1 }
+        tocs.push(enc_toc_byte(bws[s], meta.lm, is_stereo))
+        stream_params.push(enc_make_celt_params(
+            meta.lm, bws[s], rates[s], options.frame_duration_us, options.vbr, options.complexity,
+        ))
+        streams.push(enc_celt_state_new(ch_s))
+    }
+    let header_val = Header {
+        version: ENC_HEAD_VERSION
+        channels: options.channels
+        pre_skip: meta.pre_skip
+        input_sample_rate: options.sample_rate
+        output_gain_q78: 0
+        mapping_family: family
+        stream_count
+        coupled_count
+        channel_mapping: move channel_mapping
+        demixing_matrix: move demixing_matrix
+    }
+    let resamp_state = enc_resampler_state_new(resamp_plan, options.channels.to_u64())
+    MultistreamEncoder {
+        remap_smpte_to_vorbis: true
+        final_range: 0
+        options: options.clone()
+        meta
+        header_val: move header_val
+        mixing_matrix: move mixing_matrix
+        tocs: move tocs
+        stream_params: move stream_params
+        plans: move plans
+        streams: move streams
+        resamp_plan: move resamp_plan
+        resamp_state: move resamp_state
+        queue: enc_queue_new()
+    }
+}
+
+priv fn enc_default_mapping_shape(family: MappingFamily, channels: u8) -> (u8, u8, u64) fails { media.core.Error } {
+    let cu = channels.to_u64()
+    match family {
+        .Rtp => {
+            if channels != 1 && channels != 2 {
+                fail .InvalidArgument
+            }
+            (1, channels - 1, OPUS_HEAD_MIN_BYTES)
+        }
+        .Vorbis => {
+            let pair: (u8, u8) = match channels {
+                1 => (1, 0)
+                2 => (1, 1)
+                3 => (2, 1)
+                4 => (2, 2)
+                5 => (3, 2)
+                6 => (4, 2)
+                7 => (5, 2)
+                8 => (5, 3)
+                _ => fail .InvalidArgument
+            }
+            (pair.0, pair.1, OPUS_HEAD_MIN_BYTES + 2 + cu)
+        }
+        .Ambisonics => {
+            let .Some((_, has_nd)) = ambisonic_channel_info(channels) else { fail .InvalidArgument }
+            let cc: u8 = if has_nd { 1 } else { 0 }
+            (channels - cc, cc, OPUS_HEAD_MIN_BYTES + 2 + cu)
+        }
+        .AmbisonicsMatrix => {
+            let .Some((_, has_nd)) = ambisonic_channel_info(channels) else { fail .InvalidArgument }
+            let cc: u8 = if has_nd { 1 } else { 0 }
+            (channels - cc, cc, OPUS_HEAD_MIN_BYTES + 2 + cu * cu * 2)
+        }
+        .Discrete => (channels, 0, OPUS_HEAD_MIN_BYTES + 2 + cu)
+    }
+}
+
+/// Creates a multistream Opus encoder using the canonical channel mapping for `options.mapping_family`.
+pub fn MultistreamEncoder.new(options: EncodeOptions) -> MultistreamEncoder fails { media.core.Error } {
+    if options.channels == 0 {
+        fail .InvalidArgument
+    }
+    let family = enc_family_from_byte(options.mapping_family)?
+    let (est_sc, est_cc, head_need) = enc_default_mapping_shape(family, options.channels)?
+    let _ = enc_validate_common(options, family, est_sc, est_cc, head_need)?
+    let (sc, cc, mapping, demix) = enc_default_mapping(family, options.channels)?
+    let mix = if family is .AmbisonicsMatrix {
+        enc_invert_demixing_matrix(demix, options.channels.to_u64())?
+    } else {
+        []
+    }
+    enc_ms_build(options, family, sc, cc, move mapping, move demix, move mix)?
+}
+
+/// Creates a multistream Opus encoder for mapping families 0, 1, 2, or 255 with an explicit mapping table.
+/// Duplicate non-255 entries are rejected with `.InvalidArgument` so input channels cannot overwrite one another.
+pub fn MultistreamEncoder.with_mapping(
+    options: EncodeOptions,
+    stream_count: u8,
+    coupled_count: u8,
+    channel_mapping: [u8],
+) -> MultistreamEncoder fails { media.core.Error } {
+    let family = enc_family_from_byte(options.mapping_family)?
+    if family is .AmbisonicsMatrix {
+        fail .InvalidArgument
+    }
+    if options.channels == 0 || channel_mapping.len() != options.channels.to_u64() {
+        fail .InvalidArgument
+    }
+    if family is .Rtp && (options.channels > 2 || stream_count != 1 || coupled_count != options.channels - 1) {
+        fail .InvalidArgument
+    }
+    if family is .Vorbis && options.channels > 8 {
+        fail .InvalidArgument
+    }
+    if family is .Ambisonics && ambisonic_channel_info(options.channels) is .None {
+        fail .InvalidArgument
+    }
+    let head_need = OPUS_HEAD_MIN_BYTES + (if family is .Rtp { 0u64 } else { 2u64 + channel_mapping.len() })
+    let _ = enc_validate_common(options, family, stream_count, coupled_count, head_need)?
+    let decoded_ch = stream_count.to_u64() + coupled_count.to_u64()
+    let seen: [bool; 255] = [false; 255]
+    let mapping = Vec.with_capacity<u8>(channel_mapping.len())
+    for i in 0..channel_mapping.len() {
+        let entry = channel_mapping[i]
+        if entry != 255 {
+            let eu = entry.to_u64()
+            if eu >= decoded_ch || seen[eu] {
+                fail .InvalidArgument
+            }
+            seen[eu] = true
+        }
+        mapping.push(entry)
+    }
+    enc_ms_build(options, family, stream_count, coupled_count, move mapping, [], [])?
+}
+
+/// Creates a mapping family 3 (Ambisonics Q15 matrix) encoder using a caller-supplied
+/// invertible square column-major Q15 `demixing_matrix` (`channels * channels` entries).
+pub fn MultistreamEncoder.with_demixing_matrix(
+    options: EncodeOptions,
+    stream_count: u8,
+    coupled_count: u8,
+    demixing_matrix: [i16],
+) -> MultistreamEncoder fails { media.core.Error } {
+    if options.mapping_family != 3 {
+        fail .InvalidArgument
+    }
+    if options.channels == 0 || ambisonic_channel_info(options.channels) is .None {
+        fail .InvalidArgument
+    }
+    if stream_count == 0 || coupled_count > stream_count {
+        fail .InvalidArgument
+    }
+    let cu = options.channels.to_u64()
+    let decoded_ch = stream_count.to_u64() + coupled_count.to_u64()
+    if decoded_ch != cu {
+        fail .Unsupported
+    }
+    let entries = cu * cu
+    let head_need = OPUS_HEAD_MIN_BYTES + 2 + entries * 2
+    let _ = enc_validate_common(options, .AmbisonicsMatrix, stream_count, coupled_count, head_need)?
+    if demixing_matrix.len() != entries {
+        fail .InvalidArgument
+    }
+    let mix = enc_invert_demixing_matrix(demixing_matrix, cu)?
+    let demix = Vec.with_capacity<i16>(entries)
+    for i in 0..entries {
+        demix.push(demixing_matrix[i])
+    }
+    enc_ms_build(options, .AmbisonicsMatrix, stream_count, coupled_count, [], move demix, move mix)?
+}
+
+/// Returns the RFC 7845 / RFC 8486 `OpusHead` extradata bytes for this multistream encoder.
+pub fn MultistreamEncoder.extradata(enc: MultistreamEncoder) -> Vec<u8> {
+    enc_serialize_opus_head(enc.header_val)
+}
+
+/// Returns the structured `Header` matching `extradata`.
+pub fn MultistreamEncoder.header(enc: MultistreamEncoder) -> Header {
+    enc.header_val.clone()
+}
+
+/// Returns the exact encoder algorithmic delay in 48 kHz samples.
+pub fn MultistreamEncoder.pre_skip(enc: MultistreamEncoder) -> u16 {
+    enc.meta.pre_skip
+}
+
+/// Returns the number of input samples per channel per frame at `options.sample_rate`.
+pub fn MultistreamEncoder.frame_samples(enc: MultistreamEncoder) -> u32 {
+    enc.meta.frame_samples
+}
+
+/// Returns the coded frame duration in 48 kHz samples (`120`, `240`, `480`, or `960`).
+pub fn MultistreamEncoder.frame_samples_48k(enc: MultistreamEncoder) -> u32 {
+    enc.meta.frame_samples_48k
+}
+
+/// Resets all elementary stream encoders, resampler, buffers, and timestamp state.
+pub fn MultistreamEncoder.reset(mut enc: MultistreamEncoder) {
+    enc.final_range = 0
+    for elem in mut enc.streams {
+        enc_celt_state_reset(mut elem)
+    }
+    enc_resampler_state_reset(mut enc.resamp_state)
+    enc_queue_reset(mut enc.queue)
+}
+
+priv fn enc_ms_clone_streams(streams: [EncCeltState]) -> Vec<EncCeltState> {
+    let out = Vec.with_capacity<EncCeltState>(streams.len())
+    for i in 0..streams.len() {
+        out.push(enc_celt_state_clone(streams[i]))
+    }
+    out
+}
+
+priv fn enc_ms_encode_chunk(
+    enc: MultistreamEncoder,
+    mut st_streams: Vec<EncCeltState>,
+    mut st_resamp: EncResamplerState,
+    sanitized_in: [f64],
+    written_so_far: u64,
+) -> (Vec<u8>, u32, u64) fails { media.core.Error } {
+    let ch = enc.options.channels.to_u64()
+    let n_in = enc.meta.frame_samples.to_u64()
+    let n_48k = enc.meta.frame_samples_48k.to_u64()
+    let sc = enc.header_val.stream_count.to_u64()
+    let cc = enc.header_val.coupled_count.to_u64()
+    let k_ch = sc + cc
+
+    media.core.check_byte_limit(enc_mul_u64(n_48k * ch, 8)?, enc.options.limits.max_frame_bytes)?
+    media.core.check_byte_limit(enc_mul_u64(n_48k * k_ch, 8)?, enc.options.limits.max_frame_bytes)?
+
+    let pcm_48k = celt_zeros_f64(n_48k * ch)
+    enc_resampler_process(enc.resamp_plan, mut st_resamp, sanitized_in, n_in, mut pcm_48k)
+
+    // Route interleaved input channels into `k_ch` planar decoded-stream inputs.
+    let planes = celt_zeros_f64(k_ch * n_48k)
+    if enc.header_val.mapping_family is .AmbisonicsMatrix {
+        for col in 0..k_ch {
+            let pbase = col * n_48k
+            for t in 0..n_48k {
+                let acc = 0.0
+                for row in 0..ch {
+                    acc += enc.mixing_matrix[col * ch + row] * pcm_48k[t * ch + row]
+                }
+                planes[pbase + t] = enc_sanitize_sample(acc)?
+            }
+        }
+    } else {
+        for in_row in 0..ch {
+            let vorbis_row = if enc.remap_smpte_to_vorbis && (enc.header_val.mapping_family is .Vorbis) {
+                vorbis_to_smpte_index(enc.header_val.channels, in_row.to_u8()).to_u64()
+            } else {
+                in_row
+            }
+            let map_idx = enc.header_val.channel_mapping[vorbis_row]
+            if map_idx == 255 || map_idx.to_u64() >= k_ch {
+                continue
+            }
+            let pbase = map_idx.to_u64() * n_48k
+            for t in 0..n_48k {
+                planes[pbase + t] = pcm_48k[t * ch + in_row]
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let xor_rng: u32 = 0
+    for s in 0..sc {
+        let is_stereo = s < cc
+        let sub_in = if is_stereo {
+            let buf = celt_zeros_f64(n_48k * 2)
+            let lb = (2 * s) * n_48k
+            let rb = (2 * s + 1) * n_48k
+            for t in 0..n_48k {
+                buf[2 * t] = planes[lb + t]
+                buf[2 * t + 1] = planes[rb + t]
+            }
+            buf
+        } else {
+            let buf = celt_zeros_f64(n_48k)
+            let mb = (2 * cc + (s - cc)) * n_48k
+            for t in 0..n_48k {
+                buf[t] = planes[mb + t]
+            }
+            buf
+        }
+        let (payload, rng) = enc_celt_encode_frame(enc.plans, mut st_streams[s], sub_in, enc.stream_params[s])?
+        xor_rng = xor_rng ^ rng
+        out.push_byte(enc.tocs[s])
+        if s + 1 < sc {
+            enc_push_frame_size(mut out, payload.len())
+        }
+        out.push_bytes(payload)
+        media.core.check_byte_limit(out.len(), enc.options.limits.max_packet_bytes)?
+    }
+    let next_written = enc_add_u64(written_so_far, out.len())?
+    media.core.check_byte_limit(next_written, enc.options.limits.max_output_bytes)?
+    (std.bytes.Bytes.into_vec(move out), xor_rng, next_written)
+}
+
+/// Encodes one interleaved `f64` frame of `frame_samples() * channels` samples into a
+/// multistream RFC 6716 Opus packet (self-delimiting sub-packets followed by a standard final
+/// sub-packet). Atomic on error.
+pub fn MultistreamEncoder.encode_frame(mut enc: MultistreamEncoder, pcm: [f64]) -> Vec<u8> fails { media.core.Error } {
+    if enc.queue.ended || !enc.queue.pending_pcm.is_empty() {
+        fail .InvalidArgument
+    }
+    let ch = enc.options.channels.to_u64()
+    let expected = enc_mul_u64(enc.meta.frame_samples.to_u64(), ch)?
+    if pcm.len() != expected {
+        fail .InvalidArgument
+    }
+    media.core.check_byte_limit(enc_mul_u64(expected, 8)?, enc.options.limits.max_frame_bytes)?
+    let clean = Vec.with_capacity<f64>(expected)
+    for i in 0..expected {
+        clean.push(enc_sanitize_sample(pcm[i])?)
+    }
+    let st_streams = enc_ms_clone_streams(enc.streams)
+    let st_resamp = enc_resampler_state_clone(enc.resamp_state)
+    let (pkt, rng, next_written) = enc_ms_encode_chunk(
+        enc, mut st_streams, mut st_resamp, clean, enc.queue.output_bytes_written,
+    )?
+    let f48 = enc.meta.frame_samples_48k.to_u64()
+    let next_in = enc_add_u64(enc.queue.total_in_48k, f48)?
+    let next_em = enc_add_u64(enc.queue.emitted_48k, f48)?
+    enc.streams = move st_streams
+    enc.resamp_state = move st_resamp
+    enc.queue.output_bytes_written = next_written
+    enc.queue.total_in_48k = next_in
+    enc.queue.emitted_48k = next_em
+    enc.final_range = rng
+    pkt
+}
+
+/// Buffers and encodes one multistream `media.core.AudioFrame`, preserving `timing`
+/// (in `1/48000` time base) and `side_data`. Atomic on error.
+pub fn MultistreamEncoder.encode_audio_frame(
+    mut enc: MultistreamEncoder,
+    stream_index: u32,
+    frame: media.core.AudioFrame,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if enc.queue.ended {
+        fail .InvalidArgument
+    }
+    enc_check_side_data_cumulative(enc.queue.pending_side_data, frame.side_data, enc.options.limits)?
+    let incoming = enc_unpack_audio_frame(frame, enc.options.sample_rate, enc.options.channels, enc.options.limits)?
+    let ch = enc.options.channels.to_u64()
+    let combined_len = enc_add_u64(enc.queue.pending_pcm.len(), incoming.len())?
+    media.core.check_byte_limit(enc_mul_u64(combined_len, 8)?, enc.options.limits.max_frame_bytes)?
+
+    let st_q = enc_queue_clone(enc.queue)
+    let pending_in_samples = st_q.pending_pcm.len() / ch
+    enc_anchor_timing(mut st_q, frame.timing, pending_in_samples, enc.meta.ratio)?
+    for i in 0..frame.side_data.len() {
+        st_q.pending_side_data.push(media.core.SideData {
+            kind: frame.side_data[i].kind
+            tag: frame.side_data[i].tag.clone()
+            data: frame.side_data[i].data.clone()
+        })
+    }
+    for i in 0..incoming.len() {
+        st_q.pending_pcm.push(incoming[i])
+    }
+    let add_48k = enc_mul_u64(frame.sample_count.to_u64(), enc.meta.ratio)?
+    st_q.total_in_48k = enc_add_u64(st_q.total_in_48k, add_48k)?
+
+    let chunk_elems = enc.meta.frame_samples.to_u64() * ch
+    let st_streams = enc_ms_clone_streams(enc.streams)
+    let st_resamp = enc_resampler_state_clone(enc.resamp_state)
+    let rng = enc.final_range
+    let out: Vec<media.core.Packet> = []
+    let cursor: u64 = 0
+    while st_q.pending_pcm.len() - cursor >= chunk_elems {
+        let slice = st_q.pending_pcm.view_of()[cursor..(cursor + chunk_elems)]
+        let (pkt_bytes, next_rng, next_written) = enc_ms_encode_chunk(
+            enc, mut st_streams, mut st_resamp, slice, st_q.output_bytes_written,
+        )?
+        st_q.output_bytes_written = next_written
+        st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, enc.meta.frame_samples_48k.to_u64())?
+        rng = next_rng
+        let sd = if st_q.pending_side_data.is_empty() {
+            []
+        } else {
+            let taken = enc_clone_side_data_list(st_q.pending_side_data)
+            st_q.pending_side_data.clear()
+            taken
+        }
+        out.push(enc_build_packet(stream_index, mut st_q, enc.meta.frame_samples_48k, enc.options.limits.max_output_bytes, move pkt_bytes, move sd)?)
+        cursor += chunk_elems
+    }
+    if cursor > 0 {
+        let rem_len = st_q.pending_pcm.len() - cursor
+        let rem = Vec.with_capacity<f64>(rem_len)
+        for i in cursor..st_q.pending_pcm.len() {
+            rem.push(st_q.pending_pcm[i])
+        }
+        st_q.pending_pcm = move rem
+    }
+    enc.streams = move st_streams
+    enc.resamp_state = move st_resamp
+    enc.queue = move st_q
+    enc.final_range = rng
+    out
+}
+
+/// Flushes any trailing buffered samples (zero-padded) plus the encoder's `pre_skip` delay tail.
+/// Subsequent calls return `[]` until `reset()`. Atomic on error.
+pub fn MultistreamEncoder.flush(mut enc: MultistreamEncoder, stream_index: u32) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if enc.queue.ended {
+        return []
+    }
+    if enc.queue.total_in_48k == 0 && enc.queue.pending_pcm.is_empty() {
+        enc.queue.ended = true
+        enc.queue.pending_side_data.clear()
+        return []
+    }
+    let ch = enc.options.channels.to_u64()
+    let chunk_elems = enc.meta.frame_samples.to_u64() * ch
+    let st_q = enc_queue_clone(enc.queue)
+    let st_streams = enc_ms_clone_streams(enc.streams)
+    let st_resamp = enc_resampler_state_clone(enc.resamp_state)
+    let rng = enc.final_range
+    let out: Vec<media.core.Packet> = []
+    let f48 = enc.meta.frame_samples_48k.to_u64()
+
+    if !st_q.pending_pcm.is_empty() {
+        let padded = celt_zeros_f64(chunk_elems)
+        for i in 0..st_q.pending_pcm.len() {
+            padded[i] = st_q.pending_pcm[i]
+        }
+        let (pkt_bytes, next_rng, next_written) = enc_ms_encode_chunk(
+            enc, mut st_streams, mut st_resamp, padded, st_q.output_bytes_written,
+        )?
+        st_q.output_bytes_written = next_written
+        st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, f48)?
+        rng = next_rng
+        let sd = enc_clone_side_data_list(st_q.pending_side_data)
+        st_q.pending_side_data.clear()
+        st_q.pending_pcm.clear()
+        out.push(enc_build_packet(stream_index, mut st_q, enc.meta.frame_samples_48k, enc.options.limits.max_output_bytes, move pkt_bytes, move sd)?)
+    }
+
+    let need_48k = enc_add_u64(st_q.total_in_48k, enc.meta.pre_skip.to_u64())?
+    let zeros = celt_zeros_f64(chunk_elems)
+    while st_q.emitted_48k < need_48k {
+        let (pkt_bytes, next_rng, next_written) = enc_ms_encode_chunk(
+            enc, mut st_streams, mut st_resamp, zeros, st_q.output_bytes_written,
+        )?
+        st_q.output_bytes_written = next_written
+        st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, f48)?
+        rng = next_rng
+        let sd = if st_q.pending_side_data.is_empty() {
+            []
+        } else {
+            let taken = enc_clone_side_data_list(st_q.pending_side_data)
+            st_q.pending_side_data.clear()
+            taken
+        }
+        out.push(enc_build_packet(stream_index, mut st_q, enc.meta.frame_samples_48k, enc.options.limits.max_output_bytes, move pkt_bytes, move sd)?)
+    }
+
+    st_q.ended = true
+    st_q.pending_side_data.clear()
+    enc.streams = move st_streams
+    enc.resamp_state = move st_resamp
+    enc.queue = move st_q
+    enc.final_range = rng
+    out
+}

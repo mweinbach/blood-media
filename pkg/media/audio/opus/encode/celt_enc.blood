@@ -1,0 +1,1297 @@
+/// CELT 48 kHz encoder core: pre-emphasis, transient analysis, forward MDCT, coarse/fine/final
+/// energy quantization, TF/spread/dynalloc, bit allocation, and VBR frame sizing (RFC 6716 §4.3, §5.1).
+namespace media.audio.opus
+
+priv const ENC_SILENCE_PEAK: f64 = 1.0e-3
+priv const ENC_MIN_PAYLOAD_BYTES: u32 = 2
+priv const ENC_MAX_PAYLOAD_BYTES: u32 = 1_275
+
+/// Read-only precomputed MDCT plans (short 240 and frame-length `240 << lm`) shared across staged calls.
+priv struct EncCeltPlans {
+    priv lm: u8
+    priv short_plan: media.dsp.MdctPlan
+    priv long_plan: media.dsp.MdctPlan
+}
+
+/// Compact mutable CELT encoder state cloned when staging frames for atomic error recovery.
+priv struct EncCeltState {
+    priv channels: u8
+    priv rng: u32
+    priv preemph_mem: [f64; 2]
+    /// Trailing `CELT_OVERLAP` (120) pre-emphasized samples per channel from the previous frame.
+    priv in_mem: Vec<f64>
+    priv old_band_e: Vec<f64>
+    priv old_log_e: Vec<f64>
+    priv old_log_e2: Vec<f64>
+    priv has_prev: bool
+}
+
+/// Immutable per-frame CELT coding parameters passed to `enc_celt_encode_frame`.
+@derive(Copy, Eq, Show)
+priv struct EncCeltParams {
+    priv lm: u8
+    priv end_band: i32
+    priv bitrate_bps: u32
+    priv base_payload: u32
+    priv max_payload: u32
+    priv vbr: bool
+    priv complexity: u8
+}
+
+priv fn enc_celt_plans_new(lm: u8, limits: media.core.Limits) -> EncCeltPlans fails { media.core.Error } {
+    let short_plan = media.dsp.MdctPlan.new(240, limits)?
+    let long_len = 240u64 << lm.to_u64()
+    let long_plan = media.dsp.MdctPlan.new(long_len, limits)?
+    EncCeltPlans { lm, short_plan: move short_plan, long_plan: move long_plan }
+}
+
+priv fn enc_celt_state_new(channels: u8) -> EncCeltState {
+    let st = EncCeltState {
+        channels
+        rng: 0
+        preemph_mem: [0.0, 0.0]
+        in_mem: celt_zeros_f64(channels.to_u64() * CELT_OVERLAP)
+        old_band_e: celt_zeros_f64(2 * CELT_NB_EBANDS)
+        old_log_e: celt_zeros_f64(2 * CELT_NB_EBANDS)
+        old_log_e2: celt_zeros_f64(2 * CELT_NB_EBANDS)
+        has_prev: false
+    }
+    enc_celt_state_reset(mut st)
+    st
+}
+
+priv fn enc_celt_state_reset(mut st: EncCeltState) {
+    st.rng = 0
+    st.preemph_mem[0] = 0.0
+    st.preemph_mem[1] = 0.0
+    celt_fill_f64(mut st.in_mem, 0.0)
+    celt_fill_f64(mut st.old_band_e, 0.0)
+    celt_fill_f64(mut st.old_log_e, -28.0)
+    celt_fill_f64(mut st.old_log_e2, -28.0)
+    st.has_prev = false
+}
+
+priv fn enc_celt_state_clone(st: EncCeltState) -> EncCeltState {
+    EncCeltState {
+        channels: st.channels
+        rng: st.rng
+        preemph_mem: [st.preemph_mem[0], st.preemph_mem[1]]
+        in_mem: st.in_mem.clone()
+        old_band_e: st.old_band_e.clone()
+        old_log_e: st.old_log_e.clone()
+        old_log_e2: st.old_log_e2.clone()
+        has_prev: st.has_prev
+    }
+}
+
+/// Applies `1 - CELT_PREEMPH_COEF * z^-1` in the `CELT_SIG_SCALE` (`32768.0`) domain,
+/// prepending the previous 120-sample overlap into `sig` (`cc * (n + CELT_OVERLAP)`).
+/// Returns the maximum absolute pre-emphasized amplitude across all channels and samples.
+priv fn enc_preemphasis(
+    mut st: EncCeltState,
+    pcm: [f64],
+    n: u64,
+    cc: u64,
+    mut sig: [f64],
+) -> f64 {
+    let overlap = CELT_OVERLAP
+    let stride = n + overlap
+    let peak = 0.0
+    for c in 0..cc {
+        let sbase = c * stride
+        let mbase = c * overlap
+        for j in 0..overlap {
+            let v = st.in_mem[mbase + j]
+            sig[sbase + j] = v
+            let av = std.f64.abs(v)
+            if av > peak {
+                peak = av
+            }
+        }
+        let m = st.preemph_mem[c]
+        for j in 0..n {
+            let scaled = pcm[j * cc + c] * CELT_SIG_SCALE
+            let x = scaled - m
+            m = CELT_PREEMPH_COEF * scaled
+            sig[sbase + overlap + j] = x
+            let av = std.f64.abs(x)
+            if av > peak {
+                peak = av
+            }
+        }
+        st.preemph_mem[c] = m
+        for j in 0..overlap {
+            st.in_mem[mbase + j] = sig[sbase + n + j]
+        }
+    }
+    peak
+}
+
+/// Simple high-passed sub-block energy ratio transient detector for `lm > 0`.
+priv fn enc_detect_transient(sig: [f64], n: u64, cc: u64, lm: u64, complexity: u8) -> bool {
+    if lm == 0 || complexity == 0 {
+        return false
+    }
+    let overlap = CELT_OVERLAP
+    let stride = n + overlap
+    let m_val = 1u64 << lm
+    let sub_len = CELT_SHORT_MDCT_SIZE
+    let best_ratio = 0.0
+    let max_energy = 0.0
+    for c in 0..cc {
+        let sbase = c * stride
+        let prev = sig[sbase + overlap - 1]
+        let sum_e = 0.0
+        let max_e = 0.0
+        let min_e = 1.0e30
+        for b in 0..m_val {
+            let e = 0.0
+            let off = sbase + overlap + b * sub_len
+            for t in 0..sub_len {
+                let cur = sig[off + t]
+                // Second high-pass stage suppresses slow low-frequency sine envelope swings.
+                let hp = cur - 0.9 * prev
+                prev = cur
+                e += hp * hp
+            }
+            sum_e += e
+            if e > max_e {
+                max_e = e
+            }
+            if e < min_e {
+                min_e = e
+            }
+        }
+        let mean_e = sum_e / m_val.to_f64()
+        if max_e > max_energy {
+            max_energy = max_e
+        }
+        if mean_e > 1.0 {
+            let r_mean = max_e / mean_e
+            if r_mean > best_ratio && max_e > 64.0 * (min_e + 1.0) {
+                best_ratio = r_mean
+            }
+        }
+    }
+    let thresh = if m_val == 2 { 1.85 } else if m_val == 4 { 3.0 } else { 4.2 }
+    max_energy > 400.0 && best_ratio >= thresh
+}
+
+/// Computes forward CELT MDCT (long or interleaved short blocks) matching `celt_compute_inv_mdcts`
+/// with exact unity TDAC gain when paired with `CELT_WINDOW120`.
+priv fn enc_compute_mdcts(
+    plans: EncCeltPlans,
+    short_blocks: i32,
+    sig: [f64],
+    lm: u64,
+    cc: u64,
+    mut freq: [f64],
+) fails { media.core.Error } {
+    let n = CELT_SHORT_MDCT_SIZE << lm
+    let overlap = CELT_OVERLAP
+    let stride = n + overlap
+    let is_short = short_blocks != 0
+    let n2 = if is_short { CELT_SHORT_MDCT_SIZE } else { n }
+    let b_cnt: u64 = if is_short { short_blocks.to_u64() } else { 1 }
+    let pad = (n2 - overlap) >> 1
+    let inv_scale = 2.0 / n2.to_f64()
+    let win_in = celt_zeros_f64(2 * n2)
+
+    for c in 0..cc {
+        let sbase = c * stride
+        for b in 0..b_cnt {
+            for t in 0..pad {
+                win_in[t] = 0.0
+                win_in[2 * n2 - 1 - t] = 0.0
+            }
+            let base = sbase + b * n2
+            for t in 0..overlap {
+                win_in[pad + t] = CELT_WINDOW120[t] * sig[base + t]
+            }
+            for t in overlap..n2 {
+                win_in[pad + t] = sig[base + t]
+            }
+            for t in 0..overlap {
+                win_in[pad + n2 + t] = CELT_WINDOW120[overlap - 1 - t] * sig[base + n2 + t]
+            }
+            let spec = if is_short {
+                plans.short_plan.forward(win_in)?
+            } else {
+                plans.long_plan.forward(win_in)?
+            }
+            for k in 0..n2 {
+                freq[c * n + b + k * b_cnt] = spec[k] * inv_scale
+            }
+        }
+    }
+}
+
+/// Computes per-band log2 energies (minus `CELT_EMEANS`) and unit-normalized band spectra.
+priv fn enc_normalise_bands(
+    freq: [f64],
+    mut x: [f64],
+    mut band_log_e: [f64],
+    end: i32,
+    cc: u64,
+    m_val: u64,
+) {
+    let n = m_val * CELT_SHORT_MDCT_SIZE
+    let eu = end.to_u64()
+    for c in 0..cc {
+        let fbase = c * n
+        let ebase = c * CELT_NB_EBANDS
+        for i in 0..eu {
+            let j0 = m_val * CELT_EBANDS[i].to_u64()
+            let j1 = m_val * CELT_EBANDS[i + 1].to_u64()
+            let sum_sq = 0.0
+            for j in j0..j1 {
+                let v = freq[fbase + j]
+                sum_sq += v * v
+            }
+            if sum_sq > 1.0e-24 {
+                let amp = std.f64.sqrt(sum_sq)
+                let inv = 1.0 / amp
+                for j in j0..j1 {
+                    x[fbase + j] = freq[fbase + j] * inv
+                }
+                let lg = std.f64.log2(amp) - CELT_EMEANS[i]
+                band_log_e[ebase + i] = if lg > 32.0 { 32.0 } else if lg < -28.0 { -28.0 } else { lg }
+            } else {
+                for j in j0..j1 {
+                    x[fbase + j] = 0.0
+                }
+                band_log_e[ebase + i] = -28.0
+            }
+        }
+        for i in eu..CELT_NB_EBANDS {
+            band_log_e[ebase + i] = -28.0
+        }
+    }
+}
+
+/// Encodes coarse energies matching `celt_unquant_coarse_energy` in `celt/energy.blood`.
+priv fn enc_quant_coarse_energy(
+    start: i32,
+    end: i32,
+    e_band: [f64],
+    mut old_ebands: [f64],
+    mut error: [f64],
+    intra: bool,
+    mut ec: RangeEncoder,
+    c_ch: i32,
+    lm: i32,
+    floor_e: f64,
+) {
+    let lmu = lm.to_u64()
+    let intra_u: u64 = if intra { 1 } else { 0 }
+    let model_base = (lmu * 2 + intra_u) * 42
+    let coef = if intra { 0.0 } else { CELT_PRED_COEF[lmu] }
+    let beta = if intra { CELT_BETA_INTRA } else { CELT_BETA_COEF[lmu] }
+    let prev: [f64; 2] = [0.0, 0.0]
+    let budget = ec.storage.to_i32() * 8
+
+    for i in start..end {
+        let iu = i.to_u64()
+        for c in 0..c_ch.to_u64() {
+            let idx = c * CELT_NB_EBANDS + iu
+            let old = if old_ebands[idx] < -9.0 { -9.0 } else { old_ebands[idx] }
+            let target_e = if e_band[idx] < floor_e { floor_e } else { e_band[idx] }
+            let pred = coef * old + prev[c]
+            let want = std.f64.round(target_e - pred).to_i32_sat()
+            let clamped = celt_max_i32(-60, celt_min_i32(60, want))
+            let tell = ec.tell()
+            let rem = budget - tell
+            let qi: i32 = if rem >= 15 {
+                let pi = if iu < 20 { 2 * iu } else { 40 }
+                let fs0 = CELT_E_PROB_MODEL[model_base + pi].to_u32() << 7
+                let decay = CELT_E_PROB_MODEL[model_base + pi + 1].to_u32() << 6
+                ec.laplace(clamped, fs0, decay)
+            } else if rem >= 2 {
+                if clamped == 0 {
+                    ec.icdf(0, CELT_SMALL_ENERGY_ICDF, 2)
+                    0
+                } else if clamped < 0 {
+                    ec.icdf(1, CELT_SMALL_ENERGY_ICDF, 2)
+                    -1
+                } else {
+                    ec.icdf(2, CELT_SMALL_ENERGY_ICDF, 2)
+                    1
+                }
+            } else if rem >= 1 {
+                if clamped < 0 {
+                    ec.bit_logp(1, 1)
+                    -1
+                } else {
+                    ec.bit_logp(0, 1)
+                    0
+                }
+            } else {
+                -1
+            }
+            let q = qi.to_f64()
+            old_ebands[idx] = pred + q
+            error[idx] = target_e - old_ebands[idx]
+            prev[c] = prev[c] + q - beta * q
+        }
+    }
+}
+
+/// Encodes fine energy refinement bits matching `celt_unquant_fine_energy`.
+priv fn enc_quant_fine_energy(
+    start: i32,
+    end: i32,
+    mut old_ebands: [f64],
+    mut error: [f64],
+    fine_quant: [i32],
+    mut ec: RangeEncoder,
+    c_ch: i32,
+) {
+    for i in start..end {
+        let iu = i.to_u64()
+        let fq = fine_quant[iu]
+        if fq <= 0 {
+            continue
+        }
+        let inv_scale = (1 << (14 - fq)).to_f64() * (1.0 / 16_384.0)
+        let levels = (1 << fq).to_f64()
+        let max_q = (1 << fq) - 1
+        for c in 0..c_ch.to_u64() {
+            let idx = c * CELT_NB_EBANDS + iu
+            let raw = std.f64.floor((error[idx] + 0.5) * levels).to_i32_sat()
+            let q2 = celt_max_i32(0, celt_min_i32(max_q, raw))
+            ec.bits(q2.to_u32(), fq.to_u32())
+            let offset = (q2.to_f64() + 0.5) * inv_scale - 0.5
+            old_ebands[idx] += offset
+            error[idx] -= offset
+        }
+    }
+}
+
+/// Encodes final remaining 1-bit energy refinements matching `celt_unquant_energy_finalise`.
+priv fn enc_quant_energy_finalise(
+    start: i32,
+    end: i32,
+    mut old_ebands: [f64],
+    mut error: [f64],
+    fine_quant: [i32],
+    fine_priority: [i32],
+    bits_left_in: i32,
+    mut ec: RangeEncoder,
+    c_ch: i32,
+) {
+    let bits_left = bits_left_in
+    for prio in 0i32..2i32 {
+        let i = start
+        while i < end && bits_left >= c_ch {
+            let iu = i.to_u64()
+            if fine_quant[iu] >= 0 && fine_quant[iu] < CELT_MAX_FINE_BITS && fine_priority[iu] == prio {
+                let scale = (1 << (14 - fine_quant[iu] - 1)).to_f64() * (1.0 / 16_384.0)
+                for c in 0..c_ch.to_u64() {
+                    let idx = c * CELT_NB_EBANDS + iu
+                    let q2: u32 = if error[idx] < 0.0 { 0 } else { 1 }
+                    ec.bits(q2, 1)
+                    let offset = (q2.to_f64() - 0.5) * scale
+                    old_ebands[idx] += offset
+                    error[idx] -= offset
+                    bits_left -= 1
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+/// Encodes time-frequency resolution switches matching `celt_tf_decode`.
+priv fn enc_tf_encode(
+    start: i32,
+    end: i32,
+    is_transient: bool,
+    mut tf_res: [i32],
+    lm: i32,
+    mut ec: RangeEncoder,
+) {
+    let budget = ec.storage.to_i32() * 8
+    let tell = ec.tell()
+    let logp: u32 = if is_transient { 2 } else { 4 }
+    let tf_select_rsv = lm > 0 && tell + logp.to_i32() + 1 <= budget
+    if tf_select_rsv {
+        budget -= 1
+    }
+    let tf_changed: i32 = 0
+    let curr: i32 = 0
+    for i in start..end {
+        if tell + logp.to_i32() <= budget {
+            ec.bit_logp(0, logp)
+            tell = ec.tell()
+            tf_changed = tf_changed | curr
+        }
+        tf_res[i.to_u64()] = curr
+        logp = if is_transient { 4 } else { 5 }
+    }
+    let trans_i: i32 = if is_transient { 1 } else { 0 }
+    let row = lm.to_u64() * 8 + (4 * trans_i).to_u64()
+    let tf_select: i32 = 0
+    if tf_select_rsv && CELT_TF_SELECT_TABLE[row + tf_changed.to_u64()] != CELT_TF_SELECT_TABLE[row + 2 + tf_changed.to_u64()] {
+        ec.bit_logp(0, 1)
+    }
+    for i in start..end {
+        let iu = i.to_u64()
+        tf_res[iu] = CELT_TF_SELECT_TABLE[row + (2 * tf_select + tf_res[iu]).to_u64()]
+    }
+}
+
+/// Exact RFC 6716 §4.3.3 `interp_bits2pulses` (encode path), mirroring `celt/rate.blood`.
+priv fn enc_interp_bits2pulses(
+    start: i32,
+    end: i32,
+    skip_start: i32,
+    bits1: [i32],
+    bits2: [i32],
+    thresh: [i32],
+    cap: [i32],
+    total_in: i32,
+    skip_rsv: i32,
+    intensity_rsv_in: i32,
+    dual_stereo_rsv_in: i32,
+    target_intensity: i32,
+    target_dual_stereo: bool,
+    max_active_band: i32,
+    mut bits: [i32],
+    mut ebits: [i32],
+    mut fine_priority: [i32],
+    c_ch: i32,
+    lm: i32,
+    mut ec: RangeEncoder,
+) -> CeltAllocResult {
+    let total = total_in
+    let intensity_rsv = intensity_rsv_in
+    let dual_stereo_rsv = dual_stereo_rsv_in
+    let alloc_floor = c_ch << 3
+    let stereo: i32 = if c_ch > 1 { 1 } else { 0 }
+    let log_m = lm << 3
+
+    let lo: i32 = 0
+    let hi: i32 = 1 << CELT_ALLOC_STEPS
+    for _ in 0..CELT_ALLOC_STEPS {
+        let mid = (lo + hi) >> 1
+        let psum: i32 = 0
+        let done = false
+        let j = end
+        while j > start {
+            j -= 1
+            let ju = j.to_u64()
+            let tmp = bits1[ju] + ((mid * bits2[ju]) >> CELT_ALLOC_STEPS)
+            if tmp >= thresh[ju] || done {
+                done = true
+                psum += celt_min_i32(tmp, cap[ju])
+            } else if tmp >= alloc_floor {
+                psum += alloc_floor
+            }
+        }
+        if psum > total {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+
+    let psum: i32 = 0
+    let done = false
+    let j_init = end
+    while j_init > start {
+        j_init -= 1
+        let ju = j_init.to_u64()
+        let tmp = bits1[ju] + ((lo * bits2[ju]) >> CELT_ALLOC_STEPS)
+        if tmp < thresh[ju] && !done {
+            tmp = if tmp >= alloc_floor { alloc_floor } else { 0 }
+        } else {
+            done = true
+        }
+        tmp = celt_min_i32(tmp, cap[ju])
+        bits[ju] = tmp
+        psum += tmp
+    }
+
+    let coded_bands = end
+    loop {
+        let j = coded_bands - 1
+        if j <= skip_start {
+            total += skip_rsv
+            break
+        }
+        let ju = j.to_u64()
+        let span = CELT_EBANDS[coded_bands.to_u64()] - CELT_EBANDS[start.to_u64()]
+        let left = total - psum
+        let percoeff = left / span
+        left -= span * percoeff
+        let rem = celt_max_i32(left - (CELT_EBANDS[ju] - CELT_EBANDS[start.to_u64()]), 0)
+        let band_width = CELT_EBANDS[coded_bands.to_u64()] - CELT_EBANDS[ju]
+        let band_bits = bits[ju] + percoeff * band_width + rem
+        if band_bits >= celt_max_i32(thresh[ju], alloc_floor + 8) {
+            let min_keep = (9 * band_width << (lm + 3)) >> 4
+            if coded_bands <= start + 2 || (j <= max_active_band && band_bits > min_keep) {
+                ec.bit_logp(1, 1)
+                break
+            }
+            ec.bit_logp(0, 1)
+            psum += 8
+            band_bits -= 8
+        }
+        psum -= bits[ju] + intensity_rsv
+        if intensity_rsv > 0 {
+            intensity_rsv = CELT_LOG2_FRAC[(j - start).to_u64()]
+        }
+        psum += intensity_rsv
+        if band_bits >= alloc_floor {
+            psum += alloc_floor
+            bits[ju] = alloc_floor
+        } else {
+            bits[ju] = 0
+        }
+        coded_bands -= 1
+    }
+
+    let intensity: i32 = if intensity_rsv > 0 {
+        let clamped = celt_max_i32(start, celt_min_i32(coded_bands, target_intensity))
+        ec.uint((clamped - start).to_u32(), (coded_bands + 1 - start).to_u32())
+        clamped
+    } else {
+        0
+    }
+    if intensity <= start {
+        total += dual_stereo_rsv
+        dual_stereo_rsv = 0
+    }
+    let dual_stereo = if dual_stereo_rsv > 0 {
+        ec.bit_logp(if target_dual_stereo { 1 } else { 0 }, 1)
+        target_dual_stereo
+    } else {
+        false
+    }
+
+    let span_coded = CELT_EBANDS[coded_bands.to_u64()] - CELT_EBANDS[start.to_u64()]
+    let left_rem = total - psum
+    let percoeff_rem = left_rem / span_coded
+    left_rem -= span_coded * percoeff_rem
+    for j in start..coded_bands {
+        let ju = j.to_u64()
+        bits[ju] += percoeff_rem * (CELT_EBANDS[ju + 1] - CELT_EBANDS[ju])
+    }
+    for j in start..coded_bands {
+        let ju = j.to_u64()
+        let tmp = celt_min_i32(left_rem, CELT_EBANDS[ju + 1] - CELT_EBANDS[ju])
+        bits[ju] += tmp
+        left_rem -= tmp
+    }
+
+    let balance: i32 = 0
+    for j in start..coded_bands {
+        let ju = j.to_u64()
+        let n0 = CELT_EBANDS[ju + 1] - CELT_EBANDS[ju]
+        let n = n0 << lm
+        bits[ju] += balance
+        let excess: i32 = 0
+        if n > 1 {
+            excess = celt_max_i32(bits[ju] - cap[ju], 0)
+            bits[ju] -= excess
+            let extra_dof: i32 = if c_ch == 2 && n > 2 && !dual_stereo && j < intensity { 1 } else { 0 }
+            let den = c_ch * n + extra_dof
+            let nc_log_n = den * (CELT_LOGN[ju] + log_m)
+            let offset = (nc_log_n >> 1) - den * CELT_FINE_OFFSET
+            if n == 2 {
+                offset += den << 1
+            }
+            if bits[ju] + offset < (den * 2) << 3 {
+                offset += nc_log_n >> 2
+            } else if bits[ju] + offset < (den * 3) << 3 {
+                offset += nc_log_n >> 3
+            }
+            let eb = celt_max_i32(0, (bits[ju] + offset + (den << 2)) / (den << 3))
+            if c_ch * eb > (bits[ju] >> 3) {
+                eb = (bits[ju] >> stereo) >> 3
+            }
+            eb = celt_max_i32(0, celt_min_i32(eb, CELT_MAX_FINE_BITS))
+            ebits[ju] = eb
+            fine_priority[ju] = if eb * (den << 3) >= bits[ju] + offset { 1 } else { 0 }
+            bits[ju] -= (c_ch * eb) << 3
+        } else {
+            excess = celt_max_i32(0, bits[ju] - (c_ch << 3))
+            bits[ju] -= excess
+            ebits[ju] = 0
+            fine_priority[ju] = 1
+        }
+        if excess > 0 {
+            let extra_fine = celt_min_i32(excess >> (stereo + 3), CELT_MAX_FINE_BITS - ebits[ju])
+            ebits[ju] += extra_fine
+            let extra_bits = (extra_fine * c_ch) << 3
+            fine_priority[ju] = if extra_bits >= excess - balance { 1 } else { 0 }
+            excess -= extra_bits
+        }
+        balance = excess
+    }
+
+    for j in coded_bands..end {
+        let ju = j.to_u64()
+        let eb = (bits[ju] >> stereo) >> 3
+        ebits[ju] = eb
+        bits[ju] = 0
+        fine_priority[ju] = if eb < 1 { 1 } else { 0 }
+    }
+
+    CeltAllocResult { coded_bands, balance, intensity, dual_stereo }
+}
+
+/// Exact RFC 6716 §4.3.3 `compute_allocation` (encode path), mirroring `celt/rate.blood`.
+priv fn enc_compute_allocation(
+    start: i32,
+    end: i32,
+    offsets: [i32],
+    cap: [i32],
+    alloc_trim: i32,
+    total_in: i32,
+    target_intensity: i32,
+    target_dual_stereo: bool,
+    max_active_band: i32,
+    mut pulses: [i32],
+    mut ebits: [i32],
+    mut fine_priority: [i32],
+    c_ch: i32,
+    lm: i32,
+    mut ec: RangeEncoder,
+) -> CeltAllocResult {
+    let total = celt_max_i32(total_in, 0)
+    let skip_start = start
+    let skip_rsv: i32 = if total >= 8 { 8 } else { 0 }
+    total -= skip_rsv
+    let intensity_rsv: i32 = 0
+    let dual_stereo_rsv: i32 = 0
+    if c_ch == 2 {
+        let ir = CELT_LOG2_FRAC[(end - start).to_u64()]
+        if ir <= total {
+            intensity_rsv = ir
+            total -= ir
+            if total >= 8 {
+                dual_stereo_rsv = 8
+                total -= 8
+            }
+        }
+    }
+
+    let bits1: [i32; 21] = [0; 21]
+    let bits2: [i32; 21] = [0; 21]
+    let thresh: [i32; 21] = [0; 21]
+    let trim_offset: [i32; 21] = [0; 21]
+
+    for j in start..end {
+        let ju = j.to_u64()
+        let n0 = CELT_EBANDS[ju + 1] - CELT_EBANDS[ju]
+        thresh[ju] = celt_max_i32(c_ch << 3, (3 * n0 << (lm + 3)) >> 4)
+        trim_offset[ju] = (c_ch * n0 * (alloc_trim - 5 - lm) * (end - j - 1) * (1 << (lm + 3))) >> 6
+        if (n0 << lm) == 1 {
+            trim_offset[ju] -= c_ch << 3
+        }
+    }
+
+    let lo: i32 = 1
+    let hi: i32 = CELT_NB_ALLOC_VECTORS - 1
+    while lo <= hi {
+        let done = false
+        let psum: i32 = 0
+        let mid = (lo + hi) >> 1
+        let j = end
+        while j > start {
+            j -= 1
+            let ju = j.to_u64()
+            let n0 = CELT_EBANDS[ju + 1] - CELT_EBANDS[ju]
+            let av = CELT_ALLOC_VECTORS[mid.to_u64() * CELT_NB_EBANDS + ju]
+            let bitsj = (c_ch * n0 * av << lm) >> 2
+            if bitsj > 0 {
+                bitsj = celt_max_i32(0, bitsj + trim_offset[ju])
+            }
+            bitsj += offsets[ju]
+            if bitsj >= thresh[ju] || done {
+                done = true
+                psum += celt_min_i32(bitsj, cap[ju])
+            } else if bitsj >= (c_ch << 3) {
+                psum += c_ch << 3
+            }
+        }
+        if psum > total {
+            hi = mid - 1
+        } else {
+            lo = mid + 1
+        }
+    }
+    hi = lo
+    lo -= 1
+
+    for j in start..end {
+        let ju = j.to_u64()
+        let n0 = CELT_EBANDS[ju + 1] - CELT_EBANDS[ju]
+        let av_lo = CELT_ALLOC_VECTORS[lo.to_u64() * CELT_NB_EBANDS + ju]
+        let bits1j = (c_ch * n0 * av_lo << lm) >> 2
+        let bits2j = if hi >= CELT_NB_ALLOC_VECTORS {
+            cap[ju]
+        } else {
+            let av_hi = CELT_ALLOC_VECTORS[hi.to_u64() * CELT_NB_EBANDS + ju]
+            (c_ch * n0 * av_hi << lm) >> 2
+        }
+        if bits1j > 0 {
+            bits1j = celt_max_i32(0, bits1j + trim_offset[ju])
+        }
+        if bits2j > 0 {
+            bits2j = celt_max_i32(0, bits2j + trim_offset[ju])
+        }
+        if lo > 0 {
+            bits1j += offsets[ju]
+        }
+        bits2j += offsets[ju]
+        if offsets[ju] > 0 {
+            skip_start = j
+        }
+        bits1[ju] = bits1j
+        bits2[ju] = celt_max_i32(0, bits2j - bits1j)
+    }
+
+    enc_interp_bits2pulses(
+        start, end, skip_start, bits1, bits2, thresh, cap, total, skip_rsv,
+        intensity_rsv, dual_stereo_rsv, target_intensity, target_dual_stereo,
+        max_active_band, mut pulses, mut ebits, mut fine_priority, c_ch, lm, mut ec,
+    )
+}
+
+/// Estimates spectral tonality (fraction of active multi-bin bands dominated by one peak bin)
+/// and active band count to guide spreading decision and VBR sizing.
+priv fn enc_analyse_spectrum(
+    x: [f64],
+    band_log_e: [f64],
+    end: i32,
+    cc: u64,
+    m_val: u64,
+) -> (f64, u32) {
+    let n = m_val * CELT_SHORT_MDCT_SIZE
+    let eu = end.to_u64()
+    let peak_e = -28.0
+    for c in 0..cc {
+        for i in 0..eu {
+            let e = band_log_e[c * CELT_NB_EBANDS + i]
+            if e > peak_e {
+                peak_e = e
+            }
+        }
+    }
+    let active: u32 = 0
+    let tonal_sum = 0.0
+    let tonal_cnt: u32 = 0
+    for i in 0..eu {
+        let e_max = band_log_e[i]
+        if cc == 2 && band_log_e[CELT_NB_EBANDS + i] > e_max {
+            e_max = band_log_e[CELT_NB_EBANDS + i]
+        }
+        if e_max > peak_e - 8.0 && e_max > -10.0 {
+            active += 1
+            let j0 = m_val * CELT_EBANDS[i].to_u64()
+            let j1 = m_val * CELT_EBANDS[i + 1].to_u64()
+            if j1 - j0 >= 4 {
+                let best = 0.0
+                for c in 0..cc {
+                    let fbase = c * n
+                    for j in j0..j1 {
+                        let a = std.f64.abs(x[fbase + j])
+                        if a > best {
+                            best = a
+                        }
+                    }
+                }
+                tonal_sum += best
+                tonal_cnt += 1
+            }
+        }
+    }
+    let tonality = if tonal_cnt > 0 { tonal_sum / tonal_cnt.to_f64() } else { 0.0 }
+    (tonality, active)
+}
+
+/// Computes target payload byte length (`2..=max_payload`) for one CELT frame.
+priv fn enc_choose_payload_bytes(
+    params: EncCeltParams,
+    is_silence: bool,
+    is_transient: bool,
+    active_bands: u32,
+    tonality: f64,
+) -> u32 {
+    if !params.vbr {
+        return params.base_payload
+    }
+    if is_silence {
+        return ENC_MIN_PAYLOAD_BYTES
+    }
+    let base = params.base_payload.to_f64()
+    let end_f = params.end_band.to_f64()
+    let fill_ratio = if end_f > 0.0 { active_bands.to_f64() / end_f } else { 0.5 }
+    // Sparse tonal frames need fewer bits; broadband / transient frames receive a boost.
+    let mult = 0.65 + 0.50 * fill_ratio
+    if tonality > 0.65 {
+        mult *= 0.85
+    }
+    if is_transient {
+        mult *= 1.30
+    }
+    if mult < 0.50 {
+        mult = 0.50
+    } else if mult > 1.45 {
+        mult = 1.45
+    }
+    let want = std.f64.round(base * mult).to_u32_sat()
+    let lo = if params.base_payload / 2 > ENC_MIN_PAYLOAD_BYTES { params.base_payload / 2 } else { ENC_MIN_PAYLOAD_BYTES }
+    let hi = if params.max_payload < ENC_MAX_PAYLOAD_BYTES { params.max_payload } else { ENC_MAX_PAYLOAD_BYTES }
+    let clamped = if want < lo { lo } else if want > hi { hi } else { want }
+    if clamped < ENC_MIN_PAYLOAD_BYTES { ENC_MIN_PAYLOAD_BYTES } else { clamped }
+}
+
+/// Computes mean normalized L/R correlation over active bands to choose M/S vs dual stereo.
+priv fn enc_stereo_correlation(
+    x: [f64],
+    band_log_e: [f64],
+    end: i32,
+    m_val: u64,
+) -> f64 {
+    let n = m_val * CELT_SHORT_MDCT_SIZE
+    let eu = end.to_u64()
+    let sum_corr = 0.0
+    let count: u32 = 0
+    for i in 0..eu {
+        let el = band_log_e[i]
+        let er = band_log_e[CELT_NB_EBANDS + i]
+        if el > -8.0 && er > -8.0 {
+            let j0 = m_val * CELT_EBANDS[i].to_u64()
+            let j1 = m_val * CELT_EBANDS[i + 1].to_u64()
+            let dot = 0.0
+            for j in j0..j1 {
+                dot += x[j] * x[n + j]
+            }
+            sum_corr += std.f64.abs(dot)
+            count += 1
+        }
+    }
+    if count == 0 { 1.0 } else { sum_corr / count.to_f64() }
+}
+
+/// Chooses per-band dynalloc boost counts (in quanta) favoring prominent energy peaks.
+priv fn enc_plan_dynalloc(
+    old_band_e: [f64],
+    cap: [i32],
+    end: i32,
+    c_ch: i32,
+    lm: i32,
+    total_bits_q3: i32,
+    complexity: u8,
+    mut want_boost: [i32],
+) {
+    for i in 0..CELT_NB_EBANDS {
+        want_boost[i] = 0
+    }
+    if complexity < 2 || total_bits_q3 < (160 << 3) {
+        return
+    }
+    let eu = end.to_u64()
+    let peak_e = -28.0
+    let band_e: [f64; 21] = [-28.0; 21]
+    let sum_active = 0.0
+    let cnt_active: u32 = 0
+    for i in 0..eu {
+        let e = old_band_e[i]
+        if c_ch == 2 && old_band_e[CELT_NB_EBANDS + i] > e {
+            e = old_band_e[CELT_NB_EBANDS + i]
+        }
+        band_e[i] = e
+        if e > peak_e {
+            peak_e = e
+        }
+        if e > -8.0 {
+            sum_active += e
+            cnt_active += 1
+        }
+    }
+    if cnt_active == 0 || peak_e <= -6.0 {
+        return
+    }
+    let avg_e = sum_active / cnt_active.to_f64()
+    let spare = total_bits_q3 / 2
+    for i in 0..eu {
+        if band_e[i] > avg_e + 3.0 && band_e[i] > peak_e - 4.0 {
+            let width = (c_ch * (CELT_EBANDS[i + 1] - CELT_EBANDS[i])) << lm
+            let quanta = celt_min_i32(width << 3, celt_max_i32(6 << 3, width))
+            let steps: i32 = if band_e[i] > avg_e + 7.0 && complexity >= 8 {
+                4
+            } else if band_e[i] > avg_e + 5.0 && complexity >= 5 {
+                2
+            } else {
+                1
+            }
+            let add = celt_min_i32(steps * quanta, cap[i])
+            if add > 0 && add <= spare {
+                want_boost[i] = add
+                spare -= add
+            }
+        }
+    }
+}
+
+priv fn enc_update_energy_history(
+    mut st: EncCeltState,
+    c_ch: i32,
+    start: i32,
+    end: i32,
+    is_transient: bool,
+    silence: bool,
+) {
+    if silence {
+        for i in 0..(c_ch.to_u64() * CELT_NB_EBANDS) {
+            st.old_band_e[i] = -28.0
+        }
+    }
+    if c_ch == 1 {
+        for i in 0..CELT_NB_EBANDS {
+            st.old_band_e[CELT_NB_EBANDS + i] = st.old_band_e[i]
+        }
+    }
+    if !is_transient {
+        for i in 0..(2 * CELT_NB_EBANDS) {
+            st.old_log_e2[i] = st.old_log_e[i]
+            st.old_log_e[i] = st.old_band_e[i]
+        }
+    } else {
+        for i in 0..(2 * CELT_NB_EBANDS) {
+            if st.old_band_e[i] < st.old_log_e[i] {
+                st.old_log_e[i] = st.old_band_e[i]
+            }
+        }
+    }
+    for c in 0u64..2u64 {
+        let base = c * CELT_NB_EBANDS
+        for i in 0..start.to_u64() {
+            st.old_band_e[base + i] = 0.0
+            st.old_log_e[base + i] = -28.0
+            st.old_log_e2[base + i] = -28.0
+        }
+        for i in end.to_u64()..CELT_NB_EBANDS {
+            st.old_band_e[base + i] = 0.0
+            st.old_log_e[base + i] = -28.0
+            st.old_log_e2[base + i] = -28.0
+        }
+    }
+    st.has_prev = true
+}
+
+/// Encodes one interleaved 48 kHz CELT frame (`120 << lm` samples per channel).
+/// Returns `(payload_bytes, final_range)` where `payload_bytes` excludes the 1-byte TOC.
+/// Caller stages `st` to preserve atomic error state on failure.
+priv fn enc_celt_encode_frame(
+    plans: EncCeltPlans,
+    mut st: EncCeltState,
+    pcm: [f64],
+    params: EncCeltParams,
+) -> (Vec<u8>, u32) fails { media.core.Error } {
+    let lm = params.lm.to_u64()
+    let lmi = params.lm.to_i32()
+    let m_val = 1u64 << lm
+    let n = CELT_SHORT_MDCT_SIZE << lm
+    let cc = st.channels.to_u64()
+    let c_ch = st.channels.to_i32()
+    let start: i32 = 0
+    let end = params.end_band
+
+    if c_ch == 1 {
+        for i in 0..CELT_NB_EBANDS {
+            if st.old_band_e[CELT_NB_EBANDS + i] > st.old_band_e[i] {
+                st.old_band_e[i] = st.old_band_e[CELT_NB_EBANDS + i]
+            }
+        }
+    }
+
+    let sig = celt_zeros_f64(cc * (n + CELT_OVERLAP))
+    let peak = enc_preemphasis(mut st, pcm, n, cc, mut sig)
+    let is_silence = peak < ENC_SILENCE_PEAK
+
+    if is_silence {
+        let len = enc_choose_payload_bytes(params, true, false, 0, 0.0)
+        let ec = RangeEncoder.init(len)?
+        ec.bit_logp(1, 15)
+        let final_rng = ec.rng
+        ec.done()
+        if ec.error {
+            fail .Malformed
+        }
+        st.rng = final_rng
+        enc_update_energy_history(mut st, c_ch, start, end, false, true)
+        return (ec.into_bytes(), final_rng)
+    }
+
+    let is_transient = enc_detect_transient(sig, n, cc, lm, params.complexity)
+    let freq = celt_zeros_f64(cc * n)
+    let short_blocks_try: i32 = if is_transient { m_val.to_i32() } else { 0 }
+    enc_compute_mdcts(plans, short_blocks_try, sig, lm, cc, mut freq)?
+
+    let x = celt_zeros_f64(cc * n)
+    let band_log_e = celt_zeros_f64(cc * CELT_NB_EBANDS)
+    enc_normalise_bands(freq, mut x, mut band_log_e, end, cc, m_val)
+
+    let (tonality, active_bands) = enc_analyse_spectrum(x, band_log_e, end, cc, m_val)
+    let len = enc_choose_payload_bytes(params, false, is_transient, active_bands, tonality)
+    let total_bits = len.to_i32() * 8
+    // Avoid short blocks when the frame is too small to signal the transient flag safely.
+    let use_transient = is_transient && lm > 0 && total_bits >= 200
+    if is_transient && !use_transient {
+        enc_compute_mdcts(plans, 0, sig, lm, cc, mut freq)?
+        enc_normalise_bands(freq, mut x, mut band_log_e, end, cc, m_val)
+    }
+    let short_blocks: i32 = if use_transient { m_val.to_i32() } else { 0 }
+
+    let ec = RangeEncoder.init(len)?
+    // Silence flag (0) — `tell == 1` on entry.
+    ec.bit_logp(0, 15)
+    let tell = ec.tell()
+
+    // Postfilter flag (0 = disabled).
+    if start == 0 && tell + 16 <= total_bits {
+        ec.bit_logp(0, 1)
+        tell = ec.tell()
+    }
+
+    // Transient flag.
+    let actual_transient = false
+    if lm > 0 && tell + 3 <= total_bits {
+        actual_transient = use_transient
+        ec.bit_logp(if actual_transient { 1 } else { 0 }, 3)
+        tell = ec.tell()
+    } else if use_transient {
+        // Fallback safety: recompute long-block MDCT if transient flag could not be coded.
+        enc_compute_mdcts(plans, 0, sig, lm, cc, mut freq)?
+        enc_normalise_bands(freq, mut x, mut band_log_e, end, cc, m_val)
+        short_blocks = 0
+    }
+
+    // Coarse energy (compare inter vs intra bit cost when budget permits signaling `intra_ener`).
+    let floor_e = if total_bits >= 400 { -14.0 } else { -9.0 }
+    let error = celt_zeros_f64(2 * CELT_NB_EBANDS)
+    if tell + 3 <= total_bits {
+        let ec_inter = ec.clone()
+        let obe_inter = st.old_band_e.clone()
+        let err_inter = celt_zeros_f64(2 * CELT_NB_EBANDS)
+        ec_inter.bit_logp(0, 3)
+        enc_quant_coarse_energy(start, end, band_log_e, mut obe_inter, mut err_inter, false, mut ec_inter, c_ch, lmi, floor_e)
+
+        let ec_intra = ec.clone()
+        let obe_intra = st.old_band_e.clone()
+        let err_intra = celt_zeros_f64(2 * CELT_NB_EBANDS)
+        ec_intra.bit_logp(1, 3)
+        enc_quant_coarse_energy(start, end, band_log_e, mut obe_intra, mut err_intra, true, mut ec_intra, c_ch, lmi, floor_e)
+
+        let pick_intra = !ec_intra.error && (ec_inter.error || ec_intra.tell_frac() + 16u32 < ec_inter.tell_frac())
+        if pick_intra {
+            ec = move ec_intra
+            st.old_band_e = move obe_intra
+            error = move err_intra
+        } else {
+            ec = move ec_inter
+            st.old_band_e = move obe_inter
+            error = move err_inter
+        }
+    } else {
+        enc_quant_coarse_energy(start, end, band_log_e, mut st.old_band_e, mut error, false, mut ec, c_ch, lmi, floor_e)
+    }
+
+    // TF switching.
+    let tf_res: [i32; 21] = [0; 21]
+    enc_tf_encode(start, end, actual_transient, mut tf_res, lmi, mut ec)
+
+    // Spreading.
+    tell = ec.tell()
+    let spread = if tell + 4 <= total_bits {
+        let chosen = if actual_transient || tonality > 0.62 {
+            CELT_SPREAD_NONE
+        } else {
+            CELT_SPREAD_NORMAL
+        }
+        ec.icdf(chosen.to_u32(), CELT_SPREAD_ICDF, 5)
+        chosen
+    } else {
+        CELT_SPREAD_NORMAL
+    }
+
+    // Dynamic bit allocation.
+    let pulses: [i32; 21] = [0; 21]
+    let cap: [i32; 21] = [0; 21]
+    let offsets: [i32; 21] = [0; 21]
+    let fine_priority: [i32; 21] = [0; 21]
+    let want_boost: [i32; 21] = [0; 21]
+    celt_init_caps(mut cap, lmi, c_ch)
+
+    let dynalloc_logp: i32 = 6
+    let total_bits_q3 = total_bits << 3
+    let tell_q3 = ec.tell_frac().to_i32()
+    enc_plan_dynalloc(st.old_band_e, cap, end, c_ch, lmi, celt_max_i32(0, total_bits_q3 - tell_q3), params.complexity, mut want_boost)
+    for i in start..end {
+        let iu = i.to_u64()
+        let width = (c_ch * (CELT_EBANDS[iu + 1] - CELT_EBANDS[iu])) << lmi
+        let quanta = celt_min_i32(width << 3, celt_max_i32(6 << 3, width))
+        let loop_logp = dynalloc_logp
+        let boost: i32 = 0
+        while tell_q3 + (loop_logp << 3) < total_bits_q3 && boost < cap[iu] {
+            let need_more = boost + quanta <= want_boost[iu] && tell_q3 + (loop_logp << 3) + quanta + (16 << 3) < total_bits_q3
+            if !need_more {
+                ec.bit_logp(0, loop_logp.to_u32())
+                tell_q3 = ec.tell_frac().to_i32()
+                break
+            }
+            ec.bit_logp(1, loop_logp.to_u32())
+            tell_q3 = ec.tell_frac().to_i32()
+            boost += quanta
+            total_bits_q3 -= quanta
+            loop_logp = 1
+        }
+        offsets[iu] = boost
+        if boost > 0 {
+            dynalloc_logp = celt_max_i32(2, dynalloc_logp - 1)
+        }
+    }
+
+    // Allocation trim (tilt bits toward active spectral region) and highest active band.
+    let fine_quant: [i32; 21] = [0; 21]
+    let peak_be = -28.0
+    let split_band = end / 2
+    let lo_sum = 0.0
+    let lo_cnt: u32 = 0
+    let hi_sum = 0.0
+    let hi_cnt: u32 = 0
+    for i in start..end {
+        let iu = i.to_u64()
+        let e = st.old_band_e[iu]
+        if c_ch == 2 && st.old_band_e[CELT_NB_EBANDS + iu] > e {
+            e = st.old_band_e[CELT_NB_EBANDS + iu]
+        }
+        if e > peak_be {
+            peak_be = e
+        }
+        if i < split_band {
+            lo_sum += e
+            lo_cnt += 1
+        } else {
+            hi_sum += e
+            hi_cnt += 1
+        }
+    }
+    let max_active_band: i32 = start + 1
+    let active_thresh = peak_be - 11.0
+    for i in start..end {
+        let iu = i.to_u64()
+        let e = st.old_band_e[iu]
+        if c_ch == 2 && st.old_band_e[CELT_NB_EBANDS + iu] > e {
+            e = st.old_band_e[CELT_NB_EBANDS + iu]
+        }
+        if e > active_thresh {
+            max_active_band = i
+        }
+    }
+    let alloc_trim: i32 = if tell_q3 + (6 << 3) <= total_bits_q3 {
+        let tilt = if lo_cnt > 0 && hi_cnt > 0 {
+            lo_sum / lo_cnt.to_f64() - hi_sum / hi_cnt.to_f64()
+        } else {
+            0.0
+        }
+        let trim: i32 = if actual_transient {
+            5
+        } else if tilt > 8.0 {
+            8
+        } else if tilt > 4.0 {
+            7
+        } else if tilt > 1.5 {
+            6
+        } else if tilt < -8.0 {
+            2
+        } else if tilt < -4.0 {
+            3
+        } else if tilt < -1.5 {
+            4
+        } else {
+            5
+        }
+        ec.icdf(trim.to_u32(), CELT_TRIM_ICDF, 7)
+        trim
+    } else {
+        5
+    }
+
+    // Stereo coupling mode selection.
+    let target_intensity = if c_ch == 2 {
+        if params.bitrate_bps >= 64_000 {
+            end
+        } else if params.bitrate_bps >= 48_000 {
+            celt_min_i32(end, 19)
+        } else if params.bitrate_bps >= 32_000 {
+            celt_min_i32(end, 17)
+        } else {
+            celt_min_i32(end, 13)
+        }
+    } else {
+        0
+    }
+    let target_dual_stereo = if c_ch == 2 && params.bitrate_bps >= 48_000 {
+        enc_stereo_correlation(x, band_log_e, end, m_val) < 0.35
+    } else {
+        false
+    }
+
+    let raw_total_q3 = total_bits << 3
+    let bits = raw_total_q3 - ec.tell_frac().to_i32() - 1
+    let ac_rsv: i32 = if actual_transient && lmi >= 2 && bits >= ((lmi + 2) << 3) { 8 } else { 0 }
+    bits -= ac_rsv
+
+    let alloc = enc_compute_allocation(
+        start, end, offsets, cap, alloc_trim, bits,
+        target_intensity, target_dual_stereo, max_active_band,
+        mut pulses, mut fine_quant, mut fine_priority, c_ch, lmi, mut ec,
+    )
+
+    // Fine energy quantization.
+    enc_quant_fine_energy(start, end, mut st.old_band_e, mut error, fine_quant, mut ec, c_ch)
+
+    // Shape coding across all bands.
+    let collapse_masks: [u8; 42] = [0; 42]
+    let _ = enc_quant_all_bands(
+        start, end, mut x, n, c_ch, mut collapse_masks, pulses, short_blocks,
+        spread, alloc.dual_stereo, alloc.intensity, tf_res,
+        raw_total_q3 - ac_rsv, alloc.balance, mut ec, lmi, alloc.coded_bands, st.rng,
+    )
+
+    // Anti-collapse flag for transient frames with >= 4 short blocks.
+    if ac_rsv > 0 {
+        let full_mask = celt_mask_bits(m_val.to_i32())
+        let collapsed = false
+        for i in start..end {
+            let iu = i.to_u64()
+            for c in 0..cc {
+                if (collapse_masks[iu * cc + c].to_u32() & full_mask) != full_mask {
+                    collapsed = true
+                }
+            }
+        }
+        ec.bits(if collapsed { 1 } else { 0 }, 1)
+    }
+
+    // Finalize energy with leftover bits.
+    let bits_left = total_bits - ec.tell()
+    if bits_left > 0 {
+        enc_quant_energy_finalise(start, end, mut st.old_band_e, mut error, fine_quant, fine_priority, bits_left, mut ec, c_ch)
+    }
+
+    let final_rng = ec.rng
+    ec.done()
+    if ec.error || ec.tell() > total_bits {
+        fail .Malformed
+    }
+    st.rng = final_rng
+    enc_update_energy_history(mut st, c_ch, start, end, actual_transient, false)
+    (ec.into_bytes(), final_rng)
+}
