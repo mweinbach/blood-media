@@ -1,0 +1,1115 @@
+/// Push/pull filter-graph execution engine with built-in utility ops and `Handler` extension trait.
+namespace media.filter
+
+/// Frame routed to a specific output pad of a filter node.
+pub struct OutputFrame {
+    pub pad_index: u32
+    pub frame: media.core.Frame
+}
+
+/// Outcome returned by a filter invocation.
+pub struct StepOutput {
+    pub frames: Vec<OutputFrame>
+    /// When `true`, closes all output pads with EOF immediately after emitting `frames`.
+    pub finish: bool = false
+}
+
+/// Empty `StepOutput` (consumes the input without emitting frames).
+pub fn StepOutput.empty() -> StepOutput {
+    StepOutput { frames: [], finish: false }
+}
+
+/// Single-frame `StepOutput` routed to output pad `0`.
+pub fn StepOutput.single(move frame: media.core.Frame) -> StepOutput {
+    StepOutput { frames: [OutputFrame { pad_index: 0, frame: move frame }], finish: false }
+}
+
+/// Request-scoped metadata passed to `Handler` for a node invocation.
+pub struct NodeContext {
+    pub node_id: u32
+    pub filter_name: str
+    pub label: str
+    pub args: Vec<Arg>
+    pub input_count: u32
+    pub output_count: u32
+    pub input_pad: u32
+    pub processed_count: u64
+    pub limits: media.core.Limits
+}
+
+/// Extension point for Wave 3/4 video, audio, HDR, spatial, metric, and synthetic test filters.
+/// Implement on a stateful struct and pass by `mut` to `Executor.step_with` / `run_with` / `flush_with`.
+/// Returning `false` from `supports` delegates to `Executor`'s built-in utility ops (or fails `.Unsupported`).
+pub trait Handler {
+    /// Returns `true` when this handler implements `filter_name`.
+    fn supports(handler: Self, filter_name: str) -> bool
+    /// Processes one incoming frame for the node described by `context`.
+    fn process(
+        mut handler: Self,
+        context: NodeContext,
+        move frame: media.core.Frame,
+    ) -> StepOutput from {} fails { media.core.Error }
+    /// Flushes any buffered state once all input pads reach EOF.
+    fn flush_node(mut handler: Self, context: NodeContext) -> StepOutput from {} fails { media.core.Error }
+}
+
+/// Default handler that delegates every filter to `Executor`'s built-in utility ops.
+@derive(Copy, Eq, Show)
+pub struct BuiltinHandler {}
+
+impl Handler for BuiltinHandler {
+    fn supports(_handler: Self, _filter_name: str) -> bool { false }
+    fn process(
+        mut _handler: Self,
+        _context: NodeContext,
+        move _frame: media.core.Frame,
+    ) -> StepOutput fails { media.core.Error } {
+        fail .Unsupported
+    }
+    fn flush_node(mut _handler: Self, _context: NodeContext) -> StepOutput fails { media.core.Error } {
+        StepOutput.empty()
+    }
+}
+
+/// FIFO frame queue and EOF status for a single input or output pad.
+pub struct PadQueue {
+    pub frames: Vec<media.core.Frame>
+    pub eof: bool = false
+}
+
+/// Observable runtime state for one node inside an `Executor`.
+pub struct NodeState {
+    pub node_id: u32
+    pub filter_name: str
+    pub label: str
+    pub inputs: Vec<PadQueue>
+    pub outputs: Vec<PadQueue>
+    pub eof: bool = false
+    pub processed_count: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum BuiltinOp {
+    Null
+    Split { outputs: u64 }
+    Trim {
+        start_pts: i64
+        end_pts: i64
+        start_frame: u64
+        end_frame: u64
+        has_start_pts: bool
+        has_end_pts: bool
+        has_start_frame: bool
+        has_end_frame: bool
+    }
+    SetPts {
+        scale_num: i64
+        scale_den: i64
+        scale_f64: Option<f64>
+        offset: i64
+        subtract_start: bool
+    }
+    Buffer
+    BufferSink
+    MetadataStrip
+    Custom
+}
+
+priv struct NodeMeta {
+    pub op: BuiltinOp
+    pub args: Vec<Arg>
+    pub input_kinds: Vec<media.core.MediaKind>
+    pub output_kinds: Vec<media.core.MediaKind>
+    pub input_linked: Vec<bool>
+    pub output_linked: Vec<bool>
+    pub side_data_rule: SideDataRule
+    pub has_custom_rule: bool
+    pub started_pts: Option<i64>
+    pub flushed: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct ResolvedLink {
+    pub src_idx: u64
+    pub src_pad: u64
+    pub dst_idx: u64
+    pub dst_pad: u64
+}
+
+/// Bounded, deterministic push/pull runtime for executing a validated filter `Graph`.
+pub struct Executor {
+    pub nodes: Vec<NodeState>
+    pub limits: media.core.Limits
+    /// Maximum buffered frames permitted per pad queue.
+    pub max_queue_depth: u64
+    /// Default upper bound on `step` calls invoked by `Executor.run`.
+    pub max_steps: u64
+    priv id_to_idx: Map<u32, u64>
+    priv topo_indices: Vec<u64>
+    priv links: Vec<ResolvedLink>
+    priv meta: Vec<NodeMeta>
+}
+
+/// Creates a validated `Executor` for `graph`, pre-parsing built-in utility filter arguments.
+/// Unknown filter names are deferred to `Handler` at execution time.
+pub fn Executor.new(graph: Graph, limits: media.core.Limits) -> Executor fails { media.core.Error } {
+    let topo_indices = graph_validate_indices(graph, limits)?
+    let node_count = graph.nodes.len()
+    let id_to_idx: Map<u32, u64> = Map.new()
+    for i in 0..node_count {
+        id_to_idx.insert(graph.nodes[i].id, i)
+    }
+
+    let states: Vec<NodeState> = Vec.with_capacity(node_count)
+    let metas: Vec<NodeMeta> = Vec.with_capacity(node_count)
+
+    for i in 0..node_count {
+        let node = graph.nodes[i]
+        let args = parse_filter_args(node.args, limits)?
+        let (op, rule, has_rule) = exec_compile_builtin(node.filter_name, args, node.inputs.len(), node.outputs.len(), limits)?
+
+        let in_q: Vec<PadQueue> = Vec.with_capacity(node.inputs.len())
+        let in_k: Vec<media.core.MediaKind> = Vec.with_capacity(node.inputs.len())
+        let in_l: Vec<bool> = Vec.with_capacity(node.inputs.len())
+        for p in node.inputs {
+            in_q.push(PadQueue { frames: [], eof: false })
+            in_k.push(p.kind)
+            in_l.push(false)
+        }
+
+        let out_q: Vec<PadQueue> = Vec.with_capacity(node.outputs.len())
+        let out_k: Vec<media.core.MediaKind> = Vec.with_capacity(node.outputs.len())
+        let out_l: Vec<bool> = Vec.with_capacity(node.outputs.len())
+        for p in node.outputs {
+            out_q.push(PadQueue { frames: [], eof: false })
+            out_k.push(p.kind)
+            out_l.push(false)
+        }
+
+        states.push(NodeState {
+            node_id: node.id
+            filter_name: node.filter_name.clone()
+            label: node.label.clone()
+            inputs: move in_q
+            outputs: move out_q
+            eof: false
+            processed_count: 0
+        })
+        metas.push(NodeMeta {
+            op: move op
+            args: move args
+            input_kinds: move in_k
+            output_kinds: move out_k
+            input_linked: move in_l
+            output_linked: move out_l
+            side_data_rule: move rule
+            has_custom_rule: has_rule
+            started_pts: .None
+            flushed: false
+        })
+    }
+
+    let links: Vec<ResolvedLink> = Vec.with_capacity(graph.links.len())
+    for edge in graph.links {
+        let .Some(si) = id_to_idx.lookup(edge.src_node) else { fail .NotFound }
+        let .Some(di) = id_to_idx.lookup(edge.dst_node) else { fail .NotFound }
+        let sp = edge.src_pad.to_u64()
+        let dp = edge.dst_pad.to_u64()
+        metas[si].output_linked[sp] = true
+        metas[di].input_linked[dp] = true
+        links.push(ResolvedLink { src_idx: si, src_pad: sp, dst_idx: di, dst_pad: dp })
+    }
+
+    let bounds = GraphBounds.from_limits(limits)
+    let default_queue = if bounds.max_links > 0 { bounds.max_links } else { 1 }
+    let default_steps = (node_count + 1) * 1_024
+    Executor {
+        nodes: move states
+        limits: limits.clone()
+        max_queue_depth: default_queue
+        max_steps: default_steps
+        id_to_idx: move id_to_idx
+        topo_indices: move topo_indices
+        links: move links
+        meta: move metas
+    }
+}
+
+/// Parses a `-filter_complex` string, resolves it, and builds an `Executor`.
+pub fn Executor.from_spec(spec: str, limits: media.core.Limits) -> Executor fails { media.core.Error } {
+    let parsed = parse_filter_graph(spec, limits)?
+    let resolved = parsed.resolve(limits)?
+    Executor.new(resolved.graph, limits)?
+}
+
+/// Overrides the `SideDataRule` applied to frames emitted by `node_id`.
+pub fn Executor.set_side_data_rule(
+    mut ex: Executor,
+    node_id: u32,
+    move rule: SideDataRule,
+) fails { media.core.Error } {
+    let .Some(ni) = ex.id_to_idx.lookup(node_id) else { fail .NotFound }
+    ex.meta[ni].side_data_rule = move rule
+    ex.meta[ni].has_custom_rule = true
+}
+
+/// Borrows the runtime `NodeState` for `node_id`, if present.
+pub fn Executor.node_state(ex: Executor, node_id: u32) -> Option<view NodeState> {
+    let .Some(ni) = ex.id_to_idx.lookup(node_id) else { return .None }
+    ex.nodes.get_view(ni)
+}
+
+/// Pushes `frame` into an unlinked input pad (or into output pad `pad_index` of a 0-input source node
+/// such as `buffer` / `abuffer`).
+pub fn Executor.push_frame(
+    mut ex: Executor,
+    node_id: u32,
+    pad_index: u32,
+    move frame: media.core.Frame,
+) fails { media.core.Error } {
+    let .Some(ni) = ex.id_to_idx.lookup(node_id) else { fail .NotFound }
+    let pi = pad_index.to_u64()
+    if ex.nodes[ni].inputs.is_empty() && (ex.meta[ni].op is .Buffer) {
+        if pi >= ex.nodes[ni].outputs.len() {
+            fail .NotFound
+        }
+        if !exec_frame_matches_kind(frame, ex.meta[ni].output_kinds[pi]) {
+            fail .InvalidArgument
+        }
+        if ex.nodes[ni].outputs[pi].eof || ex.nodes[ni].eof {
+            fail .Eof
+        }
+        if ex.nodes[ni].outputs[pi].frames.len() >= ex.max_queue_depth {
+            fail .LimitExceeded
+        }
+        ex.nodes[ni].outputs[pi].frames.push(move frame)
+        ex.nodes[ni].processed_count += 1
+        return
+    }
+    if pi >= ex.nodes[ni].inputs.len() {
+        fail .NotFound
+    }
+    if ex.meta[ni].input_linked[pi] {
+        fail .InvalidArgument
+    }
+    if !exec_frame_matches_kind(frame, ex.meta[ni].input_kinds[pi]) {
+        fail .InvalidArgument
+    }
+    if ex.nodes[ni].inputs[pi].eof || ex.nodes[ni].eof {
+        fail .Eof
+    }
+    if ex.nodes[ni].inputs[pi].frames.len() >= ex.max_queue_depth {
+        fail .LimitExceeded
+    }
+    ex.nodes[ni].inputs[pi].frames.push(move frame)
+}
+
+/// Signals end-of-stream on an unlinked input pad (or on output pad `pad_index` of a 0-input source node).
+pub fn Executor.push_eof(mut ex: Executor, node_id: u32, pad_index: u32) fails { media.core.Error } {
+    let .Some(ni) = ex.id_to_idx.lookup(node_id) else { fail .NotFound }
+    let pi = pad_index.to_u64()
+    if ex.nodes[ni].inputs.is_empty() && (ex.meta[ni].op is .Buffer) {
+        if pi >= ex.nodes[ni].outputs.len() {
+            fail .NotFound
+        }
+        ex.nodes[ni].outputs[pi].eof = true
+        if exec_all_queues_eof(ex.nodes[ni].outputs) {
+            ex.nodes[ni].eof = true
+            ex.meta[ni].flushed = true
+        }
+        return
+    }
+    if pi >= ex.nodes[ni].inputs.len() {
+        fail .NotFound
+    }
+    if ex.meta[ni].input_linked[pi] {
+        fail .InvalidArgument
+    }
+    ex.nodes[ni].inputs[pi].eof = true
+}
+
+/// Pulls the next buffered frame from an unlinked output pad (or from input pad `pad_index` of a
+/// 0-output sink node such as `buffersink` / `abuffersink`).
+pub fn Executor.pull_frame(mut ex: Executor, node_id: u32, pad_index: u32) -> Option<media.core.Frame> {
+    let .Some(ni) = ex.id_to_idx.lookup(node_id) else { return .None }
+    let pi = pad_index.to_u64()
+    if ex.nodes[ni].outputs.is_empty() && (ex.meta[ni].op is .BufferSink) {
+        if pi >= ex.nodes[ni].inputs.len() {
+            return .None
+        }
+        return ex.nodes[ni].inputs[pi].frames.try_remove(0)
+    }
+    if pi >= ex.nodes[ni].outputs.len() {
+        return .None
+    }
+    if ex.meta[ni].output_linked[pi] {
+        return .None
+    }
+    ex.nodes[ni].outputs[pi].frames.try_remove(0)
+}
+
+/// Returns `true` when the specified output pad (or sink input pad) has reached EOF with no queued frames.
+pub fn Executor.is_eof(ex: Executor, node_id: u32, pad_index: u32) -> bool {
+    let .Some(ni) = ex.id_to_idx.lookup(node_id) else { return false }
+    let pi = pad_index.to_u64()
+    if ex.nodes[ni].outputs.is_empty() && (ex.meta[ni].op is .BufferSink) {
+        if pi >= ex.nodes[ni].inputs.len() {
+            return false
+        }
+        return ex.nodes[ni].inputs[pi].eof && ex.nodes[ni].inputs[pi].frames.is_empty()
+    }
+    if pi >= ex.nodes[ni].outputs.len() {
+        return false
+    }
+    ex.nodes[ni].outputs[pi].eof && ex.nodes[ni].outputs[pi].frames.is_empty()
+}
+
+/// Executes one deterministic propagation and processing pass using only built-in utility ops.
+/// Returns `true` if any frame, EOF, or flush made progress.
+pub fn Executor.step(mut ex: Executor) -> bool fails { media.core.Error } {
+    let builtin = BuiltinHandler {}
+    ex.step_with(mut builtin)?
+}
+
+/// Executes one deterministic propagation and processing pass, consulting `handler` first.
+/// Returns `true` if any frame, EOF, or flush made progress.
+pub fn Executor.step_with<H: Handler>(mut ex: Executor, mut handler: H) -> bool fails { media.core.Error } {
+    let progress = false
+
+    // Phase 1: transfer queued frames and EOF flags across directed links.
+    for li in 0..ex.links.len() {
+        let edge = ex.links[li]
+        let si = edge.src_idx
+        let sp = edge.src_pad
+        let di = edge.dst_idx
+        let dp = edge.dst_pad
+        if !ex.nodes[si].outputs[sp].frames.is_empty() {
+            let dst_closed = ex.nodes[di].eof || ex.nodes[di].inputs[dp].eof
+            if !dst_closed && ex.nodes[di].inputs[dp].frames.len() >= ex.max_queue_depth {
+                fail .LimitExceeded
+            }
+            let .Some(frame) = ex.nodes[si].outputs[sp].frames.try_remove(0) else { continue }
+            if dst_closed {
+                // Downstream terminated early (e.g. `trim` past `end_pts`): discard without queuing.
+                progress = true
+            } else {
+                ex.nodes[di].inputs[dp].frames.push(move frame)
+                if ex.nodes[di].outputs.is_empty() && (ex.meta[di].op is .BufferSink) {
+                    ex.nodes[di].processed_count += 1
+                }
+                progress = true
+            }
+        } else if ex.nodes[si].outputs[sp].eof && !ex.nodes[di].inputs[dp].eof {
+            ex.nodes[di].inputs[dp].eof = true
+            progress = true
+        }
+    }
+
+    // Phase 2: step ready nodes in topological order.
+    for ti in 0..ex.topo_indices.len() {
+        let ni = ex.topo_indices[ti]
+        if ex.nodes[ni].eof {
+            continue
+        }
+        if ex.nodes[ni].outputs.is_empty() && (ex.meta[ni].op is .BufferSink) {
+            if exec_all_queues_eof(ex.nodes[ni].inputs) {
+                ex.nodes[ni].eof = true
+                ex.meta[ni].flushed = true
+                progress = true
+            }
+            continue
+        }
+        if ex.nodes[ni].inputs.is_empty() && (ex.meta[ni].op is .Buffer) {
+            continue
+        }
+
+        let ready_pad = exec_first_non_empty_pad(ex.nodes[ni].inputs)
+        if ready_pad is .Some(pi) {
+            let .Some(frame) = ex.nodes[ni].inputs[pi].frames.try_remove(0) else { continue }
+            let seen_before = ex.nodes[ni].processed_count
+            let context = exec_make_context(ex.nodes[ni], ex.meta[ni], pi.to_u32(), ex.limits)
+            let step_out = if Handler.supports(handler, ex.nodes[ni].filter_name) {
+                Handler.process(mut handler, context, move frame)?
+            } else {
+                exec_run_builtin(mut ex.meta[ni], ex.nodes[ni].outputs.len(), seen_before, move frame, ex.limits)?
+            }
+            ex.nodes[ni].processed_count += 1
+            exec_emit_outputs(mut ex.nodes[ni], ex.meta[ni], move step_out, ex.max_queue_depth, ex.limits)?
+            if ex.nodes[ni].eof {
+                ex.meta[ni].flushed = true
+            }
+            progress = true
+        } else if exec_all_queues_eof(ex.nodes[ni].inputs) && !ex.meta[ni].flushed {
+            if Handler.supports(handler, ex.nodes[ni].filter_name) {
+                let context = exec_make_context(ex.nodes[ni], ex.meta[ni], 0, ex.limits)
+                let flush_out = Handler.flush_node(mut handler, context)?
+                exec_emit_outputs(mut ex.nodes[ni], ex.meta[ni], move flush_out, ex.max_queue_depth, ex.limits)?
+            } else if ex.meta[ni].op is .Custom {
+                fail .Unsupported
+            }
+            ex.meta[ni].flushed = true
+            ex.nodes[ni].eof = true
+            for po in 0..ex.nodes[ni].outputs.len() {
+                ex.nodes[ni].outputs[po].eof = true
+            }
+            progress = true
+        }
+    }
+
+    progress
+}
+
+/// Runs `step` until quiescent using only built-in ops, bounded by `ex.max_steps`.
+/// Returns the number of productive steps taken.
+pub fn Executor.run(mut ex: Executor) -> u64 fails { media.core.Error } {
+    let builtin = BuiltinHandler {}
+    ex.run_with(mut builtin, ex.max_steps)?
+}
+
+/// Runs `step` until quiescent using only built-in ops, executing at most `max_steps` calls to `step`.
+pub fn Executor.run_bounded(mut ex: Executor, max_steps: u64) -> u64 fails { media.core.Error } {
+    let builtin = BuiltinHandler {}
+    ex.run_with(mut builtin, max_steps)?
+}
+
+/// Runs `step_with` until quiescent, executing at most `max_steps` calls to `step_with`.
+/// Fails `Error.LimitExceeded` if the graph is still active when `max_steps` is exhausted.
+pub fn Executor.run_with<H: Handler>(
+    mut ex: Executor,
+    mut handler: H,
+    max_steps: u64,
+) -> u64 fails { media.core.Error } {
+    let calls: u64 = 0
+    while calls < max_steps {
+        let progressed = ex.step_with(mut handler)?
+        if !progressed {
+            return calls
+        }
+        calls += 1
+    }
+    fail .LimitExceeded
+}
+
+/// Marks EOF on every unlinked graph input (and 0-input source node) and drains the graph to quiescence.
+pub fn Executor.flush(mut ex: Executor) -> u64 fails { media.core.Error } {
+    let builtin = BuiltinHandler {}
+    ex.flush_with(mut builtin)?
+}
+
+/// Marks EOF on every unlinked graph input (and 0-input source node) and drains with `handler`.
+pub fn Executor.flush_with<H: Handler>(mut ex: Executor, mut handler: H) -> u64 fails { media.core.Error } {
+    for ni in 0..ex.nodes.len() {
+        if ex.nodes[ni].inputs.is_empty() && (ex.meta[ni].op is .Buffer) {
+            for po in 0..ex.nodes[ni].outputs.len() {
+                ex.nodes[ni].outputs[po].eof = true
+            }
+            ex.nodes[ni].eof = true
+            ex.meta[ni].flushed = true
+        } else {
+            for pi in 0..ex.nodes[ni].inputs.len() {
+                if !ex.meta[ni].input_linked[pi] {
+                    ex.nodes[ni].inputs[pi].eof = true
+                }
+            }
+        }
+    }
+    ex.run_with(mut handler, ex.max_steps)?
+}
+
+priv fn exec_make_context(
+    node: NodeState,
+    meta: NodeMeta,
+    input_pad: u32,
+    limits: media.core.Limits,
+) -> NodeContext {
+    NodeContext {
+        node_id: node.node_id
+        filter_name: node.filter_name.clone()
+        label: node.label.clone()
+        args: meta.args.clone()
+        input_count: node.inputs.len().to_u32()
+        output_count: node.outputs.len().to_u32()
+        input_pad
+        processed_count: node.processed_count
+        limits: limits.clone()
+    }
+}
+
+priv fn exec_all_queues_eof(queues: [PadQueue]) -> bool {
+    for q in queues {
+        if !q.eof {
+            return false
+        }
+    }
+    true
+}
+
+priv fn exec_first_non_empty_pad(queues: [PadQueue]) -> Option<u64> {
+    for i in 0..queues.len() {
+        if !queues[i].frames.is_empty() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn exec_frame_matches_kind(frame: media.core.Frame, kind: media.core.MediaKind) -> bool {
+    match frame {
+        .Video(_) => kind is .Video | .Image
+        .Audio(_) => kind is .Audio
+        .Subtitle(_) => kind is .Subtitle
+    }
+}
+
+priv fn exec_emit_outputs(
+    mut node: NodeState,
+    meta: NodeMeta,
+    move step_out: StepOutput,
+    max_queue_depth: u64,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    let finish = step_out.finish
+    let added: Vec<u64> = Vec.with_capacity(node.outputs.len())
+    for _ in 0..node.outputs.len() {
+        added.push(0)
+    }
+    let prepared_sd: Vec<Vec<media.core.SideData>> = []
+    for item in step_out.frames {
+        let po = item.pad_index.to_u64()
+        if po >= node.outputs.len() {
+            fail .InvalidArgument
+        }
+        if !exec_frame_matches_kind(item.frame, meta.output_kinds[po]) {
+            fail .InvalidArgument
+        }
+        if added[po] >= max_queue_depth || node.outputs[po].frames.len() >= max_queue_depth - added[po] {
+            fail .LimitExceeded
+        }
+        added[po] += 1
+        if meta.has_custom_rule {
+            prepared_sd.push(exec_filter_frame_side_data(item.frame, meta.side_data_rule, limits)?)
+        }
+    }
+    for item in move step_out.frames {
+        let po = item.pad_index.to_u64()
+        let emitted = item.frame
+        if meta.has_custom_rule {
+            let .Some(filtered) = prepared_sd.try_remove(0) else { fail .InvalidArgument }
+            emitted = with_frame_side_data(move emitted, move filtered)
+        }
+        node.outputs[po].frames.push(move emitted)
+    }
+    if finish {
+        node.eof = true
+        for q in mut node.outputs {
+            q.eof = true
+        }
+        for q in mut node.inputs {
+            q.frames.clear()
+        }
+    }
+}
+
+priv fn exec_filter_frame_side_data(
+    frame: media.core.Frame,
+    rule: SideDataRule,
+    limits: media.core.Limits,
+) -> Vec<media.core.SideData> fails { media.core.Error } {
+    match frame {
+        .Video(vf) => apply_side_data_rule(vf.side_data, rule, limits)?
+        .Audio(af) => apply_side_data_rule(af.side_data, rule, limits)?
+        .Subtitle(sf) => apply_side_data_rule(sf.side_data, rule, limits)?
+    }
+}
+
+priv fn exec_compile_builtin(
+    name: str,
+    args: [Arg],
+    input_count: u64,
+    output_count: u64,
+    limits: media.core.Limits,
+) -> (BuiltinOp, SideDataRule, bool) fails { media.core.Error } {
+    match name {
+        "null" | "anull" => {
+            if !args.is_empty() || input_count != 1 || output_count != 1 {
+                fail .InvalidArgument
+            }
+            (.Null, .PreserveAll, false)
+        }
+        "split" | "asplit" => {
+            let want = parse_split_outputs(args, limits)?
+            if input_count != 1 || output_count == 0 || output_count != want {
+                fail .InvalidArgument
+            }
+            (.Split { outputs: want }, .PreserveAll, false)
+        }
+        "trim" | "atrim" => {
+            if input_count != 1 || output_count != 1 {
+                fail .InvalidArgument
+            }
+            let op = exec_parse_trim(args)?
+            (op, .PreserveAll, false)
+        }
+        "setpts" | "asetpts" => {
+            if input_count != 1 || output_count != 1 {
+                fail .InvalidArgument
+            }
+            let op = exec_parse_setpts(args)?
+            (op, .PreserveAll, false)
+        }
+        "buffer" | "abuffer" => {
+            if output_count != 1 || input_count > 1 {
+                fail .InvalidArgument
+            }
+            (.Buffer, .PreserveAll, false)
+        }
+        "buffersink" | "abuffersink" => {
+            if input_count != 1 || output_count > 1 {
+                fail .InvalidArgument
+            }
+            (.BufferSink, .PreserveAll, false)
+        }
+        "metadata_strip" => {
+            if input_count != 1 || output_count != 1 {
+                fail .InvalidArgument
+            }
+            let rule = exec_parse_metadata_strip(args, limits)?
+            (.MetadataStrip, move rule, true)
+        }
+        _ => (.Custom, .PreserveAll, false)
+    }
+}
+
+priv fn exec_run_builtin(
+    mut meta: NodeMeta,
+    output_count: u64,
+    seen_before: u64,
+    move frame: media.core.Frame,
+    _limits: media.core.Limits,
+) -> StepOutput fails { media.core.Error } {
+    match meta.op {
+        .Null | .Buffer | .BufferSink | .MetadataStrip => StepOutput.single(move frame)
+        .Split { outputs } => {
+            let count = if outputs < output_count { outputs } else { output_count }
+            let out: Vec<OutputFrame> = Vec.with_capacity(count)
+            for i in 0..(count - 1) {
+                out.push(OutputFrame { pad_index: i.to_u32(), frame: frame.clone() })
+            }
+            out.push(OutputFrame { pad_index: (count - 1).to_u32(), frame: move frame })
+            StepOutput { frames: move out, finish: false }
+        }
+        .Trim {
+            start_pts,
+            end_pts,
+            start_frame,
+            end_frame,
+            has_start_pts,
+            has_end_pts,
+            has_start_frame,
+            has_end_frame,
+        } => {
+            if has_end_frame && seen_before >= end_frame {
+                return StepOutput { frames: [], finish: true }
+            }
+            if has_start_frame && seen_before < start_frame {
+                return StepOutput.empty()
+            }
+            let pts = exec_frame_pts(frame)
+            if has_end_pts {
+                if pts is .Some(p) {
+                    if p >= end_pts {
+                        return StepOutput { frames: [], finish: true }
+                    }
+                }
+            }
+            if has_start_pts {
+                let .Some(p) = pts else { return StepOutput.empty() }
+                if p < start_pts {
+                    return StepOutput.empty()
+                }
+            }
+            StepOutput.single(move frame)
+        }
+        .SetPts { scale_num, scale_den, scale_f64, offset, subtract_start } => {
+            let updated = exec_apply_setpts(
+                move frame,
+                mut meta.started_pts,
+                scale_num,
+                scale_den,
+                scale_f64,
+                offset,
+                subtract_start,
+            )?
+            StepOutput.single(move updated)
+        }
+        .Custom => fail .Unsupported
+    }
+}
+
+priv fn exec_frame_pts(frame: media.core.Frame) -> Option<i64> {
+    match frame {
+        .Video(vf) => vf.timing.pts
+        .Audio(af) => af.timing.pts
+        .Subtitle(sf) => .Some(sf.start_ms)
+    }
+}
+
+priv fn exec_apply_setpts(
+    move frame: media.core.Frame,
+    mut started_pts: Option<i64>,
+    scale_num: i64,
+    scale_den: i64,
+    scale_f64: Option<f64>,
+    offset: i64,
+    subtract_start: bool,
+) -> media.core.Frame fails { media.core.Error } {
+    let cur_pts = exec_frame_pts(frame)
+    let .Some(p) = cur_pts else { return frame }
+    if started_pts is .None {
+        started_pts = .Some(p)
+    }
+    let base = if subtract_start {
+        let origin = started_pts ?? 0
+        exec_checked_sub_i64(p, origin)?
+    } else {
+        p
+    }
+    let scaled = match scale_f64 {
+        .Some(factor) => {
+            if !factor.is_finite() {
+                fail .InvalidArgument
+            }
+            let prod = std.f64.round(base.to_f64() * factor)
+            if !prod.is_finite() || prod > 9_223_372_036_854_774_784.0 || prod < -9_223_372_036_854_775_808.0 {
+                fail .LimitExceeded
+            }
+            prod.to_i64()
+        }
+        .None => {
+            if scale_num == 1 && scale_den == 1 {
+                base
+            } else {
+                let neg = scale_num < 0
+                let abs_num = if neg {
+                    if scale_num == std.i64.MIN { fail .LimitExceeded }
+                    -scale_num
+                } else {
+                    scale_num
+                }
+                let r = media.core.rescale_ts(
+                    base,
+                    media.core.Rational { num: abs_num, den: scale_den },
+                    media.core.Rational.one(),
+                    .NearHalfUp,
+                )?
+                if neg {
+                    if r == std.i64.MIN { fail .LimitExceeded }
+                    -r
+                } else {
+                    r
+                }
+            }
+        }
+    }
+    let next_pts = exec_checked_add_i64(scaled, offset)?
+    match frame {
+        .Video(vf) => {
+            let timing = media.core.Timestamp { pts: .Some(next_pts), ..vf.timing }
+            .Video(media.core.VideoFrame { timing, ..vf })
+        }
+        .Audio(af) => {
+            let timing = media.core.Timestamp { pts: .Some(next_pts), ..af.timing }
+            .Audio(media.core.AudioFrame { timing, ..af })
+        }
+        .Subtitle(sf) => {
+            let dur = exec_checked_sub_i64(sf.end_ms, sf.start_ms)?
+            let next_end = exec_checked_add_i64(next_pts, dur)?
+            .Subtitle(media.core.SubtitleFrame { start_ms: next_pts, end_ms: next_end, ..sf })
+        }
+    }
+}
+
+priv fn exec_checked_add_i64(a: i64, b: i64) -> i64 fails { media.core.Error } {
+    if b > 0 && a > std.i64.MAX - b {
+        fail .LimitExceeded
+    }
+    if b < 0 && a < std.i64.MIN - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn exec_checked_sub_i64(a: i64, b: i64) -> i64 fails { media.core.Error } {
+    if b < 0 && a > std.i64.MAX + b {
+        fail .LimitExceeded
+    }
+    if b > 0 && a < std.i64.MIN + b {
+        fail .LimitExceeded
+    }
+    a - b
+}
+
+priv fn exec_parse_i64(s: str) -> i64 fails { media.core.Error } {
+    try {
+        std.num.parse_i64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fail .InvalidArgument
+        std.Overflow { .. } => fail .LimitExceeded
+    }
+}
+
+priv fn exec_parse_u64(s: str) -> u64 fails { media.core.Error } {
+    try {
+        std.num.parse_u64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fail .InvalidArgument
+        std.Overflow { .. } => fail .LimitExceeded
+    }
+}
+
+priv fn exec_parse_f64(s: str) -> f64 fails { media.core.Error } {
+    let v = try {
+        std.num.parse_f64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fail .InvalidArgument
+    }
+    if !v.is_finite() {
+        fail .InvalidArgument
+    }
+    v
+}
+
+priv fn exec_parse_trim(args: [Arg]) -> BuiltinOp fails { media.core.Error } {
+    let start_pts: Option<i64> = .None
+    let end_pts: Option<i64> = .None
+    let start_frame: Option<u64> = .None
+    let end_frame: Option<u64> = .None
+    let pos_idx: u64 = 0
+
+    for arg in args {
+        match arg.key {
+            .None => {
+                if pos_idx == 0 {
+                    start_pts = .Some(exec_parse_i64(arg.value)?)
+                } else if pos_idx == 1 {
+                    end_pts = .Some(exec_parse_i64(arg.value)?)
+                } else {
+                    fail .InvalidArgument
+                }
+                pos_idx += 1
+            }
+            .Some(k) => match k {
+                "start_pts" | "start" => start_pts = .Some(exec_parse_i64(arg.value)?)
+                "end_pts" | "end" => end_pts = .Some(exec_parse_i64(arg.value)?)
+                "start_frame" => start_frame = .Some(exec_parse_u64(arg.value)?)
+                "end_frame" => end_frame = .Some(exec_parse_u64(arg.value)?)
+                _ => fail .InvalidArgument
+            }
+        }
+    }
+
+    if start_pts is .Some(sp) && end_pts is .Some(ep) && ep < sp {
+        fail .InvalidArgument
+    }
+    if start_frame is .Some(sf) && end_frame is .Some(ef) && ef < sf {
+        fail .InvalidArgument
+    }
+    BuiltinOp.Trim {
+        start_pts: start_pts ?? 0
+        end_pts: end_pts ?? 0
+        start_frame: start_frame ?? 0
+        end_frame: end_frame ?? 0
+        has_start_pts: start_pts.is_some()
+        has_end_pts: end_pts.is_some()
+        has_start_frame: start_frame.is_some()
+        has_end_frame: end_frame.is_some()
+    }
+}
+
+priv fn exec_parse_setpts(args: [Arg]) -> BuiltinOp fails { media.core.Error } {
+    let scale_num: i64 = 1
+    let scale_den: i64 = 1
+    let scale_f64: Option<f64> = .None
+    let offset: i64 = 0
+    let subtract_start = false
+
+    for arg in args {
+        match arg.key {
+            .None => {
+                if args.len() != 1 {
+                    fail .InvalidArgument
+                }
+                return exec_parse_setpts_expr(arg.value)?
+            }
+            .Some(k) => match k {
+                "expr" => {
+                    if args.len() != 1 {
+                        fail .InvalidArgument
+                    }
+                    return exec_parse_setpts_expr(arg.value)?
+                }
+                "offset" => offset = exec_parse_i64(arg.value)?
+                "scale" => {
+                    let v = arg.value.trim()
+                    if v.contains("/") {
+                        let parts = v.split("/")
+                        if parts.len() != 2 { fail .InvalidArgument }
+                        scale_num = exec_parse_i64(parts[0])?
+                        scale_den = exec_parse_i64(parts[1])?
+                        if scale_den <= 0 { fail .InvalidArgument }
+                        scale_f64 = .None
+                    } else if v.contains(".") || v.contains("e") || v.contains("E") {
+                        scale_f64 = .Some(exec_parse_f64(v)?)
+                    } else {
+                        scale_num = exec_parse_i64(v)?
+                        scale_den = 1
+                        scale_f64 = .None
+                    }
+                }
+                "start_zero" => {
+                    subtract_start = try {
+                        std.num.parse_bool(arg.value.trim())?
+                    } catch {
+                        std.Malformed { .. } => fail .InvalidArgument
+                    }
+                }
+                _ => fail .InvalidArgument
+            }
+        }
+    }
+    BuiltinOp.SetPts { scale_num, scale_den, scale_f64, offset, subtract_start }
+}
+
+/// Parses common linear `setpts` expressions:
+/// `PTS`, `PTS-STARTPTS`, `PTS+k`, `PTS-k`, `a*PTS`, `PTS*a`, `PTS/d`,
+/// `a*PTS+k`, `a*PTS-k`, `a*(PTS-STARTPTS)`, `(PTS-STARTPTS)+k`, `(PTS-STARTPTS)-k`.
+priv fn exec_parse_setpts_expr(raw: str) -> BuiltinOp fails { media.core.Error } {
+    let s = exec_strip_ws(raw)
+    if s == "PTS" {
+        return .SetPts { scale_num: 1, scale_den: 1, scale_f64: .None, offset: 0, subtract_start: false }
+    }
+    if s == "PTS-STARTPTS" || s == "(PTS-STARTPTS)" {
+        return .SetPts { scale_num: 1, scale_den: 1, scale_f64: .None, offset: 0, subtract_start: true }
+    }
+    if s.starts_with("(PTS-STARTPTS)+") {
+        let off = exec_parse_i64(s[15..])?
+        return .SetPts { scale_num: 1, scale_den: 1, scale_f64: .None, offset: off, subtract_start: true }
+    }
+    if s.starts_with("(PTS-STARTPTS)-") {
+        let off = exec_parse_i64(s[15..])?
+        if off == std.i64.MIN { fail .LimitExceeded }
+        return .SetPts { scale_num: 1, scale_den: 1, scale_f64: .None, offset: -off, subtract_start: true }
+    }
+    if s.ends_with("*(PTS-STARTPTS)") {
+        let coef = s[0..(s.len() - 15)]
+        let (sn, sd, sf) = exec_parse_scale_coef(coef)?
+        return .SetPts { scale_num: sn, scale_den: sd, scale_f64: sf, offset: 0, subtract_start: true }
+    }
+    if s.starts_with("PTS+") {
+        let off = exec_parse_i64(s[4..])?
+        return .SetPts { scale_num: 1, scale_den: 1, scale_f64: .None, offset: off, subtract_start: false }
+    }
+    if s.starts_with("PTS-") {
+        let off = exec_parse_i64(s[4..])?
+        if off == std.i64.MIN { fail .LimitExceeded }
+        return .SetPts { scale_num: 1, scale_den: 1, scale_f64: .None, offset: -off, subtract_start: false }
+    }
+    if s.starts_with("PTS/") {
+        let den = exec_parse_i64(s[4..])?
+        if den <= 0 { fail .InvalidArgument }
+        return .SetPts { scale_num: 1, scale_den: den, scale_f64: .None, offset: 0, subtract_start: false }
+    }
+    if s.starts_with("PTS*") {
+        let (sn, sd, sf) = exec_parse_scale_coef(s[4..])?
+        return .SetPts { scale_num: sn, scale_den: sd, scale_f64: sf, offset: 0, subtract_start: false }
+    }
+    let idx = try {
+        s.find("*PTS")?
+    } catch {
+        std.NotFound { .. } => fail .InvalidArgument
+    }
+    let (sn, sd, sf) = exec_parse_scale_coef(s[0..idx])?
+    let rest = s[(idx + 4)..]
+    let off: i64 = 0
+    if !rest.is_empty() {
+        if rest.starts_with("+") {
+            off = exec_parse_i64(rest[1..])?
+        } else if rest.starts_with("-") {
+            let v = exec_parse_i64(rest[1..])?
+            if v == std.i64.MIN { fail .LimitExceeded }
+            off = -v
+        } else {
+            fail .InvalidArgument
+        }
+    }
+    .SetPts { scale_num: sn, scale_den: sd, scale_f64: sf, offset: off, subtract_start: false }
+}
+
+priv fn exec_parse_scale_coef(s: str) -> (i64, i64, Option<f64>) fails { media.core.Error } {
+    if s.is_empty() {
+        fail .InvalidArgument
+    }
+    if s.contains(".") || s.contains("e") || s.contains("E") {
+        let f = exec_parse_f64(s)?
+        (1, 1, .Some(f))
+    } else {
+        let n = exec_parse_i64(s)?
+        (n, 1, .None)
+    }
+}
+
+priv fn exec_strip_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn exec_parse_metadata_strip(
+    args: [Arg],
+    limits: media.core.Limits,
+) -> SideDataRule fails { media.core.Error } {
+    if args.is_empty() {
+        return .DropAll
+    }
+    let mode: str = ""
+    let kinds: str = ""
+    for arg in args {
+        match arg.key {
+            .None => {
+                if arg.value == "all" || arg.value == "preserve" || arg.value == "colorspace"
+                    || arg.value == "hdr" || arg.value == "geometry"
+                {
+                    mode = arg.value.clone()
+                } else {
+                    mode = "drop"
+                    kinds = arg.value.clone()
+                }
+            }
+            .Some(k) => match k {
+                "mode" => mode = arg.value.clone()
+                "kinds" => kinds = arg.value.clone()
+                "drop" => {
+                    mode = "drop"
+                    kinds = arg.value.clone()
+                }
+                "keep" => {
+                    mode = "keep"
+                    kinds = arg.value.clone()
+                }
+                _ => fail .InvalidArgument
+            }
+        }
+    }
+    if mode.is_empty() {
+        if kinds.is_empty() {
+            return .DropAll
+        }
+        mode = "drop"
+    }
+    parse_side_data_rule(mode, kinds, limits)?
+}
