@@ -1,0 +1,934 @@
+/// Private bitstream-filter helpers: Annex-B / length-prefixed NALU scanning,
+/// `avcC` / `hvcC` / `vvcC` configuration parsers, SEI ITU-T T.35 inspection,
+/// ADTS / AudioSpecificConfig helpers, and the `setts` expression evaluator.
+namespace media.pipeline
+
+/// Byte span of one NALU inside a buffer (`[start..end]`, excluding start code or length prefix).
+@derive(Copy, Eq, Show)
+priv struct NaluSpan {
+    pub start_code_len: u8
+    pub start: u64
+    pub end: u64
+}
+
+/// True when `data` starts with a 3-byte (`00 00 01`) or 4-byte (`00 00 00 01`) Annex-B start code.
+priv fn is_annexb(data: [u8]) -> bool {
+    (data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
+        || (data.len() >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
+}
+
+/// Returns the Annex-B start-code length (3 or 4) at `pos`, or `0` if none starts there.
+priv fn start_code_at(data: [u8], pos: u64) -> u8 {
+    let rem = data.len() - pos
+    if rem >= 4 && data[pos] == 0 && data[pos + 1] == 0 && data[pos + 2] == 0 && data[pos + 3] == 1 {
+        4
+    } else if rem >= 3 && data[pos] == 0 && data[pos + 1] == 0 && data[pos + 2] == 1 {
+        3
+    } else {
+        0
+    }
+}
+
+/// Scans an Annex-B byte buffer into NALU spans (excluding start codes and trailing zero-byte padding
+/// immediately preceding the next start code).
+priv fn scan_annexb_nalus(data: [u8], limits: media.core.Limits) -> Vec<NaluSpan> fails { media.core.Error } {
+    let out: Vec<NaluSpan> = []
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        let sc = start_code_at(data, i)
+        if sc == 0 {
+            i += 1
+            continue
+        }
+        let payload_start = i + sc.to_u64()
+        let j = payload_start
+        while j < n {
+            if start_code_at(data, j) != 0 {
+                break
+            }
+            j += 1
+        }
+        let payload_end = j
+        // Trailing `0x00` bytes before the next start code belong to leading_zero_8bits / zero_byte.
+        while payload_end > payload_start && j < n && data[payload_end - 1] == 0 {
+            // Preserve a single zero byte if it is followed immediately by `00 00 01`? No,
+            // `start_code_at` already consumed `00 00 00 01` or `00 00 01`; any extra `00` before
+            // the start code is padding per Annex-B.1.2.
+            payload_end -= 1
+        }
+        if payload_end > payload_start {
+            if out.len() >= limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            out.push(NaluSpan { start_code_len: sc, start: payload_start, end: payload_end })
+        }
+        i = j
+    }
+    out
+}
+
+/// Reads an unsigned big-endian NALU length of `len_size` bytes (`1..=4`) at `at`.
+priv fn read_nal_len(data: [u8], at: u64, len_size: u8) -> u64 fails { media.core.Error } {
+    let ls = len_size.to_u64()
+    if ls == 0 || ls > 4 {
+        fail .InvalidArgument
+    }
+    if data.len() < at || data.len() - at < ls {
+        fail .Truncated
+    }
+    let val: u64 = 0
+    for i in 0..ls {
+        val = (val << 8) | data[at + i].to_u64()
+    }
+    val
+}
+
+/// Writes an unsigned big-endian NALU length of `len_size` bytes (`1..=4`), checking overflow.
+priv fn write_nal_len(mut out: std.bytes.Bytes, value: u64, len_size: u8) fails { media.core.Error } {
+    let ls = len_size.to_u64()
+    if ls == 1 {
+        if value > 0xFF { fail .LimitExceeded }
+        out.push_byte(value.to_u8())
+    } else if ls == 2 {
+        if value > 0xFFFF { fail .LimitExceeded }
+        out.push_u16_be(value.to_u16())
+    } else if ls == 3 {
+        if value > 0xFF_FFFF { fail .LimitExceeded }
+        out.push_u24_be(value.to_u32())
+    } else if ls == 4 {
+        if value > 0xFFFF_FFFF { fail .LimitExceeded }
+        out.push_u32_be(value.to_u32())
+    } else {
+        fail .InvalidArgument
+    }
+}
+
+/// Appends a 3-byte (`00 00 01`) or 4-byte (`00 00 00 01`) Annex-B start code.
+priv fn push_start_code(mut out: std.bytes.Bytes, four_byte: bool) {
+    if four_byte {
+        out.push_byte(0)
+    }
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(1)
+}
+
+/// Parsed `avcC` record (`ISO/IEC 14496-15 §5.3.3.1`).
+priv struct AvccConfig {
+    pub nal_len_size: u8
+    pub sps_annexb: Vec<u8>
+    pub pps_annexb: Vec<u8>
+    pub combined_annexb: Vec<u8>
+}
+
+/// Parses an `AVCDecoderConfigurationRecord` (`avcC`) into length prefix size and Annex-B parameter sets.
+priv fn parse_avcc(data: [u8], limits: media.core.Limits) -> AvccConfig fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_extradata_bytes)?
+    if data.len() < 7 {
+        fail .Truncated
+    }
+    if data[0] != 1 {
+        fail .Malformed
+    }
+    let profile = data[1]
+    let nal_len_size = (data[4] & 0x03) + 1
+    let num_sps = (data[5] & 0x1F).to_u64()
+    let at: u64 = 6
+    let sps_buf = std.bytes.Bytes.new()
+    let pps_buf = std.bytes.Bytes.new()
+    let comb_buf = std.bytes.Bytes.new()
+    let total_out: u64 = 0
+
+    for _ in 0..num_sps {
+        if data.len() - at < 2 { fail .Truncated }
+        let nlen = std.bytes.load_u16_be(data, at).to_u64()
+        at += 2
+        if data.len() - at < nlen { fail .Truncated }
+        if nlen > 0 {
+            total_out = checked_add_limit_u64(total_out, nlen + 4, limits.max_extradata_bytes)?
+            push_start_code(mut sps_buf, true)
+            sps_buf.push_bytes(data[at..at + nlen])
+            push_start_code(mut comb_buf, true)
+            comb_buf.push_bytes(data[at..at + nlen])
+        }
+        at += nlen
+    }
+
+    if data.len() - at < 1 { fail .Truncated }
+    let num_pps = data[at].to_u64()
+    at += 1
+    for _ in 0..num_pps {
+        if data.len() - at < 2 { fail .Truncated }
+        let nlen = std.bytes.load_u16_be(data, at).to_u64()
+        at += 2
+        if data.len() - at < nlen { fail .Truncated }
+        if nlen > 0 {
+            total_out = checked_add_limit_u64(total_out, nlen + 4, limits.max_extradata_bytes)?
+            push_start_code(mut pps_buf, true)
+            pps_buf.push_bytes(data[at..at + nlen])
+            push_start_code(mut comb_buf, true)
+            comb_buf.push_bytes(data[at..at + nlen])
+        }
+        at += nlen
+    }
+
+    // Optional SPS-ext entries for High profiles when present.
+    if (profile == 100 || profile == 110 || profile == 122 || profile == 144) && data.len() - at >= 4 {
+        let num_ext = data[at + 3].to_u64()
+        at += 4
+        for _ in 0..num_ext {
+            if data.len() - at < 2 { fail .Truncated }
+            let nlen = std.bytes.load_u16_be(data, at).to_u64()
+            at += 2
+            if data.len() - at < nlen { fail .Truncated }
+            if nlen > 0 {
+                total_out = checked_add_limit_u64(total_out, nlen + 4, limits.max_extradata_bytes)?
+                push_start_code(mut sps_buf, true)
+                sps_buf.push_bytes(data[at..at + nlen])
+                push_start_code(mut comb_buf, true)
+                comb_buf.push_bytes(data[at..at + nlen])
+            }
+            at += nlen
+        }
+    }
+
+    AvccConfig {
+        nal_len_size
+        sps_annexb: std.bytes.Bytes.into_vec(move sps_buf)
+        pps_annexb: std.bytes.Bytes.into_vec(move pps_buf)
+        combined_annexb: std.bytes.Bytes.into_vec(move comb_buf)
+    }
+}
+
+/// Parsed `hvcC` / `vvcC` record into length prefix size and Annex-B parameter sets.
+priv struct HvccConfig {
+    pub nal_len_size: u8
+    pub vps_annexb: Vec<u8>
+    pub sps_annexb: Vec<u8>
+    pub pps_annexb: Vec<u8>
+    pub other_annexb: Vec<u8>
+    pub combined_annexb: Vec<u8>
+}
+
+/// Parses an `HEVCDecoderConfigurationRecord` (`hvcC`, `ISO/IEC 14496-15 §8.3.3.1`).
+priv fn parse_hvcc(data: [u8], limits: media.core.Limits) -> HvccConfig fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_extradata_bytes)?
+    if data.len() < 23 {
+        fail .Truncated
+    }
+    if data[0] != 1 {
+        fail .Malformed
+    }
+    let nal_len_size = (data[21] & 0x03) + 1
+    let num_arrays = data[22].to_u64()
+    let at: u64 = 23
+    let vps_buf = std.bytes.Bytes.new()
+    let sps_buf = std.bytes.Bytes.new()
+    let pps_buf = std.bytes.Bytes.new()
+    let other_buf = std.bytes.Bytes.new()
+    let comb_buf = std.bytes.Bytes.new()
+    let total_out: u64 = 0
+
+    for _ in 0..num_arrays {
+        if data.len() - at < 3 { fail .Truncated }
+        let nal_type = data[at] & 0x3F
+        let num_nalus = std.bytes.load_u16_be(data, at + 1).to_u64()
+        at += 3
+        for _ in 0..num_nalus {
+            if data.len() - at < 2 { fail .Truncated }
+            let nlen = std.bytes.load_u16_be(data, at).to_u64()
+            at += 2
+            if data.len() - at < nlen { fail .Truncated }
+            if nlen > 0 {
+                total_out = checked_add_limit_u64(total_out, nlen + 4, limits.max_extradata_bytes)?
+                let slice = data[at..at + nlen]
+                if nal_type == 32 {
+                    push_start_code(mut vps_buf, true)
+                    vps_buf.push_bytes(slice)
+                } else if nal_type == 33 {
+                    push_start_code(mut sps_buf, true)
+                    sps_buf.push_bytes(slice)
+                } else if nal_type == 34 {
+                    push_start_code(mut pps_buf, true)
+                    pps_buf.push_bytes(slice)
+                } else {
+                    push_start_code(mut other_buf, true)
+                    other_buf.push_bytes(slice)
+                }
+                push_start_code(mut comb_buf, true)
+                comb_buf.push_bytes(slice)
+            }
+            at += nlen
+        }
+    }
+
+    HvccConfig {
+        nal_len_size
+        vps_annexb: std.bytes.Bytes.into_vec(move vps_buf)
+        sps_annexb: std.bytes.Bytes.into_vec(move sps_buf)
+        pps_annexb: std.bytes.Bytes.into_vec(move pps_buf)
+        other_annexb: std.bytes.Bytes.into_vec(move other_buf)
+        combined_annexb: std.bytes.Bytes.into_vec(move comb_buf)
+    }
+}
+
+/// Extracts `lengthSizeMinusOne + 1` from an `hvcC` extradata slice if valid, else `0`.
+priv fn hvcc_nal_len_size(extradata: [u8]) -> u8 {
+    if extradata.len() >= 23 && extradata[0] == 1 && !is_annexb(extradata) {
+        (extradata[21] & 0x03) + 1
+    } else {
+        0
+    }
+}
+
+/// Parses a `VvcDecoderConfigurationRecord` (`vvcC`, `ISO/IEC 14496-15 §11.2.4.2.2`).
+priv fn parse_vvcc(data: [u8], limits: media.core.Limits) -> HvccConfig fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_extradata_bytes)?
+    if data.len() < 2 {
+        fail .Truncated
+    }
+    let pos = media.bitstream.BitPos.new()
+    let _ = media.bitstream.read_bits_be(data, mut pos, 5)?
+    let nal_len_size = media.bitstream.read_bits_be(data, mut pos, 2)?.to_u8() + 1
+    let ptl_present = media.bitstream.read_bits_be(data, mut pos, 1)? != 0
+    if ptl_present {
+        let _ols_idx = media.bitstream.read_bits_be(data, mut pos, 9)?
+        let num_sublayers = media.bitstream.read_bits_be(data, mut pos, 3)?
+        let _cfr = media.bitstream.read_bits_be(data, mut pos, 2)?
+        let _chroma = media.bitstream.read_bits_be(data, mut pos, 2)?
+        let _bd = media.bitstream.read_bits_be(data, mut pos, 3)?
+        let _res5 = media.bitstream.read_bits_be(data, mut pos, 5)?
+        // VvcPTLRecord
+        let _res2 = media.bitstream.read_bits_be(data, mut pos, 2)?
+        let num_bytes_ci = media.bitstream.read_bits_be(data, mut pos, 6)?
+        let _prof = media.bitstream.read_bits_be(data, mut pos, 7)?
+        let _tier = media.bitstream.read_bits_be(data, mut pos, 1)?
+        let _level = media.bitstream.read_bits_be(data, mut pos, 8)?
+        let _frame_only = media.bitstream.read_bits_be(data, mut pos, 1)?
+        let _multi_layer = media.bitstream.read_bits_be(data, mut pos, 1)?
+        if num_bytes_ci == 0 {
+            let _ = media.bitstream.read_bits_be(data, mut pos, 6)?
+        } else {
+            // Remaining `8 * num_bytes_ci - 2` bits of `general_constraint_info`.
+            let _ = media.bitstream.read_bits_be(data, mut pos, 6)?
+            for _ in 1..num_bytes_ci {
+                let _ = media.bitstream.read_bits_be(data, mut pos, 8)?
+            }
+        }
+        let sublayer_count: u64 = 0
+        if num_sublayers > 1 {
+            for _ in 0..(num_sublayers - 1) {
+                if media.bitstream.read_bits_be(data, mut pos, 1)? != 0 {
+                    sublayer_count += 1
+                }
+            }
+            pos.align_byte()
+            if pos.remaining_bits(data) == 0 && sublayer_count > 0 {
+                fail .Truncated
+            }
+        }
+        for _ in 0..sublayer_count {
+            let _ = media.bitstream.read_bits_be(data, mut pos, 8)?
+        }
+        let num_sub_profiles = media.bitstream.read_bits_be(data, mut pos, 8)?
+        for _ in 0..num_sub_profiles {
+            let _ = media.bitstream.read_bits_be(data, mut pos, 32)?
+        }
+        // max_picture_width, max_picture_height, avg_frame_rate
+        let _ = media.bitstream.read_bits_be(data, mut pos, 16)?
+        let _ = media.bitstream.read_bits_be(data, mut pos, 16)?
+        let _ = media.bitstream.read_bits_be(data, mut pos, 16)?
+    }
+    let num_arrays = media.bitstream.read_bits_be(data, mut pos, 8)?
+    if !pos.is_byte_aligned() {
+        fail .Malformed
+    }
+    let vps_buf = std.bytes.Bytes.new()
+    let sps_buf = std.bytes.Bytes.new()
+    let pps_buf = std.bytes.Bytes.new()
+    let other_buf = std.bytes.Bytes.new()
+    let comb_buf = std.bytes.Bytes.new()
+    let total_out: u64 = 0
+
+    for _ in 0..num_arrays {
+        let _completeness = media.bitstream.read_bits_be(data, mut pos, 1)?
+        let _res = media.bitstream.read_bits_be(data, mut pos, 2)?
+        let nal_type = media.bitstream.read_bits_be(data, mut pos, 5)?.to_u8()
+        // Per ISO/IEC 14496-15 §11.2.4.2.2, OPI (12) and DCI (13) omit `num_nalus` (implicit 1).
+        let num_nalus = if nal_type == 12 || nal_type == 13 {
+            1
+        } else {
+            media.bitstream.read_bits_be(data, mut pos, 16)?
+        }
+        for _ in 0..num_nalus {
+            let nlen = media.bitstream.read_bits_be(data, mut pos, 16)?
+            let rem_bytes = pos.remaining_bits(data) / 8
+            if nlen > rem_bytes {
+                fail .Truncated
+            }
+            let at = data.len() - rem_bytes
+            if nlen > 0 {
+                total_out = checked_add_limit_u64(total_out, nlen + 4, limits.max_extradata_bytes)?
+                let slice = data[at..at + nlen]
+                if nal_type == 14 {
+                    push_start_code(mut vps_buf, true)
+                    vps_buf.push_bytes(slice)
+                } else if nal_type == 15 {
+                    push_start_code(mut sps_buf, true)
+                    sps_buf.push_bytes(slice)
+                } else if nal_type == 16 {
+                    push_start_code(mut pps_buf, true)
+                    pps_buf.push_bytes(slice)
+                } else {
+                    push_start_code(mut other_buf, true)
+                    other_buf.push_bytes(slice)
+                }
+                push_start_code(mut comb_buf, true)
+                comb_buf.push_bytes(slice)
+                pos = media.bitstream.BitPos.at_byte(at + nlen)?
+            }
+        }
+    }
+
+    HvccConfig {
+        nal_len_size
+        vps_annexb: std.bytes.Bytes.into_vec(move vps_buf)
+        sps_annexb: std.bytes.Bytes.into_vec(move sps_buf)
+        pps_annexb: std.bytes.Bytes.into_vec(move pps_buf)
+        other_annexb: std.bytes.Bytes.into_vec(move other_buf)
+        combined_annexb: std.bytes.Bytes.into_vec(move comb_buf)
+    }
+}
+
+/// Extracts ITU-T T.35 (payloadType == 4) message bodies from an HEVC/VVC/H.264 SEI NAL payload
+/// (excluding the 1- or 2-byte NAL header), bounded by `limits`.
+priv fn extract_sei_t35_payloads(nal_body: [u8], limits: media.core.Limits) -> Vec<Vec<u8>> fails { media.core.Error } {
+    media.core.check_byte_limit(nal_body.len(), limits.max_packet_bytes)?
+    let out: Vec<Vec<u8>> = []
+    let rbsp_buf = std.bytes.Bytes.with_capacity(nal_body.len())
+    media.bitstream.rbsp_unescape_into(nal_body, mut rbsp_buf)
+    let rbsp = rbsp_buf.view_of()
+    let at: u64 = 0
+    let total_bytes: u64 = 0
+    while at < rbsp.len() {
+        // RBSP trailing stop bit (`0x80` followed by zero padding).
+        if rbsp[at] == 0x80 && at + 1 == rbsp.len() {
+            break
+        }
+        let ptype: u64 = 0
+        while at < rbsp.len() && rbsp[at] == 0xFF {
+            ptype += 255
+            at += 1
+        }
+        if at >= rbsp.len() { break }
+        ptype += rbsp[at].to_u64()
+        at += 1
+        let psize: u64 = 0
+        while at < rbsp.len() && rbsp[at] == 0xFF {
+            psize += 255
+            at += 1
+        }
+        if at >= rbsp.len() { break }
+        psize += rbsp[at].to_u64()
+        at += 1
+        if psize > rbsp.len() - at { break }
+        if ptype == media.hdr.SEI_PAYLOAD_ITU_T_T35.to_u64() && psize > 0 {
+            if out.len() >= limits.max_side_data_items {
+                fail .LimitExceeded
+            }
+            total_bytes = checked_add_limit_u64(total_bytes, psize, limits.max_side_data_bytes)?
+            let copy_buf = std.bytes.Bytes.with_capacity(psize)
+            copy_buf.push_bytes(rbsp[at..at + psize])
+            out.push(std.bytes.Bytes.into_vec(move copy_buf))
+        }
+        at += psize
+    }
+    out
+}
+
+/// True when `t35` carries SMPTE ST 2094-40 (HDR10+ / HLG+).
+priv fn is_hdr10plus_t35(t35: [u8]) -> bool {
+    let parsed = try media.hdr.ItuTT35Header.parse(t35, true)
+    match parsed {
+        .Ok(pair) => {
+            let h = pair.0
+            h.country_code == media.hdr.ST2094_40_COUNTRY_CODE
+                && h.terminal_provider_code == media.hdr.ST2094_40_PROVIDER_CODE
+                && (h.terminal_provider_oriented_code == media.hdr.ST2094_40_ORIENTED_CODE
+                    || h.terminal_provider_oriented_code == media.hdr.ST2094_40_ORIENTED_CODE_HLG)
+        }
+        .Err(_) => false
+    }
+}
+
+/// Parses an ST 2094-40 payload with or without the leading ITU-T T.35 header.
+priv fn parse_hdr10plus_any(bytes: [u8], limits: media.core.Limits) -> media.hdr.St209440 fails { media.core.Error } {
+    if bytes.len() >= 5 && is_hdr10plus_t35(bytes) {
+        media.hdr.St209440.parse(bytes, limits)?
+    } else {
+        media.hdr.St209440.parse_body(bytes, limits)?
+    }
+}
+
+/// True when `nal` is a HEVC `PREFIX_SEI` containing only HDR10+ T.35 message(s).
+priv fn hevc_sei_is_only_hdr10plus(nal: [u8]) -> bool {
+    if nal.len() < 3 { return false }
+    let nal_type = (nal[0] >> 1) & 0x3F
+    if nal_type != 39 { return false }
+    let rbsp_buf = std.bytes.Bytes.with_capacity(nal.len() - 2)
+    media.bitstream.rbsp_unescape_into(nal[2..nal.len()], mut rbsp_buf)
+    let rbsp = rbsp_buf.view_of()
+    let at: u64 = 0
+    let seen_hdr10p = false
+    while at < rbsp.len() {
+        if rbsp[at] == 0x80 && at + 1 == rbsp.len() {
+            break
+        }
+        let ptype: u64 = 0
+        while at < rbsp.len() && rbsp[at] == 0xFF {
+            ptype += 255
+            at += 1
+        }
+        if at >= rbsp.len() { return false }
+        ptype += rbsp[at].to_u64()
+        at += 1
+        let psize: u64 = 0
+        while at < rbsp.len() && rbsp[at] == 0xFF {
+            psize += 255
+            at += 1
+        }
+        if at >= rbsp.len() { return false }
+        psize += rbsp[at].to_u64()
+        at += 1
+        if psize > rbsp.len() - at { return false }
+        if ptype != media.hdr.SEI_PAYLOAD_ITU_T_T35.to_u64() || !is_hdr10plus_t35(rbsp[at..at + psize]) {
+            return false
+        }
+        seen_hdr10p = true
+        at += psize
+    }
+    seen_hdr10p
+}
+
+/// Parses an AV1 `OBU` stream and returns extracted `OBU_SEQUENCE_HEADER` bytes and optionally
+/// the remaining OBUs with sequence headers stripped.
+priv fn scan_av1_seq_headers(data: [u8], remove: bool, limits: media.core.Limits) -> (Vec<u8>, Vec<u8>) fails { media.core.Error } {
+    let extracted = std.bytes.Bytes.new()
+    let kept = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let n = data.len()
+    while at < n {
+        let header = data[at]
+        let obu_type = (header >> 3) & 0x0F
+        let has_ext = (header & 0x04) != 0
+        let has_size = (header & 0x02) != 0
+        let hdr_len: u64 = if has_ext { 2 } else { 1 }
+        if n - at < hdr_len {
+            fail .Truncated
+        }
+        let payload_start = at + hdr_len
+        let obu_end = if has_size {
+            let leb = media.bitstream.read_uleb128(data, payload_start, 8)?
+            let sz = leb.0
+            let leb_len = leb.1
+            if payload_start + leb_len > n || sz > n - (payload_start + leb_len) {
+                fail .Truncated
+            }
+            payload_start + leb_len + sz
+        } else {
+            n
+        }
+        let obu_slice = data[at..obu_end]
+        if obu_type == 1 {
+            let _ = checked_add_limit_u64(extracted.len(), obu_slice.len(), limits.max_extradata_bytes)?
+            extracted.push_bytes(obu_slice)
+        } else if remove {
+            kept.push_bytes(obu_slice)
+        }
+        at = obu_end
+    }
+    (std.bytes.Bytes.into_vec(move extracted), std.bytes.Bytes.into_vec(move kept))
+}
+
+// --- ADTS / AudioSpecificConfig helpers ---
+
+/// Parsed ADTS fixed/variable frame header fields.
+@derive(Copy, Eq, Show)
+priv struct AdtsHeader {
+    pub header_len: u64
+    pub frame_len: u64
+    pub audio_object_type: u8
+    pub sampling_freq_index: u8
+    pub channel_config: u8
+}
+
+/// Parses a 7- or 9-byte ADTS header from `data`.
+priv fn parse_adts_header(data: [u8]) -> AdtsHeader fails { media.core.Error } {
+    if data.len() < 7 {
+        fail .Truncated
+    }
+    if data[0] != 0xFF || (data[1] & 0xF0) != 0xF0 {
+        fail .Malformed
+    }
+    let layer = (data[1] >> 1) & 0x03
+    if layer != 0 {
+        fail .Malformed
+    }
+    let protection_absent = (data[1] & 0x01) != 0
+    let header_len: u64 = if protection_absent { 7 } else { 9 }
+    if data.len() < header_len {
+        fail .Truncated
+    }
+    let profile = (data[2] >> 6) & 0x03
+    let sr_idx = (data[2] >> 2) & 0x0F
+    if sr_idx > 12 {
+        fail .Malformed
+    }
+    let ch_cfg = ((data[2] & 0x01) << 2) | ((data[3] >> 6) & 0x03)
+    let frame_len = ((data[3] & 0x03).to_u64() << 11) | (data[4].to_u64() << 3) | ((data[5] >> 5).to_u64())
+    if frame_len < header_len {
+        fail .Malformed
+    }
+    if data.len() < frame_len {
+        fail .Truncated
+    }
+    AdtsHeader {
+        header_len
+        frame_len
+        audio_object_type: profile + 1
+        sampling_freq_index: sr_idx
+        channel_config: ch_cfg
+    }
+}
+
+/// Synthesizes a 2-byte ISO/IEC 14496-3 `AudioSpecificConfig` from `AdtsHeader`.
+priv fn build_asc_from_adts(hdr: AdtsHeader) -> Vec<u8> {
+    let b0 = ((hdr.audio_object_type & 0x1F) << 3) | ((hdr.sampling_freq_index & 0x0E) >> 1)
+    let b1 = ((hdr.sampling_freq_index & 0x01) << 7) | ((hdr.channel_config & 0x0F) << 3)
+    [b0, b1]
+}
+
+// --- `setts` arithmetic expression engine ---
+
+/// Runtime value in `setts` expressions (exact `i64` unless `TB` introduces fractional scaling).
+@derive(Copy, Show)
+priv enum TsValue {
+    Nopts
+    Int(i64)
+    Float(f64)
+}
+
+/// Evaluation context for `setts` expressions.
+@derive(Eq, Show)
+priv struct SettsContext {
+    pub pts: Option<i64> = .None
+    pub dts: Option<i64> = .None
+    pub duration: Option<i64> = .None
+    pub n: i64 = 0
+    pub prev_in_pts: Option<i64> = .None
+    pub prev_in_dts: Option<i64> = .None
+    pub prev_out_pts: Option<i64> = .None
+    pub prev_out_dts: Option<i64> = .None
+    pub time_base: media.core.Rational = media.core.Rational { num: 0, den: 1 }
+    pub sample_rate: u32 = 0
+}
+
+@derive(Copy)
+priv struct ExprCursor {
+    pub at: u64 = 0
+    pub depth: u32 = 0
+    pub max_depth: u32 = 64
+}
+
+priv fn skip_expr_ws(src: str, mut cur: ExprCursor) {
+    while cur.at < src.len() && std.text.is_ascii_space(src.byte(cur.at)) {
+        cur.at += 1
+    }
+}
+
+/// Validates and parses `expr` without mutating state (uses a dummy context).
+priv fn validate_setts_expr(expr: str, max_depth: u32) fails { media.core.Error } {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        fail .InvalidArgument
+    }
+    let cur = ExprCursor { at: 0, depth: 0, max_depth }
+    let ctx = SettsContext {
+        pts: .None
+        dts: .None
+        duration: .None
+        time_base: media.core.Rational { num: 1, den: 1_000 }
+        sample_rate: 48_000
+    }
+    let _ = eval_add_sub(trimmed, mut cur, ctx, true)?
+    skip_expr_ws(trimmed, mut cur)
+    if cur.at != trimmed.len() {
+        fail .InvalidArgument
+    }
+}
+
+/// Evaluates `expr` against `ctx`, returning `Option<i64>` (`.None` for `NOPTS`).
+priv fn eval_setts_expr(expr: str, ctx: SettsContext, max_depth: u32) -> Option<i64> fails { media.core.Error } {
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        fail .InvalidArgument
+    }
+    let cur = ExprCursor { at: 0, depth: 0, max_depth }
+    let val = eval_add_sub(trimmed, mut cur, ctx, false)?
+    skip_expr_ws(trimmed, mut cur)
+    if cur.at != trimmed.len() {
+        fail .InvalidArgument
+    }
+    match val {
+        .Nopts => .None
+        .Int(v) => .Some(v)
+        .Float(f) => {
+            if !std.f64.is_finite(f) {
+                .None
+            } else {
+                let r = std.f64.round(f)
+                if r >= 9_223_372_036_854_775_808.0 || r < -9_223_372_036_854_775_808.0 {
+                    fail .LimitExceeded
+                }
+                .Some(r.to_i64())
+            }
+        }
+    }
+}
+
+priv fn eval_add_sub(src: str, mut cur: ExprCursor, ctx: SettsContext, dry: bool) -> TsValue fails { media.core.Error } {
+    let lhs = eval_mul_div(src, mut cur, ctx, dry)?
+    while true {
+        skip_expr_ws(src, mut cur)
+        if cur.at >= src.len() { break }
+        let b = src.byte(cur.at)
+        if b != '+' && b != '-' { break }
+        cur.at += 1
+        let rhs = eval_mul_div(src, mut cur, ctx, dry)?
+        if !dry {
+            lhs = if b == '+' { ts_add(lhs, rhs)? } else { ts_sub(lhs, rhs)? }
+        }
+    }
+    lhs
+}
+
+priv fn eval_mul_div(src: str, mut cur: ExprCursor, ctx: SettsContext, dry: bool) -> TsValue fails { media.core.Error } {
+    let lhs = eval_unary(src, mut cur, ctx, dry)?
+    while true {
+        skip_expr_ws(src, mut cur)
+        if cur.at >= src.len() { break }
+        let b = src.byte(cur.at)
+        if b != '*' && b != '/' { break }
+        cur.at += 1
+        let rhs = eval_unary(src, mut cur, ctx, dry)?
+        if !dry {
+            lhs = if b == '*' { ts_mul(lhs, rhs)? } else { ts_div(lhs, rhs)? }
+        }
+    }
+    lhs
+}
+
+priv fn eval_unary(src: str, mut cur: ExprCursor, ctx: SettsContext, dry: bool) -> TsValue fails { media.core.Error } {
+    skip_expr_ws(src, mut cur)
+    if cur.at >= src.len() {
+        fail .InvalidArgument
+    }
+    let b = src.byte(cur.at)
+    if b == '+' || b == '-' {
+        if cur.depth >= cur.max_depth {
+            fail .LimitExceeded
+        }
+        cur.depth += 1
+        cur.at += 1
+        let v = eval_unary(src, mut cur, ctx, dry)?
+        cur.depth -= 1
+        if b == '-' && !dry {
+            ts_neg(v)?
+        } else {
+            v
+        }
+    } else {
+        eval_primary(src, mut cur, ctx, dry)?
+    }
+}
+
+priv fn eval_primary(src: str, mut cur: ExprCursor, ctx: SettsContext, dry: bool) -> TsValue fails { media.core.Error } {
+    skip_expr_ws(src, mut cur)
+    if cur.at >= src.len() {
+        fail .InvalidArgument
+    }
+    let b = src.byte(cur.at)
+    if b == '(' {
+        if cur.depth >= cur.max_depth {
+            fail .LimitExceeded
+        }
+        cur.depth += 1
+        cur.at += 1
+        let v = eval_add_sub(src, mut cur, ctx, dry)?
+        cur.depth -= 1
+        skip_expr_ws(src, mut cur)
+        if cur.at >= src.len() || src.byte(cur.at) != ')' {
+            fail .InvalidArgument
+        }
+        cur.at += 1
+        return v
+    }
+    if std.text.is_ascii_digit(b) {
+        let start = cur.at
+        while cur.at < src.len() && std.text.is_ascii_digit(src.byte(cur.at)) {
+            cur.at += 1
+        }
+        let lit = parse_ascii_i64(src[start..cur.at])?
+        return .Int(lit)
+    }
+    if std.text.is_ascii_alpha(b) || b == '_' {
+        let start = cur.at
+        while cur.at < src.len() && (std.text.is_ascii_alnum(src.byte(cur.at)) || src.byte(cur.at) == '_') {
+            cur.at += 1
+        }
+        let ident = src[start..cur.at]
+        if ident == "PTS" { return opt_to_ts(ctx.pts) }
+        if ident == "DTS" { return opt_to_ts(ctx.dts) }
+        if ident == "DURATION" { return opt_to_ts(ctx.duration) }
+        if ident == "N" { return .Int(ctx.n) }
+        if ident == "PREV_INPTS" { return opt_to_ts(ctx.prev_in_pts) }
+        if ident == "PREV_INDTS" { return opt_to_ts(ctx.prev_in_dts) }
+        if ident == "PREV_OUTPTS" { return opt_to_ts(ctx.prev_out_pts) }
+        if ident == "PREV_OUTDTS" { return opt_to_ts(ctx.prev_out_dts) }
+        if ident == "TB" {
+            if ctx.time_base.is_positive() {
+                return .Float(ctx.time_base.to_f64())
+            }
+            return .Nopts
+        }
+        if ident == "SR" { return .Int(ctx.sample_rate.to_i64()) }
+        if ident == "NOPTS" { return .Nopts }
+        fail .InvalidArgument
+    }
+    fail .InvalidArgument
+}
+
+priv fn opt_to_ts(v: Option<i64>) -> TsValue {
+    match v {
+        .Some(x) => .Int(x)
+        .None => .Nopts
+    }
+}
+
+priv fn ts_neg(v: TsValue) -> TsValue fails { media.core.Error } {
+    match v {
+        .Nopts => .Nopts
+        .Int(x) => {
+            if x == std.i64.MIN { fail .LimitExceeded }
+            .Int(-x)
+        }
+        .Float(f) => .Float(-f)
+    }
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> i64 fails { media.core.Error } {
+    if b > 0 && a > std.i64.MAX - b { fail .LimitExceeded }
+    if b < 0 && a < std.i64.MIN - b { fail .LimitExceeded }
+    a + b
+}
+
+priv fn checked_sub_i64(a: i64, b: i64) -> i64 fails { media.core.Error } {
+    if b < 0 && a > std.i64.MAX + b { fail .LimitExceeded }
+    if b > 0 && a < std.i64.MIN + b { fail .LimitExceeded }
+    a - b
+}
+
+priv fn checked_mul_i64(a: i64, b: i64) -> i64 fails { media.core.Error } {
+    if a == 0 || b == 0 { return 0 }
+    if a == -1 && b == std.i64.MIN { fail .LimitExceeded }
+    if b == -1 && a == std.i64.MIN { fail .LimitExceeded }
+    let neg = (a < 0) != (b < 0)
+    let ua = a.unsigned_abs()
+    let ub = b.unsigned_abs()
+    let max_mag: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    if ua > max_mag / ub { fail .LimitExceeded }
+    let prod = ua * ub
+    if neg {
+        if prod == 9_223_372_036_854_775_808u64 { std.i64.MIN } else { -prod.to_i64() }
+    } else {
+        prod.to_i64()
+    }
+}
+
+priv fn ts_add(a: TsValue, b: TsValue) -> TsValue fails { media.core.Error } {
+    match a {
+        .Nopts => .Nopts
+        .Int(x) => match b {
+            .Nopts => .Nopts
+            .Int(y) => .Int(checked_add_i64(x, y)?)
+            .Float(fy) => .Float(x.to_f64() + fy)
+        }
+        .Float(fx) => match b {
+            .Nopts => .Nopts
+            .Int(y) => .Float(fx + y.to_f64())
+            .Float(fy) => .Float(fx + fy)
+        }
+    }
+}
+
+priv fn ts_sub(a: TsValue, b: TsValue) -> TsValue fails { media.core.Error } {
+    match a {
+        .Nopts => .Nopts
+        .Int(x) => match b {
+            .Nopts => .Nopts
+            .Int(y) => .Int(checked_sub_i64(x, y)?)
+            .Float(fy) => .Float(x.to_f64() - fy)
+        }
+        .Float(fx) => match b {
+            .Nopts => .Nopts
+            .Int(y) => .Float(fx - y.to_f64())
+            .Float(fy) => .Float(fx - fy)
+        }
+    }
+}
+
+priv fn ts_mul(a: TsValue, b: TsValue) -> TsValue fails { media.core.Error } {
+    match a {
+        .Nopts => .Nopts
+        .Int(x) => match b {
+            .Nopts => .Nopts
+            .Int(y) => .Int(checked_mul_i64(x, y)?)
+            .Float(fy) => .Float(x.to_f64() * fy)
+        }
+        .Float(fx) => match b {
+            .Nopts => .Nopts
+            .Int(y) => .Float(fx * y.to_f64())
+            .Float(fy) => .Float(fx * fy)
+        }
+    }
+}
+
+priv fn ts_div(a: TsValue, b: TsValue) -> TsValue fails { media.core.Error } {
+    match a {
+        .Nopts => .Nopts
+        .Int(x) => match b {
+            .Nopts => .Nopts
+            .Int(y) => {
+                if y == 0 { fail .InvalidArgument }
+                if x == std.i64.MIN && y == -1 { fail .LimitExceeded }
+                .Int(x / y)
+            }
+            .Float(fy) => {
+                if fy == 0.0 { fail .InvalidArgument }
+                .Float(x.to_f64() / fy)
+            }
+        }
+        .Float(fx) => match b {
+            .Nopts => .Nopts
+            .Int(y) => {
+                if y == 0 { fail .InvalidArgument }
+                .Float(fx / y.to_f64())
+            }
+            .Float(fy) => {
+                if fy == 0.0 { fail .InvalidArgument }
+                .Float(fx / fy)
+            }
+        }
+    }
+}
