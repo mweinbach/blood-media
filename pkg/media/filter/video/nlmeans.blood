@@ -1,0 +1,258 @@
+/// `nlmeans`: integral-image accelerated Non-Local Means denoiser (`O(W * H * r^2)`)
+/// for 8/10/12/16-bit planar YUV, Gray, and RGB frames.
+///
+/// All patch/search sizes and scratch buffers (`acc_val`, `acc_w`, `max_w`, and `u64` integral
+/// squared-difference image) are validated against `media.core.Limits` before allocation.
+namespace media.filter
+
+priv const FV2_NLMEANS_MAX_PATCH: u8 = 15
+priv const FV2_NLMEANS_MAX_RESEARCH: u8 = 31
+
+/// Configuration for `nlmeans` (16 bytes, `<= 64`).
+@derive(Copy, Show)
+pub struct NlmeansOptions {
+    /// Denoising strength in `[0.0, 30.0]` (`0.0` returns a validated copy untouched).
+    pub s: f64 = 1.0
+    /// Luma patch size (odd integer in `1..=15`).
+    pub p: u8 = 7
+    /// Chroma patch size (`0` inherits `p`; otherwise odd integer in `1..=15`).
+    pub pc: u8 = 0
+    /// Luma research window size (odd integer in `1..=31`).
+    pub r: u8 = 15
+    /// Chroma research window size (`0` inherits `r`; otherwise odd integer in `1..=31`).
+    pub rc: u8 = 0
+}
+
+priv fn fv2_validate_nlmeans_options(opts: NlmeansOptions) fails { media.core.Error } {
+    if !std.f64.is_finite(opts.s) || opts.s < 0.0 || opts.s > 30.0 {
+        fail .InvalidArgument
+    }
+    if opts.p == 0 || opts.p > FV2_NLMEANS_MAX_PATCH || (opts.p % 2) == 0 {
+        fail .InvalidArgument
+    }
+    if opts.pc != 0 && (opts.pc > FV2_NLMEANS_MAX_PATCH || (opts.pc % 2) == 0) {
+        fail .InvalidArgument
+    }
+    if opts.r == 0 || opts.r > FV2_NLMEANS_MAX_RESEARCH || (opts.r % 2) == 0 {
+        fail .InvalidArgument
+    }
+    if opts.rc != 0 && (opts.rc > FV2_NLMEANS_MAX_RESEARCH || (opts.rc % 2) == 0) {
+        fail .InvalidArgument
+    }
+}
+
+/// Parses `nlmeans` filter arguments (`s:p:pc:r:rc`, positional or named).
+pub fn parse_nlmeans_args(args: [Arg]) -> NlmeansOptions fails { media.core.Error } {
+    let opts = NlmeansOptions {}
+    let pos: u64 = 0
+    for arg in args {
+        match arg.key {
+            .None => {
+                if pos == 0 { opts.s = fv_parse_f64(arg.value)? }
+                else if pos == 1 { opts.p = fv2_parse_u8(arg.value)? }
+                else if pos == 2 { opts.pc = fv2_parse_u8(arg.value)? }
+                else if pos == 3 { opts.r = fv2_parse_u8(arg.value)? }
+                else if pos == 4 { opts.rc = fv2_parse_u8(arg.value)? }
+                else { fail .InvalidArgument }
+                pos += 1
+            }
+            .Some(k) => match k {
+                "s" => opts.s = fv_parse_f64(arg.value)?
+                "p" => opts.p = fv2_parse_u8(arg.value)?
+                "pc" => opts.pc = fv2_parse_u8(arg.value)?
+                "r" => opts.r = fv2_parse_u8(arg.value)?
+                "rc" => opts.rc = fv2_parse_u8(arg.value)?
+                _ => fail .InvalidArgument
+            }
+        }
+    }
+    fv2_validate_nlmeans_options(opts)?
+    opts
+}
+
+priv fn fv2_nlmeans_check_bounds(
+    pw: u64,
+    ph: u64,
+    patch: u8,
+    research: u8,
+    base_out_bytes: u64,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if patch.to_u32() > limits.max_depth || research.to_u32() > limits.max_depth {
+        fail .LimitExceeded
+    }
+    let pixels = fv_checked_mul(pw, ph)?
+    // Guard against worst-case 16-bit squared difference (65535^2) even before clamping.
+    let max_sq: u64 = 65_535u64 * 65_535u64
+    if pixels > std.u64.MAX / max_sq {
+        fail .LimitExceeded
+    }
+    let iw = fv_checked_add(pw, 1)?
+    let ih = fv_checked_add(ph, 1)?
+    let ii_elems = fv_checked_mul(iw, ih)?
+    let ii_bytes = fv_checked_mul(ii_elems, 8)?
+    // 3 accumulator arrays (`acc_val`, `acc_w`, `max_w`) + `ii` integral image.
+    let acc_bytes = fv_checked_mul(pixels, 24)?
+    let scratch = fv_checked_add(ii_bytes, acc_bytes)?
+    media.core.check_byte_limit(scratch, limits.max_frame_bytes)?
+    media.core.check_byte_limit(fv_checked_add(base_out_bytes, scratch)?, limits.max_output_bytes)?
+}
+
+priv fn fv2_nlmeans_read_clamped(src: [u8], at: u64, max_val: u16, lay: FvLayout) -> u16 {
+    let v = fv_read_sample_u16(src, at, lay)
+    if v > max_val { max_val } else { v }
+}
+
+priv fn fv2_nlmeans_plane(
+    src: [u8],
+    src_stride: u64,
+    mut dst: [u8],
+    dst_stride: u64,
+    pw: u64,
+    ph: u64,
+    strength: f64,
+    patch: u8,
+    research: u8,
+    lay: FvLayout,
+) {
+    let bps = lay.bytes_per_sample.to_u64()
+    let max_val = fv2_max_sample(lay.bit_depth)
+    if strength == 0.0 || research <= 1 {
+        let rb = pw * bps
+        for y in 0u64..ph {
+            fv_copy_row(src, y * src_stride, mut dst, y * dst_stride, rb)
+        }
+        return
+    }
+
+    let pixels = pw * ph
+    let iw = pw + 1
+    let ih = ph + 1
+    let acc_val: Vec<f64> = Vec.filled(pixels, 0.0)
+    let acc_w: Vec<f64> = Vec.filled(pixels, 0.0)
+    let max_w: Vec<f64> = Vec.filled(pixels, 0.0)
+    let ii: Vec<u64> = Vec.filled(iw * ih, 0u64)
+
+    let h_param = strength * 10.0 * (max_val.to_f64() / 255.0)
+    let inv_h2 = 1.0 / (h_param * h_param)
+    let pr = (patch / 2).to_u64()
+    let rr = (research / 2).to_i64()
+
+    for dy in -rr..=rr {
+        for dx in -rr..=rr {
+            if dx == 0 && dy == 0 {
+                continue
+            }
+            // Build 2D summed-area table of squared differences for shift `(dx, dy)`.
+            for y in 0u64..ph {
+                let sy = fv2_clamp_coord(y.to_i64() + dy, ph)
+                let s_row = y * src_stride
+                let t_row = sy * src_stride
+                let ii_prev = y * iw
+                let ii_cur = (y + 1) * iw
+                let row_sum: u64 = 0
+                for x in 0u64..pw {
+                    let sx = fv2_clamp_coord(x.to_i64() + dx, pw)
+                    let a = fv2_nlmeans_read_clamped(src, s_row + x * bps, max_val, lay).to_i64()
+                    let b = fv2_nlmeans_read_clamped(src, t_row + sx * bps, max_val, lay).to_i64()
+                    let d = a - b
+                    row_sum += (d * d).to_u64()
+                    ii[ii_cur + x + 1] = ii[ii_prev + x + 1] + row_sum
+                }
+            }
+
+            // Accumulate Gaussian weights using O(1) integral-image patch sums (overflow-free order).
+            for y in 0u64..ph {
+                let y0 = if y > pr { y - pr } else { 0u64 }
+                let y1 = if y + pr + 1 < ph { y + pr + 1 } else { ph }
+                let r0 = y0 * iw
+                let r1 = y1 * iw
+                let sy = fv2_clamp_coord(y.to_i64() + dy, ph)
+                let t_row = sy * src_stride
+                let out_row = y * pw
+                let rows_n = y1 - y0
+                for x in 0u64..pw {
+                    let x0 = if x > pr { x - pr } else { 0u64 }
+                    let x1 = if x + pr + 1 < pw { x + pr + 1 } else { pw }
+                    let ssd = (ii[r1 + x1] - ii[r0 + x1]) - (ii[r1 + x0] - ii[r0 + x0])
+                    let area = rows_n * (x1 - x0)
+                    let arg = -(ssd.to_f64() / area.to_f64()) * inv_h2
+                    if arg > -40.0 {
+                        let w = std.f64.exp(arg)
+                        let sx = fv2_clamp_coord(x.to_i64() + dx, pw)
+                        let q = fv2_nlmeans_read_clamped(src, t_row + sx * bps, max_val, lay).to_f64()
+                        let idx = out_row + x
+                        acc_val[idx] += w * q
+                        acc_w[idx] += w
+                        if w > max_w[idx] {
+                            max_w[idx] = w
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for y in 0u64..ph {
+        let s_row = y * src_stride
+        let d_row = y * dst_stride
+        let base = y * pw
+        for x in 0u64..pw {
+            let idx = base + x
+            let orig = fv2_nlmeans_read_clamped(src, s_row + x * bps, max_val, lay).to_f64()
+            let wc = if max_w[idx] > 0.0 { max_w[idx] } else { 1.0 }
+            let val = (acc_val[idx] + wc * orig) / (acc_w[idx] + wc)
+            fv_write_sample_u16(mut dst, d_row + x * bps, fv2_round_clamp_u16(val, max_val), lay)
+        }
+    }
+}
+
+/// Applies Non-Local Means denoising to `frame`, preserving metadata and `SideData`.
+pub fn apply_nlmeans(
+    frame: media.core.VideoFrame,
+    options: NlmeansOptions,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    fv2_validate_nlmeans_options(options)?
+    let lay = fv2_validate_planar_frame(frame, limits)?
+    let fb = fv2_packed_frame_bytes(frame.width, frame.height, lay, limits)?
+    let sb = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let base_out = fv2_check_output_budget(fb, sb, limits)?
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let pc = lay.planes.to_u64()
+    let patch_c = if options.pc == 0 { options.p } else { options.pc }
+    let res_c = if options.rc == 0 { options.r } else { options.rc }
+
+    // Pre-validate scratch bounds across all planes before allocating the output frame.
+    if options.s > 0.0 {
+        for pi in 0u64..pc {
+            let p_u8 = pi.to_u8()
+            let (pw, ph, _) = fv_plane_dims(lay, w, h, p_u8)
+            let is_c = fv_plane_is_chroma(lay, p_u8)
+            let p_sz = if is_c { patch_c } else { options.p }
+            let r_sz = if is_c { res_c } else { options.r }
+            if r_sz > 1 {
+                fv2_nlmeans_check_bounds(pw, ph, p_sz, r_sz, base_out, limits)?
+            }
+        }
+    }
+
+    let (out, _) = fv_allocate_frame(frame.width, frame.height, frame.format, limits)?
+    for pi in 0u64..pc {
+        let p_u8 = pi.to_u8()
+        let (pw, ph, _) = fv_plane_dims(lay, w, h, p_u8)
+        let is_c = fv_plane_is_chroma(lay, p_u8)
+        let p_sz = if is_c { patch_c } else { options.p }
+        let r_sz = if is_c { res_c } else { options.r }
+        fv2_nlmeans_plane(
+            frame.planes[pi], frame.strides[pi],
+            mut out.planes[pi], out.strides[pi],
+            pw, ph, options.s, p_sz, r_sz, lay,
+        )
+    }
+
+    let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+    fv_clone_meta(frame, mut out, move sd)
+    out
+}

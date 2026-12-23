@@ -1,0 +1,531 @@
+/// `bwdif`: clean-room Bob Weaver Deinterlacing Filter (motion-adaptive vertical 4-tap cubic
+/// + 2-tap temporal + edge-directed spatial interpolation over a 3-frame sliding window).
+///
+/// Supports 8/10/12/16-bit planar YUV, Gray, and RGB formats (`mode=send_frame|send_field`,
+/// `parity=tff|bff|auto`, `deint=all|interlaced`), exact field-rate PTS doubling on
+/// `send_field`, and `flush()` to drain the trailing frame.
+namespace media.filter
+
+/// Output cadence mode for `bwdif`.
+@derive(Copy, Eq, Show)
+pub enum BwdifMode {
+    /// Output one progressive frame for each input frame (`0` / `send_frame`).
+    SendFrame
+    /// Output one progressive frame for each input field (`1` / `send_field`).
+    SendField
+}
+
+/// Field dominance assumption for `bwdif`.
+@derive(Copy, Eq, Show)
+pub enum BwdifParity {
+    /// Assume top field first (`0` / `tff`).
+    Tff
+    /// Assume bottom field first (`1` / `bff`).
+    Bff
+    /// Read `frame.top_field_first` on each frame (`-1` / `auto`).
+    Auto
+}
+
+/// Which frames `bwdif` deinterlaces.
+@derive(Copy, Eq, Show)
+pub enum BwdifDeint {
+    /// Deinterlace every frame (`0` / `all`).
+    All
+    /// Only deinterlace frames with `frame.interlaced == true`; pass progressive frames through (`1` / `interlaced`).
+    Interlaced
+}
+
+/// Configuration for `bwdif` (3 bytes, `<= 64`).
+@derive(Copy, Eq, Show)
+pub struct BwdifOptions {
+    pub mode: BwdifMode = .SendField
+    pub parity: BwdifParity = .Auto
+    pub deint: BwdifDeint = .All
+}
+
+/// Stateful 3-frame sliding-window deinterlacer for `bwdif`.
+/// Buffers at most two prior frames (`prev`, `cur`) alongside the incoming `next` frame.
+pub struct BwdifState {
+    pub options: BwdifOptions
+    priv configured: bool
+    priv width: u32
+    priv height: u32
+    priv format: media.core.PixelFormat
+    priv prev: Option<media.core.VideoFrame>
+    priv cur: Option<media.core.VideoFrame>
+    priv last_duration: Option<i64>
+    priv total_output_bytes: u64
+}
+
+priv fn fv2_parse_bwdif_mode(raw: str) -> BwdifMode fails { media.core.Error } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "0" | "send_frame" | "frame" => .SendFrame
+        "1" | "send_field" | "field" => .SendField
+        _ => fail .InvalidArgument
+    }
+}
+
+priv fn fv2_parse_bwdif_parity(raw: str) -> BwdifParity fails { media.core.Error } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "0" | "tff" => .Tff
+        "1" | "bff" => .Bff
+        "-1" | "auto" => .Auto
+        _ => fail .InvalidArgument
+    }
+}
+
+priv fn fv2_parse_bwdif_deint(raw: str) -> BwdifDeint fails { media.core.Error } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "0" | "all" => .All
+        "1" | "interlaced" => .Interlaced
+        _ => fail .InvalidArgument
+    }
+}
+
+/// Parses `bwdif` filter arguments (`mode`, `parity`, `deint`, positional or named).
+pub fn parse_bwdif_args(args: [Arg]) -> BwdifOptions fails { media.core.Error } {
+    let opts = BwdifOptions {}
+    let pos: u64 = 0
+    for arg in args {
+        match arg.key {
+            .None => {
+                if pos == 0 {
+                    opts.mode = fv2_parse_bwdif_mode(arg.value)?
+                } else if pos == 1 {
+                    opts.parity = fv2_parse_bwdif_parity(arg.value)?
+                } else if pos == 2 {
+                    opts.deint = fv2_parse_bwdif_deint(arg.value)?
+                } else {
+                    fail .InvalidArgument
+                }
+                pos += 1
+            }
+            .Some(k) => match k {
+                "mode" => opts.mode = fv2_parse_bwdif_mode(arg.value)?
+                "parity" => opts.parity = fv2_parse_bwdif_parity(arg.value)?
+                "deint" => opts.deint = fv2_parse_bwdif_deint(arg.value)?
+                _ => fail .InvalidArgument
+            }
+        }
+    }
+    opts
+}
+
+/// Creates a new empty `BwdifState`.
+pub fn BwdifState.new(options: BwdifOptions) -> BwdifState {
+    BwdifState {
+        options
+        configured: false
+        width: 0
+        height: 0
+        format: .Unknown
+        prev: .None
+        cur: .None
+        last_duration: .None
+        total_output_bytes: 0
+    }
+}
+
+priv fn fv2_abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+priv fn fv2_bwdif_halve_tb(tb: media.core.Rational) -> media.core.Rational fails { media.core.Error } {
+    if !tb.is_positive() {
+        return tb
+    }
+    if (tb.num % 2) == 0 {
+        media.core.Rational { num: tb.num / 2, den: tb.den }
+    } else {
+        if tb.den > std.i64.MAX / 2 {
+            fail .LimitExceeded
+        }
+        media.core.Rational { num: tb.num, den: tb.den * 2 }
+    }
+}
+
+priv fn fv2_bwdif_read(plane: [u8], stride: u64, w: u64, h: u64, x: i64, y: i64, lay: FvLayout) -> i64 {
+    let cx = fv2_clamp_coord(x, w)
+    let cy = fv2_clamp_coord(y, h)
+    fv_read_sample_u16(plane, cy * stride + cx * lay.bytes_per_sample.to_u64(), lay).to_i64()
+}
+
+/// Clamps `y` onto the nearest row in `[0, h - 1]` with `row % 2 == parity` (falls back to `0` when `h == 1`).
+priv fn fv2_bwdif_clamp_parity_row(y: i64, h: u64, parity: u64) -> i64 {
+    if h <= 1 {
+        return 0
+    }
+    let first = parity
+    if first >= h {
+        return 0
+    }
+    let last = if ((h - 1) % 2) == parity { h - 1 } else { h - 2 }
+    if y <= first.to_i64() {
+        first.to_i64()
+    } else if y >= last.to_i64() {
+        last.to_i64()
+    } else {
+        y
+    }
+}
+
+/// Synthesizes one progressive frame keeping lines with `y % 2 == keep_parity` from `cur`
+/// and interpolating opposite-parity lines using edge-directed spatial, 4-tap vertical cubic,
+/// and 2-tap motion-adaptive temporal prediction from `(prev2, next2)` and `(prev, next)`.
+priv fn fv2_bwdif_render_field(
+    prev: media.core.VideoFrame,
+    cur: media.core.VideoFrame,
+    next: media.core.VideoFrame,
+    lay: FvLayout,
+    keep_top: bool,
+    is_second_field: bool,
+    timing: media.core.Timestamp,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let (out, _) = fv_allocate_frame(cur.width, cur.height, cur.format, limits)?
+    let keep_parity: u64 = if keep_top { 0 } else { 1 }
+    let max_val = fv2_max_sample(lay.bit_depth)
+    let bps = lay.bytes_per_sample.to_u64()
+    let pc = lay.planes.to_u64()
+
+    for pi in 0u64..pc {
+        let (pw, ph, bpe) = fv_plane_dims(lay, cur.width.to_u64(), cur.height.to_u64(), pi.to_u8())
+        let row_bytes = pw * bpe
+        let sp = prev.strides[pi]
+        let sc = cur.strides[pi]
+        let sn = next.strides[pi]
+        let sd_stride = out.strides[pi]
+        let pp = prev.planes[pi].view_of()
+        let cp = cur.planes[pi].view_of()
+        let np = next.planes[pi].view_of()
+        let p2p = if is_second_field { cp } else { pp }
+        let s_p2 = if is_second_field { sc } else { sp }
+        let n2p = if is_second_field { np } else { cp }
+        let s_n2 = if is_second_field { sn } else { sc }
+
+        for y in 0u64..ph {
+            if ph == 1 || (y % 2) == keep_parity {
+                fv_copy_row(cp, y * sc, mut out.planes[pi], y * sd_stride, row_bytes)
+                continue
+            }
+            let yi = y.to_i64()
+            let ym1 = fv2_bwdif_clamp_parity_row(yi - 1, ph, keep_parity)
+            let yp1 = fv2_bwdif_clamp_parity_row(yi + 1, ph, keep_parity)
+            let ym3 = fv2_bwdif_clamp_parity_row(yi - 3, ph, keep_parity)
+            let yp3 = fv2_bwdif_clamp_parity_row(yi + 3, ph, keep_parity)
+            let d_row = y * sd_stride
+
+            for x in 0u64..pw {
+                let xi = x.to_i64()
+                let c_m1 = fv2_bwdif_read(cp, sc, pw, ph, xi, ym1, lay)
+                let c_p1 = fv2_bwdif_read(cp, sc, pw, ph, xi, yp1, lay)
+                let c_m3 = fv2_bwdif_read(cp, sc, pw, ph, xi, ym3, lay)
+                let c_p3 = fv2_bwdif_read(cp, sc, pw, ph, xi, yp3, lay)
+
+                // Edge-directed spatial search over offsets -2..=+2 with a 3-tap window.
+                let score = fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi - 1, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi - 1, yp1, lay))
+                    + fv2_abs_i64(c_m1 - c_p1)
+                    + fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi + 1, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi + 1, yp1, lay))
+                let best_shift: i64 = 0
+
+                let dm1 = fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi - 2, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi, yp1, lay))
+                    + fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi - 1, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi + 1, yp1, lay))
+                    + fv2_abs_i64(c_m1 - fv2_bwdif_read(cp, sc, pw, ph, xi + 2, yp1, lay))
+                if dm1 < score {
+                    score = dm1
+                    best_shift = -1
+                    let dm2 = fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi - 3, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi + 1, yp1, lay))
+                        + fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi - 2, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi + 2, yp1, lay))
+                        + fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi - 1, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi + 3, yp1, lay))
+                    if dm2 < score {
+                        score = dm2
+                        best_shift = -2
+                    }
+                }
+
+                let dp1 = fv2_abs_i64(c_m1 - fv2_bwdif_read(cp, sc, pw, ph, xi - 2, yp1, lay))
+                    + fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi + 1, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi - 1, yp1, lay))
+                    + fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi + 2, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi, yp1, lay))
+                if dp1 < score {
+                    score = dp1
+                    best_shift = 1
+                    let dp2 = fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi + 1, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi - 3, yp1, lay))
+                        + fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi + 2, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi - 2, yp1, lay))
+                        + fv2_abs_i64(fv2_bwdif_read(cp, sc, pw, ph, xi + 3, ym1, lay) - fv2_bwdif_read(cp, sc, pw, ph, xi - 1, yp1, lay))
+                    if dp2 < score {
+                        best_shift = 2
+                    }
+                }
+
+                // 4-tap vertical cubic on vertical axis; edge-directed 2-tap on diagonals.
+                let spatial = if best_shift == 0 {
+                    let lo_v = if c_m1 < c_p1 { c_m1 } else { c_p1 }
+                    let hi_v = if c_m1 > c_p1 { c_m1 } else { c_p1 }
+                    let cubic = (9 * (c_m1 + c_p1) - (c_m3 + c_p3) + 8) / 16
+                    if cubic < lo_v { lo_v } else if cubic > hi_v { hi_v } else { cubic }
+                } else {
+                    let a = fv2_bwdif_read(cp, sc, pw, ph, xi + best_shift, ym1, lay)
+                    let b = fv2_bwdif_read(cp, sc, pw, ph, xi - best_shift, yp1, lay)
+                    (a + b + 1) / 2
+                }
+
+                // 2-tap temporal estimate from the two flanking opposite-parity fields.
+                let t_prev = fv2_bwdif_read(p2p, s_p2, pw, ph, xi, yi, lay)
+                let t_next = fv2_bwdif_read(n2p, s_n2, pw, ph, xi, yi, lay)
+                let t_avg = (t_prev + t_next + 1) / 2
+
+                // Motion difference across same-parity neighbors and flanking opposite-parity fields.
+                let diff_t = fv2_abs_i64(t_prev - t_next) / 2
+                let diff_p = (fv2_abs_i64(fv2_bwdif_read(pp, sp, pw, ph, xi, ym1, lay) - c_m1)
+                    + fv2_abs_i64(fv2_bwdif_read(pp, sp, pw, ph, xi, yp1, lay) - c_p1)) / 2
+                let diff_n = (fv2_abs_i64(fv2_bwdif_read(np, sn, pw, ph, xi, ym1, lay) - c_m1)
+                    + fv2_abs_i64(fv2_bwdif_read(np, sn, pw, ph, xi, yp1, lay) - c_p1)) / 2
+                let diff = diff_t
+                if diff_p > diff { diff = diff_p }
+                if diff_n > diff { diff = diff_n }
+
+                let val = if spatial > t_avg + diff {
+                    t_avg + diff
+                } else if spatial < t_avg - diff {
+                    t_avg - diff
+                } else {
+                    spatial
+                }
+                fv_write_sample_u16(mut out.planes[pi], d_row + x * bps, fv2_clamp_sample_i64(val, max_val), lay)
+            }
+        }
+    }
+
+    let side_data = apply_side_data_rule(cur.side_data, .PreserveAll, limits)?
+    fv_clone_meta(cur, mut out, move side_data)
+    out.timing = timing
+    out.interlaced = false
+    out.top_field_first = false
+    out
+}
+
+priv fn fv2_bwdif_resolve_duration(
+    prev_pts: Option<i64>,
+    cur: media.core.VideoFrame,
+    next_pts: Option<i64>,
+    last_dur: Option<i64>,
+) -> Option<i64> fails { media.core.Error } {
+    if cur.timing.duration is .Some(d) && d > 0 {
+        return .Some(d)
+    }
+    if cur.timing.pts is .Some(cp) {
+        if next_pts is .Some(np) && np > cp {
+            return .Some(exec_checked_sub_i64(np, cp)?)
+        }
+        if prev_pts is .Some(pp) && cp > pp {
+            return .Some(exec_checked_sub_i64(cp, pp)?)
+        }
+    }
+    last_dur
+}
+
+priv fn fv2_bwdif_emit_cur(
+    options: BwdifOptions,
+    has_prev: bool,
+    prev_ref: media.core.VideoFrame,
+    cur: media.core.VideoFrame,
+    has_next: bool,
+    next_ref: media.core.VideoFrame,
+    last_dur: Option<i64>,
+    total_out_so_far: u64,
+    lay: FvLayout,
+    limits: media.core.Limits,
+) -> (Vec<media.core.VideoFrame>, u64, Option<i64>) fails { media.core.Error } {
+    let prev_pts: Option<i64> = if has_prev { prev_ref.timing.pts } else { .None }
+    let next_pts: Option<i64> = if has_next { next_ref.timing.pts } else { .None }
+    let eff_dur = fv2_bwdif_resolve_duration(prev_pts, cur, next_pts, last_dur)?
+    let fb = fv2_packed_frame_bytes(cur.width, cur.height, lay, limits)?
+    let sb = fv2_side_data_bytes_checked(cur.side_data, limits)?
+    let one_bytes = fv2_check_output_budget(fb, sb, limits)?
+
+    if options.deint == .Interlaced && !cur.interlaced {
+        let new_total = fv_checked_add(total_out_so_far, one_bytes)?
+        media.core.check_byte_limit(new_total, limits.max_output_bytes)?
+        let pass_timing = if options.mode == .SendField && cur.timing.time_base.is_positive() {
+            let out_tb = fv2_bwdif_halve_tb(cur.timing.time_base)?
+            let p0: Option<i64> = match cur.timing.pts {
+                .Some(p) => .Some(exec_checked_add_i64(p, p)?)
+                .None => .None
+            }
+            let d0: Option<i64> = match eff_dur {
+                .Some(d) => .Some(exec_checked_add_i64(d, d)?)
+                .None => .None
+            }
+            media.core.Timestamp { pts: p0, dts: p0, duration: d0, time_base: out_tb }
+        } else {
+            cur.timing
+        }
+        let pass = fv2_clone_packed_frame(cur, lay, limits)?
+        pass.timing = pass_timing
+        return ([move pass], new_total, eff_dur)
+    }
+
+    let first_is_top = match options.parity {
+        .Tff => true
+        .Bff => false
+        .Auto => cur.top_field_first
+    }
+    let emit_count: u64 = if options.mode == .SendField { 2 } else { 1 }
+    let batch_bytes = fv_checked_mul(one_bytes, emit_count)?
+    let new_total = fv_checked_add(total_out_so_far, batch_bytes)?
+    media.core.check_byte_limit(new_total, limits.max_output_bytes)?
+
+    if options.mode == .SendFrame {
+        let f0 = fv2_bwdif_render_field(prev_ref, cur, next_ref, lay, first_is_top, false, cur.timing, limits)?
+        return ([move f0], new_total, eff_dur)
+    }
+
+    // `send_field`: exact field-rate timing in `time_base / 2` when `time_base` is positive.
+    let (t0, t1): (media.core.Timestamp, media.core.Timestamp) = if cur.timing.time_base.is_positive() {
+        let out_tb = fv2_bwdif_halve_tb(cur.timing.time_base)?
+        let p0_opt: Option<i64> = match cur.timing.pts {
+            .Some(p) => .Some(exec_checked_add_i64(p, p)?)
+            .None => .None
+        }
+        let p1_opt: Option<i64> = match p0_opt {
+            .Some(p0) => match eff_dur {
+                .Some(d) => .Some(exec_checked_add_i64(p0, d)?)
+                .None => .None
+            }
+            .None => .None
+        }
+        (
+            media.core.Timestamp { pts: p0_opt, dts: p0_opt, duration: eff_dur, time_base: out_tb },
+            media.core.Timestamp { pts: p1_opt, dts: p1_opt, duration: eff_dur, time_base: out_tb },
+        )
+    } else {
+        (cur.timing, cur.timing)
+    }
+
+    let f0 = fv2_bwdif_render_field(prev_ref, cur, next_ref, lay, first_is_top, false, t0, limits)?
+    let f1 = fv2_bwdif_render_field(prev_ref, cur, next_ref, lay, !first_is_top, true, t1, limits)?
+    ([move f0, move f1], new_total, eff_dur)
+}
+
+/// Pushes one video frame into the `bwdif` 3-frame sliding window, returning any ready output frames.
+/// Leaves `state` completely untouched if validation or budget checks fail.
+pub fn BwdifState.push(
+    mut state: BwdifState,
+    move frame: media.core.VideoFrame,
+    limits: media.core.Limits,
+) -> Vec<media.core.VideoFrame> fails { media.core.Error } {
+    let lay = fv2_validate_planar_frame(frame, limits)?
+    let fb = fv2_packed_frame_bytes(frame.width, frame.height, lay, limits)?
+    let sb = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let in_bytes = fv2_check_output_budget(fb, sb, limits)?
+    if state.configured {
+        if frame.width != state.width || frame.height != state.height || frame.format != state.format {
+            fail .InvalidArgument
+        }
+    }
+    // Bound buffered window memory against `max_output_bytes`.
+    let buf_bytes = in_bytes
+    if state.prev is .Some(pf) {
+        buf_bytes = fv_checked_add(buf_bytes, fv_frame_bytes(pf.planes, pf.side_data)?)?
+    }
+    if state.cur is .Some(cf) {
+        buf_bytes = fv_checked_add(buf_bytes, fv_frame_bytes(cf.planes, cf.side_data)?)?
+    }
+    media.core.check_byte_limit(buf_bytes, limits.max_output_bytes)?
+
+    if state.cur.is_none() {
+        let copy_in = fv2_clone_packed_frame(frame, lay, limits)?
+        state.configured = true
+        state.width = copy_in.width
+        state.height = copy_in.height
+        state.format = copy_in.format
+        state.cur = .Some(move copy_in)
+        return []
+    }
+
+    let next_packed = fv2_clone_packed_frame(frame, lay, limits)?
+    let prev_taken = std.mem.replace(mut state.prev, .None)
+    let cur_taken = std.mem.replace(mut state.cur, .None)
+    let (out, new_total, new_dur): (Vec<media.core.VideoFrame>, u64, Option<i64>) = match move cur_taken {
+        .Some(cf) => {
+            let res = try {
+                match prev_taken {
+                    .Some(pf) => fv2_bwdif_emit_cur(
+                        state.options, true, pf, cf, true, next_packed,
+                        state.last_duration, state.total_output_bytes, lay, limits,
+                    )?
+                    .None => fv2_bwdif_emit_cur(
+                        state.options, false, cf, cf, true, next_packed,
+                        state.last_duration, state.total_output_bytes, lay, limits,
+                    )?
+                }
+            }
+            match res {
+                .Ok(triple) => {
+                    state.prev = .Some(move cf)
+                    state.cur = .Some(move next_packed)
+                    triple
+                }
+                .Err(e) => {
+                    state.prev = move prev_taken
+                    state.cur = .Some(move cf)
+                    fail e
+                }
+            }
+        }
+        .None => {
+            state.prev = move prev_taken
+            fail .InvalidArgument
+        }
+    }
+    state.total_output_bytes = new_total
+    state.last_duration = new_dur
+    out
+}
+
+/// Flushes the final buffered frame from `state` at end-of-stream.
+/// Preserves `state` unchanged if emitting the flushed frame(s) fails.
+pub fn BwdifState.flush(
+    mut state: BwdifState,
+    limits: media.core.Limits,
+) -> Vec<media.core.VideoFrame> fails { media.core.Error } {
+    if state.cur.is_none() {
+        state.prev = .None
+        return []
+    }
+    let lay = fv_pixel_layout(state.format)?
+    let prev_taken = std.mem.replace(mut state.prev, .None)
+    let cur_taken = std.mem.replace(mut state.cur, .None)
+    match move cur_taken {
+        .Some(cf) => {
+            let res = try {
+                match prev_taken {
+                    .Some(pf) => fv2_bwdif_emit_cur(
+                        state.options, true, pf, cf, false, cf,
+                        state.last_duration, state.total_output_bytes, lay, limits,
+                    )?
+                    .None => fv2_bwdif_emit_cur(
+                        state.options, false, cf, cf, false, cf,
+                        state.last_duration, state.total_output_bytes, lay, limits,
+                    )?
+                }
+            }
+            match res {
+                .Ok(triple) => {
+                    state.total_output_bytes = triple.1
+                    state.last_duration = triple.2
+                    triple.0
+                }
+                .Err(e) => {
+                    state.prev = move prev_taken
+                    state.cur = .Some(move cf)
+                    fail e
+                }
+            }
+        }
+        .None => {
+            state.prev = move prev_taken
+            []
+        }
+    }
+}

@@ -1,0 +1,2076 @@
+/// Wave 4 advanced bitstream filters (`st2094_50`, `av1_metadata`, `av2_metadata`,
+/// `vp9_superframe`, and `vp9_superframe_split`).
+///
+/// Exported as self-contained stateful `pub` structs matching `Bsf`'s `init` / `name` /
+/// `output_extradata` / `filter_packet` / `flush` contract so Wave 4b can wire them directly
+/// into `pkg/media/pipeline/bsf.blood` with minimal edits.
+/// All internal helpers use the `bsfa_` / `Bsfa` / `BSFA_` prefix to avoid collisions.
+namespace media.pipeline
+
+priv const BSFA_OBU_SEQ_HEADER: u8 = 1
+priv const BSFA_OBU_TD: u8 = 2
+priv const BSFA_OBU_METADATA: u8 = 5
+priv const BSFA_OBU_PADDING: u8 = 15
+
+priv const BSFA_AV1_CP_BT709: u8 = 1
+priv const BSFA_AV1_CP_UNSPECIFIED: u8 = 2
+priv const BSFA_AV1_TC_UNSPECIFIED: u8 = 2
+priv const BSFA_AV1_TC_SRGB: u8 = 13
+priv const BSFA_AV1_MC_IDENTITY: u8 = 0
+priv const BSFA_AV1_MC_UNSPECIFIED: u8 = 2
+priv const BSFA_AV1_SELECT_SCT: u8 = 2
+priv const BSFA_AV1_SELECT_IMV: u8 = 2
+
+priv const BSFA_VP9_MAX_SUPERFRAME_FRAMES: u64 = 8
+
+/// Returns the canonical list of Wave 4 advanced bitstream filter names exported by this module.
+pub fn known_advanced_bsf_names() -> Vec<str> {
+    [
+        "st2094_50"
+        "av1_metadata"
+        "av2_metadata"
+        "vp9_superframe"
+        "vp9_superframe_split"
+    ]
+}
+
+// --- Shared zero-trust helpers (`bsfa_*`) ---
+
+priv fn bsfa_checked_add(a: u64, b: u64, limit: u64) -> u64 fails { media.core.Error } {
+    if b > limit || a > limit - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn bsfa_side_data_bytes(sd: [media.core.SideData], limits: media.core.Limits) -> u64 fails { media.core.Error } {
+    if sd.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let total: u64 = 0
+    for item in sd {
+        let entry = bsfa_checked_add(item.data.len(), item.tag.len(), limits.max_side_data_bytes)?
+        total = bsfa_checked_add(total, entry, limits.max_side_data_bytes)?
+    }
+    total
+}
+
+priv fn bsfa_check_packet_budget(
+    data_len: u64,
+    sd: [media.core.SideData],
+    limits: media.core.Limits,
+) -> u64 fails { media.core.Error } {
+    media.core.check_byte_limit(data_len, limits.max_packet_bytes)?
+    let sb = bsfa_side_data_bytes(sd, limits)?
+    bsfa_checked_add(data_len, sb, limits.max_output_bytes)?
+}
+
+priv fn bsfa_data_limit(sd_bytes: u64, limits: media.core.Limits) -> u64 fails { media.core.Error } {
+    media.core.check_byte_limit(sd_bytes, limits.max_output_bytes)?
+    let rem = limits.max_output_bytes - sd_bytes
+    if limits.max_packet_bytes < rem { limits.max_packet_bytes } else { rem }
+}
+
+priv fn bsfa_capped_add(a: u64, b: u64, cap: u64) -> u64 {
+    if a >= cap || b >= cap - a { cap } else { a + b }
+}
+
+priv fn bsfa_parse_bool(text: str) -> bool fails { media.core.Error } {
+    let t = text.trim()
+    if t.is_empty() || t == "1" || std.text.eq_ignore_ascii_case(t, "true") || std.text.eq_ignore_ascii_case(t, "yes") || std.text.eq_ignore_ascii_case(t, "on") {
+        true
+    } else if t == "0" || std.text.eq_ignore_ascii_case(t, "false") || std.text.eq_ignore_ascii_case(t, "no") || std.text.eq_ignore_ascii_case(t, "off") {
+        false
+    } else {
+        fail .InvalidArgument
+    }
+}
+
+priv fn bsfa_parse_u64(text: str) -> u64 fails { media.core.Error } {
+    let t = text.trim()
+    if t.is_empty() {
+        fail .InvalidArgument
+    }
+    for i in 0u64..t.len() {
+        if !std.text.is_ascii_digit(t.byte(i)) {
+            fail .InvalidArgument
+        }
+    }
+    try { std.num.parse_u64(t)? } catch {
+        std.Malformed => fail .InvalidArgument
+        std.Overflow => fail .LimitExceeded
+    }
+}
+
+priv fn bsfa_parse_u16(text: str) -> u16 fails { media.core.Error } {
+    let v = bsfa_parse_u64(text)?
+    if v > 65_535 {
+        fail .LimitExceeded
+    }
+    v.to_u16()
+}
+
+priv fn bsfa_parse_u32(text: str) -> u32 fails { media.core.Error } {
+    let v = bsfa_parse_u64(text)?
+    if v > 0xFFFF_FFFF {
+        fail .LimitExceeded
+    }
+    v.to_u32()
+}
+
+priv fn bsfa_parse_u8(text: str) -> u8 fails { media.core.Error } {
+    let v = bsfa_parse_u64(text)?
+    if v > 255 {
+        fail .LimitExceeded
+    }
+    v.to_u8()
+}
+
+priv fn bsfa_write_uleb128(mut out: std.bytes.Bytes, value: u64) fails { media.core.Error } {
+    if value > 0x00FF_FFFF_FFFF_FFFFu64 {
+        fail .LimitExceeded
+    }
+    let v = value
+    for _ in 0u64..8u64 {
+        let byte = (v & 0x7Fu64).to_u8()
+        v = v >> 7
+        if v != 0 {
+            out.push_byte(byte | 0x80u8)
+        } else {
+            out.push_byte(byte)
+            return
+        }
+    }
+    fail .LimitExceeded
+}
+
+priv fn bsfa_uleb128_len(value: u64) -> u64 {
+    let v = value
+    let n: u64 = 1
+    while v >= 0x80 && n < 8 {
+        v = v >> 7
+        n += 1
+    }
+    n
+}
+
+@derive(Copy, Eq, Show)
+priv struct BsfaObuSpan {
+    pub raw_start: u64
+    pub raw_end: u64
+    pub header_byte: u8
+    pub ext_byte: u8
+    pub has_ext: bool
+    pub has_size: bool
+    pub obu_type: u8
+    pub payload_start: u64
+    pub payload_end: u64
+}
+
+/// Scans an OBU-framed stream (AV1 §5.3.1 / draft AV2 OBU framing) into bounded `BsfaObuSpan`s.
+priv fn bsfa_scan_obus(data: [u8], limits: media.core.Limits) -> Vec<BsfaObuSpan> fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    let out: Vec<BsfaObuSpan> = []
+    let at: u64 = 0
+    let n = data.len()
+    while at < n {
+        if out.len() >= limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let h0 = data[at]
+        if (h0 & 0x80) != 0 {
+            fail .Malformed
+        }
+        let obu_type = (h0 >> 3) & 0x0F
+        let has_ext = (h0 & 0x04) != 0
+        let has_size = (h0 & 0x02) != 0
+        let hdr_len: u64 = if has_ext { 2 } else { 1 }
+        if n - at < hdr_len {
+            fail .Truncated
+        }
+        let ext_byte = if has_ext { data[at + 1] } else { 0u8 }
+        let after_hdr = at + hdr_len
+        let (p_start, p_end): (u64, u64) = if has_size {
+            let leb = media.bitstream.read_uleb128(data, after_hdr, 8)?
+            let sz = leb.0
+            let ll = leb.1
+            if ll > n - after_hdr || sz > n - after_hdr - ll {
+                fail .Truncated
+            }
+            (after_hdr + ll, after_hdr + ll + sz)
+        } else {
+            (after_hdr, n)
+        }
+        out.push(BsfaObuSpan {
+            raw_start: at
+            raw_end: p_end
+            header_byte: h0
+            ext_byte
+            has_ext
+            has_size
+            obu_type
+            payload_start: p_start
+            payload_end: p_end
+        })
+        at = p_end
+    }
+    out
+}
+
+priv fn bsfa_push_obu(
+    mut out: std.bytes.Bytes,
+    header_byte: u8,
+    has_ext: bool,
+    ext_byte: u8,
+    has_size: bool,
+    payload: [u8],
+    max_bytes: u64,
+) fails { media.core.Error } {
+    let hdr_len: u64 = if has_ext { 2 } else { 1 }
+    let sz_len: u64 = if has_size { bsfa_uleb128_len(payload.len()) } else { 0 }
+    let total_add = bsfa_checked_add(hdr_len + sz_len, payload.len(), max_bytes)?
+    let _ = bsfa_checked_add(out.len(), total_add, max_bytes)?
+    out.push_byte(header_byte)
+    if has_ext {
+        out.push_byte(ext_byte)
+    }
+    if has_size {
+        bsfa_write_uleb128(mut out, payload.len())?
+    }
+    if !payload.is_empty() {
+        out.push_bytes(payload)
+    }
+}
+
+priv fn bsfa_push_raw_checked(
+    mut out: std.bytes.Bytes,
+    slice: [u8],
+    max_bytes: u64,
+) fails { media.core.Error } {
+    let _ = bsfa_checked_add(out.len(), slice.len(), max_bytes)?
+    if !slice.is_empty() {
+        out.push_bytes(slice)
+    }
+}
+
+priv fn bsfa_strip_obu_trailing(body: [u8]) -> [u8] {
+    let end = body.len()
+    while end > 0 && body[end - 1] == 0 {
+        end -= 1
+    }
+    if end > 0 && body[end - 1] == 0x80 {
+        body[0..end - 1]
+    } else {
+        body
+    }
+}
+
+/// Checks if an `OBU_METADATA` payload is `METADATA_TYPE_ITUT_T35` (`4`) and returns its T.35 bytes.
+priv fn bsfa_obu_metadata_t35(payload: [u8]) -> Option<[u8]> {
+    let tag_res = try media.bitstream.read_uleb128(payload, 0, 8)
+    match tag_res {
+        .Ok(pair) => {
+            if pair.0 != media.hdr.AV1_METADATA_TYPE_ITUT_T35 || pair.1 >= payload.len() {
+                .None
+            } else {
+                let raw = payload[pair.1..payload.len()]
+                let stripped = bsfa_strip_obu_trailing(raw)
+                .Some(if stripped.is_empty() { raw } else { stripped })
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn bsfa_build_av1_t35_metadata_payload(t35: [u8], max_bytes: u64) -> Vec<u8> fails { media.core.Error } {
+    let need = bsfa_checked_add(2, t35.len(), max_bytes)?
+    let buf = std.bytes.Bytes.with_capacity(need)
+    bsfa_write_uleb128(mut buf, media.hdr.AV1_METADATA_TYPE_ITUT_T35)?
+    buf.push_bytes(t35)
+    buf.push_byte(0x80u8)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn bsfa_is_st209450_t35(t35: [u8]) -> bool {
+    let res = try media.hdr.ItuTT35Header.parse(t35, true)
+    match res {
+        .Ok(pair) => media.hdr.is_st209450_t35(pair.0)
+        .Err(_) => false
+    }
+}
+
+priv fn bsfa_is_afgs1_t35(t35: [u8], limits: media.core.Limits) -> bool {
+    if t35.len() < 3 || t35[0] != 0xB5 {
+        return false
+    }
+    (try media.hdr.Afgs1.parse(t35, limits)).is_ok()
+}
+
+priv fn bsfa_push_sei_varint(mut out: std.bytes.Bytes, value: u64) {
+    let rem = value
+    while rem >= 255 {
+        out.push_byte(0xFFu8)
+        rem -= 255
+    }
+    out.push_byte(rem.to_u8())
+}
+
+priv struct BsfaSeiMsg {
+    pub ptype: u64
+    pub payload: Vec<u8>
+}
+
+/// Parses an unescaped SEI RBSP into individual `(payloadType, payload)` messages.
+priv fn bsfa_parse_sei_rbsp(rbsp: [u8], limits: media.core.Limits) -> Vec<BsfaSeiMsg> fails { media.core.Error } {
+    let out: Vec<BsfaSeiMsg> = []
+    let at: u64 = 0
+    let n = rbsp.len()
+    while at < n {
+        if rbsp[at] == 0x80 && at + 1 == n {
+            break
+        }
+        // Skip all-zero trailing padding after `0x80` stop bit.
+        if rbsp[at] == 0x80 {
+            let all_zero = for k in (at + 1)..n {
+                if rbsp[k] != 0 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_zero {
+                break
+            }
+        }
+        let ptype: u64 = 0
+        while at < n && rbsp[at] == 0xFF {
+            ptype = bsfa_checked_add(ptype, 255, limits.max_packet_bytes)?
+            at += 1
+        }
+        if at >= n { fail .Truncated }
+        ptype = bsfa_checked_add(ptype, rbsp[at].to_u64(), limits.max_packet_bytes)?
+        at += 1
+        let psize: u64 = 0
+        while at < n && rbsp[at] == 0xFF {
+            psize = bsfa_checked_add(psize, 255, limits.max_packet_bytes)?
+            at += 1
+        }
+        if at >= n { fail .Truncated }
+        psize = bsfa_checked_add(psize, rbsp[at].to_u64(), limits.max_packet_bytes)?
+        at += 1
+        if psize > n - at { fail .Truncated }
+        if out.len() >= limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let b = std.bytes.Bytes.with_capacity(psize)
+        b.push_bytes(rbsp[at..at + psize])
+        out.push(BsfaSeiMsg { ptype, payload: std.bytes.Bytes.into_vec(move b) })
+        at += psize
+    }
+    out
+}
+
+/// Serializes `msgs` into an RBSP-escaped HEVC SEI NAL unit (with 2-byte NAL header `(h0, h1)`).
+priv fn bsfa_build_hevc_sei_nal(
+    h0: u8,
+    h1: u8,
+    msgs: [BsfaSeiMsg],
+    max_bytes: u64,
+) -> Vec<u8> fails { media.core.Error } {
+    let rbsp = std.bytes.Bytes.new()
+    for m in msgs {
+        let overhead = (m.ptype / 255) + 1 + (m.payload.len() / 255) + 1
+        let _ = bsfa_checked_add(rbsp.len(), bsfa_checked_add(overhead, m.payload.len(), max_bytes)?, max_bytes)?
+        bsfa_push_sei_varint(mut rbsp, m.ptype)
+        bsfa_push_sei_varint(mut rbsp, m.payload.len())
+        rbsp.push_bytes(m.payload)
+    }
+    let _ = bsfa_checked_add(rbsp.len(), 1, max_bytes)?
+    rbsp.push_byte(0x80u8)
+    let raw_rbsp = rbsp.view_of()
+    let esc_len = media.bitstream.rbsp_escaped_len(raw_rbsp)
+    let _ = bsfa_checked_add(2, esc_len, max_bytes)?
+    let nal = std.bytes.Bytes.with_capacity(2 + esc_len)
+    nal.push_byte(h0)
+    nal.push_byte(h1)
+    media.bitstream.rbsp_escape_into(raw_rbsp, mut nal)
+    std.bytes.Bytes.into_vec(move nal)
+}
+
+priv fn bsfa_parse_hevc_len_nals(data: [u8], len_size: u8, limits: media.core.Limits) -> Vec<(u64, u64)> fails { media.core.Error } {
+    let ls = len_size.to_u64()
+    if ls == 0 || ls > 4 {
+        fail .InvalidArgument
+    }
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let n = data.len()
+    while at < n {
+        if out.len() >= limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let sz = read_nal_len(data, at, len_size)?
+        at += ls
+        if sz > n - at {
+            fail .Truncated
+        }
+        out.push((at, at + sz))
+        at += sz
+    }
+    out
+}
+
+priv fn bsfa_is_av1_codec(codec: media.core.CodecId) -> bool {
+    codec is .Av1
+}
+
+priv fn bsfa_is_hevc_codec(codec: media.core.CodecId) -> bool {
+    codec is .Hevc
+}
+
+priv fn bsfa_copy_slice(data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    if !data.is_empty() {
+        b.push_bytes(data)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ============================================================================
+// 1. `St209450Bsf` (`st2094_50`)
+// ============================================================================
+
+/// Operation mode for `St209450Bsf`.
+@derive(Copy, Eq, Show)
+pub enum St209450Action {
+    /// Inspect and count ST 2094-50 metadata without modifying packets.
+    Pass
+    /// Remove ST 2094-50 entries from `side_data`, AV1 `OBU_METADATA`, and HEVC SEI NAL units.
+    Strip
+    /// Parse and validate every ST 2094-50 payload encountered, failing on malformed data.
+    Validate
+    /// Inject queued ST 2094-50 ITU-T T.35 payloads into `side_data` (and in-band for AV1/HEVC).
+    Inject
+    /// Parse, apply optional field overrides (`ref_white`, `baseline_headroom`), and re-encode in place.
+    Rewrite
+}
+
+/// Summary counters tracked by `St209450Bsf` (48 bytes, `<= 64`).
+@derive(Copy, Eq, Show)
+pub struct St209450Stats {
+    pub packets_seen: u64 = 0
+    pub metadata_seen: u64 = 0
+    pub metadata_stripped: u64 = 0
+    pub metadata_injected: u64 = 0
+    pub metadata_rewritten: u64 = 0
+    pub metadata_valid: u64 = 0
+}
+
+/// Stateful SMPTE ST 2094-50 (Eclipsa Video) bitstream filter.
+pub struct St209450Bsf {
+    pub action: St209450Action
+    priv codec: media.core.CodecId
+    priv nal_len_size: u8
+    priv inject_payloads: Vec<Vec<u8>>
+    priv inject_index: u64
+    priv repeat: bool
+    priv inject_inband: bool
+    priv ref_white_override: Option<u16>
+    priv baseline_headroom_override: Option<u16>
+    priv stats: St209450Stats
+    priv last_metadata: Option<media.hdr.St209450>
+    priv limits: media.core.Limits
+}
+
+priv fn bsfa_parse_st209450_action(raw: str) -> St209450Action fails { media.core.Error } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "pass" | "passthrough" | "inspect" => .Pass
+        "strip" | "remove" => .Strip
+        "validate" | "check" => .Validate
+        "inject" | "insert" => .Inject
+        "rewrite" | "update" => .Rewrite
+        _ => fail .InvalidArgument
+    }
+}
+
+/// Initializes a `St209450Bsf` from `stream`, `args` (`action=pass|strip|remove|validate|inject|rewrite`,
+/// `payload=<hex>`, `payloads=<hex,...>`, `repeat=true|false`, `inband=true|false`,
+/// `ref_white=<u16>`, `baseline_headroom=<u16>`, `nal_length_size=1..4`), and `limits`.
+pub fn St209450Bsf.init(
+    stream: media.core.StreamInfo,
+    args: str,
+    limits: media.core.Limits,
+) -> St209450Bsf fails { media.core.Error } {
+    media.core.check_byte_limit(stream.extradata.len(), limits.max_extradata_bytes)?
+    let action = St209450Action.Pass
+    let nal_len_size = if bsfa_is_hevc_codec(stream.codec) { hvcc_nal_len_size(stream.extradata) } else { 0u8 }
+    let payloads: Vec<Vec<u8>> = []
+    let total_payload_bytes: u64 = 0
+    let repeat = false
+    let inject_inband = true
+    let ref_white_override: Option<u16> = .None
+    let baseline_headroom_override: Option<u16> = .None
+
+    let opts = parse_bsf_args(args)?
+    for opt in opts {
+        let k = opt.key
+        let v = opt.value
+        if k == "action" || k == "mode" {
+            action = bsfa_parse_st209450_action(v)?
+        } else if k == "pass" || k == "passthrough" {
+            if bsfa_parse_bool(v)? { action = .Pass }
+        } else if k == "strip" || k == "remove" {
+            if bsfa_parse_bool(v)? { action = .Strip }
+        } else if k == "validate" {
+            if bsfa_parse_bool(v)? { action = .Validate }
+        } else if k == "inject" {
+            if bsfa_parse_bool(v)? { action = .Inject }
+        } else if k == "rewrite" {
+            if bsfa_parse_bool(v)? { action = .Rewrite }
+        } else if k == "payload" {
+            if payloads.len() >= limits.max_index_entries { fail .LimitExceeded }
+            let raw = decode_hex_bytes(v, limits.max_side_data_bytes)?
+            total_payload_bytes = bsfa_checked_add(total_payload_bytes, raw.len(), limits.max_output_bytes)?
+            let parsed = media.hdr.St209450.parse(raw, limits)?
+            parsed.validate()?
+            payloads.push(move raw)
+            action = .Inject
+        } else if k == "payloads" {
+            let start: u64 = 0
+            let n = v.len()
+            for idx in 0u64..=n {
+                if idx == n || v.byte(idx) == ',' {
+                    if payloads.len() >= limits.max_index_entries { fail .LimitExceeded }
+                    let raw = decode_hex_bytes(v[start..idx], limits.max_side_data_bytes)?
+                    total_payload_bytes = bsfa_checked_add(total_payload_bytes, raw.len(), limits.max_output_bytes)?
+                    let parsed = media.hdr.St209450.parse(raw, limits)?
+                    parsed.validate()?
+                    payloads.push(move raw)
+                    start = idx + 1
+                }
+            }
+            action = .Inject
+        } else if k == "repeat" {
+            repeat = bsfa_parse_bool(v)?
+        } else if k == "inband" {
+            inject_inband = bsfa_parse_bool(v)?
+        } else if k == "ref_white" || k == "hdr_reference_white_nits" {
+            let rw = bsfa_parse_u16(v)?
+            if rw == 0 || rw > 10_000 { fail .InvalidArgument }
+            ref_white_override = .Some(rw)
+            if action is .Pass { action = .Rewrite }
+        } else if k == "baseline_headroom" || k == "baseline_hdr_headroom_raw" {
+            baseline_headroom_override = .Some(bsfa_parse_u16(v)?)
+            if action is .Pass { action = .Rewrite }
+        } else if k == "nal_length_size" {
+            let sz = bsfa_parse_u64(v)?
+            if sz < 1 || sz > 4 { fail .InvalidArgument }
+            nal_len_size = sz.to_u8()
+        } else {
+            fail .InvalidArgument
+        }
+    }
+
+    St209450Bsf {
+        action
+        codec: stream.codec
+        nal_len_size
+        inject_payloads: move payloads
+        inject_index: 0
+        repeat
+        inject_inband
+        ref_white_override
+        baseline_headroom_override
+        stats: St209450Stats {}
+        last_metadata: .None
+        limits: limits.clone()
+    }
+}
+
+/// Returns `"st2094_50"`.
+pub fn St209450Bsf.name(_bsf: St209450Bsf) -> str { "st2094_50" }
+
+/// Returns updated output extradata (always `.None` for `st2094_50`).
+pub fn St209450Bsf.output_extradata(_bsf: St209450Bsf) -> Option<Vec<u8>> { .None }
+
+/// Returns accumulated `St209450Stats`.
+pub fn St209450Bsf.stats(bsf: St209450Bsf) -> St209450Stats { bsf.stats }
+
+/// Returns the most recently parsed valid `St209450` record, if any.
+pub fn St209450Bsf.last_metadata(bsf: St209450Bsf) -> Option<media.hdr.St209450> { bsf.last_metadata.clone() }
+
+/// Attaches pre-encoded ITU-T T.35 ST 2094-50 payloads for `Inject` mode (validating all upfront).
+pub fn St209450Bsf.with_payloads(move bsf: St209450Bsf, move payloads: Vec<Vec<u8>>) -> St209450Bsf fails { media.core.Error } {
+    if payloads.len() > bsf.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let total: u64 = 0
+    for p in payloads {
+        media.core.check_byte_limit(p.len(), bsf.limits.max_side_data_bytes)?
+        total = bsfa_checked_add(total, p.len(), bsf.limits.max_output_bytes)?
+        let parsed = media.hdr.St209450.parse(p, bsf.limits)?
+        parsed.validate()?
+    }
+    bsf.inject_payloads = move payloads
+    bsf.inject_index = 0
+    bsf.action = .Inject
+    bsf
+}
+
+priv fn bsfa_st209450_rewrite_bytes(
+    raw: [u8],
+    rw: Option<u16>,
+    bh: Option<u16>,
+    limits: media.core.Limits,
+) -> (Vec<u8>, media.hdr.St209450) fails { media.core.Error } {
+    let meta = media.hdr.St209450.parse(raw, limits)?
+    meta.validate()?
+    if rw is .Some(v) {
+        meta.hdr_reference_white_nits = v
+    }
+    if bh is .Some(v) {
+        meta.baseline_hdr_headroom_raw = v
+    }
+    meta.validate()?
+    let encoded = meta.write()?
+    media.core.check_byte_limit(encoded.len(), limits.max_side_data_bytes)?
+    (move encoded, move meta)
+}
+
+priv fn bsfa_st209450_process_hevc_nal(
+    nal: [u8],
+    action: St209450Action,
+    rw: Option<u16>,
+    bh: Option<u16>,
+    limits: media.core.Limits,
+    data_limit: u64,
+    mut stats: St209450Stats,
+    mut last: Option<media.hdr.St209450>,
+) -> Option<Vec<u8>> fails { media.core.Error } {
+    let is_sei = nal.len() >= 3 && (((nal[0] >> 1) & 0x3F) == 39 || ((nal[0] >> 1) & 0x3F) == 40)
+    if !is_sei {
+        return .Some(bsfa_copy_slice(nal))
+    }
+    let rbsp_buf = std.bytes.Bytes.with_capacity(nal.len() - 2)
+    media.bitstream.rbsp_unescape_into(nal[2..nal.len()], mut rbsp_buf)
+    let msgs = bsfa_parse_sei_rbsp(rbsp_buf.view_of(), limits)?
+    let out_msgs: Vec<BsfaSeiMsg> = []
+    let changed = false
+    for m in move msgs {
+        let is_50 = m.ptype == media.hdr.SEI_PAYLOAD_ITU_T_T35.to_u64() && bsfa_is_st209450_t35(m.payload)
+        if !is_50 {
+            out_msgs.push(move m)
+            continue
+        }
+        stats.metadata_seen += 1
+        match action {
+            .Pass => {
+                if (try media.hdr.St209450.parse(m.payload, limits)) is .Ok(parsed) {
+                    if (try parsed.validate()).is_ok() {
+                        stats.metadata_valid += 1
+                        last = .Some(move parsed)
+                    }
+                }
+                out_msgs.push(move m)
+            }
+            .Validate => {
+                let parsed = media.hdr.St209450.parse(m.payload, limits)?
+                parsed.validate()?
+                stats.metadata_valid += 1
+                last = .Some(move parsed)
+                out_msgs.push(move m)
+            }
+            .Strip | .Inject => {
+                stats.metadata_stripped += 1
+                changed = true
+            }
+            .Rewrite => {
+                let (enc, meta) = bsfa_st209450_rewrite_bytes(m.payload, rw, bh, limits)?
+                stats.metadata_valid += 1
+                stats.metadata_rewritten += 1
+                last = .Some(move meta)
+                out_msgs.push(BsfaSeiMsg { ptype: m.ptype, payload: move enc })
+                changed = true
+            }
+        }
+    }
+    if !changed {
+        return .Some(bsfa_copy_slice(nal))
+    }
+    if out_msgs.is_empty() {
+        .None
+    } else {
+        .Some(bsfa_build_hevc_sei_nal(nal[0], nal[1], out_msgs, data_limit)?)
+    }
+}
+
+/// Filters one packet through `St209450Bsf`. Leaves `bsf` state untouched on error.
+pub fn St209450Bsf.filter_packet(
+    mut bsf: St209450Bsf,
+    move pkt: media.core.Packet,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    let lim = bsf.limits
+    let _ = bsfa_check_packet_budget(pkt.data.len(), pkt.side_data, lim)?
+    let next_stats = bsf.stats
+    next_stats.packets_seen += 1
+    let next_last = bsf.last_metadata.clone()
+    let next_inject_idx = bsf.inject_index
+
+    let chosen_inject: Option<Vec<u8>> = if bsf.action is .Inject {
+        if next_inject_idx < bsf.inject_payloads.len() {
+            let p = bsf.inject_payloads[next_inject_idx].clone()
+            next_inject_idx += 1
+            .Some(move p)
+        } else if bsf.repeat && !bsf.inject_payloads.is_empty() {
+            let idx = next_inject_idx % bsf.inject_payloads.len()
+            next_inject_idx += 1
+            .Some(bsf.inject_payloads[idx].clone())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if (bsf.action is .Inject) && chosen_inject.is_none() {
+        bsf.stats = next_stats
+        return [move pkt]
+    }
+
+    // 1. Inspect / strip / validate / rewrite packet side data.
+    let new_sd: Vec<media.core.SideData> = []
+    let sd_total: u64 = 0
+    for item in pkt.side_data {
+        let is_50 = (item.kind is .St209450) || ((item.kind is .ItuTT35) && bsfa_is_st209450_t35(item.data))
+        if !is_50 {
+            let entry = bsfa_checked_add(item.data.len(), item.tag.len(), lim.max_side_data_bytes)?
+            sd_total = bsfa_checked_add(sd_total, entry, lim.max_side_data_bytes)?
+            new_sd.push(item.clone())
+            continue
+        }
+        next_stats.metadata_seen += 1
+        match bsf.action {
+            .Pass => {
+                if (try media.hdr.St209450.parse(item.data, lim)) is .Ok(parsed) {
+                    if (try parsed.validate()).is_ok() {
+                        next_stats.metadata_valid += 1
+                        next_last = .Some(move parsed)
+                    }
+                }
+                let entry = bsfa_checked_add(item.data.len(), item.tag.len(), lim.max_side_data_bytes)?
+                sd_total = bsfa_checked_add(sd_total, entry, lim.max_side_data_bytes)?
+                new_sd.push(item.clone())
+            }
+            .Validate => {
+                let parsed = media.hdr.St209450.parse(item.data, lim)?
+                parsed.validate()?
+                next_stats.metadata_valid += 1
+                next_last = .Some(move parsed)
+                let entry = bsfa_checked_add(item.data.len(), item.tag.len(), lim.max_side_data_bytes)?
+                sd_total = bsfa_checked_add(sd_total, entry, lim.max_side_data_bytes)?
+                new_sd.push(item.clone())
+            }
+            .Strip | .Inject => {
+                next_stats.metadata_stripped += 1
+            }
+            .Rewrite => {
+                let (enc, meta) = bsfa_st209450_rewrite_bytes(
+                    item.data, bsf.ref_white_override, bsf.baseline_headroom_override, lim,
+                )?
+                let entry = bsfa_checked_add(enc.len(), item.tag.len(), lim.max_side_data_bytes)?
+                sd_total = bsfa_checked_add(sd_total, entry, lim.max_side_data_bytes)?
+                next_stats.metadata_valid += 1
+                next_stats.metadata_rewritten += 1
+                next_last = .Some(move meta)
+                new_sd.push(media.core.SideData { kind: item.kind, tag: item.tag.clone(), data: move enc })
+            }
+        }
+    }
+
+    if chosen_inject is .Some(inj) {
+        if new_sd.len() >= lim.max_side_data_items {
+            fail .LimitExceeded
+        }
+        let tag = "st2094_50"
+        let entry = bsfa_checked_add(inj.len(), tag.len(), lim.max_side_data_bytes)?
+        sd_total = bsfa_checked_add(sd_total, entry, lim.max_side_data_bytes)?
+        new_sd.push(media.core.SideData { kind: .St209450, tag, data: inj.clone() })
+        next_stats.metadata_injected += 1
+    }
+
+    // 2. Inspect / transform in-band AV1 OBU_METADATA or HEVC SEI NAL units under `data_limit`.
+    let data_limit = bsfa_data_limit(sd_total, lim)?
+    let out_cap = if pkt.data.len() < data_limit { pkt.data.len() } else { data_limit }
+    let new_data: Option<Vec<u8>> = if !pkt.data.is_empty() && bsfa_is_av1_codec(bsf.codec) {
+        let spans = bsfa_scan_obus(pkt.data, lim)?
+        let out = std.bytes.Bytes.with_capacity(out_cap)
+        let changed = false
+        let injected_obu = false
+        for sp in spans {
+            let is_t35_50 = if sp.obu_type == BSFA_OBU_METADATA {
+                match bsfa_obu_metadata_t35(pkt.data[sp.payload_start..sp.payload_end]) {
+                    .Some(t35) => bsfa_is_st209450_t35(t35)
+                    .None => false
+                }
+            } else {
+                false
+            }
+            if is_t35_50 {
+                let t35 = bsfa_obu_metadata_t35(pkt.data[sp.payload_start..sp.payload_end]) ?? pkt.data[sp.payload_start..sp.payload_end]
+                next_stats.metadata_seen += 1
+                match bsf.action {
+                    .Pass => {
+                        if (try media.hdr.St209450.parse(t35, lim)) is .Ok(parsed) {
+                            if (try parsed.validate()).is_ok() {
+                                next_stats.metadata_valid += 1
+                                next_last = .Some(move parsed)
+                            }
+                        }
+                        bsfa_push_raw_checked(mut out, pkt.data[sp.raw_start..sp.raw_end], data_limit)?
+                    }
+                    .Validate => {
+                        let parsed = media.hdr.St209450.parse(t35, lim)?
+                        parsed.validate()?
+                        next_stats.metadata_valid += 1
+                        next_last = .Some(move parsed)
+                        bsfa_push_raw_checked(mut out, pkt.data[sp.raw_start..sp.raw_end], data_limit)?
+                    }
+                    .Strip | .Inject => {
+                        next_stats.metadata_stripped += 1
+                        changed = true
+                    }
+                    .Rewrite => {
+                        let (enc, meta) = bsfa_st209450_rewrite_bytes(
+                            t35, bsf.ref_white_override, bsf.baseline_headroom_override, lim,
+                        )?
+                        next_stats.metadata_valid += 1
+                        next_stats.metadata_rewritten += 1
+                        next_last = .Some(move meta)
+                        let mp = bsfa_build_av1_t35_metadata_payload(enc, data_limit)?
+                        bsfa_push_obu(mut out, sp.header_byte | 0x02u8, sp.has_ext, sp.ext_byte, true, mp, data_limit)?
+                        changed = true
+                    }
+                }
+            } else {
+                // Inject right after leading TD / SequenceHeader OBUs.
+                if !injected_obu && bsf.inject_inband && sp.obu_type != BSFA_OBU_TD && sp.obu_type != BSFA_OBU_SEQ_HEADER {
+                    if chosen_inject is .Some(inj) {
+                        let mp = bsfa_build_av1_t35_metadata_payload(inj, data_limit)?
+                        let hdr = (BSFA_OBU_METADATA << 3) | 0x02u8
+                        bsfa_push_obu(mut out, hdr, false, 0, true, mp, data_limit)?
+                        injected_obu = true
+                        changed = true
+                    }
+                }
+                if !injected_obu && bsf.inject_inband && chosen_inject.is_some() && !sp.has_size {
+                    bsfa_push_obu(mut out, sp.header_byte | 0x02u8, sp.has_ext, sp.ext_byte, true, pkt.data[sp.payload_start..sp.payload_end], data_limit)?
+                    changed = true
+                } else {
+                    bsfa_push_raw_checked(mut out, pkt.data[sp.raw_start..sp.raw_end], data_limit)?
+                }
+            }
+        }
+        if !injected_obu && bsf.inject_inband {
+            if chosen_inject is .Some(inj) {
+                let mp = bsfa_build_av1_t35_metadata_payload(inj, data_limit)?
+                let hdr = (BSFA_OBU_METADATA << 3) | 0x02u8
+                bsfa_push_obu(mut out, hdr, false, 0, true, mp, data_limit)?
+                changed = true
+            }
+        }
+        if changed { .Some(std.bytes.Bytes.into_vec(move out)) } else { .None }
+    } else if !pkt.data.is_empty() && bsfa_is_hevc_codec(bsf.codec) && bsf.nal_len_size > 0 {
+        let spans = bsfa_parse_hevc_len_nals(pkt.data, bsf.nal_len_size, lim)?
+        let ls = bsf.nal_len_size.to_u64()
+        let out = std.bytes.Bytes.with_capacity(out_cap)
+        if bsf.inject_inband {
+            if chosen_inject is .Some(inj) {
+                let sei = bsfa_build_hevc_sei_nal(
+                    0x4Eu8, 0x01u8,
+                    [BsfaSeiMsg { ptype: media.hdr.SEI_PAYLOAD_ITU_T_T35.to_u64(), payload: inj.clone() }],
+                    data_limit,
+                )?
+                let _ = bsfa_checked_add(out.len(), bsfa_checked_add(ls, sei.len(), data_limit)?, data_limit)?
+                write_nal_len(mut out, sei.len(), bsf.nal_len_size)?
+                out.push_bytes(sei)
+            }
+        }
+        for sp in spans {
+            let nal = pkt.data[sp.0..sp.1]
+            let proc = bsfa_st209450_process_hevc_nal(
+                nal, bsf.action, bsf.ref_white_override, bsf.baseline_headroom_override,
+                lim, data_limit, mut next_stats, mut next_last,
+            )?
+            if proc is .Some(bn) {
+                let _ = bsfa_checked_add(out.len(), bsfa_checked_add(ls, bn.len(), data_limit)?, data_limit)?
+                write_nal_len(mut out, bn.len(), bsf.nal_len_size)?
+                out.push_bytes(bn)
+            }
+        }
+        if bsf.action is .Pass | .Validate { .None } else { .Some(std.bytes.Bytes.into_vec(move out)) }
+    } else if !pkt.data.is_empty() && bsfa_is_hevc_codec(bsf.codec) && is_annexb(pkt.data) {
+        let spans = scan_annexb_nalus(pkt.data, lim)?
+        let out = std.bytes.Bytes.with_capacity(out_cap)
+        if bsf.inject_inband {
+            if chosen_inject is .Some(inj) {
+                let sei = bsfa_build_hevc_sei_nal(
+                    0x4Eu8, 0x01u8,
+                    [BsfaSeiMsg { ptype: media.hdr.SEI_PAYLOAD_ITU_T_T35.to_u64(), payload: inj.clone() }],
+                    data_limit,
+                )?
+                let _ = bsfa_checked_add(out.len(), bsfa_checked_add(4, sei.len(), data_limit)?, data_limit)?
+                push_start_code(mut out, true)
+                out.push_bytes(sei)
+            }
+        }
+        for sp in spans {
+            let nal = pkt.data[sp.start..sp.end]
+            let proc = bsfa_st209450_process_hevc_nal(
+                nal, bsf.action, bsf.ref_white_override, bsf.baseline_headroom_override,
+                lim, data_limit, mut next_stats, mut next_last,
+            )?
+            if proc is .Some(bn) {
+                let _ = bsfa_checked_add(out.len(), bsfa_checked_add(sp.start_code_len.to_u64(), bn.len(), data_limit)?, data_limit)?
+                push_start_code(mut out, sp.start_code_len == 4)
+                out.push_bytes(bn)
+            }
+        }
+        if bsf.action is .Pass | .Validate { .None } else { .Some(std.bytes.Bytes.into_vec(move out)) }
+    } else {
+        .None
+    }
+
+    let final_data_len = match new_data {
+        .Some(d) => d.len()
+        .None => pkt.data.len()
+    }
+    let _ = bsfa_check_packet_budget(final_data_len, new_sd, lim)?
+
+    if new_data is .Some(d) {
+        pkt.data = move d
+    }
+    pkt.side_data = move new_sd
+    bsf.stats = next_stats
+    bsf.last_metadata = move next_last
+    bsf.inject_index = next_inject_idx
+    [move pkt]
+}
+
+/// Flushes `St209450Bsf` (no buffered packets).
+pub fn St209450Bsf.flush(mut _bsf: St209450Bsf) -> Vec<media.core.Packet> { [] }
+
+// ============================================================================
+// 2. `Av1MetadataBsf` (`av1_metadata`)
+// ============================================================================
+
+/// Temporal-delimiter handling mode for `av1_metadata` / `av2_metadata`.
+@derive(Copy, Eq, Show)
+pub enum TdMode {
+    Pass
+    Insert
+    Remove
+}
+
+priv fn bsfa_parse_td_mode(raw: str) -> TdMode fails { media.core.Error } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "pass" => .Pass
+        "insert" => .Insert
+        "remove" => .Remove
+        _ => fail .InvalidArgument
+    }
+}
+
+priv fn bsfa_parse_cicp_primaries(raw: str) -> u8 fails { media.core.Error } {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if !t.is_empty() && std.text.is_ascii_digit(t.byte(0)) {
+        return bsfa_parse_u8(t)?
+    }
+    match t {
+        "bt709" | "srgb" => 1
+        "unspecified" | "unknown" => 2
+        "bt470m" => 4
+        "bt470bg" => 5
+        "smpte170m" | "bt601" => 6
+        "smpte240m" => 7
+        "film" => 8
+        "bt2020" | "bt2100" => 9
+        "smpte428" => 10
+        "smpte431" => 11
+        "smpte432" | "display-p3" => 12
+        "ebu3213" | "jedec-p22" => 22
+        _ => fail .InvalidArgument
+    }
+}
+
+priv fn bsfa_parse_cicp_transfer(raw: str) -> u8 fails { media.core.Error } {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if !t.is_empty() && std.text.is_ascii_digit(t.byte(0)) {
+        return bsfa_parse_u8(t)?
+    }
+    match t {
+        "bt709" => 1
+        "unspecified" | "unknown" => 2
+        "gamma22" | "bt470m" => 4
+        "gamma28" | "bt470bg" => 5
+        "smpte170m" | "bt601" => 6
+        "smpte240m" => 7
+        "linear" => 8
+        "log" | "log100" => 9
+        "log_sqrt" | "log316" => 10
+        "iec61966-2-4" => 11
+        "bt1361e" => 12
+        "iec61966-2-1" | "srgb" => 13
+        "bt2020-10" => 14
+        "bt2020-12" => 15
+        "smpte2084" | "pq" | "st2084" => 16
+        "smpte428" => 17
+        "arib-std-b67" | "hlg" => 18
+        _ => fail .InvalidArgument
+    }
+}
+
+priv fn bsfa_parse_cicp_matrix(raw: str) -> u8 fails { media.core.Error } {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if !t.is_empty() && std.text.is_ascii_digit(t.byte(0)) {
+        return bsfa_parse_u8(t)?
+    }
+    match t {
+        "rgb" | "gbr" | "identity" => 0
+        "bt709" => 1
+        "unspecified" | "unknown" => 2
+        "fcc" => 4
+        "bt470bg" => 5
+        "smpte170m" | "bt601" => 6
+        "smpte240m" => 7
+        "ycgco" => 8
+        "bt2020nc" | "bt2020ncl" | "bt2020" => 9
+        "bt2020c" | "bt2020cl" => 10
+        "ictcp" => 14
+        _ => fail .InvalidArgument
+    }
+}
+
+priv fn bsfa_parse_color_range_bool(raw: str) -> bool fails { media.core.Error } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "tv" | "mpeg" | "limited" | "0" => false
+        "pc" | "jpeg" | "full" | "1" => true
+        _ => fail .InvalidArgument
+    }
+}
+
+priv fn bsfa_parse_chroma_pos(raw: str) -> u8 fails { media.core.Error } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "unknown" | "0" => 0
+        "vertical" | "left" | "1" => 1
+        "colocated" | "topleft" | "2" => 2
+        _ => fail .InvalidArgument
+    }
+}
+
+priv fn bsfa_parse_tick_rate(raw: str) -> (u32, u32) fails { media.core.Error } {
+    let t = raw.trim()
+    if t.is_empty() {
+        fail .InvalidArgument
+    }
+    let slash_res = try std.text.find(t, "/")
+    match slash_res {
+        .Ok(pos) => {
+            let num = bsfa_parse_u32(t[0..pos])?
+            let den = bsfa_parse_u32(t[pos + 1..t.len()])?
+            if num == 0 || den == 0 {
+                fail .InvalidArgument
+            }
+            (num, den)
+        }
+        .Err(_) => {
+            let num = bsfa_parse_u32(t)?
+            if num == 0 {
+                fail .InvalidArgument
+            }
+            (num, 1u32)
+        }
+    }
+}
+
+priv fn bsfa_write_uvlc(mut bw: media.bitstream.BitWriter, value: u32) fails { media.core.Error } {
+    if value == 0xFFFF_FFFFu32 {
+        bw.write_bits_be(0, 32)?
+        bw.write_bits_be(1, 1)?
+        return
+    }
+    let v = value.to_u64() + 1u64
+    let lz: u8 = 0
+    let tmp = v >> 1
+    while tmp > 0 {
+        lz += 1
+        tmp = tmp >> 1
+    }
+    if lz > 0 {
+        bw.write_bits_be(0, lz)?
+    }
+    bw.write_bits_be(1, 1)?
+    if lz > 0 {
+        let rem = v - (1u64 << lz.to_u64())
+        bw.write_bits_be(rem, lz)?
+    }
+}
+
+priv fn bsfa_write_bit(mut bw: media.bitstream.BitWriter, flag: bool) fails { media.core.Error } {
+    bw.write_bits_be(if flag { 1u64 } else { 0u64 }, 1)?
+}
+
+/// Serializes an AV1 1.0.0 `sequence_header_obu()` payload (§5.5.1) plus OBU `trailing_bits()`.
+priv fn bsfa_write_av1_seq_header(seq: media.video.av1.SequenceHeader) -> Vec<u8> fails { media.core.Error } {
+    if seq.seq_profile > 2 || seq.operating_points.is_empty() || seq.operating_points.len() > 32 {
+        fail .Malformed
+    }
+    if seq.max_frame_width == 0 || seq.max_frame_height == 0 {
+        fail .Malformed
+    }
+    let bw = media.bitstream.BitWriter.new()
+    bw.write_bits_be(seq.seq_profile.to_u64(), 3)?
+    bsfa_write_bit(mut bw, seq.still_picture)?
+    bsfa_write_bit(mut bw, seq.reduced_still_picture_header)?
+    if seq.reduced_still_picture_header {
+        bw.write_bits_be(seq.operating_points[0].seq_level_idx.to_u64(), 5)?
+    } else {
+        bsfa_write_bit(mut bw, seq.timing_info_present)?
+        if seq.timing_info_present {
+            bw.write_bits_be(seq.timing_info.num_units_in_display_tick.to_u64(), 32)?
+            bw.write_bits_be(seq.timing_info.time_scale.to_u64(), 32)?
+            bsfa_write_bit(mut bw, seq.timing_info.equal_picture_interval)?
+            if seq.timing_info.equal_picture_interval {
+                bsfa_write_uvlc(mut bw, seq.timing_info.num_ticks_per_picture_minus_1)?
+            }
+            bsfa_write_bit(mut bw, seq.decoder_model_info_present)?
+            if seq.decoder_model_info_present {
+                let dmi = seq.decoder_model_info
+                bw.write_bits_be(dmi.buffer_delay_length_minus_1.to_u64(), 5)?
+                bw.write_bits_be(dmi.num_units_in_decoding_tick.to_u64(), 32)?
+                bw.write_bits_be(dmi.buffer_removal_time_length_minus_1.to_u64(), 5)?
+                bw.write_bits_be(dmi.frame_presentation_time_length_minus_1.to_u64(), 5)?
+            }
+        }
+        bsfa_write_bit(mut bw, seq.initial_display_delay_present)?
+        bw.write_bits_be(seq.operating_points.len() - 1, 5)?
+        for op in seq.operating_points {
+            bw.write_bits_be(op.idc.to_u64(), 12)?
+            bw.write_bits_be(op.seq_level_idx.to_u64(), 5)?
+            if op.seq_level_idx > 7 {
+                bsfa_write_bit(mut bw, op.seq_tier)?
+            }
+            if seq.decoder_model_info_present {
+                bsfa_write_bit(mut bw, op.decoder_model_present)?
+                if op.decoder_model_present {
+                    let n = seq.decoder_model_info.buffer_delay_length_minus_1 + 1
+                    bw.write_bits_be(op.decoder_buffer_delay.to_u64(), n)?
+                    bw.write_bits_be(op.encoder_buffer_delay.to_u64(), n)?
+                    bsfa_write_bit(mut bw, op.low_delay_mode)?
+                }
+            }
+            if seq.initial_display_delay_present {
+                bsfa_write_bit(mut bw, op.initial_display_delay_present)?
+                if op.initial_display_delay_present {
+                    bw.write_bits_be(op.initial_display_delay_minus_1.to_u64(), 4)?
+                }
+            }
+        }
+    }
+    bw.write_bits_be(seq.frame_width_bits_minus_1.to_u64(), 4)?
+    bw.write_bits_be(seq.frame_height_bits_minus_1.to_u64(), 4)?
+    bw.write_bits_be((seq.max_frame_width - 1).to_u64(), seq.frame_width_bits_minus_1 + 1)?
+    bw.write_bits_be((seq.max_frame_height - 1).to_u64(), seq.frame_height_bits_minus_1 + 1)?
+    if !seq.reduced_still_picture_header {
+        bsfa_write_bit(mut bw, seq.frame_id_numbers_present)?
+    }
+    if seq.frame_id_numbers_present {
+        bw.write_bits_be(seq.delta_frame_id_length_minus_2.to_u64(), 4)?
+        bw.write_bits_be(seq.additional_frame_id_length_minus_1.to_u64(), 3)?
+    }
+    bsfa_write_bit(mut bw, seq.use_128x128_superblock)?
+    bsfa_write_bit(mut bw, seq.enable_filter_intra)?
+    bsfa_write_bit(mut bw, seq.enable_intra_edge_filter)?
+    if !seq.reduced_still_picture_header {
+        bsfa_write_bit(mut bw, seq.enable_interintra_compound)?
+        bsfa_write_bit(mut bw, seq.enable_masked_compound)?
+        bsfa_write_bit(mut bw, seq.enable_warped_motion)?
+        bsfa_write_bit(mut bw, seq.enable_dual_filter)?
+        bsfa_write_bit(mut bw, seq.enable_order_hint)?
+        if seq.enable_order_hint {
+            bsfa_write_bit(mut bw, seq.enable_jnt_comp)?
+            bsfa_write_bit(mut bw, seq.enable_ref_frame_mvs)?
+        }
+        if seq.seq_force_screen_content_tools == BSFA_AV1_SELECT_SCT {
+            bsfa_write_bit(mut bw, true)?
+        } else {
+            bsfa_write_bit(mut bw, false)?
+            bw.write_bits_be(seq.seq_force_screen_content_tools.to_u64(), 1)?
+        }
+        if seq.seq_force_screen_content_tools > 0 {
+            if seq.seq_force_integer_mv == BSFA_AV1_SELECT_IMV {
+                bsfa_write_bit(mut bw, true)?
+            } else {
+                bsfa_write_bit(mut bw, false)?
+                bw.write_bits_be(seq.seq_force_integer_mv.to_u64(), 1)?
+            }
+        }
+        if seq.enable_order_hint {
+            if seq.order_hint_bits == 0 || seq.order_hint_bits > 8 {
+                fail .Malformed
+            }
+            bw.write_bits_be((seq.order_hint_bits - 1).to_u64(), 3)?
+        }
+    }
+    bsfa_write_bit(mut bw, seq.enable_superres)?
+    bsfa_write_bit(mut bw, seq.enable_cdef)?
+    bsfa_write_bit(mut bw, seq.enable_restoration)?
+
+    // `color_config()` (§5.5.2)
+    let cc = seq.color
+    bsfa_write_bit(mut bw, cc.high_bitdepth)?
+    if seq.seq_profile == 2 && cc.high_bitdepth {
+        bsfa_write_bit(mut bw, cc.twelve_bit)?
+    }
+    if seq.seq_profile != 1 {
+        bsfa_write_bit(mut bw, cc.monochrome)?
+    }
+    bsfa_write_bit(mut bw, cc.color_description_present)?
+    if cc.color_description_present {
+        bw.write_bits_be(cc.color_primaries.to_u64(), 8)?
+        bw.write_bits_be(cc.transfer_characteristics.to_u64(), 8)?
+        bw.write_bits_be(cc.matrix_coefficients.to_u64(), 8)?
+    }
+    if cc.monochrome {
+        bsfa_write_bit(mut bw, cc.color_range)?
+    } else if cc.color_primaries == BSFA_AV1_CP_BT709
+        && cc.transfer_characteristics == BSFA_AV1_TC_SRGB
+        && cc.matrix_coefficients == BSFA_AV1_MC_IDENTITY {
+        bsfa_write_bit(mut bw, cc.separate_uv_delta_q)?
+    } else {
+        bsfa_write_bit(mut bw, cc.color_range)?
+        if seq.seq_profile == 2 && cc.bit_depth == 12 {
+            bsfa_write_bit(mut bw, cc.subsampling_x != 0)?
+            if cc.subsampling_x != 0 {
+                bsfa_write_bit(mut bw, cc.subsampling_y != 0)?
+            }
+        }
+        if cc.subsampling_x != 0 && cc.subsampling_y != 0 {
+            bw.write_bits_be(cc.chroma_sample_position.to_u64(), 2)?
+        }
+        bsfa_write_bit(mut bw, cc.separate_uv_delta_q)?
+    }
+
+    bsfa_write_bit(mut bw, seq.film_grain_params_present)?
+    // `trailing_bits()` (§5.3.4): single `1` bit followed by zero-padding to byte boundary.
+    bsfa_write_bit(mut bw, true)?
+    bw.into_bytes()
+}
+
+/// Configuration for `Av1MetadataBsf` (`<= 64` bytes).
+@derive(Copy, Eq, Show)
+pub struct Av1MetadataOptions {
+    pub td: TdMode = .Pass
+    pub color_primaries: Option<u8> = .None
+    pub transfer_characteristics: Option<u8> = .None
+    pub matrix_coefficients: Option<u8> = .None
+    pub color_range: Option<bool> = .None
+    pub chroma_sample_position: Option<u8> = .None
+    pub tick_rate_num: u32 = 0
+    pub tick_rate_den: u32 = 0
+    pub num_ticks_per_picture: Option<u32> = .None
+    pub delete_padding: bool = false
+    pub strip_grain: bool = false
+}
+
+/// Stateful AV1 OBU-level metadata bitstream filter (`av1_metadata`).
+///
+/// Rewrites `OBU_SEQUENCE_HEADER` CICP/timing fields, inserts/removes `OBU_TEMPORAL_DELIMITER`,
+/// removes `OBU_PADDING`, and strips AFGS1 `OBU_METADATA` + `.FilmGrainAv1`/`.FilmGrainAfgs1`
+/// side data without decoding pixels.
+///
+/// Honest boundary: when `strip_grain=true` encounters an `OBU_SEQUENCE_HEADER` with
+/// `film_grain_params_present == true`, it returns `Error.Unsupported` rather than clearing the
+/// flag without also stripping `film_grain_params()` bits from downstream frame headers.
+pub struct Av1MetadataBsf {
+    pub options: Av1MetadataOptions
+    priv updated_extradata: Option<Vec<u8>>
+    priv limits: media.core.Limits
+}
+
+priv fn bsfa_av1_edits_seq(o: Av1MetadataOptions) -> bool {
+    o.color_primaries.is_some()
+        || o.transfer_characteristics.is_some()
+        || o.matrix_coefficients.is_some()
+        || o.color_range.is_some()
+        || o.chroma_sample_position.is_some()
+        || (o.tick_rate_num > 0 && o.tick_rate_den > 0)
+        || o.num_ticks_per_picture.is_some()
+        || o.strip_grain
+}
+
+priv fn bsfa_av1_rewrite_seq_payload(
+    payload: [u8],
+    o: Av1MetadataOptions,
+    limits: media.core.Limits,
+) -> (Option<Vec<u8>>, u8) fails { media.core.Error } {
+    if !bsfa_av1_edits_seq(o) {
+        return (.None, 0)
+    }
+    let seq = media.video.av1.parse_sequence_header(payload, limits, false)?
+    if o.strip_grain && seq.film_grain_params_present {
+        fail .Unsupported
+    }
+    let changed = false
+
+    if o.color_primaries.is_some() || o.transfer_characteristics.is_some() || o.matrix_coefficients.is_some() {
+        if !seq.color.color_description_present {
+            seq.color.color_description_present = true
+            seq.color.color_primaries = BSFA_AV1_CP_UNSPECIFIED
+            seq.color.transfer_characteristics = BSFA_AV1_TC_UNSPECIFIED
+            seq.color.matrix_coefficients = BSFA_AV1_MC_UNSPECIFIED
+        }
+        if o.color_primaries is .Some(cp) { seq.color.color_primaries = cp }
+        if o.transfer_characteristics is .Some(tc) { seq.color.transfer_characteristics = tc }
+        if o.matrix_coefficients is .Some(mc) { seq.color.matrix_coefficients = mc }
+        changed = true
+    }
+    let is_srgb = !seq.color.monochrome
+        && seq.color.color_primaries == BSFA_AV1_CP_BT709
+        && seq.color.transfer_characteristics == BSFA_AV1_TC_SRGB
+        && seq.color.matrix_coefficients == BSFA_AV1_MC_IDENTITY
+    if is_srgb {
+        if seq.seq_profile != 1 && !(seq.seq_profile == 2 && seq.color.bit_depth == 12) {
+            fail .InvalidArgument
+        }
+        if seq.color.subsampling_x != 0 || seq.color.subsampling_y != 0 {
+            fail .InvalidArgument
+        }
+        if o.color_range is .Some(r) && !r {
+            fail .InvalidArgument
+        }
+        seq.color.color_range = true
+    } else if o.color_range is .Some(r) {
+        seq.color.color_range = r
+        changed = true
+    }
+    if seq.color.matrix_coefficients == BSFA_AV1_MC_IDENTITY
+        && !seq.color.monochrome
+        && (seq.color.subsampling_x != 0 || seq.color.subsampling_y != 0) {
+        fail .InvalidArgument
+    }
+    if o.chroma_sample_position is .Some(csp) {
+        if csp > 2 {
+            fail .InvalidArgument
+        }
+        if seq.color.monochrome || is_srgb || seq.color.subsampling_x == 0 || seq.color.subsampling_y == 0 {
+            fail .InvalidArgument
+        }
+        seq.color.chroma_sample_position = csp
+        changed = true
+    }
+    if o.tick_rate_num > 0 && o.tick_rate_den > 0 {
+        if seq.reduced_still_picture_header {
+            fail .InvalidArgument
+        }
+        seq.timing_info_present = true
+        seq.timing_info.time_scale = o.tick_rate_num
+        seq.timing_info.num_units_in_display_tick = o.tick_rate_den
+        changed = true
+    }
+    if o.num_ticks_per_picture is .Some(ntp) {
+        if ntp == 0 || seq.reduced_still_picture_header || !seq.timing_info_present {
+            fail .InvalidArgument
+        }
+        seq.timing_info.equal_picture_interval = true
+        seq.timing_info.num_ticks_per_picture_minus_1 = ntp - 1
+        changed = true
+    }
+
+    if !changed {
+        return (.None, seq.color.chroma_sample_position)
+    }
+    (.Some(bsfa_write_av1_seq_header(seq)?), seq.color.chroma_sample_position)
+}
+
+/// Initializes an `Av1MetadataBsf` from `stream`, `args`, and `limits`.
+/// Also updates any `OBU_SEQUENCE_HEADER` embedded in an `av1C` `stream.extradata` record.
+pub fn Av1MetadataBsf.init(
+    stream: media.core.StreamInfo,
+    args: str,
+    limits: media.core.Limits,
+) -> Av1MetadataBsf fails { media.core.Error } {
+    media.core.check_byte_limit(stream.extradata.len(), limits.max_extradata_bytes)?
+    let o = Av1MetadataOptions {}
+    let opts = parse_bsf_args(args)?
+    for opt in opts {
+        let k = opt.key
+        let v = opt.value
+        if k == "td" {
+            o.td = bsfa_parse_td_mode(v)?
+        } else if k == "color_primaries" {
+            o.color_primaries = .Some(bsfa_parse_cicp_primaries(v)?)
+        } else if k == "transfer_characteristics" {
+            o.transfer_characteristics = .Some(bsfa_parse_cicp_transfer(v)?)
+        } else if k == "matrix_coefficients" {
+            o.matrix_coefficients = .Some(bsfa_parse_cicp_matrix(v)?)
+        } else if k == "color_range" {
+            o.color_range = .Some(bsfa_parse_color_range_bool(v)?)
+        } else if k == "chroma_sample_position" {
+            o.chroma_sample_position = .Some(bsfa_parse_chroma_pos(v)?)
+        } else if k == "tick_rate" {
+            let pair = bsfa_parse_tick_rate(v)?
+            o.tick_rate_num = pair.0
+            o.tick_rate_den = pair.1
+        } else if k == "num_ticks_per_picture" {
+            let n = bsfa_parse_u32(v)?
+            if n == 0 { fail .InvalidArgument }
+            o.num_ticks_per_picture = .Some(n)
+        } else if k == "delete_padding" {
+            o.delete_padding = bsfa_parse_bool(v)?
+        } else if k == "strip_grain" {
+            o.strip_grain = bsfa_parse_bool(v)?
+        } else {
+            fail .InvalidArgument
+        }
+    }
+
+    // Update `av1C` extradata if present and modified.
+    let updated_ed: Option<Vec<u8>> = if stream.extradata.len() > 4
+        && (stream.extradata[0] & 0x80) != 0
+        && (stream.extradata[0] & 0x7F) == 1
+        && (bsfa_av1_edits_seq(o) || o.delete_padding) {
+        let cfg_obus = stream.extradata[4..stream.extradata.len()]
+        let spans = bsfa_scan_obus(cfg_obus, limits)?
+        let out = std.bytes.Bytes.with_capacity(stream.extradata.len())
+        out.push_bytes(stream.extradata[0..4])
+        let changed = false
+        let new_csp: Option<u8> = .None
+        for sp in spans {
+            if o.delete_padding && sp.obu_type == BSFA_OBU_PADDING {
+                changed = true
+                continue
+            }
+            if sp.obu_type == BSFA_OBU_SEQ_HEADER {
+                let (rew, csp) = bsfa_av1_rewrite_seq_payload(cfg_obus[sp.payload_start..sp.payload_end], o, limits)?
+                if rew is .Some(bytes) {
+                    bsfa_push_obu(mut out, sp.header_byte, sp.has_ext, sp.ext_byte, sp.has_size, bytes, limits.max_extradata_bytes)?
+                    new_csp = .Some(csp)
+                    changed = true
+                } else {
+                    bsfa_push_raw_checked(mut out, cfg_obus[sp.raw_start..sp.raw_end], limits.max_extradata_bytes)?
+                }
+            } else {
+                bsfa_push_raw_checked(mut out, cfg_obus[sp.raw_start..sp.raw_end], limits.max_extradata_bytes)?
+            }
+        }
+        if changed {
+            let vec = std.bytes.Bytes.into_vec(move out)
+            if new_csp is .Some(csp) {
+                vec[2] = (vec[2] & 0xFCu8) | (csp & 0x03u8)
+            }
+            .Some(move vec)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    Av1MetadataBsf { options: o, updated_extradata: move updated_ed, limits: limits.clone() }
+}
+
+/// Returns `"av1_metadata"`.
+pub fn Av1MetadataBsf.name(_bsf: Av1MetadataBsf) -> str { "av1_metadata" }
+
+/// Returns updated `av1C` extradata if modified during `init`, else `.None`.
+pub fn Av1MetadataBsf.output_extradata(bsf: Av1MetadataBsf) -> Option<Vec<u8>> { bsf.updated_extradata.clone() }
+
+/// Filters one AV1 OBU packet through `Av1MetadataBsf`.
+pub fn Av1MetadataBsf.filter_packet(
+    mut bsf: Av1MetadataBsf,
+    move pkt: media.core.Packet,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    let lim = bsf.limits
+    let _ = bsfa_check_packet_budget(pkt.data.len(), pkt.side_data, lim)?
+    let o = bsf.options
+
+    let kept_sd_bytes: u64 = 0
+    let sd_changed = false
+    for item in pkt.side_data {
+        let drop = o.strip_grain && ((item.kind is .FilmGrainAv1 | .FilmGrainAfgs1)
+            || ((item.kind is .ItuTT35) && bsfa_is_afgs1_t35(item.data, lim)))
+        if drop {
+            sd_changed = true
+        } else {
+            let entry = bsfa_checked_add(item.data.len(), item.tag.len(), lim.max_side_data_bytes)?
+            kept_sd_bytes = bsfa_checked_add(kept_sd_bytes, entry, lim.max_side_data_bytes)?
+        }
+    }
+    let data_limit = bsfa_data_limit(kept_sd_bytes, lim)?
+
+    if pkt.data.is_empty() {
+        if sd_changed {
+            let kept: Vec<media.core.SideData> = []
+            for item in move std.mem.replace(mut pkt.side_data, []) {
+                let drop = (item.kind is .FilmGrainAv1 | .FilmGrainAfgs1)
+                    || ((item.kind is .ItuTT35) && bsfa_is_afgs1_t35(item.data, lim))
+                if !drop { kept.push(move item) }
+            }
+            pkt.side_data = move kept
+        }
+        return [move pkt]
+    }
+    let spans = bsfa_scan_obus(pkt.data, lim)?
+    let init_cap = bsfa_capped_add(pkt.data.len(), 16, data_limit)
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    let changed = false
+
+    let has_leading_td = !spans.is_empty() && spans[0].obu_type == BSFA_OBU_TD
+    if o.td == .Insert && !has_leading_td {
+        let _ = bsfa_checked_add(out.len(), 2, data_limit)?
+        out.push_byte(0x12u8)
+        out.push_byte(0x00u8)
+        changed = true
+    }
+
+    for sp in spans {
+        if o.td == .Remove && sp.obu_type == BSFA_OBU_TD {
+            changed = true
+            continue
+        }
+        if o.delete_padding && sp.obu_type == BSFA_OBU_PADDING {
+            changed = true
+            continue
+        }
+        if o.strip_grain && sp.obu_type == BSFA_OBU_METADATA {
+            if bsfa_obu_metadata_t35(pkt.data[sp.payload_start..sp.payload_end]) is .Some(t35) {
+                if bsfa_is_afgs1_t35(t35, lim) {
+                    changed = true
+                    continue
+                }
+            }
+        }
+        if sp.obu_type == BSFA_OBU_SEQ_HEADER {
+            let (rew, _) = bsfa_av1_rewrite_seq_payload(pkt.data[sp.payload_start..sp.payload_end], o, lim)?
+            if rew is .Some(bytes) {
+                bsfa_push_obu(mut out, sp.header_byte, sp.has_ext, sp.ext_byte, sp.has_size, bytes, data_limit)?
+                changed = true
+            } else {
+                bsfa_push_raw_checked(mut out, pkt.data[sp.raw_start..sp.raw_end], data_limit)?
+            }
+        } else {
+            bsfa_push_raw_checked(mut out, pkt.data[sp.raw_start..sp.raw_end], data_limit)?
+        }
+    }
+
+    let out_len = if changed { out.len() } else { pkt.data.len() }
+    media.core.check_byte_limit(out_len, data_limit)?
+    if sd_changed {
+        let kept: Vec<media.core.SideData> = []
+        for item in move std.mem.replace(mut pkt.side_data, []) {
+            let drop = (item.kind is .FilmGrainAv1 | .FilmGrainAfgs1)
+                || ((item.kind is .ItuTT35) && bsfa_is_afgs1_t35(item.data, lim))
+            if !drop { kept.push(move item) }
+        }
+        pkt.side_data = move kept
+    }
+    if changed {
+        pkt.data = std.bytes.Bytes.into_vec(move out)
+    }
+    [move pkt]
+}
+
+/// Flushes `Av1MetadataBsf` (no buffered packets).
+pub fn Av1MetadataBsf.flush(mut _bsf: Av1MetadataBsf) -> Vec<media.core.Packet> { [] }
+
+// ============================================================================
+// 3. `Av2MetadataBsf` (`av2_metadata`)
+// ============================================================================
+
+/// Configuration for `Av2MetadataBsf` (`<= 64` bytes).
+@derive(Copy, Eq, Show)
+pub struct Av2MetadataOptions {
+    pub td: TdMode = .Pass
+    pub delete_padding: bool = false
+    pub strip_t35: bool = false
+    pub strip_grain: bool = false
+}
+
+/// Stateful basic AV2 OBU-level metadata bitstream filter (`av2_metadata`).
+///
+/// Supports `td=pass|insert|remove`, `delete_padding=true|false`, `strip_t35=true|false`, and
+/// `strip_grain=true|false` (AFGS1 T.35) using standard OBU framing.
+/// Returns `Error.Unsupported` for sequence-header bit-rewrite options (`color_primaries`,
+/// `transfer_characteristics`, `matrix_coefficients`, `color_range`, `chroma_sample_position`,
+/// `tick_rate`, `num_ticks_per_picture`) until AV2 v1.0.0 sequence-header coding is finalized.
+pub struct Av2MetadataBsf {
+    pub options: Av2MetadataOptions
+    priv limits: media.core.Limits
+}
+
+/// Initializes an `Av2MetadataBsf` from `stream`, `args`, and `limits`.
+pub fn Av2MetadataBsf.init(
+    stream: media.core.StreamInfo,
+    args: str,
+    limits: media.core.Limits,
+) -> Av2MetadataBsf fails { media.core.Error } {
+    media.core.check_byte_limit(stream.extradata.len(), limits.max_extradata_bytes)?
+    let o = Av2MetadataOptions {}
+    let opts = parse_bsf_args(args)?
+    for opt in opts {
+        let k = opt.key
+        let v = opt.value
+        if k == "td" {
+            o.td = bsfa_parse_td_mode(v)?
+        } else if k == "delete_padding" {
+            o.delete_padding = bsfa_parse_bool(v)?
+        } else if k == "strip_t35" {
+            o.strip_t35 = bsfa_parse_bool(v)?
+        } else if k == "strip_grain" {
+            o.strip_grain = bsfa_parse_bool(v)?
+        } else if k == "color_primaries"
+            || k == "transfer_characteristics"
+            || k == "matrix_coefficients"
+            || k == "color_range"
+            || k == "chroma_sample_position"
+            || k == "tick_rate"
+            || k == "num_ticks_per_picture" {
+            fail .Unsupported
+        } else {
+            fail .InvalidArgument
+        }
+    }
+    Av2MetadataBsf { options: o, limits: limits.clone() }
+}
+
+/// Returns `"av2_metadata"`.
+pub fn Av2MetadataBsf.name(_bsf: Av2MetadataBsf) -> str { "av2_metadata" }
+
+/// Returns updated output extradata (always `.None` for `av2_metadata`).
+pub fn Av2MetadataBsf.output_extradata(_bsf: Av2MetadataBsf) -> Option<Vec<u8>> { .None }
+
+/// Filters one AV2 OBU packet through `Av2MetadataBsf`.
+pub fn Av2MetadataBsf.filter_packet(
+    mut bsf: Av2MetadataBsf,
+    move pkt: media.core.Packet,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    let lim = bsf.limits
+    let _ = bsfa_check_packet_budget(pkt.data.len(), pkt.side_data, lim)?
+    let o = bsf.options
+
+    let kept_sd_bytes: u64 = 0
+    let sd_changed = false
+    for item in pkt.side_data {
+        let drop = (o.strip_t35 && (item.kind is .ItuTT35))
+            || (o.strip_grain && ((item.kind is .FilmGrainAfgs1 | .FilmGrainAv1)
+                || ((item.kind is .ItuTT35) && bsfa_is_afgs1_t35(item.data, lim))))
+        if drop {
+            sd_changed = true
+        } else {
+            let entry = bsfa_checked_add(item.data.len(), item.tag.len(), lim.max_side_data_bytes)?
+            kept_sd_bytes = bsfa_checked_add(kept_sd_bytes, entry, lim.max_side_data_bytes)?
+        }
+    }
+    let data_limit = bsfa_data_limit(kept_sd_bytes, lim)?
+
+    if pkt.data.is_empty() {
+        if sd_changed {
+            let kept: Vec<media.core.SideData> = []
+            for item in move std.mem.replace(mut pkt.side_data, []) {
+                let drop = (o.strip_t35 && (item.kind is .ItuTT35))
+                    || (o.strip_grain && ((item.kind is .FilmGrainAfgs1 | .FilmGrainAv1)
+                        || ((item.kind is .ItuTT35) && bsfa_is_afgs1_t35(item.data, lim))))
+                if !drop { kept.push(move item) }
+            }
+            pkt.side_data = move kept
+        }
+        return [move pkt]
+    }
+    let spans = bsfa_scan_obus(pkt.data, lim)?
+    let init_cap = bsfa_capped_add(pkt.data.len(), 4, data_limit)
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    let changed = false
+
+    let has_leading_td = !spans.is_empty() && spans[0].obu_type == BSFA_OBU_TD
+    if o.td == .Insert && !has_leading_td {
+        let _ = bsfa_checked_add(out.len(), 2, data_limit)?
+        out.push_byte(0x12u8)
+        out.push_byte(0x00u8)
+        changed = true
+    }
+
+    for sp in spans {
+        if o.td == .Remove && sp.obu_type == BSFA_OBU_TD {
+            changed = true
+            continue
+        }
+        if o.delete_padding && sp.obu_type == BSFA_OBU_PADDING {
+            changed = true
+            continue
+        }
+        if (o.strip_t35 || o.strip_grain) && sp.obu_type == BSFA_OBU_METADATA {
+            if bsfa_obu_metadata_t35(pkt.data[sp.payload_start..sp.payload_end]) is .Some(t35) {
+                if o.strip_t35 || (o.strip_grain && bsfa_is_afgs1_t35(t35, lim)) {
+                    changed = true
+                    continue
+                }
+            }
+        }
+        bsfa_push_raw_checked(mut out, pkt.data[sp.raw_start..sp.raw_end], data_limit)?
+    }
+
+    let out_len = if changed { out.len() } else { pkt.data.len() }
+    media.core.check_byte_limit(out_len, data_limit)?
+    if sd_changed {
+        let kept: Vec<media.core.SideData> = []
+        for item in move std.mem.replace(mut pkt.side_data, []) {
+            let drop = (o.strip_t35 && (item.kind is .ItuTT35))
+                || (o.strip_grain && ((item.kind is .FilmGrainAfgs1 | .FilmGrainAv1)
+                    || ((item.kind is .ItuTT35) && bsfa_is_afgs1_t35(item.data, lim))))
+            if !drop { kept.push(move item) }
+        }
+        pkt.side_data = move kept
+    }
+    if changed {
+        pkt.data = std.bytes.Bytes.into_vec(move out)
+    }
+    [move pkt]
+}
+
+/// Flushes `Av2MetadataBsf` (no buffered packets).
+pub fn Av2MetadataBsf.flush(mut _bsf: Av2MetadataBsf) -> Vec<media.core.Packet> { [] }
+
+// ============================================================================
+// 4. `Vp9SuperframeBsf` (`vp9_superframe`) & `Vp9SuperframeSplitBsf` (`vp9_superframe_split`)
+// ============================================================================
+
+/// Parses `(show_frame, is_keyframe)` from the first byte of a VP9 uncompressed header (§6.2).
+/// `show_existing_frame == 1` is always visible (`show_frame == true`).
+priv fn bsfa_vp9_frame_flags(data: [u8]) -> (bool, bool) fails { media.core.Error } {
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let b0 = data[0]
+    let marker = (b0 >> 6) & 0x03
+    if marker != 2 {
+        fail .Malformed
+    }
+    let prof_lo = (b0 >> 5) & 0x01
+    let prof_hi = (b0 >> 4) & 0x01
+    let profile = (prof_hi << 1) | prof_lo
+    if profile == 3 {
+        let reserved = (b0 >> 3) & 0x01
+        if reserved != 0 {
+            fail .Malformed
+        }
+        let show_existing = (b0 >> 2) & 0x01
+        if show_existing != 0 {
+            return (true, false)
+        }
+        let frame_type = (b0 >> 1) & 0x01
+        let show_frame = b0 & 0x01
+        (show_frame != 0, frame_type == 0)
+    } else {
+        let show_existing = (b0 >> 3) & 0x01
+        if show_existing != 0 {
+            return (true, false)
+        }
+        let frame_type = (b0 >> 2) & 0x01
+        let show_frame = (b0 >> 1) & 0x01
+        (show_frame != 0, frame_type == 0)
+    }
+}
+
+/// Parses an Annex B VP9 superframe index (§B.2.1), returning `.Some(frame_sizes)` if `data`
+/// carries a matching pair of `0xC0..=0xDF` marker bytes, or `.None` if it is a single coded frame.
+/// Fails `.Malformed` when matching marker bytes wrap inconsistent or zero frame sizes.
+priv fn bsfa_vp9_parse_superframe(data: [u8]) -> Option<Vec<u64>> fails { media.core.Error } {
+    let len = data.len()
+    if len < 3 {
+        return .None
+    }
+    let marker = data[len - 1]
+    if (marker & 0xE0) != 0xC0 {
+        return .None
+    }
+    let bsz = ((marker >> 3) & 0x03).to_u64() + 1
+    let count = (marker & 0x07).to_u64() + 1
+    let index_sz = 2 + count * bsz
+    if len < index_sz || data[len - index_sz] != marker {
+        return .None
+    }
+    let payload_len = len - index_sz
+    let sizes: Vec<u64> = Vec.with_capacity(count)
+    let sum: u64 = 0
+    let pos = len - index_sz + 1
+    for _ in 0u64..count {
+        let sz: u64 = 0
+        for b in 0u64..bsz {
+            sz = sz | (data[pos + b].to_u64() << (b * 8))
+        }
+        if sz == 0 || sz > payload_len - sum {
+            fail .Malformed
+        }
+        sum += sz
+        sizes.push(sz)
+        pos += bsz
+    }
+    if sum != payload_len {
+        fail .Malformed
+    }
+    .Some(move sizes)
+}
+
+priv fn bsfa_vp9_size_bytes(max_sz: u64) -> u64 fails { media.core.Error } {
+    if max_sz <= 0xFF {
+        1
+    } else if max_sz <= 0xFFFF {
+        2
+    } else if max_sz <= 0xFF_FFFF {
+        3
+    } else if max_sz <= 0xFFFF_FFFF {
+        4
+    } else {
+        fail .LimitExceeded
+    }
+}
+
+/// Stateful VP9 Annex B superframe merger (`vp9_superframe`).
+/// Buffers invisible (`show_frame == 0`) altref frames and combines them with the next visible
+/// frame using exact `0xC0 | ((bytes_per_framesize - 1) << 3) | (frames - 1)` marker bytes.
+pub struct Vp9SuperframeBsf {
+    priv pending: Vec<media.core.Packet>
+    priv pending_data_bytes: u64
+    priv pending_sd_bytes: u64
+    priv limits: media.core.Limits
+}
+
+/// Initializes a `Vp9SuperframeBsf` (accepts no options).
+pub fn Vp9SuperframeBsf.init(
+    stream: media.core.StreamInfo,
+    args: str,
+    limits: media.core.Limits,
+) -> Vp9SuperframeBsf fails { media.core.Error } {
+    media.core.check_byte_limit(stream.extradata.len(), limits.max_extradata_bytes)?
+    if !parse_bsf_args(args)?.is_empty() {
+        fail .InvalidArgument
+    }
+    Vp9SuperframeBsf {
+        pending: []
+        pending_data_bytes: 0
+        pending_sd_bytes: 0
+        limits: limits.clone()
+    }
+}
+
+/// Returns `"vp9_superframe"`.
+pub fn Vp9SuperframeBsf.name(_bsf: Vp9SuperframeBsf) -> str { "vp9_superframe" }
+
+/// Returns updated output extradata (always `.None`).
+pub fn Vp9SuperframeBsf.output_extradata(_bsf: Vp9SuperframeBsf) -> Option<Vec<u8>> { .None }
+
+/// Filters one VP9 packet. Buffers invisible frames (`[]`) and emits a merged superframe when a
+/// visible frame arrives (or passes standalone visible frames / existing superframes through).
+/// Leaves `bsf` state intact on error.
+pub fn Vp9SuperframeBsf.filter_packet(
+    mut bsf: Vp9SuperframeBsf,
+    move pkt: media.core.Packet,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    let lim = bsf.limits
+    let pkt_sd_b = bsfa_side_data_bytes(pkt.side_data, lim)?
+    media.core.check_byte_limit(pkt.data.len(), lim.max_packet_bytes)?
+    if pkt.data.is_empty() {
+        fail .Truncated
+    }
+    if pkt.data.len() > 0xFFFF_FFFF {
+        fail .LimitExceeded
+    }
+    let _ = bsfa_check_packet_budget(pkt.data.len(), pkt.side_data, lim)?
+
+    if bsfa_vp9_parse_superframe(pkt.data)?.is_some() {
+        if !bsf.pending.is_empty() {
+            fail .Malformed
+        }
+        return [move pkt]
+    }
+
+    let (show_frame, _) = bsfa_vp9_frame_flags(pkt.data)?
+    if !show_frame {
+        if bsf.pending.len() >= BSFA_VP9_MAX_SUPERFRAME_FRAMES {
+            fail .LimitExceeded
+        }
+        let next_n = bsf.pending.len() + 1
+        let next_data = bsfa_checked_add(bsf.pending_data_bytes, pkt.data.len(), lim.max_packet_bytes)?
+        let worst_index = 2 + next_n * 4
+        let _ = bsfa_checked_add(next_data, worst_index, lim.max_packet_bytes)?
+        let pending_sd_items: u64 = 0
+        for p in bsf.pending {
+            pending_sd_items = bsfa_checked_add(pending_sd_items, p.side_data.len(), lim.max_side_data_items)?
+        }
+        let _ = bsfa_checked_add(pending_sd_items, pkt.side_data.len(), lim.max_side_data_items)?
+        let next_sd = bsfa_checked_add(bsf.pending_sd_bytes, pkt_sd_b, lim.max_side_data_bytes)?
+        let _ = bsfa_checked_add(next_data + worst_index, next_sd, lim.max_output_bytes)?
+        bsf.pending_data_bytes = next_data
+        bsf.pending_sd_bytes = next_sd
+        bsf.pending.push(move pkt)
+        return []
+    }
+
+    if bsf.pending.is_empty() {
+        return [move pkt]
+    }
+    if bsf.pending.len() >= BSFA_VP9_MAX_SUPERFRAME_FRAMES {
+        fail .LimitExceeded
+    }
+    let count = bsf.pending.len() + 1
+    let max_sz = pkt.data.len()
+    let payload_sum = pkt.data.len()
+    let merged_sd_items = pkt.side_data.len()
+    let merged_sd_bytes = pkt_sd_b
+    for p in bsf.pending {
+        if p.data.len() > max_sz {
+            max_sz = p.data.len()
+        }
+        payload_sum = bsfa_checked_add(payload_sum, p.data.len(), lim.max_packet_bytes)?
+        merged_sd_items = bsfa_checked_add(merged_sd_items, p.side_data.len(), lim.max_side_data_items)?
+        let psb = bsfa_side_data_bytes(p.side_data, lim)?
+        merged_sd_bytes = bsfa_checked_add(merged_sd_bytes, psb, lim.max_side_data_bytes)?
+    }
+    let bsz = bsfa_vp9_size_bytes(max_sz)?
+    let index_sz = 2 + count * bsz
+    let total_len = bsfa_checked_add(payload_sum, index_sz, lim.max_packet_bytes)?
+    let _ = bsfa_checked_add(total_len, merged_sd_bytes, lim.max_output_bytes)?
+
+    let marker = (0xC0u64 | ((bsz - 1) << 3) | (count - 1)).to_u8()
+    let buf = std.bytes.Bytes.with_capacity(total_len)
+    let any_key = pkt.keyframe
+    let merged_sd: Vec<media.core.SideData> = Vec.with_capacity(merged_sd_items)
+    let taken = std.mem.replace(mut bsf.pending, [])
+    bsf.pending_data_bytes = 0
+    bsf.pending_sd_bytes = 0
+    for p in taken {
+        if p.keyframe { any_key = true }
+        buf.push_bytes(p.data)
+    }
+    buf.push_bytes(pkt.data)
+    buf.push_byte(marker)
+    for p in taken {
+        let sz = p.data.len()
+        for b in 0u64..bsz {
+            buf.push_byte(((sz >> (b * 8)) & 0xFF).to_u8())
+        }
+    }
+    let last_sz = pkt.data.len()
+    for b in 0u64..bsz {
+        buf.push_byte(((last_sz >> (b * 8)) & 0xFF).to_u8())
+    }
+    buf.push_byte(marker)
+    for p in move taken {
+        for item in move p.side_data {
+            merged_sd.push(move item)
+        }
+    }
+    let own_sd = std.mem.replace(mut pkt.side_data, [])
+    for item in move own_sd {
+        merged_sd.push(move item)
+    }
+
+    pkt.data = std.bytes.Bytes.into_vec(move buf)
+    pkt.side_data = move merged_sd
+    pkt.keyframe = any_key
+    [move pkt]
+}
+
+/// Flushes any trailing buffered invisible frames individually at end-of-stream.
+pub fn Vp9SuperframeBsf.flush(mut bsf: Vp9SuperframeBsf) -> Vec<media.core.Packet> {
+    bsf.pending_data_bytes = 0
+    bsf.pending_sd_bytes = 0
+    std.mem.replace(mut bsf.pending, [])
+}
+
+/// Stateless VP9 Annex B superframe splitter (`vp9_superframe_split`).
+/// Splits a superframe back into individual coded-frame packets, preserving `timing` and
+/// `side_data` on the final (visible) frame.
+pub struct Vp9SuperframeSplitBsf {
+    priv limits: media.core.Limits
+}
+
+/// Initializes a `Vp9SuperframeSplitBsf` (accepts no options).
+pub fn Vp9SuperframeSplitBsf.init(
+    stream: media.core.StreamInfo,
+    args: str,
+    limits: media.core.Limits,
+) -> Vp9SuperframeSplitBsf fails { media.core.Error } {
+    media.core.check_byte_limit(stream.extradata.len(), limits.max_extradata_bytes)?
+    if !parse_bsf_args(args)?.is_empty() {
+        fail .InvalidArgument
+    }
+    Vp9SuperframeSplitBsf { limits: limits.clone() }
+}
+
+/// Returns `"vp9_superframe_split"`.
+pub fn Vp9SuperframeSplitBsf.name(_bsf: Vp9SuperframeSplitBsf) -> str { "vp9_superframe_split" }
+
+/// Returns updated output extradata (always `.None`).
+pub fn Vp9SuperframeSplitBsf.output_extradata(_bsf: Vp9SuperframeSplitBsf) -> Option<Vec<u8>> { .None }
+
+/// Splits one VP9 superframe packet into individual coded frames (or passes a single frame through).
+pub fn Vp9SuperframeSplitBsf.filter_packet(
+    mut bsf: Vp9SuperframeSplitBsf,
+    move pkt: media.core.Packet,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    let lim = bsf.limits
+    let _ = bsfa_check_packet_budget(pkt.data.len(), pkt.side_data, lim)?
+    if pkt.data.is_empty() {
+        fail .Truncated
+    }
+    let .Some(sizes) = bsfa_vp9_parse_superframe(pkt.data)? else {
+        return [move pkt]
+    }
+    let n = sizes.len()
+    let out: Vec<media.core.Packet> = Vec.with_capacity(n)
+    let off: u64 = 0
+    for i in 0u64..n {
+        let sz = sizes[i]
+        let slice = pkt.data[off..off + sz]
+        let bytes = bsfa_copy_slice(slice)
+        let is_last = i + 1 == n
+        let flag_res = try bsfa_vp9_frame_flags(slice)
+        let is_key = match flag_res {
+            .Ok(flags) => flags.1
+            .Err(_) => if is_last { pkt.keyframe } else { false }
+        }
+        if is_last {
+            out.push(media.core.Packet {
+                stream_index: pkt.stream_index
+                timing: pkt.timing
+                pos: pkt.pos
+                keyframe: pkt.keyframe || is_key
+                corrupt: pkt.corrupt
+                discard: pkt.discard
+                data: move bytes
+                side_data: std.mem.replace(mut pkt.side_data, [])
+            })
+        } else {
+            out.push(media.core.Packet {
+                stream_index: pkt.stream_index
+                timing: media.core.Timestamp {
+                    pts: .None
+                    dts: .None
+                    duration: .None
+                    time_base: pkt.timing.time_base
+                }
+                pos: pkt.pos
+                keyframe: is_key
+                corrupt: pkt.corrupt
+                discard: false
+                data: move bytes
+                side_data: []
+            })
+        }
+        off += sz
+    }
+    out
+}
+
+/// Flushes `Vp9SuperframeSplitBsf` (no buffered packets).
+pub fn Vp9SuperframeSplitBsf.flush(mut _bsf: Vp9SuperframeSplitBsf) -> Vec<media.core.Packet> { [] }

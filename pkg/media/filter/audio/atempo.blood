@@ -1,0 +1,813 @@
+/// `atempo`: clean-room WSOLA (Waveform Similarity Overlap-Add) pitch-preserving audio tempo filter.
+///
+/// Accepts `tempo` in `0.125..=100.0`, automatically chaining `0.5` / `2.0` stages whenever
+/// `tempo < 0.5` or `tempo > 2.0`. Uses multi-channel phase-preserving cross-correlation search,
+/// exact 50%-overlap periodic Hann COLA windowing, PTS rescaling (`pts / tempo`), and `flush()`
+/// tail draining. Supports all PCM/float sample formats accepted by `audio/common.blood`
+/// (`F32p`, `F64p`, `S16`, etc.) and validates channel layouts via `channels_checked()`.
+namespace media.filter
+
+priv const FA2_TEMPO_MIN: f64 = 0.125
+priv const FA2_TEMPO_MAX: f64 = 100.0
+priv const FA2_MAX_WIN_LEN: u64 = 4_096
+priv const FA2_MIN_WIN_LEN: u64 = 64
+priv const FA2_MAX_SEARCH: u64 = 1_024
+priv const FA2_MIN_SEARCH: u64 = 16
+priv const FA2_COMPACT_MIN: u64 = 4_096
+
+/// Configuration for `atempo` (8 bytes, `<= 64`).
+@derive(Copy, Show)
+pub struct AtempoOptions {
+    /// Tempo factor in `[0.125, 100.0]` (`> 1.0` faster/shorter, `< 1.0` slower/longer).
+    pub tempo: f64 = 1.0
+}
+
+priv struct Fa2WsolaStage {
+    priv tempo: f64
+    priv channels: u64
+    priv win_len: u64
+    priv hop_out: u64
+    priv search_radius: u64
+    priv window: Vec<f64>
+    priv in_buf: Vec<Vec<f64>>
+    priv in_read: u64
+    priv buf_base_abs: u64
+    priv ola_buf: Vec<Vec<f64>>
+    priv prev_match_abs: u64
+    priv ideal_in_abs: f64
+    priv started: bool
+    priv total_in: u64
+    priv total_out: u64
+}
+
+/// Stateful multi-stage WSOLA audio tempo processor.
+pub struct AtempoState {
+    pub options: AtempoOptions
+    priv stages: Vec<Fa2WsolaStage>
+    priv configured: bool
+    priv sample_rate: u32
+    priv format: media.core.SampleFormat
+    priv layout: media.core.ChannelLayout
+    priv channels: u16
+    priv next_pts: i64
+    priv total_output_bytes: u64
+    priv last_side_data: Vec<media.core.SideData>
+}
+
+priv fn fa2_validate_atempo_options(opts: AtempoOptions) fails { media.core.Error } {
+    if !std.f64.is_finite(opts.tempo) || opts.tempo < FA2_TEMPO_MIN || opts.tempo > FA2_TEMPO_MAX {
+        fail .InvalidArgument
+    }
+}
+
+/// Parses `atempo` filter arguments (`tempo`, positional or named, `0.125..=100.0`).
+pub fn parse_atempo_args(args: [Arg]) -> AtempoOptions fails { media.core.Error } {
+    let opts = AtempoOptions {}
+    let saw_pos = false
+    for arg in args {
+        match arg.key {
+            .None => {
+                if saw_pos {
+                    fail .InvalidArgument
+                }
+                opts.tempo = fv_parse_f64(arg.value)?
+                saw_pos = true
+            }
+            .Some(k) => match k {
+                "tempo" => {
+                    opts.tempo = fv_parse_f64(arg.value)?
+                    saw_pos = true
+                }
+                _ => fail .InvalidArgument
+            }
+        }
+    }
+    fa2_validate_atempo_options(opts)?
+    opts
+}
+
+/// Decomposes `tempo` in `[0.125, 100.0]` into cascaded stage factors each in `[0.5, 2.0]`.
+pub fn decompose_atempo_stages(tempo: f64) -> Vec<f64> fails { media.core.Error } {
+    if !std.f64.is_finite(tempo) || tempo < FA2_TEMPO_MIN || tempo > FA2_TEMPO_MAX {
+        fail .InvalidArgument
+    }
+    let out: Vec<f64> = []
+    let rem = tempo
+    while rem < 0.5 && out.len() < 16 {
+        out.push(0.5)
+        rem *= 2.0
+    }
+    while rem > 2.0 && out.len() < 16 {
+        out.push(2.0)
+        rem *= 0.5
+    }
+    out.push(std.f64.clamp(rem, 0.5, 2.0))
+    out
+}
+
+/// Creates a new `AtempoState` after validating `options.tempo`.
+pub fn AtempoState.new(options: AtempoOptions) -> AtempoState fails { media.core.Error } {
+    fa2_validate_atempo_options(options)?
+    AtempoState {
+        options
+        stages: []
+        configured: false
+        sample_rate: 0
+        format: .Unknown
+        layout: .Unspecified { channels: 0 }
+        channels: 0
+        next_pts: 0
+        total_output_bytes: 0
+        last_side_data: []
+    }
+}
+
+priv fn fa2_stage_dims(sample_rate: u32) -> (u64, u64, u64) {
+    let raw_win = std.f64.round(sample_rate.to_f64() * 0.04).to_u64()
+    let clamped_win = if raw_win < FA2_MIN_WIN_LEN {
+        FA2_MIN_WIN_LEN
+    } else if raw_win > FA2_MAX_WIN_LEN {
+        FA2_MAX_WIN_LEN
+    } else {
+        raw_win
+    }
+    // Force even length so 50%-overlap periodic Hann window satisfies exact COLA (`w[n] + w[n + H] == 1`).
+    let win_len = clamped_win + (clamped_win % 2)
+    let hop_out = win_len / 2
+    let raw_sr = std.f64.round(sample_rate.to_f64() * 0.015).to_u64()
+    let search_radius = if raw_sr < FA2_MIN_SEARCH {
+        FA2_MIN_SEARCH
+    } else if raw_sr > FA2_MAX_SEARCH {
+        FA2_MAX_SEARCH
+    } else {
+        raw_sr
+    }
+    (win_len, hop_out, search_radius)
+}
+
+priv fn fa2_stage_init_bytes(sample_rate: u32, channels: u64) -> u64 fails { media.core.Error } {
+    let (win_len, hop_out, _) = fa2_stage_dims(sample_rate)
+    let ob = fv_checked_mul(fv_checked_mul(hop_out, channels)?, 8)?
+    let wb = fv_checked_mul(win_len, 8)?
+    fv_checked_add(ob, wb)?
+}
+
+priv fn fa2_stage_new(tempo: f64, sample_rate: u32, channels: u64) -> Fa2WsolaStage {
+    let (win_len, hop_out, search_radius) = fa2_stage_dims(sample_rate)
+    let window: Vec<f64> = Vec.with_capacity(win_len)
+    let inv_n = std.f64.TAU / win_len.to_f64()
+    for n in 0u64..win_len {
+        window.push(0.5 * (1.0 - std.f64.cos(inv_n * n.to_f64())))
+    }
+    let in_buf: Vec<Vec<f64>> = Vec.with_capacity(channels)
+    let ola_buf: Vec<Vec<f64>> = Vec.with_capacity(channels)
+    for _ in 0u64..channels {
+        in_buf.push([])
+        ola_buf.push(Vec.filled(hop_out, 0.0))
+    }
+    Fa2WsolaStage {
+        tempo
+        channels
+        win_len
+        hop_out
+        search_radius
+        window: move window
+        in_buf: move in_buf
+        in_read: 0
+        buf_base_abs: 0
+        ola_buf: move ola_buf
+        prev_match_abs: 0
+        ideal_in_abs: 0.0
+        started: false
+        total_in: 0
+        total_out: 0
+    }
+}
+
+priv fn fa2_stage_clone(st: Fa2WsolaStage) -> Fa2WsolaStage {
+    let ib: Vec<Vec<f64>> = Vec.with_capacity(st.in_buf.len())
+    for ch in st.in_buf {
+        ib.push(ch.clone())
+    }
+    let ob: Vec<Vec<f64>> = Vec.with_capacity(st.ola_buf.len())
+    for ch in st.ola_buf {
+        ob.push(ch.clone())
+    }
+    Fa2WsolaStage {
+        tempo: st.tempo
+        channels: st.channels
+        win_len: st.win_len
+        hop_out: st.hop_out
+        search_radius: st.search_radius
+        window: st.window.clone()
+        in_buf: move ib
+        in_read: st.in_read
+        buf_base_abs: st.buf_base_abs
+        ola_buf: move ob
+        prev_match_abs: st.prev_match_abs
+        ideal_in_abs: st.ideal_in_abs
+        started: st.started
+        total_in: st.total_in
+        total_out: st.total_out
+    }
+}
+
+priv fn fa2_stage_avail_end_abs(st: Fa2WsolaStage) -> u64 {
+    st.buf_base_abs + (st.in_buf[0].len() - st.in_read)
+}
+
+priv fn fa2_stage_sample(st: Fa2WsolaStage, ch: u64, abs_idx: u64) -> f64 {
+    let end_abs = fa2_stage_avail_end_abs(st)
+    if abs_idx < st.buf_base_abs || abs_idx >= end_abs {
+        0.0
+    } else {
+        st.in_buf[ch][st.in_read + (abs_idx - st.buf_base_abs)]
+    }
+}
+
+priv fn fa2_stage_buffered_bytes(st: Fa2WsolaStage) -> u64 fails { media.core.Error } {
+    let per_ch = st.in_buf[0].len()
+    let ib = fv_checked_mul(fv_checked_mul(per_ch, st.channels)?, 8)?
+    let ob = fv_checked_mul(fv_checked_mul(st.hop_out, st.channels)?, 8)?
+    let wb = fv_checked_mul(st.window.len(), 8)?
+    fv_checked_add(fv_checked_add(ib, ob)?, wb)?
+}
+
+priv fn fa2_stages_bytes_except(stages: [Fa2WsolaStage], skip: u64) -> u64 fails { media.core.Error } {
+    let total: u64 = 0
+    for i in 0u64..stages.len() {
+        if i == skip {
+            continue
+        }
+        total = fv_checked_add(total, fa2_stage_buffered_bytes(stages[i])?)?
+    }
+    total
+}
+
+priv fn fa2_stage_compact(mut st: Fa2WsolaStage) {
+    let len0 = st.in_buf[0].len()
+    if st.in_read < FA2_COMPACT_MIN && st.in_read * 2 < len0 {
+        return
+    }
+    let keep = len0 - st.in_read
+    for ch in 0u64..st.channels {
+        let next: Vec<f64> = Vec.with_capacity(keep)
+        for i in st.in_read..len0 {
+            next.push(st.in_buf[ch][i])
+        }
+        st.in_buf[ch] = move next
+    }
+    st.in_read = 0
+}
+
+priv fn fa2_stage_discard_before(mut st: Fa2WsolaStage, keep_from_abs: u64) {
+    if keep_from_abs <= st.buf_base_abs {
+        return
+    }
+    let end_abs = fa2_stage_avail_end_abs(st)
+    let clamped = if keep_from_abs > end_abs { end_abs } else { keep_from_abs }
+    let adv = clamped - st.buf_base_abs
+    st.in_read += adv
+    st.buf_base_abs = clamped
+    fa2_stage_compact(mut st)
+}
+
+/// Computes multi-channel normalized cross-correlation proxy `dot / sqrt(e_c)` between the
+/// natural continuation `[tmpl_abs..tmpl_abs + len)` and candidate `[cand_abs..cand_abs + len)`.
+priv fn fa2_xcorr_score(
+    st: Fa2WsolaStage,
+    tmpl_abs: u64,
+    cand_abs: u64,
+    len: u64,
+    step: u64,
+) -> f64 {
+    let dot: f64 = 0.0
+    let e_c: f64 = 0.0
+    for ch in 0u64..st.channels {
+        let k: u64 = 0
+        while k < len {
+            let t = fa2_stage_sample(st, ch, tmpl_abs + k)
+            let c = fa2_stage_sample(st, ch, cand_abs + k)
+            dot += t * c
+            e_c += c * c
+            k += step
+        }
+    }
+    if e_c <= 1e-24 {
+        -1.0e30
+    } else {
+        dot / std.f64.sqrt(e_c)
+    }
+}
+
+priv fn fa2_stage_best_match(
+    st: Fa2WsolaStage,
+    ideal_start: u64,
+    lo_abs: u64,
+    hi_abs: u64,
+) -> u64 {
+    if lo_abs >= hi_abs {
+        return lo_abs
+    }
+    let tmpl_abs = st.prev_match_abs + st.hop_out
+    let corr_len = st.hop_out
+    // Check template energy once; skip search on silence to avoid wandering.
+    let e_t: f64 = 0.0
+    let check_step: u64 = if corr_len > 256 { 4 } else { 1 }
+    for ch in 0u64..st.channels {
+        let k: u64 = 0
+        while k < corr_len {
+            let t = fa2_stage_sample(st, ch, tmpl_abs + k)
+            e_t += t * t
+            k += check_step
+        }
+    }
+    if e_t <= 1e-24 {
+        return if ideal_start < lo_abs { lo_abs } else if ideal_start > hi_abs { hi_abs } else { ideal_start }
+    }
+
+    let coarse_step: u64 = if (hi_abs - lo_abs) > 128 && corr_len >= 128 { 4 } else { 1 }
+    let best_pos = lo_abs
+    let best_score = std.f64.NEG_INFINITY
+    let pos = lo_abs
+    while pos <= hi_abs {
+        let dist = if pos >= ideal_start { (pos - ideal_start).to_f64() } else { (ideal_start - pos).to_f64() }
+        let sc = fa2_xcorr_score(st, tmpl_abs, pos, corr_len, coarse_step) - dist * 1e-9
+        if sc > best_score {
+            best_score = sc
+            best_pos = pos
+        }
+        pos += coarse_step
+    }
+
+    if coarse_step > 1 {
+        let r_lo = if best_pos > lo_abs + coarse_step { best_pos - coarse_step } else { lo_abs }
+        let r_hi = if best_pos + coarse_step < hi_abs { best_pos + coarse_step } else { hi_abs }
+        let fine_best = best_pos
+        let fine_score = std.f64.NEG_INFINITY
+        for p in r_lo..=r_hi {
+            let dist = if p >= ideal_start { (p - ideal_start).to_f64() } else { (ideal_start - p).to_f64() }
+            let sc = fa2_xcorr_score(st, tmpl_abs, p, corr_len, 1) - dist * 1e-9
+            if sc > fine_score {
+                fine_score = sc
+                fine_best = p
+            }
+        }
+        fine_best
+    } else {
+        best_pos
+    }
+}
+
+priv fn fa2_stage_process(
+    mut st: Fa2WsolaStage,
+    input: Vec<Vec<f64>>,
+    max_buf_bytes: u64,
+) -> Vec<Vec<f64>> fails { media.core.Error } {
+    let n_in = if input.is_empty() { 0u64 } else { input[0].len() }
+    if n_in > 0 {
+        let cur_b = fa2_stage_buffered_bytes(st)?
+        let add_b = fv_checked_mul(fv_checked_mul(n_in, st.channels)?, 8)?
+        media.core.check_byte_limit(fv_checked_add(cur_b, add_b)?, max_buf_bytes)?
+        for ch in 0u64..st.channels {
+            for s in input[ch] {
+                st.in_buf[ch].push(s)
+            }
+        }
+        st.total_in = fv_checked_add(st.total_in, n_in)?
+    }
+
+    let out: Vec<Vec<f64>> = Vec.with_capacity(st.channels)
+    for _ in 0u64..st.channels {
+        out.push([])
+    }
+    let hop = st.hop_out
+    let win = st.win_len
+    let sr = st.search_radius
+    let hop_in_f = hop.to_f64() * st.tempo
+
+    loop {
+        let end_abs = fa2_stage_avail_end_abs(st)
+        if !st.started {
+            if end_abs < st.buf_base_abs + win {
+                break
+            }
+            let next_out_n = fv_checked_add(out[0].len(), hop)?
+            media.core.check_byte_limit(fv_checked_mul(fv_checked_mul(next_out_n, st.channels)?, 8)?, max_buf_bytes)?
+            for ch in 0u64..st.channels {
+                for k in 0u64..hop {
+                    out[ch].push(fa2_stage_sample(st, ch, k))
+                    st.ola_buf[ch][k] = fa2_stage_sample(st, ch, hop + k) * st.window[hop + k]
+                }
+            }
+            st.prev_match_abs = 0
+            st.ideal_in_abs = hop_in_f
+            st.started = true
+            st.total_out = fv_checked_add(st.total_out, hop)?
+            continue
+        }
+
+        let ideal_f = std.f64.round(st.ideal_in_abs)
+        if !std.f64.is_finite(ideal_f) || ideal_f < 0.0 || ideal_f >= 18_446_744_073_709_551_616.0 {
+            fail .LimitExceeded
+        }
+        let ideal = ideal_f.to_u64()
+        let need_end = fv_checked_add(fv_checked_add(ideal, sr)?, win)?
+        let tmpl_end = fv_checked_add(st.prev_match_abs, win)?
+        let req = if need_end > tmpl_end { need_end } else { tmpl_end }
+        if end_abs < req {
+            break
+        }
+        let next_out_n = fv_checked_add(out[0].len(), hop)?
+        media.core.check_byte_limit(fv_checked_mul(fv_checked_mul(next_out_n, st.channels)?, 8)?, max_buf_bytes)?
+        let lo = if ideal > st.buf_base_abs + sr { ideal - sr } else { st.buf_base_abs }
+        let hi_cand = ideal + sr
+        let max_hi = end_abs - win
+        let hi = if hi_cand < max_hi { hi_cand } else { max_hi }
+        let best = fa2_stage_best_match(st, ideal, lo, hi)
+        for ch in 0u64..st.channels {
+            for k in 0u64..hop {
+                let s0 = st.ola_buf[ch][k] + fa2_stage_sample(st, ch, best + k) * st.window[k]
+                out[ch].push(s0)
+                st.ola_buf[ch][k] = fa2_stage_sample(st, ch, best + hop + k) * st.window[hop + k]
+            }
+        }
+        st.prev_match_abs = best
+        st.ideal_in_abs += hop_in_f
+        st.total_out = fv_checked_add(st.total_out, hop)?
+
+        let next_ideal_f = std.f64.round(st.ideal_in_abs)
+        if !std.f64.is_finite(next_ideal_f) || next_ideal_f < 0.0 || next_ideal_f >= 18_446_744_073_709_551_616.0 {
+            fail .LimitExceeded
+        }
+        let next_ideal = next_ideal_f.to_u64()
+        let keep_search = if next_ideal > sr { next_ideal - sr } else { 0u64 }
+        let keep_tmpl = st.prev_match_abs + hop
+        let keep = if keep_search < keep_tmpl { keep_search } else { keep_tmpl }
+        fa2_stage_discard_before(mut st, keep)
+    }
+    out
+}
+
+priv fn fa2_stage_flush(mut st: Fa2WsolaStage, max_out_bytes: u64) -> Vec<Vec<f64>> fails { media.core.Error } {
+    let out: Vec<Vec<f64>> = Vec.with_capacity(st.channels)
+    for _ in 0u64..st.channels {
+        out.push([])
+    }
+    if st.total_in == 0 {
+        return out
+    }
+    let target_f = std.f64.round(st.total_in.to_f64() / st.tempo)
+    if !std.f64.is_finite(target_f) || target_f < 0.0 || target_f >= 18_446_744_073_709_551_616.0 {
+        fail .LimitExceeded
+    }
+    let target_total = target_f.to_u64()
+    let target_clamped = if target_total == 0 { 1u64 } else { target_total }
+    let end_abs = fa2_stage_avail_end_abs(st)
+    let hop = st.hop_out
+    let win = st.win_len
+    let sr = st.search_radius
+    let hop_in_f = hop.to_f64() * st.tempo
+
+    if !st.started {
+        let avail = end_abs - st.buf_base_abs
+        if avail > 0 {
+            let emit = if target_clamped < avail { target_clamped } else { avail }
+            media.core.check_byte_limit(fv_checked_mul(fv_checked_mul(emit, st.channels)?, 8)?, max_out_bytes)?
+            for ch in 0u64..st.channels {
+                for k in 0u64..emit {
+                    out[ch].push(fa2_stage_sample(st, ch, st.buf_base_abs + k))
+                }
+            }
+            st.total_out = emit
+        }
+        for ch in 0u64..st.channels {
+            st.in_buf[ch].clear()
+        }
+        st.in_read = 0
+        st.buf_base_abs = end_abs
+        st.total_in = 0
+        st.total_out = 0
+        return out
+    }
+
+    // Drain remaining overlap-add hops up to `target_clamped` (zero-padding past `end_abs`).
+    while st.total_out < target_clamped {
+        let ideal_f = std.f64.round(st.ideal_in_abs)
+        if !std.f64.is_finite(ideal_f) || ideal_f < 0.0 || ideal_f >= 18_446_744_073_709_551_616.0 {
+            fail .LimitExceeded
+        }
+        let ideal = ideal_f.to_u64()
+        let rem_out = target_clamped - st.total_out
+        if ideal >= end_abs {
+            // Emit remaining windowed tail from `ola_buf`.
+            let emit = if rem_out < hop { rem_out } else { hop }
+            let cur_out_b = fv_checked_mul(fv_checked_mul(out[0].len() + emit, st.channels)?, 8)?
+            media.core.check_byte_limit(cur_out_b, max_out_bytes)?
+            for ch in 0u64..st.channels {
+                for k in 0u64..emit {
+                    out[ch].push(st.ola_buf[ch][k])
+                    st.ola_buf[ch][k] = 0.0
+                }
+            }
+            st.total_out += emit
+            break
+        }
+        let best = if end_abs >= win {
+            let lo = if ideal > st.buf_base_abs + sr { ideal - sr } else { st.buf_base_abs }
+            let max_hi = end_abs - win
+            let hi = if ideal + sr < max_hi { ideal + sr } else { max_hi }
+            if lo <= hi { fa2_stage_best_match(st, ideal, lo, hi) } else { ideal }
+        } else {
+            ideal
+        }
+        let emit = if rem_out < hop { rem_out } else { hop }
+        let cur_out_b = fv_checked_mul(fv_checked_mul(out[0].len() + emit, st.channels)?, 8)?
+        media.core.check_byte_limit(cur_out_b, max_out_bytes)?
+        for ch in 0u64..st.channels {
+            for k in 0u64..emit {
+                let s0 = st.ola_buf[ch][k] + fa2_stage_sample(st, ch, best + k) * st.window[k]
+                out[ch].push(s0)
+            }
+            for k in 0u64..hop {
+                st.ola_buf[ch][k] = fa2_stage_sample(st, ch, best + hop + k) * st.window[hop + k]
+            }
+        }
+        st.prev_match_abs = best
+        st.ideal_in_abs += hop_in_f
+        st.total_out += emit
+    }
+
+    for ch in 0u64..st.channels {
+        st.in_buf[ch].clear()
+        for k in 0u64..hop {
+            st.ola_buf[ch][k] = 0.0
+        }
+    }
+    st.in_read = 0
+    st.buf_base_abs = end_abs
+    st.total_in = 0
+    st.total_out = 0
+    st.started = false
+    st.ideal_in_abs = 0.0
+    st.prev_match_abs = 0
+    out
+}
+
+priv fn fa2_scale_initial_pts(
+    timing: media.core.Timestamp,
+    out_tb: media.core.Rational,
+    tempo: f64,
+) -> i64 fails { media.core.Error } {
+    match timing.pts {
+        .Some(p) => {
+            if !timing.time_base.is_positive() {
+                return 0
+            }
+            let in_samples = media.core.rescale_ts(p, timing.time_base, out_tb, .NearHalfUp)?
+            if tempo == 1.0 {
+                return in_samples
+            }
+            let scaled = std.f64.round(in_samples.to_f64() / tempo)
+            if !std.f64.is_finite(scaled) || scaled > 9_223_372_036_854_774_784.0 || scaled < -9_223_372_036_854_775_808.0 {
+                fail .LimitExceeded
+            }
+            scaled.to_i64()
+        }
+        .None => 0
+    }
+}
+
+priv fn fa2_clone_stages(stages: [Fa2WsolaStage]) -> Vec<Fa2WsolaStage> {
+    let out: Vec<Fa2WsolaStage> = Vec.with_capacity(stages.len())
+    for s in stages {
+        out.push(fa2_stage_clone(s))
+    }
+    out
+}
+
+/// Processes one `AudioFrame`, returning a time-stretched `AudioFrame` once enough samples are ready
+/// (or `.None` while priming the WSOLA overlap buffer). Preserves `state` intact on error.
+pub fn AtempoState.process(
+    mut state: AtempoState,
+    move frame: media.core.AudioFrame,
+    limits: media.core.Limits,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    fa2_validate_atempo_options(state.options)?
+    let ch = fa_validate_audio_frame(frame, limits)?
+    let sd_bytes = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let out_tb = media.core.Rational { num: 1, den: frame.sample_rate.to_i64() }
+
+    if state.configured {
+        if frame.sample_rate != state.sample_rate
+            || frame.format != state.format
+            || frame.layout != state.layout
+            || ch != state.channels {
+            fail .InvalidArgument
+        }
+    }
+
+    let bps = frame.format.bytes_per_sample().to_u64()
+    let in_count = frame.sample_count.to_u64()
+    let in_pcm_b = fv_checked_mul(fv_checked_mul(in_count, ch.to_u64())?, bps)?
+    media.core.check_byte_limit(in_pcm_b, limits.max_frame_bytes)?
+    let in_frame_b = fv_checked_add(in_pcm_b, sd_bytes)?
+    media.core.check_byte_limit(fv_checked_add(state.total_output_bytes, in_frame_b)?, limits.max_output_bytes)?
+
+    let init_pts = if state.configured {
+        state.next_pts
+    } else {
+        fa2_scale_initial_pts(frame.timing, out_tb, state.options.tempo)?
+    }
+
+    // Identity fast path (`tempo == 1.0`): bit-exact sample values and zero latency.
+    if state.options.tempo == 1.0 {
+        let next_pts = exec_checked_add_i64(init_pts, in_count.to_i64())?
+        let planar = fa_frame_to_planar(frame, limits)?
+        let count = if planar.is_empty() { 0u64 } else { planar[0].len() }
+        let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+        let new_total = fv_checked_add(state.total_output_bytes, in_frame_b)?
+        let timing = media.core.Timestamp {
+            pts: .Some(init_pts)
+            dts: .Some(init_pts)
+            duration: .Some(count.to_i64())
+            time_base: out_tb
+        }
+        let out = fa_planar_to_frame(planar, frame.sample_rate, frame.format, frame.layout, timing, sd.clone(), limits)?
+        state.configured = true
+        state.sample_rate = frame.sample_rate
+        state.format = frame.format
+        state.layout = frame.layout
+        state.channels = ch
+        state.next_pts = next_pts
+        state.total_output_bytes = new_total
+        state.last_side_data = move sd
+        return .Some(move out)
+    }
+
+    // Pre-check stage chain depth and initial stage allocation bytes BEFORE allocating stages or planar PCM.
+    let factors: Vec<f64> = if !state.configured {
+        let fs = decompose_atempo_stages(state.options.tempo)?
+        if fs.len().to_u32() > limits.max_depth {
+            fail .LimitExceeded
+        }
+        let per_stage_b = fa2_stage_init_bytes(frame.sample_rate, ch.to_u64())?
+        media.core.check_byte_limit(per_stage_b, limits.max_frame_bytes)?
+        let all_init_b = fv_checked_mul(per_stage_b, fs.len())?
+        let need_init = fv_checked_add(fv_checked_add(state.total_output_bytes, sd_bytes)?, all_init_b)?
+        media.core.check_byte_limit(need_init, limits.max_output_bytes)?
+        move fs
+    } else {
+        []
+    }
+
+    let planar = fa_frame_to_planar(frame, limits)?
+    let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+    let work_stages: Vec<Fa2WsolaStage> = if state.configured {
+        fa2_clone_stages(state.stages)
+    } else {
+        let built: Vec<Fa2WsolaStage> = Vec.with_capacity(factors.len())
+        for f in factors {
+            built.push(fa2_stage_new(f, frame.sample_rate, ch.to_u64()))
+        }
+        move built
+    }
+
+    let cur = move planar
+    for i in 0u64..work_stages.len() {
+        let other_b = fa2_stages_bytes_except(work_stages, i)?
+        let used = fv_checked_add(fv_checked_add(state.total_output_bytes, sd_bytes)?, other_b)?
+        media.core.check_byte_limit(used, limits.max_output_bytes)?
+        let rem = limits.max_output_bytes - used
+        let budget = if limits.max_frame_bytes < rem { limits.max_frame_bytes } else { rem }
+        cur = fa2_stage_process(mut work_stages[i], cur, budget)?
+    }
+
+    let total_buf = fa2_stages_bytes_except(work_stages, work_stages.len())?
+    media.core.check_byte_limit(fv_checked_add(state.total_output_bytes, total_buf)?, limits.max_output_bytes)?
+
+    let count = if cur.is_empty() { 0u64 } else { cur[0].len() }
+    if count == 0 {
+        state.configured = true
+        state.sample_rate = frame.sample_rate
+        state.format = frame.format
+        state.layout = frame.layout
+        state.channels = ch
+        state.next_pts = init_pts
+        state.stages = move work_stages
+        state.last_side_data = move sd
+        return .None
+    }
+    if count > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let pcm_b = fv_checked_mul(fv_checked_mul(count, ch.to_u64())?, bps)?
+    media.core.check_byte_limit(pcm_b, limits.max_frame_bytes)?
+    let frame_b = fv_checked_add(pcm_b, sd_bytes)?
+    let new_total = fv_checked_add(state.total_output_bytes, frame_b)?
+    media.core.check_byte_limit(new_total, limits.max_output_bytes)?
+    let next_pts = exec_checked_add_i64(init_pts, count.to_i64())?
+    let timing = media.core.Timestamp {
+        pts: .Some(init_pts)
+        dts: .Some(init_pts)
+        duration: .Some(count.to_i64())
+        time_base: out_tb
+    }
+    let out = fa_planar_to_frame(cur, frame.sample_rate, frame.format, frame.layout, timing, sd.clone(), limits)?
+
+    state.configured = true
+    state.sample_rate = frame.sample_rate
+    state.format = frame.format
+    state.layout = frame.layout
+    state.channels = ch
+    state.next_pts = next_pts
+    state.total_output_bytes = new_total
+    state.stages = move work_stages
+    state.last_side_data = move sd
+    .Some(move out)
+}
+
+/// Flushes all buffered WSOLA tail samples across every cascaded stage at end-of-stream.
+/// Preserves `state` intact on error.
+pub fn AtempoState.flush(
+    mut state: AtempoState,
+    limits: media.core.Limits,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    if !state.configured || state.stages.is_empty() {
+        return .None
+    }
+    let sd_b = fv2_side_data_bytes_checked(state.last_side_data, limits)?
+    let base_used = fv_checked_add(state.total_output_bytes, sd_b)?
+    media.core.check_byte_limit(base_used, limits.max_output_bytes)?
+    let work_stages = fa2_clone_stages(state.stages)
+    let ch = state.channels.to_u64()
+    let acc: Vec<Vec<f64>> = Vec.with_capacity(ch)
+    for _ in 0u64..ch {
+        acc.push([])
+    }
+    let n = work_stages.len()
+    for i in 0u64..n {
+        let acc_b = fv_checked_mul(fv_checked_mul(acc[0].len(), ch)?, 8)?
+        let other_i = fa2_stages_bytes_except(work_stages, i)?
+        let used_i = fv_checked_add(fv_checked_add(base_used, acc_b)?, other_i)?
+        media.core.check_byte_limit(used_i, limits.max_output_bytes)?
+        let rem_i = limits.max_output_bytes - used_i
+        let budget_i = if limits.max_frame_bytes < rem_i { limits.max_frame_bytes } else { rem_i }
+        let cur = fa2_stage_flush(mut work_stages[i], budget_i)?
+        for j in (i + 1)..n {
+            if !cur.is_empty() && !cur[0].is_empty() {
+                let other_j = fa2_stages_bytes_except(work_stages, j)?
+                let used_j = fv_checked_add(fv_checked_add(base_used, acc_b)?, other_j)?
+                media.core.check_byte_limit(used_j, limits.max_output_bytes)?
+                let rem_j = limits.max_output_bytes - used_j
+                let budget_j = if limits.max_frame_bytes < rem_j { limits.max_frame_bytes } else { rem_j }
+                cur = fa2_stage_process(mut work_stages[j], cur, budget_j)?
+            }
+        }
+        if !cur.is_empty() && !cur[0].is_empty() {
+            let new_len = fv_checked_add(acc[0].len(), cur[0].len())?
+            let new_acc_b = fv_checked_mul(fv_checked_mul(new_len, ch)?, 8)?
+            media.core.check_byte_limit(new_acc_b, limits.max_frame_bytes)?
+            media.core.check_byte_limit(fv_checked_add(base_used, new_acc_b)?, limits.max_output_bytes)?
+            for c in 0u64..ch {
+                for s in cur[c] {
+                    acc[c].push(s)
+                }
+            }
+        }
+    }
+    let count = if acc.is_empty() { 0u64 } else { acc[0].len() }
+    if count == 0 {
+        state.stages = move work_stages
+        return .None
+    }
+    if count > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let bps = state.format.bytes_per_sample().to_u64()
+    let pcm_b = fv_checked_mul(fv_checked_mul(count, ch)?, bps)?
+    media.core.check_byte_limit(pcm_b, limits.max_frame_bytes)?
+    let new_total = fv_checked_add(base_used, pcm_b)?
+    media.core.check_byte_limit(new_total, limits.max_output_bytes)?
+    let out_tb = media.core.Rational { num: 1, den: state.sample_rate.to_i64() }
+    let next_pts = exec_checked_add_i64(state.next_pts, count.to_i64())?
+    let timing = media.core.Timestamp {
+        pts: .Some(state.next_pts)
+        dts: .Some(state.next_pts)
+        duration: .Some(count.to_i64())
+        time_base: out_tb
+    }
+    let out = fa_planar_to_frame(
+        acc,
+        state.sample_rate,
+        state.format,
+        state.layout,
+        timing,
+        state.last_side_data.clone(),
+        limits,
+    )?
+    state.stages = move work_stages
+    state.next_pts = next_pts
+    state.total_output_bytes = new_total
+    .Some(move out)
+}
