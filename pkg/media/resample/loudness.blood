@@ -215,6 +215,23 @@ priv fn build_true_peak_bank(oversample: u64) -> Vec<f64> {
     bank_rev
 }
 
+/// Transposes `bank_rev[p * taps + k]` into `bank_t[k * oversample + p]` for zero-reduce SIMD.
+priv fn transpose_true_peak_bank(bank_rev: [f64], oversample: u64) -> Vec<f64> {
+    let taps = TRUE_PEAK_TAPS
+    let out: Vec<f64> = Vec.filled(taps * oversample, 0.0)
+    for k in 0u64..taps {
+        let d_base = k * oversample
+        for p in 0u64..oversample {
+            out[d_base + p] = bank_rev[p * taps + k]
+        }
+    }
+    out
+}
+
+/// Safe amplitude bound below `f64.MAX` so 16-tap FIR sums (`sum |w| < 4`) and K-weighting
+/// biquads cannot overflow into `Inf`/`NaN` during a block-checked fast pass.
+priv const TP_FAST_MAX_SAFE: f64 = 1.0e140
+
 /// Streaming ITU-R BS.1770-4/5 & EBU R128 loudness and oversampled true-peak meter.
 pub struct LoudnessMeter {
     priv sample_rate: u32
@@ -241,9 +258,11 @@ pub struct LoudnessMeter {
     priv gated_mom: Vec<f64>
     priv gated_st: Vec<f64>
     priv tp_bank_rev: Vec<f64>
+    priv tp_bank_t: Vec<f64>
     priv tp_hist: Vec<f64>
     priv tp_pos: u64
     priv tp_peak: Vec<f64>
+    priv tp_hist_safe: bool = true
 }
 
 /// Creates a `LoudnessMeter` for `sample_rate` and `layout`.
@@ -285,6 +304,8 @@ pub fn LoudnessMeter.new(
         s1_state.push(BiquadState { z1: 0.0, z2: 0.0 })
         s2_state.push(BiquadState { z1: 0.0, z2: 0.0 })
     }
+    let bank_rev = build_true_peak_bank(oversample)
+    let bank_t = transpose_true_peak_bank(bank_rev.view_of(), oversample)
 
     LoudnessMeter {
         sample_rate
@@ -310,10 +331,12 @@ pub fn LoudnessMeter.new(
         max_short_term: std.f64.NEG_INFINITY
         gated_mom: []
         gated_st: []
-        tp_bank_rev: build_true_peak_bank(oversample)
+        tp_bank_rev: move bank_rev
+        tp_bank_t: move bank_t
         tp_hist: Vec.filled(tp_hist_elems, 0.0)
         tp_pos: 0
         tp_peak: Vec.filled(ch, 0.0)
+        tp_hist_safe: true
     }
 }
 
@@ -344,6 +367,7 @@ pub fn LoudnessMeter.reset(mut m: LoudnessMeter) {
         m.st_ring[i] = 0.0
     }
     m.tp_pos = 0
+    m.tp_hist_safe = true
     m.hop_count = 0
     m.hops_completed = 0
     m.mom_pos = 0
@@ -380,6 +404,97 @@ priv fn scan_true_peak_phases(bank_rev: Vec<f64>, oversample: u64, hist: Vec<f64
         }
     }
     peak
+}
+
+/// Evaluates a finite, bounded channel block's true peak via SIMD using a 32-sample stack bridge
+/// for the first `min(frames, 15)` outputs and zero-copy scanning across `src` for the rest.
+// Proof: `hist_ring` has `ch * 32` entries; `base + pos` and `base + next_pos + 15` stay `< base + 32`.
+@overflow(wrap)
+priv fn scan_true_peak_channel_fast(
+    bank_t: [f64],
+    oversample: u64,
+    mut hist_ring: [f64],
+    base: u64,
+    start_pos: u64,
+    src: [f64],
+    initial: f64,
+) -> f64 {
+    let frames = src.len()
+    if frames == 0 || base > hist_ring.len() || 32 > hist_ring.len() - base || start_pos >= TRUE_PEAK_TAPS {
+        return initial
+    }
+    let oldest = if start_pos + 1 == TRUE_PEAK_TAPS { 0u64 } else { start_pos + 1 }
+    let bridge: [f64; 30] = [0.0; 30]
+    for k in 0u64..15u64 {
+        bridge[k] = hist_ring[base + oldest + k]
+    }
+    let head = if frames < 15u64 { frames } else { 15u64 }
+    for k in 0u64..head {
+        bridge[15u64 + k] = src[k]
+    }
+    let peak = if oversample == 4 {
+        let p0 = tp_scan_4x_f64_simd(bank_t, bridge, head, initial)
+        if frames > 15u64 {
+            tp_scan_4x_f64_simd(bank_t, src, frames - 15u64, p0)
+        } else {
+            p0
+        }
+    } else {
+        let p0 = tp_scan_8x_f64_simd(bank_t, bridge, head, initial)
+        if frames > 15u64 {
+            tp_scan_8x_f64_simd(bank_t, src, frames - 15u64, p0)
+        } else {
+            p0
+        }
+    }
+    // Update the doubled ring buffer with the last `min(frames, 16)` samples.
+    let pos = start_pos
+    let start_i = if frames > TRUE_PEAK_TAPS { frames - TRUE_PEAK_TAPS } else { 0u64 }
+    if start_i > 0 {
+        pos = (start_pos + start_i) & 15u64
+    }
+    for i in start_i..frames {
+        let x = src[i]
+        hist_ring[base + pos] = x
+        hist_ring[base + pos + TRUE_PEAK_TAPS] = x
+        pos = (pos + 1u64) & 15u64
+    }
+    peak
+}
+
+/// Runs the two-stage K-weighting biquads on `src[start..start + count]` in registers, returning
+/// `(updated_s1, updated_s2, added_energy)`. Caller guarantees finite inputs `<= TP_FAST_MAX_SAFE`.
+// Proof: entry guard confirms `start <= src_all.len()` and `count <= src_all.len() - start` wrap-free.
+@overflow(wrap)
+priv fn k_weight_chunk_fast(
+    s1: Biquad,
+    s2: Biquad,
+    st1: BiquadState,
+    st2: BiquadState,
+    src_all: [f64],
+    start: u64,
+    count: u64,
+) -> (BiquadState, BiquadState, f64) {
+    if count == 0 || start > src_all.len() || count > src_all.len() - start {
+        return (st1, st2, 0.0)
+    }
+    let src = src_all[start..(start + count)]
+    let (b0_1, b1_1, b2_1, a1_1, a2_1) = (s1.b0, s1.b1, s1.b2, s1.a1, s1.a2)
+    let (a1_2, a2_2) = (s2.a1, s2.a2)
+    let (z1_1, z2_1) = (st1.z1, st1.z2)
+    let (z1_2, z2_2) = (st2.z1, st2.z2)
+    let acc = 0.0
+    for i in 0u64..count {
+        let x = src[i]
+        let y1 = b0_1 * x + z1_1
+        z1_1 = b1_1 * x - a1_1 * y1 + z2_1
+        z2_1 = b2_1 * x - a2_1 * y1
+        let y2 = y1 + z1_2
+        z1_2 = -2.0 * y1 - a1_2 * y2 + z2_2
+        z2_2 = y1 - a2_2 * y2
+        acc += y2 * y2
+    }
+    (BiquadState { z1: z1_1, z2: z2_1 }, BiquadState { z1: z1_2, z2: z2_2 }, acc)
 }
 
 /// Commits one completed 100 ms hop into the 400 ms momentary and 3 s short-term rings.
@@ -453,7 +568,63 @@ pub fn LoudnessMeter.process(mut m: LoudnessMeter, planar: Vec<Vec<f64>>) fails 
             fail .InvalidArgument
         }
     }
+    if frames == 0 {
+        return
+    }
     let stride = TRUE_PEAK_TAPS * 2
+    if m.tp_hist_safe && (m.oversample == 4 || m.oversample == 8) {
+        let all_safe = true
+        let raw_peaks: [f64; 16] = [0.0; 16]
+        if ch <= 16 {
+            for c in 0u64..ch {
+                let (ok, pk) = tp_block_max_finite_simd(planar[c].view_of(), TP_FAST_MAX_SAFE)
+                if !ok {
+                    all_safe = false
+                    break
+                }
+                raw_peaks[c] = pk
+            }
+        } else {
+            all_safe = false
+        }
+        if all_safe {
+            let start_pos = m.tp_pos
+            let bt = m.tp_bank_t.view_of()
+            let hr = m.tp_hist.view_of_mut()
+            for c in 0u64..ch {
+                let init = if raw_peaks[c] > m.tp_peak[c] { raw_peaks[c] } else { m.tp_peak[c] }
+                m.tp_peak[c] = scan_true_peak_channel_fast(bt, m.oversample, mut hr, c * stride, start_pos, planar[c].view_of(), init)
+            }
+            m.tp_pos = (start_pos + frames) & 15u64
+
+            let off: u64 = 0
+            while off < frames {
+                let need = m.hop_samples - m.hop_count
+                let rem = frames - off
+                let chunk = if rem < need { rem } else { need }
+                for c in 0u64..ch {
+                    if m.weights[c] != 0.0 && std.f64.is_finite(m.hop_sq[c]) {
+                        let (ns1, ns2, add) = k_weight_chunk_fast(m.stage1, m.stage2, m.s1_state[c], m.s2_state[c], planar[c].view_of(), off, chunk)
+                        if !std.f64.is_finite(add) || !biquad_state_finite(ns1) || !biquad_state_finite(ns2) {
+                            m.s1_state[c] = BiquadState { z1: 0.0, z2: 0.0 }
+                            m.s2_state[c] = BiquadState { z1: 0.0, z2: 0.0 }
+                            m.hop_sq[c] = std.f64.INFINITY
+                        } else {
+                            m.s1_state[c] = ns1
+                            m.s2_state[c] = ns2
+                            m.hop_sq[c] += add
+                        }
+                    }
+                }
+                off += chunk
+                m.hop_count += chunk
+                if m.hop_count == m.hop_samples {
+                    commit_hop(mut m)?
+                }
+            }
+            return
+        }
+    }
     for i in 0u64..frames {
         let pos = m.tp_pos
         let next_pos = if pos + 1 == TRUE_PEAK_TAPS { 0 } else { pos + 1 }
@@ -463,6 +634,9 @@ pub fn LoudnessMeter.process(mut m: LoudnessMeter, planar: Vec<Vec<f64>>) fails 
             let is_inf = std.f64.is_infinite(raw)
             let x = if std.f64.is_finite(raw) { raw } else { 0.0 }
             let ax = std.f64.abs(x)
+            if ax > TP_FAST_MAX_SAFE {
+                m.tp_hist_safe = false
+            }
             let pk = if is_inf {
                 std.f64.INFINITY
             } else if ax > m.tp_peak[c] {
@@ -498,6 +672,22 @@ pub fn LoudnessMeter.process(mut m: LoudnessMeter, planar: Vec<Vec<f64>>) fails 
         m.hop_count += 1
         if m.hop_count == m.hop_samples {
             commit_hop(mut m)?
+        }
+    }
+    if !m.tp_hist_safe {
+        let (ok, _) = tp_block_max_finite_simd(m.tp_hist.view_of(), TP_FAST_MAX_SAFE)
+        if ok {
+            m.tp_hist_safe = for c in 0u64..ch {
+                if !(std.f64.abs(m.s1_state[c].z1) <= TP_FAST_MAX_SAFE)
+                    || !(std.f64.abs(m.s1_state[c].z2) <= TP_FAST_MAX_SAFE)
+                    || !(std.f64.abs(m.s2_state[c].z1) <= TP_FAST_MAX_SAFE)
+                    || !(std.f64.abs(m.s2_state[c].z2) <= TP_FAST_MAX_SAFE)
+                {
+                    break false
+                }
+            } else {
+                true
+            }
         }
     }
 }
