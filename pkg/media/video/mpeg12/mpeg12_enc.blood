@@ -1,0 +1,1504 @@
+/// Clean-room ISO/IEC 11172-2 (MPEG-1 Video) and ISO/IEC 13818-2 (MPEG-2 Video) encoder.
+///
+/// Emits spec-compliant MPEG-1 (4:2:0) and MPEG-2 (4:2:0 / 4:2:2 / 4:4:4) elementary streams
+/// supporting I-only, I+P, and I+P+B GOPs with anchor reordering, repeated sequence and GOP
+/// headers on keyframes, `sequence_extension` / `picture_coding_extension` /
+/// `sequence_display_extension`, ATSC `GA94` caption passthrough (`0xB2`), constant quantizer
+/// (linear or non-linear), optional MPEG-2 Table B.15 intra VLC, integer + half-pel motion
+/// search via `media.dsp.sad_u8`, skipped macroblocks, closed-loop local reconstruction, and
+/// `sequence_end_code` (`0xB7`) on `flush`.
+namespace media.video
+
+priv struct Mp12PendingFrame {
+    priv pic: Mp12Picture
+    priv timing: media.core.Timestamp
+    priv side_data: Vec<media.core.SideData>
+    priv gop_tr: u16
+}
+
+/// Stateful MPEG-1/2 Video encoder with optional B-frame reordering and closed-loop reconstruction.
+pub struct Mpeg12Encoder {
+    priv width: u32
+    priv height: u32
+    priv format: media.core.PixelFormat
+    priv chroma: Mpeg12ChromaFormat
+    priv version: Mpeg12Version
+    priv gop_size: u32
+    priv max_b_frames: u8
+    priv qscale: u8
+    priv intra_vlc_format: bool
+    priv non_linear_qscale: bool
+    priv intra_dc_precision: u8
+    priv search_range: u8
+    priv f_code: u8
+    priv color: media.core.ColorDescriptor
+    priv frame_rate_code: u8
+    priv fps_int: u64
+    priv closed_gop: bool
+    priv limits: media.core.Limits
+    priv dct_b14: Mp12DctEncTable
+    priv dct_b15: Mp12DctEncTable
+    priv mb_w: u64
+    priv mb_h: u64
+    priv frame_count: u64
+    priv gop_pos: u32
+    priv has_ref: bool
+    priv fwd_ref: Mp12Picture
+    priv bwd_ref: Mp12Picture
+    priv scratch_src: Mp12Picture
+    priv scratch_rec: Mp12Picture
+    priv scratch_b: Mp12Picture
+    priv pending_b: Vec<Mp12PendingFrame>
+    priv output_bytes_written: u64
+    priv ended: bool
+}
+
+priv fn mp12_pick_frame_rate_code(fr: media.core.Rational) -> (u8, u64) {
+    if fr.num <= 0i64 || fr.den <= 0i64 {
+        return (5u8, 30u64)
+    }
+    for i in 1u64..9u64 {
+        let lhs_ok: Option<bool> = try {
+            let lhs = std.i64.checked_mul(fr.num, MP12_FRAME_RATE_DEN[i])?
+            let rhs = std.i64.checked_mul(MP12_FRAME_RATE_NUM[i], fr.den)?
+            .Some(lhs == rhs)
+        } catch {
+            std.Overflow { .. } => .None
+        }
+        if lhs_ok == .Some(true) {
+            let approx = (MP12_FRAME_RATE_NUM[i] + MP12_FRAME_RATE_DEN[i] / 2i64) / MP12_FRAME_RATE_DEN[i]
+            return (i.to_u8(), approx.to_u64())
+        }
+    }
+    // Nearest match fallback (safe for huge numerators/denominators).
+    let val = fr.to_f64()
+    let best_i: u64 = 5u64
+    let best_err: f64 = 1.0e308
+    let have_best = false
+    for i in 1u64..9u64 {
+        let r = MP12_FRAME_RATE_NUM[i].to_f64() / MP12_FRAME_RATE_DEN[i].to_f64()
+        let d = if val > r { val - r } else { r - val }
+        if !have_best || d < best_err {
+            have_best = true
+            best_err = d
+            best_i = i
+        }
+    }
+    let approx = (MP12_FRAME_RATE_NUM[best_i] + MP12_FRAME_RATE_DEN[best_i] / 2i64) / MP12_FRAME_RATE_DEN[best_i]
+    (best_i.to_u8(), approx.to_u64())
+}
+
+/// Opens a new [`Mpeg12Encoder`] for `width x height` frames of `format`.
+pub fn Mpeg12Encoder.new(
+    width: u32,
+    height: u32,
+    format: media.core.PixelFormat,
+    options: Mpeg12EncodeOptions
+) -> Mpeg12Encoder fails { media.core.Error } {
+    if width == 0u32 || height == 0u32 {
+        fail .InvalidArgument
+    }
+    let max_dim: u32 = match options.version {
+        .Mpeg1 => 4095u32
+        .Mpeg2 => 16383u32
+    }
+    if width > max_dim || height > max_dim {
+        fail .InvalidArgument
+    }
+    let chroma = mp12_chroma_from_pixel(format)?
+    if options.version == .Mpeg1 && chroma != .Yuv420 {
+        fail .Unsupported
+    }
+    if options.qscale == 0u8 || options.qscale > 31u8 || options.max_b_frames > 7u8
+        || options.intra_dc_precision > 3u8 || options.search_range > 32u8 {
+        fail .InvalidArgument
+    }
+    let is_mpeg2 = options.version == .Mpeg2
+    let dc_prec: u8 = if is_mpeg2 { options.intra_dc_precision } else { 0u8 }
+    let ivlc = is_mpeg2 && options.intra_vlc_format
+    let nlq = is_mpeg2 && options.non_linear_qscale
+    let gop = if options.gop_size == 0u32 { 1u32 } else { options.gop_size }
+    let max_b: u8 = if gop <= 1u32 { 0u8 } else { options.max_b_frames }
+    let sr = options.search_range
+    let f_code: u8 = if sr <= 7u8 {
+        1u8
+    } else if sr <= 15u8 {
+        2u8
+    } else if sr <= 31u8 {
+        3u8
+    } else {
+        4u8
+    }
+    let _ = mp12_checked_frame_bytes(width, height, true, chroma, options.limits)?
+    let dims = mp12_mb_dims(width, height, true)
+    let fr = mp12_pick_frame_rate_code(options.frame_rate)
+    let fwd_ref = mp12_alloc_picture(width, height, true, chroma, options.limits)?
+    let bwd_ref = mp12_alloc_picture(width, height, true, chroma, options.limits)?
+    let scratch_src = mp12_alloc_picture(width, height, true, chroma, options.limits)?
+    let scratch_rec = mp12_alloc_picture(width, height, true, chroma, options.limits)?
+    Mpeg12Encoder {
+        width
+        height
+        format
+        chroma
+        version: options.version
+        gop_size: gop
+        max_b_frames: max_b
+        qscale: options.qscale
+        intra_vlc_format: ivlc
+        non_linear_qscale: nlq
+        intra_dc_precision: dc_prec
+        search_range: sr
+        f_code
+        color: options.color
+        frame_rate_code: fr.0
+        fps_int: fr.1
+        closed_gop: options.closed_gop
+        limits: mp12_clone_limits(options.limits)
+        dct_b14: mp12_build_dct_enc(MP12_B14_NEXT_CODE, MP12_B14_NEXT_LEN, MP12_B14_NEXT_SYM)
+        dct_b15: mp12_build_dct_enc(MP12_B15_CODE, MP12_B15_LEN, MP12_B15_SYM)
+        mb_w: dims.0
+        mb_h: dims.1
+        frame_count: 0u64
+        gop_pos: 0u32
+        has_ref: false
+        fwd_ref: move fwd_ref
+        bwd_ref: move bwd_ref
+        scratch_src: move scratch_src
+        scratch_rec: move scratch_rec
+        scratch_b: mp12_empty_picture()
+        pending_b: []
+        output_bytes_written: 0u64
+        ended: false
+    }
+}
+
+priv struct Mp12EncConfig {
+    priv width: u32
+    priv height: u32
+    priv chroma: Mpeg12ChromaFormat
+    priv version: Mpeg12Version
+    priv max_b_frames: u8
+    priv qscale: u8
+    priv intra_vlc_format: bool
+    priv non_linear_qscale: bool
+    priv intra_dc_precision: u8
+    priv search_range: u8
+    priv f_code: u8
+    priv color: media.core.ColorDescriptor
+    priv frame_rate_code: u8
+    priv fps_int: u64
+    priv closed_gop: bool
+    priv mb_w: u64
+    priv mb_h: u64
+    priv limits: media.core.Limits
+}
+
+priv fn mp12_enc_config_of(enc: Mpeg12Encoder) -> Mp12EncConfig {
+    Mp12EncConfig {
+        width: enc.width
+        height: enc.height
+        chroma: enc.chroma
+        version: enc.version
+        max_b_frames: enc.max_b_frames
+        qscale: enc.qscale
+        intra_vlc_format: enc.intra_vlc_format
+        non_linear_qscale: enc.non_linear_qscale
+        intra_dc_precision: enc.intra_dc_precision
+        search_range: enc.search_range
+        f_code: enc.f_code
+        color: enc.color
+        frame_rate_code: enc.frame_rate_code
+        fps_int: enc.fps_int
+        closed_gop: enc.closed_gop
+        mb_w: enc.mb_w
+        mb_h: enc.mb_h
+        limits: mp12_clone_limits(enc.limits)
+    }
+}
+
+priv fn mp12_enc_stage_picture(
+    cfg: Mp12EncConfig,
+    dct_b14: Mp12DctEncTable,
+    dct_b15: Mp12DctEncTable,
+    pct: u8,
+    tr: u16,
+    gop_start_frame: u64,
+    side_data: [media.core.SideData],
+    src: Mp12Picture,
+    fwd_ref: Mp12Picture,
+    bwd_ref: Mp12Picture,
+    staged_bytes: u64,
+    mut rec: Mp12Picture
+) -> (Vec<u8>, u64) fails { media.core.Error } {
+    let bw = media.bitstream.BitWriter.new()
+    if pct == 1u8 {
+        mp12_enc_write_seq_and_gop(cfg, gop_start_frame, mut bw)?
+    }
+    mp12_enc_write_pic_headers(cfg, pct, tr, side_data, mut bw)?
+    mp12_enc_picture_body(
+        cfg.version == .Mpeg2, cfg.chroma, cfg.mb_w, cfg.mb_h, cfg.height,
+        pct, cfg.qscale, cfg.non_linear_qscale, cfg.intra_vlc_format,
+        cfg.intra_dc_precision, cfg.search_range, cfg.f_code,
+        dct_b14, dct_b15,
+        src, fwd_ref, bwd_ref,
+        staged_bytes, cfg.limits,
+        mut rec, mut bw
+    )?
+    bw.align_zero()
+    let data = bw.into_bytes()
+    let next_bytes = mp12_check_add_output_bytes(staged_bytes, data.len(), cfg.limits)?
+    (move data, next_bytes)
+}
+
+/// Submits one `VideoFrame` in display order and returns `0` or more encoded `Packet`s in decode order.
+/// Strongly exception-safe: any error leaves `encoder` state, references, and buffered B-frames unchanged.
+pub fn Mpeg12Encoder.encode(
+    mut encoder: Mpeg12Encoder,
+    frame: media.core.VideoFrame,
+    stream_index: u32
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if encoder.ended {
+        fail .InvalidArgument
+    }
+    if frame.width != encoder.width || frame.height != encoder.height || frame.format != encoder.format {
+        fail .InvalidArgument
+    }
+    let sd = mp12_clone_side_data(frame.side_data, encoder.limits)?
+    let need_key = encoder.frame_count == 0u64 || encoder.gop_pos >= encoder.gop_size || frame.keyframe
+    let is_intra = need_key || encoder.gop_size <= 1u32
+    let next_gop_start = if need_key { 0u32 } else { encoder.gop_pos }
+    let tr = (next_gop_start % 1024u32).to_u16()
+    let gop_start_frame = encoder.frame_count
+    let pb_len = encoder.pending_b.len()
+
+    // Case 1: buffer as a B-frame (no output emitted yet).
+    if !is_intra && encoder.max_b_frames > 0u8 && pb_len < encoder.max_b_frames.to_u64() {
+        let pic = mp12_alloc_picture(encoder.width, encoder.height, true, encoder.chroma, encoder.limits)?
+        mp12_copy_frame_padded(frame, mut pic)?
+        encoder.pending_b.push(Mp12PendingFrame {
+            pic: move pic
+            timing: frame.timing
+            side_data: move sd
+            gop_tr: tr
+        })
+        encoder.gop_pos = next_gop_start + 1u32
+        encoder.frame_count += 1u64
+        return []
+    }
+
+    // Validate and copy input planes before any packet encoding or state transition.
+    mp12_copy_frame_padded(frame, mut encoder.scratch_src)?
+    let cfg = mp12_enc_config_of(encoder)
+
+    // Case 2: intra frame with no buffered B-frames.
+    if is_intra && pb_len == 0u64 {
+        let res = mp12_enc_stage_picture(
+            cfg, encoder.dct_b14, encoder.dct_b15, 1u8, tr, gop_start_frame, sd,
+            encoder.scratch_src, encoder.bwd_ref, encoder.bwd_ref,
+            encoder.output_bytes_written, mut encoder.scratch_rec
+        )?
+        let old_bwd = std.mem.replace(mut encoder.bwd_ref, mp12_empty_picture())
+        let new_rec = std.mem.replace(mut encoder.scratch_rec, mp12_empty_picture())
+        let old_fwd = std.mem.replace(mut encoder.fwd_ref, move old_bwd)
+        encoder.bwd_ref = move new_rec
+        encoder.scratch_rec = move old_fwd
+        encoder.has_ref = true
+        encoder.gop_pos = 1u32
+        encoder.frame_count += 1u64
+        encoder.output_bytes_written = res.1
+        return [media.core.Packet {
+            stream_index
+            timing: frame.timing
+            keyframe: true
+            data: move res.0
+            side_data: move sd
+        }]
+    }
+
+    // Case 3: intra frame preceded by buffered B-frames (promote last B -> P, encode earlier B's, then new I).
+    if is_intra {
+        mp12_ensure_picture(
+            mut encoder.scratch_b, encoder.width, encoder.height, true, encoder.chroma, encoder.limits
+        )?
+        let last_idx = pb_len - 1u64
+        let staged_bytes = encoder.output_bytes_written
+        let p_res = mp12_enc_stage_picture(
+            cfg, encoder.dct_b14, encoder.dct_b15, 2u8, encoder.pending_b[last_idx].gop_tr, gop_start_frame,
+            encoder.pending_b[last_idx].side_data,
+            encoder.pending_b[last_idx].pic, encoder.bwd_ref, encoder.bwd_ref,
+            staged_bytes, mut encoder.scratch_b
+        )?
+        staged_bytes = p_res.1
+        let b_payloads: Vec<Vec<u8>> = Vec.with_capacity(last_idx)
+        for i in 0u64..last_idx {
+            let b_res = mp12_enc_stage_picture(
+                cfg, encoder.dct_b14, encoder.dct_b15, 3u8, encoder.pending_b[i].gop_tr, gop_start_frame,
+                encoder.pending_b[i].side_data,
+                encoder.pending_b[i].pic, encoder.bwd_ref, encoder.scratch_b,
+                staged_bytes, mut encoder.scratch_rec
+            )?
+            staged_bytes = b_res.1
+            b_payloads.push(move b_res.0)
+        }
+        let i_res = mp12_enc_stage_picture(
+            cfg, encoder.dct_b14, encoder.dct_b15, 1u8, tr, gop_start_frame, sd,
+            encoder.scratch_src, encoder.scratch_b, encoder.scratch_b,
+            staged_bytes, mut encoder.scratch_rec
+        )?
+        staged_bytes = i_res.1
+
+        // All encoding and limit checks succeeded — commit atomically.
+        let out: Vec<media.core.Packet> = Vec.with_capacity(pb_len + 1u64)
+        let last_sd = std.mem.replace(mut encoder.pending_b[last_idx].side_data, [])
+        let last_timing = encoder.pending_b[last_idx].timing
+        out.push(media.core.Packet {
+            stream_index
+            timing: last_timing
+            keyframe: false
+            data: move p_res.0
+            side_data: move last_sd
+        })
+        for i in 0u64..last_idx {
+            let bd = std.Vec.replace(mut b_payloads, i, []) catch {
+                std.NotFound { .. } => fail media.core.Error.Malformed
+            }
+            let bsd = std.mem.replace(mut encoder.pending_b[i].side_data, [])
+            let bt = encoder.pending_b[i].timing
+            out.push(media.core.Packet {
+                stream_index
+                timing: bt
+                keyframe: false
+                data: move bd
+                side_data: move bsd
+            })
+        }
+        out.push(media.core.Packet {
+            stream_index
+            timing: frame.timing
+            keyframe: true
+            data: move i_res.0
+            side_data: move sd
+        })
+        let new_fwd = std.mem.replace(mut encoder.scratch_b, mp12_empty_picture())
+        let new_bwd = std.mem.replace(mut encoder.scratch_rec, mp12_empty_picture())
+        let old_fwd = std.mem.replace(mut encoder.fwd_ref, move new_fwd)
+        let old_bwd = std.mem.replace(mut encoder.bwd_ref, move new_bwd)
+        encoder.scratch_rec = move old_fwd
+        encoder.scratch_b = move old_bwd
+        encoder.pending_b.clear()
+        encoder.has_ref = true
+        encoder.gop_pos = 1u32
+        encoder.frame_count += 1u64
+        encoder.output_bytes_written = staged_bytes
+        return out
+    }
+
+    // Case 4: P-frame (optionally followed by buffered B-frames).
+    let staged_bytes = encoder.output_bytes_written
+    if pb_len == 0u64 {
+        let p_res = mp12_enc_stage_picture(
+            cfg, encoder.dct_b14, encoder.dct_b15, 2u8, tr, gop_start_frame, sd,
+            encoder.scratch_src, encoder.bwd_ref, encoder.bwd_ref,
+            staged_bytes, mut encoder.scratch_rec
+        )?
+        let old_bwd = std.mem.replace(mut encoder.bwd_ref, mp12_empty_picture())
+        let new_rec = std.mem.replace(mut encoder.scratch_rec, mp12_empty_picture())
+        let old_fwd = std.mem.replace(mut encoder.fwd_ref, move old_bwd)
+        encoder.bwd_ref = move new_rec
+        encoder.scratch_rec = move old_fwd
+        encoder.has_ref = true
+        encoder.gop_pos = next_gop_start + 1u32
+        encoder.frame_count += 1u64
+        encoder.output_bytes_written = p_res.1
+        return [media.core.Packet {
+            stream_index
+            timing: frame.timing
+            keyframe: false
+            data: move p_res.0
+            side_data: move sd
+        }]
+    }
+    mp12_ensure_picture(
+        mut encoder.scratch_b, encoder.width, encoder.height, true, encoder.chroma, encoder.limits
+    )?
+    let p_res = mp12_enc_stage_picture(
+        cfg, encoder.dct_b14, encoder.dct_b15, 2u8, tr, gop_start_frame, sd,
+        encoder.scratch_src, encoder.bwd_ref, encoder.bwd_ref,
+        staged_bytes, mut encoder.scratch_b
+    )?
+    staged_bytes = p_res.1
+    let b_payloads: Vec<Vec<u8>> = Vec.with_capacity(pb_len)
+    for i in 0u64..pb_len {
+        let b_res = mp12_enc_stage_picture(
+            cfg, encoder.dct_b14, encoder.dct_b15, 3u8, encoder.pending_b[i].gop_tr, gop_start_frame,
+            encoder.pending_b[i].side_data,
+            encoder.pending_b[i].pic, encoder.bwd_ref, encoder.scratch_b,
+            staged_bytes, mut encoder.scratch_rec
+        )?
+        staged_bytes = b_res.1
+        b_payloads.push(move b_res.0)
+    }
+    let out: Vec<media.core.Packet> = Vec.with_capacity(pb_len + 1u64)
+    out.push(media.core.Packet {
+        stream_index
+        timing: frame.timing
+        keyframe: false
+        data: move p_res.0
+        side_data: move sd
+    })
+    for i in 0u64..pb_len {
+        let bd = std.Vec.replace(mut b_payloads, i, []) catch {
+            std.NotFound { .. } => fail media.core.Error.Malformed
+        }
+        let bsd = std.mem.replace(mut encoder.pending_b[i].side_data, [])
+        let bt = encoder.pending_b[i].timing
+        out.push(media.core.Packet {
+            stream_index
+            timing: bt
+            keyframe: false
+            data: move bd
+            side_data: move bsd
+        })
+    }
+    let new_bwd = std.mem.replace(mut encoder.scratch_b, mp12_empty_picture())
+    let old_bwd = std.mem.replace(mut encoder.bwd_ref, move new_bwd)
+    let old_fwd = std.mem.replace(mut encoder.fwd_ref, move old_bwd)
+    encoder.scratch_b = move old_fwd
+    encoder.pending_b.clear()
+    encoder.has_ref = true
+    encoder.gop_pos = next_gop_start + 1u32
+    encoder.frame_count += 1u64
+    encoder.output_bytes_written = staged_bytes
+    out
+}
+
+/// Submits one `VideoFrame` and returns concatenated elementary-stream bytes emitted for it.
+pub fn Mpeg12Encoder.encode_bytes(
+    mut encoder: Mpeg12Encoder,
+    frame: media.core.VideoFrame
+) -> Vec<u8> fails { media.core.Error } {
+    let pkts = encoder.encode(frame, 0u32)?
+    mp12_concat_packets(pkts)?
+}
+
+/// Flushes buffered B-frames (promoting the final buffered frame to P) and appends `sequence_end_code` (`0xB7`).
+/// Strongly exception-safe: any error leaves `ended`, references, and `pending_b` unchanged.
+pub fn Mpeg12Encoder.flush(
+    mut encoder: Mpeg12Encoder,
+    stream_index: u32
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if encoder.ended {
+        return []
+    }
+    let pb_len = encoder.pending_b.len()
+    let staged_bytes = encoder.output_bytes_written
+    if pb_len > 0u64 {
+        let cfg = mp12_enc_config_of(encoder)
+        mp12_ensure_picture(
+            mut encoder.scratch_b, encoder.width, encoder.height, true, encoder.chroma, encoder.limits
+        )?
+        let last_idx = pb_len - 1u64
+        let p_res = mp12_enc_stage_picture(
+            cfg, encoder.dct_b14, encoder.dct_b15, 2u8, encoder.pending_b[last_idx].gop_tr, encoder.frame_count,
+            encoder.pending_b[last_idx].side_data,
+            encoder.pending_b[last_idx].pic, encoder.bwd_ref, encoder.bwd_ref,
+            staged_bytes, mut encoder.scratch_b
+        )?
+        staged_bytes = p_res.1
+        let b_payloads: Vec<Vec<u8>> = Vec.with_capacity(last_idx)
+        for i in 0u64..last_idx {
+            let b_res = mp12_enc_stage_picture(
+                cfg, encoder.dct_b14, encoder.dct_b15, 3u8, encoder.pending_b[i].gop_tr, encoder.frame_count,
+                encoder.pending_b[i].side_data,
+                encoder.pending_b[i].pic, encoder.bwd_ref, encoder.scratch_b,
+                staged_bytes, mut encoder.scratch_rec
+            )?
+            staged_bytes = b_res.1
+            b_payloads.push(move b_res.0)
+        }
+        staged_bytes = mp12_check_add_output_bytes(staged_bytes, 4u64, encoder.limits)?
+        let out: Vec<media.core.Packet> = Vec.with_capacity(pb_len)
+        let last_sd = std.mem.replace(mut encoder.pending_b[last_idx].side_data, [])
+        let last_timing = encoder.pending_b[last_idx].timing
+        out.push(media.core.Packet {
+            stream_index
+            timing: last_timing
+            keyframe: false
+            data: move p_res.0
+            side_data: move last_sd
+        })
+        for i in 0u64..last_idx {
+            let bd = std.Vec.replace(mut b_payloads, i, []) catch {
+                std.NotFound { .. } => fail media.core.Error.Malformed
+            }
+            let bsd = std.mem.replace(mut encoder.pending_b[i].side_data, [])
+            let bt = encoder.pending_b[i].timing
+            out.push(media.core.Packet {
+                stream_index
+                timing: bt
+                keyframe: false
+                data: move bd
+                side_data: move bsd
+            })
+        }
+        let last_out = out.len() - 1u64
+        out[last_out].data.push(0x00u8)
+        out[last_out].data.push(0x00u8)
+        out[last_out].data.push(0x01u8)
+        out[last_out].data.push(0xB7u8)
+        let new_bwd = std.mem.replace(mut encoder.scratch_b, mp12_empty_picture())
+        let old_bwd = std.mem.replace(mut encoder.bwd_ref, move new_bwd)
+        let old_fwd = std.mem.replace(mut encoder.fwd_ref, move old_bwd)
+        encoder.scratch_b = move old_fwd
+        encoder.pending_b.clear()
+        encoder.output_bytes_written = staged_bytes
+        encoder.ended = true
+        return out
+    }
+    let out: Vec<media.core.Packet> = []
+    if encoder.frame_count > 0u64 {
+        staged_bytes = mp12_check_add_output_bytes(staged_bytes, 4u64, encoder.limits)?
+        out.push(media.core.Packet {
+            stream_index
+            timing: media.core.Timestamp {}
+            keyframe: false
+            data: [0x00u8, 0x00u8, 0x01u8, 0xB7u8]
+            side_data: []
+        })
+    }
+    encoder.output_bytes_written = staged_bytes
+    encoder.ended = true
+    out
+}
+
+/// Flushes buffered B-frames and appends `sequence_end_code` (`0xB7`), returning concatenated bytes.
+pub fn Mpeg12Encoder.flush_bytes(mut encoder: Mpeg12Encoder) -> Vec<u8> fails { media.core.Error } {
+    let pkts = encoder.flush(0u32)?
+    mp12_concat_packets(pkts)?
+}
+
+/// Convenience helper encoding all `frames` and flushing `sequence_end_code` into one elementary stream.
+pub fn mpeg12_encode_all(
+    frames: [media.core.VideoFrame],
+    options: Mpeg12EncodeOptions
+) -> Vec<u8> fails { media.core.Error } {
+    if frames.len() == 0u64 {
+        fail .InvalidArgument
+    }
+    let enc = Mpeg12Encoder.new(frames[0].width, frames[0].height, frames[0].format, options)?
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..frames.len() {
+        let chunk = enc.encode_bytes(frames[i])?
+        out.push_bytes(chunk)
+    }
+    let tail = enc.flush_bytes()?
+    out.push_bytes(tail)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mp12_concat_packets(pkts: [media.core.Packet]) -> Vec<u8> fails { media.core.Error } {
+    let total: u64 = 0u64
+    for i in 0u64..pkts.len() {
+        total = std.u64.checked_add(total, pkts[i].data.len()) catch {
+            std.Overflow { .. } => fail media.core.Error.LimitExceeded
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..pkts.len() {
+        out.push_bytes(pkts[i].data)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Header writers
+// ---------------------------------------------------------------------------
+
+priv fn mp12_enc_write_seq_and_gop(
+    enc: Mp12EncConfig,
+    start_frame: u64,
+    mut bw: media.bitstream.BitWriter
+) fails { media.core.Error } {
+    let is_mpeg2 = enc.version == .Mpeg2
+    // sequence_header (0xB3)
+    mp12_write_start_code(mut bw, 0xB3u8)?
+    bw.write_bits_be((enc.width & 0xFFFu32).to_u64(), 12u8)?
+    bw.write_bits_be((enc.height & 0xFFFu32).to_u64(), 12u8)?
+    bw.write_bits_be(1u64, 4u8)? // aspect_ratio_information = 1 (1:1 SAR)
+    bw.write_bits_be(enc.frame_rate_code.to_u64(), 4u8)?
+    let br: u64 = if is_mpeg2 { 25000u64 } else { 0x3FFFFu64 }
+    bw.write_bits_be(br, 18u8)?
+    bw.write_bits_be(1u64, 1u8)? // marker_bit
+    bw.write_bits_be(112u64, 10u8)? // vbv_buffer_size_value
+    bw.write_bits_be(0u64, 1u8)? // constrained_parameters_flag
+    bw.write_bits_be(0u64, 1u8)? // load_intra_quantiser_matrix
+    bw.write_bits_be(0u64, 1u8)? // load_non_intra_quantiser_matrix
+
+    if is_mpeg2 {
+        // sequence_extension (0xB5, ext_id = 1)
+        mp12_write_start_code(mut bw, 0xB5u8)?
+        bw.write_bits_be(1u64, 4u8)?
+        let is_hd = enc.width > 720u32 || enc.height > 576u32
+        let prof_lvl: u64 = match enc.chroma {
+            .Yuv420 => if is_hd { 0x44u64 } else { 0x48u64 } // MP@HL / MP@ML
+            .Yuv422 => if is_hd { 0x82u64 } else { 0x85u64 } // 422P@HL / 422P@ML
+            .Yuv444 => 0x14u64 // HP@HL
+        }
+        bw.write_bits_be(prof_lvl, 8u8)?
+        bw.write_bits_be(1u64, 1u8)? // progressive_sequence
+        let cf: u64 = match enc.chroma {
+            .Yuv420 => 1u64
+            .Yuv422 => 2u64
+            .Yuv444 => 3u64
+        }
+        bw.write_bits_be(cf, 2u8)?
+        bw.write_bits_be(((enc.width >> 12u32) & 3u32).to_u64(), 2u8)?
+        bw.write_bits_be(((enc.height >> 12u32) & 3u32).to_u64(), 2u8)?
+        bw.write_bits_be(0u64, 12u8)? // bit_rate_extension
+        bw.write_bits_be(1u64, 1u8)? // marker_bit
+        bw.write_bits_be(0u64, 8u8)? // vbv_buffer_size_extension
+        bw.write_bits_be(if enc.max_b_frames == 0u8 { 1u64 } else { 0u64 }, 1u8)? // low_delay
+        bw.write_bits_be(0u64, 2u8)? // frame_rate_extension_n
+        bw.write_bits_be(0u64, 5u8)? // frame_rate_extension_d
+
+        // sequence_display_extension (0xB5, ext_id = 2) when color metadata is specified.
+        let has_color = enc.color.primaries != .Unspecified
+            || enc.color.transfer != .Unspecified
+            || enc.color.space != .Unspecified
+        if has_color {
+            mp12_write_start_code(mut bw, 0xB5u8)?
+            bw.write_bits_be(2u64, 4u8)?
+            bw.write_bits_be(5u64, 3u8)? // video_format = unspecified
+            bw.write_bits_be(1u64, 1u8)? // colour_description
+            bw.write_bits_be(enc.color.primaries.to_cicp().to_u64(), 8u8)?
+            bw.write_bits_be(enc.color.transfer.to_cicp().to_u64(), 8u8)?
+            bw.write_bits_be(enc.color.space.to_cicp().to_u64(), 8u8)?
+            bw.write_bits_be(enc.width.to_u64(), 14u8)?
+            bw.write_bits_be(1u64, 1u8)?
+            bw.write_bits_be(enc.height.to_u64(), 14u8)?
+        }
+    }
+
+    // group_of_pictures_header (0xB8)
+    let fps = if enc.fps_int > 0u64 { enc.fps_int } else { 30u64 }
+    let total_sec = start_frame / fps
+    let pics = (start_frame % fps) % 64u64
+    let secs = total_sec % 60u64
+    let mins = (total_sec / 60u64) % 60u64
+    let hrs = (total_sec / 3600u64) % 24u64
+    mp12_write_start_code(mut bw, 0xB8u8)?
+    bw.write_bits_be(0u64, 1u8)? // drop_frame
+    bw.write_bits_be(hrs, 5u8)?
+    bw.write_bits_be(mins, 6u8)?
+    bw.write_bits_be(1u64, 1u8)?
+    bw.write_bits_be(secs, 6u8)?
+    bw.write_bits_be(pics, 6u8)?
+    bw.write_bits_be(if enc.closed_gop { 1u64 } else { 0u64 }, 1u8)?
+    bw.write_bits_be(0u64, 1u8)? // broken_link
+}
+
+priv fn mp12_enc_write_pic_headers(
+    enc: Mp12EncConfig,
+    pct: u8,
+    tr: u16,
+    side_data: [media.core.SideData],
+    mut bw: media.bitstream.BitWriter
+) fails { media.core.Error } {
+    let is_mpeg2 = enc.version == .Mpeg2
+    // picture_header (0x00)
+    mp12_write_start_code(mut bw, 0x00u8)?
+    bw.write_bits_be((tr & 0x3FFu16).to_u64(), 10u8)?
+    bw.write_bits_be(pct.to_u64(), 3u8)?
+    bw.write_bits_be(0xFFFFu64, 16u8)? // vbv_delay
+    if pct == 2u8 || pct == 3u8 {
+        bw.write_bits_be(0u64, 1u8)? // full_pel_forward_vector
+        bw.write_bits_be(if is_mpeg2 { 7u64 } else { enc.f_code.to_u64() }, 3u8)?
+    }
+    if pct == 3u8 {
+        bw.write_bits_be(0u64, 1u8)? // full_pel_backward_vector
+        bw.write_bits_be(if is_mpeg2 { 7u64 } else { enc.f_code.to_u64() }, 3u8)?
+    }
+    bw.write_bits_be(0u64, 1u8)? // extra_bit_picture
+
+    if is_mpeg2 {
+        // picture_coding_extension (0xB5, ext_id = 8)
+        mp12_write_start_code(mut bw, 0xB5u8)?
+        bw.write_bits_be(8u64, 4u8)?
+        let fc_f: u64 = if pct >= 2u8 { enc.f_code.to_u64() } else { 15u64 }
+        let fc_b: u64 = if pct == 3u8 { enc.f_code.to_u64() } else { 15u64 }
+        bw.write_bits_be(fc_f, 4u8)?
+        bw.write_bits_be(fc_f, 4u8)?
+        bw.write_bits_be(fc_b, 4u8)?
+        bw.write_bits_be(fc_b, 4u8)?
+        bw.write_bits_be(enc.intra_dc_precision.to_u64(), 2u8)?
+        bw.write_bits_be(3u64, 2u8)? // picture_structure = Frame
+        bw.write_bits_be(0u64, 1u8)? // top_field_first
+        bw.write_bits_be(1u64, 1u8)? // frame_pred_frame_dct
+        bw.write_bits_be(0u64, 1u8)? // concealment_motion_vectors
+        bw.write_bits_be(if enc.non_linear_qscale { 1u64 } else { 0u64 }, 1u8)?
+        bw.write_bits_be(if enc.intra_vlc_format { 1u64 } else { 0u64 }, 1u8)?
+        bw.write_bits_be(0u64, 1u8)? // alternate_scan = zigzag
+        bw.write_bits_be(0u64, 1u8)? // repeat_first_field
+        bw.write_bits_be(if enc.chroma == .Yuv420 { 1u64 } else { 0u64 }, 1u8)?
+        bw.write_bits_be(1u64, 1u8)? // progressive_frame
+        bw.write_bits_be(0u64, 1u8)? // composite_display_flag
+    }
+
+    // Emit ATSC A/53 `GA94` captions as `user_data` (0xB2) when present and start-code safe.
+    for i in 0u64..side_data.len() {
+        let sd = side_data[i]
+        if sd.kind == .Cea708 && sd.data.len() >= 4u64
+            && sd.data[0] == 0x47u8 && sd.data[1] == 0x41u8 && sd.data[2] == 0x39u8 && sd.data[3] == 0x34u8
+            && mp12_find_start_code(sd.data, 0u64) == sd.data.len() {
+            mp12_write_start_code(mut bw, 0xB2u8)?
+            bw.bytes.push_bytes(sd.data)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VLC writers
+// ---------------------------------------------------------------------------
+
+priv fn mp12_enc_write_mba_inc(mut bw: media.bitstream.BitWriter, inc: u64) fails { media.core.Error } {
+    let rem = inc
+    while rem > 33u64 {
+        bw.write_bits_be(MP12_B1_CODE[33].to_u64(), MP12_B1_LEN[33])?
+        rem -= 33u64
+    }
+    let idx = rem - 1u64
+    bw.write_bits_be(MP12_B1_CODE[idx].to_u64(), MP12_B1_LEN[idx])?
+}
+
+priv fn mp12_enc_write_mv_comp(
+    mut bw: media.bitstream.BitWriter,
+    mv: i32,
+    pmv: i32,
+    f_code: u8
+) -> i32 fails { media.core.Error } {
+    let r_size = (f_code - 1u8).to_u32()
+    let f = 1i32 << r_size.to_i32()
+    let high = 16i32 * f - 1i32
+    let low = -16i32 * f
+    let range = 32i32 * f
+    let target = mp12_clamp_i32(mv, low, high)
+    let delta = target - pmv
+    if delta > high {
+        delta -= range
+    } else if delta < low {
+        delta += range
+    }
+    if delta == 0i32 {
+        bw.write_bits_be(1u64, 1u8)?
+    } else {
+        let neg = delta < 0i32
+        let ad = if neg { -delta } else { delta }
+        let code_mag = (ad - 1i32) / f + 1i32
+        let mc = if neg { -code_mag } else { code_mag }
+        let idx = (mc + 16i32).to_u64()
+        bw.write_bits_be(MP12_B10_CODE[idx].to_u64(), MP12_B10_LEN[idx])?
+        if r_size > 0u32 {
+            let res = (ad - 1i32) % f
+            bw.write_bits_be(res.to_u64(), r_size.to_u8())?
+        }
+    }
+    target
+}
+
+priv fn mp12_bit_len_u32(v: u32) -> u8 {
+    let n: u8 = 0u8
+    let x = v
+    while x > 0u32 {
+        x = x >> 1u32
+        n += 1u8
+    }
+    n
+}
+
+priv fn mp12_enc_write_dc_diff(
+    mut bw: media.bitstream.BitWriter,
+    diff: i32,
+    is_chroma: bool
+) fails { media.core.Error } {
+    let abs_d: u32 = if diff < 0i32 { (-diff).to_u32() } else { diff.to_u32() }
+    let size = mp12_bit_len_u32(abs_d)
+    let idx = size.to_u64()
+    if is_chroma {
+        bw.write_bits_be(MP12_B13_CODE[idx].to_u64(), MP12_B13_LEN[idx])?
+    } else {
+        bw.write_bits_be(MP12_B12_CODE[idx].to_u64(), MP12_B12_LEN[idx])?
+    }
+    if size > 0u8 {
+        let bits: i32 = if diff > 0i32 { diff } else { diff + (1i32 << size.to_i32()) - 1i32 }
+        bw.write_bits_be(bits.to_u64(), size)?
+    }
+}
+
+priv fn mp12_enc_write_escape(
+    mut bw: media.bitstream.BitWriter,
+    is_mpeg2: bool,
+    run: u8,
+    level: i32
+) fails { media.core.Error } {
+    bw.write_bits_be(0x01u64, 6u8)? // ESC = 0000 01
+    bw.write_bits_be(run.to_u64(), 6u8)?
+    if is_mpeg2 {
+        let raw: u64 = if level < 0i32 { (level + 4096i32).to_u64() } else { level.to_u64() }
+        bw.write_bits_be(raw & 0xFFFu64, 12u8)?
+    } else {
+        if level >= -127i32 && level <= 127i32 {
+            let raw: u64 = if level < 0i32 { (level + 256i32).to_u64() } else { level.to_u64() }
+            bw.write_bits_be(raw, 8u8)?
+        } else if level >= 128i32 {
+            bw.write_bits_be(0x00u64, 8u8)?
+            bw.write_bits_be(level.to_u64(), 8u8)?
+        } else {
+            bw.write_bits_be(0x80u64, 8u8)?
+            bw.write_bits_be((level + 256i32).to_u64(), 8u8)?
+        }
+    }
+}
+
+priv fn mp12_enc_write_block_ac(
+    mut bw: media.bitstream.BitWriter,
+    is_mpeg2: bool,
+    intra: bool,
+    use_b15: bool,
+    dct_b14: Mp12DctEncTable,
+    dct_b15: Mp12DctEncTable,
+    qf: [i32; 64]
+) fails { media.core.Error } {
+    let start: u64 = if intra { 1u64 } else { 0u64 }
+    let is_first = !intra
+    let run: u8 = 0u8
+    for k in start..64u64 {
+        let nat = MP12_SCAN_ZIGZAG[k].to_u64()
+        let level = qf[nat]
+        if level == 0i32 {
+            run += 1u8
+        } else {
+            let sign: u64 = if level < 0i32 { 1u64 } else { 0u64 }
+            let mag: u32 = if level < 0i32 { (-level).to_u32() } else { level.to_u32() }
+            if is_first && run == 0u8 && mag == 1u32 {
+                // Table B.14 `dct_coefficient_first`: `1s`.
+                bw.write_bits_be(2u64 | sign, 2u8)?
+            } else {
+                let entry = if use_b15 && intra && is_mpeg2 {
+                    mp12_dct_enc_lookup(dct_b15, run, mag)
+                } else {
+                    mp12_dct_enc_lookup(dct_b14, run, mag)
+                }
+                if entry.1 > 0u8 {
+                    bw.write_bits_be(entry.0.to_u64(), entry.1)?
+                    bw.write_bits_be(sign, 1u8)?
+                } else {
+                    mp12_enc_write_escape(mut bw, is_mpeg2, run, level)?
+                }
+            }
+            run = 0u8
+            is_first = false
+        }
+    }
+    if use_b15 && intra && is_mpeg2 {
+        bw.write_bits_be(0x06u64, 4u8)? // B.15 EOB = 0110
+    } else {
+        bw.write_bits_be(0x02u64, 2u8)? // B.14 EOB = 10
+    }
+}
+
+priv fn mp12_enc_write_mb_type(
+    mut bw: media.bitstream.BitWriter,
+    pct: u8,
+    flags: u8
+) fails { media.core.Error } {
+    let target = flags.to_i16()
+    if pct == 1u8 {
+        for i in 0u64..MP12_B2_SYM.len() {
+            if MP12_B2_SYM[i] == target {
+                bw.write_bits_be(MP12_B2_CODE[i].to_u64(), MP12_B2_LEN[i])?
+                return
+            }
+        }
+    } else if pct == 2u8 {
+        for i in 0u64..MP12_B3_SYM.len() {
+            if MP12_B3_SYM[i] == target {
+                bw.write_bits_be(MP12_B3_CODE[i].to_u64(), MP12_B3_LEN[i])?
+                return
+            }
+        }
+    } else {
+        for i in 0u64..MP12_B4_SYM.len() {
+            if MP12_B4_SYM[i] == target {
+                bw.write_bits_be(MP12_B4_CODE[i].to_u64(), MP12_B4_LEN[i])?
+                return
+            }
+        }
+    }
+    fail .InvalidArgument
+}
+
+// ---------------------------------------------------------------------------
+// Block extraction, quantization, and motion search
+// ---------------------------------------------------------------------------
+
+priv fn mp12_enc_extract_luma_mb(plane: [u8], stride: u64, x: u64, y: u64) -> [u8; 256] {
+    let out: [u8; 256] = [0u8; 256]
+    for r in 0u64..16u64 {
+        let srow = (y + r) * stride + x
+        let drow = r * 16u64
+        for c in 0u64..16u64 {
+            out[drow + c] = plane[srow + c]
+        }
+    }
+    out
+}
+
+priv fn mp12_enc_pred_luma_mb(
+    ref_y: [u8],
+    stride: u64,
+    x: u64,
+    y: u64,
+    dx: i32,
+    dy: i32
+) -> [u8; 256] {
+    let out: [u8; 256] = [0u8; 256]
+    let ix = (x.to_i32() + mp12_div2_floor(dx)).to_u64()
+    let iy = (y.to_i32() + mp12_div2_floor(dy)).to_u64()
+    let hx = (dx & 1i32) != 0i32
+    let hy = (dy & 1i32) != 0i32
+    for r in 0u64..16u64 {
+        let ry0 = (iy + r) * stride + ix
+        let ry1 = if hy { ry0 + stride } else { ry0 }
+        let drow = r * 16u64
+        if !hx && !hy {
+            for c in 0u64..16u64 {
+                out[drow + c] = ref_y[ry0 + c]
+            }
+        } else if hx && !hy {
+            for c in 0u64..16u64 {
+                out[drow + c] = ((ref_y[ry0 + c].to_u32() + ref_y[ry0 + c + 1u64].to_u32() + 1u32) >> 1u32).to_u8()
+            }
+        } else if !hx && hy {
+            for c in 0u64..16u64 {
+                out[drow + c] = ((ref_y[ry0 + c].to_u32() + ref_y[ry1 + c].to_u32() + 1u32) >> 1u32).to_u8()
+            }
+        } else {
+            for c in 0u64..16u64 {
+                out[drow + c] = ((ref_y[ry0 + c].to_u32() + ref_y[ry0 + c + 1u64].to_u32()
+                    + ref_y[ry1 + c].to_u32() + ref_y[ry1 + c + 1u64].to_u32() + 2u32) >> 2u32).to_u8()
+            }
+        }
+    }
+    out
+}
+
+priv fn mp12_enc_mv_in_bounds(x: u64, y: u64, w: u64, h: u64, dx: i32, dy: i32, low: i32, high: i32) -> bool {
+    if dx < low || dx > high || dy < low || dy > high {
+        return false
+    }
+    let rx = x.to_i32() + mp12_div2_floor(dx)
+    let ry = y.to_i32() + mp12_div2_floor(dy)
+    let ex: i32 = if (dx & 1i32) != 0i32 { 17i32 } else { 16i32 }
+    let ey: i32 = if (dy & 1i32) != 0i32 { 17i32 } else { 16i32 }
+    rx >= 0i32 && ry >= 0i32 && (rx + ex) <= w.to_i32() && (ry + ey) <= h.to_i32()
+}
+
+priv fn mp12_enc_mv_penalty(dx: i32, dy: i32, pmv_x: i32, pmv_y: i32) -> u64 {
+    let ax = if dx >= pmv_x { dx - pmv_x } else { pmv_x - dx }
+    let ay = if dy >= pmv_y { dy - pmv_y } else { pmv_y - dy }
+    ((ax + ay) / 2i32).to_u64()
+}
+
+/// Fast full-pel + 8-neighbor half-pel motion search using `media.dsp.sad_u8`.
+/// Returns `(best_dx_hp, best_dy_hp, best_sad)`.
+priv fn mp12_enc_search_mv(
+    cur_blk: [u8; 256],
+    ref_y: [u8],
+    y_w: u64,
+    y_h: u64,
+    x: u64,
+    y: u64,
+    search_range: u8,
+    f_code: u8,
+    pmv_x: i32,
+    pmv_y: i32
+) -> (i32, i32, u64) fails { media.core.Error } {
+    let f = 1i32 << (f_code - 1u8).to_i32()
+    let low = -16i32 * f
+    let high = 16i32 * f - 1i32
+    let zero_off = y * y_w + x
+    let best_sad = media.dsp.sad_u8(cur_blk, 16u64, ref_y[zero_off..], y_w, 16u64, 16u64)?
+    let best_cost = best_sad + mp12_enc_mv_penalty(0i32, 0i32, pmv_x, pmv_y)
+    let best_dx: i32 = 0i32
+    let best_dy: i32 = 0i32
+    if search_range == 0u8 || best_sad == 0u64 {
+        return (0i32, 0i32, best_sad)
+    }
+    let sr = search_range.to_i32()
+    let min_iy = if y.to_i32() - sr < 0i32 { -y.to_i32() } else { -sr }
+    let max_iy = if y.to_i32() + sr + 16i32 > y_h.to_i32() { y_h.to_i32() - 16i32 - y.to_i32() } else { sr }
+    let min_ix = if x.to_i32() - sr < 0i32 { -x.to_i32() } else { -sr }
+    let max_ix = if x.to_i32() + sr + 16i32 > y_w.to_i32() { y_w.to_i32() - 16i32 - x.to_i32() } else { sr }
+    let step: i32 = if sr > 10i32 { 2i32 } else { 1i32 }
+    let best_ix: i32 = 0i32
+    let best_iy: i32 = 0i32
+    let iy = min_iy
+    while iy <= max_iy {
+        let dy = iy * 2i32
+        if dy >= low && dy <= high {
+            let ix = min_ix
+            while ix <= max_ix {
+                let dx = ix * 2i32
+                if dx >= low && dx <= high {
+                    let off = (y.to_i32() + iy).to_u64() * y_w + (x.to_i32() + ix).to_u64()
+                    let sad = media.dsp.sad_u8(cur_blk, 16u64, ref_y[off..], y_w, 16u64, 16u64)?
+                    let cost = sad + mp12_enc_mv_penalty(dx, dy, pmv_x, pmv_y)
+                    if cost < best_cost {
+                        best_cost = cost
+                        best_sad = sad
+                        best_ix = ix
+                        best_iy = iy
+                        best_dx = dx
+                        best_dy = dy
+                    }
+                }
+                ix += step
+            }
+        }
+        iy += step
+    }
+    if step == 2i32 {
+        // Fine 1-pel refinement around coarse winner.
+        let cy = best_iy
+        let cx = best_ix
+        for oy in -1i32..=1i32 {
+            for ox in -1i32..=1i32 {
+                let ix = cx + ox
+                let iy2 = cy + oy
+                let dx = ix * 2i32
+                let dy = iy2 * 2i32
+                if mp12_enc_mv_in_bounds(x, y, y_w, y_h, dx, dy, low, high) {
+                    let off = (y.to_i32() + iy2).to_u64() * y_w + (x.to_i32() + ix).to_u64()
+                    let sad = media.dsp.sad_u8(cur_blk, 16u64, ref_y[off..], y_w, 16u64, 16u64)?
+                    let cost = sad + mp12_enc_mv_penalty(dx, dy, pmv_x, pmv_y)
+                    if cost < best_cost {
+                        best_cost = cost
+                        best_sad = sad
+                        best_ix = ix
+                        best_iy = iy2
+                        best_dx = dx
+                        best_dy = dy
+                    }
+                }
+            }
+        }
+    }
+    // Half-pel refinement (8 neighbors around `best_ix, best_iy`).
+    let hx0 = best_ix * 2i32
+    let hy0 = best_iy * 2i32
+    for oy in -1i32..=1i32 {
+        for ox in -1i32..=1i32 {
+            if ox != 0i32 || oy != 0i32 {
+                let dx = hx0 + ox
+                let dy = hy0 + oy
+                if mp12_enc_mv_in_bounds(x, y, y_w, y_h, dx, dy, low, high) {
+                    let pred = mp12_enc_pred_luma_mb(ref_y, y_w, x, y, dx, dy)
+                    let sad = media.dsp.sad_u8(cur_blk, 16u64, pred, 16u64, 16u64, 16u64)?
+                    let cost = sad + mp12_enc_mv_penalty(dx, dy, pmv_x, pmv_y)
+                    if cost < best_cost {
+                        best_cost = cost
+                        best_sad = sad
+                        best_dx = dx
+                        best_dy = dy
+                    }
+                }
+            }
+        }
+    }
+    (best_dx, best_dy, best_sad)
+}
+
+priv fn mp12_enc_intra_sad(cur_blk: [u8; 256]) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..256u64 {
+        sum += cur_blk[i].to_u64()
+    }
+    let mean = ((sum + 128u64) >> 8u64).to_i32()
+    let sad: u64 = 0u64
+    for i in 0u64..256u64 {
+        let d = cur_blk[i].to_i32() - mean
+        sad += (if d < 0i32 { -d } else { d }).to_u64()
+    }
+    sad
+}
+
+priv fn mp12_enc_block_pos(chroma: Mpeg12ChromaFormat, mb_x: u64, mb_y: u64, blk: u64) -> (u64, u64) {
+    if blk < 4u64 {
+        (mb_x * 16u64 + (blk & 1u64) * 8u64, mb_y * 16u64 + (blk >> 1u64) * 8u64)
+    } else {
+        let c_idx = (blk - 4u64) >> 1u64
+        let c_col = c_idx >> 1u64
+        let c_row = c_idx & 1u64
+        match chroma {
+            .Yuv420 => (mb_x * 8u64, mb_y * 8u64)
+            .Yuv422 => (mb_x * 8u64, mb_y * 16u64 + c_row * 8u64)
+            .Yuv444 => (mb_x * 16u64 + c_col * 8u64, mb_y * 16u64 + c_row * 8u64)
+        }
+    }
+}
+
+priv fn mp12_enc_quant_intra_block(
+    src_plane: [u8],
+    stride: u64,
+    bx: u64,
+    by: u64,
+    is_mpeg2: bool,
+    q_scale: i32,
+    intra_dc_precision: u8
+) -> [i32; 64] {
+    let samples: [f64; 64] = [0.0; 64]
+    for r in 0u64..8u64 {
+        let row = (by + r) * stride + bx
+        for c in 0u64..8u64 {
+            samples[r * 8u64 + c] = src_plane[row + c].to_f64()
+        }
+    }
+    let coeffs = mp12_fdct_8x8(samples)
+    let qf: [i32; 64] = [0i32; 64]
+    let dc_mult = (8i32 >> intra_dc_precision.to_i32()).to_f64()
+    let max_dc = (256i32 << intra_dc_precision.to_i32()) - 1i32
+    qf[0] = mp12_clamp_i32(mp12_round_f64_to_i32(coeffs[0] / dc_mult), 0i32, max_dc)
+    let max_lvl: i32 = if is_mpeg2 { 2047i32 } else { 255i32 }
+    let qs_f = q_scale.to_f64()
+    for i in 1u64..64u64 {
+        let denom = MP12_DEFAULT_INTRA_QUANT[i].to_f64() * qs_f
+        let qv = mp12_round_f64_to_i32(16.0 * coeffs[i] / denom)
+        qf[i] = mp12_clamp_i32(qv, -max_lvl, max_lvl)
+    }
+    qf
+}
+
+priv fn mp12_enc_quant_inter_block(
+    src_plane: [u8],
+    pred_plane: [u8],
+    stride: u64,
+    bx: u64,
+    by: u64,
+    is_mpeg2: bool,
+    q_scale: i32
+) -> ([i32; 64], bool) {
+    let diff: [f64; 64] = [0.0; 64]
+    for r in 0u64..8u64 {
+        let row = (by + r) * stride + bx
+        for c in 0u64..8u64 {
+            diff[r * 8u64 + c] = src_plane[row + c].to_f64() - pred_plane[row + c].to_f64()
+        }
+    }
+    let coeffs = mp12_fdct_8x8(diff)
+    let qf: [i32; 64] = [0i32; 64]
+    let max_lvl: i32 = if is_mpeg2 { 2047i32 } else { 255i32 }
+    let qs_f = q_scale.to_f64()
+    let coded = false
+    for i in 0u64..64u64 {
+        let denom = 16.0 * qs_f
+        let v = coeffs[i]
+        let av = if v < 0.0 { -v } else { v }
+        let mag = mp12_clamp_i32(std.f64.floor(16.0 * av / denom + 0.125).to_i32(), 0i32, max_lvl)
+        if mag != 0i32 {
+            qf[i] = if v < 0.0 { -mag } else { mag }
+            coded = true
+        }
+    }
+    (qf, coded)
+}
+
+priv fn mp12_enc_picture_body(
+    is_mpeg2: bool,
+    chroma: Mpeg12ChromaFormat,
+    mb_w: u64,
+    mb_h: u64,
+    seq_height: u32,
+    pct: u8,
+    q_scale_code: u8,
+    non_linear_qscale: bool,
+    intra_vlc_format: bool,
+    intra_dc_precision: u8,
+    search_range: u8,
+    f_code: u8,
+    dct_b14: Mp12DctEncTable,
+    dct_b15: Mp12DctEncTable,
+    src: Mp12Picture,
+    fwd_ref: Mp12Picture,
+    bwd_ref: Mp12Picture,
+    staged_bytes: u64,
+    limits: media.core.Limits,
+    mut rec: Mp12Picture,
+    mut bw: media.bitstream.BitWriter
+) fails { media.core.Error } {
+    let q_scale = mp12_quant_scale(q_scale_code, non_linear_qscale)
+    let dc_reset = 128i32 << intra_dc_precision.to_i32()
+    let block_count = mp12_block_count(chroma)
+    let need_rec = pct != 3u8
+    let dc_pred: [i32; 3] = [dc_reset, dc_reset, dc_reset]
+    let pmv_fx: i32 = 0i32
+    let pmv_fy: i32 = 0i32
+    let pmv_bx: i32 = 0i32
+    let pmv_by: i32 = 0i32
+    let prev_b_fwd = false
+    let prev_b_bwd = false
+    let prev_intra = true
+    let pending_inc: u64 = 1u64
+
+    for mb_y in 0u64..mb_h {
+        let _ = mp12_check_add_output_bytes(staged_bytes, bw.bytes.len(), limits)?
+        // MPEG-1 slice vertical positions cap at 0xAF (175); rows >= 175 continue slice 0xAF.
+        let new_slice = is_mpeg2 || mb_y < 175u64
+        if new_slice {
+            if is_mpeg2 && seq_height > 2800u32 {
+                let svp = (mb_y % 128u64) + 1u64
+                let svp_ext = mb_y / 128u64
+                mp12_write_start_code(mut bw, svp.to_u8())?
+                bw.write_bits_be(svp_ext, 3u8)?
+            } else {
+                mp12_write_start_code(mut bw, (mb_y + 1u64).to_u8())?
+            }
+            bw.write_bits_be(q_scale_code.to_u64(), 5u8)?
+            bw.write_bits_be(0u64, 1u8)? // extra_bit_slice
+            dc_pred = [dc_reset, dc_reset, dc_reset]
+            pmv_fx = 0i32
+            pmv_fy = 0i32
+            pmv_bx = 0i32
+            pmv_by = 0i32
+            prev_b_fwd = false
+            prev_b_bwd = false
+            prev_intra = true
+            pending_inc = 1u64
+        }
+        let slice_ends_this_row = is_mpeg2 || mb_y < 174u64 || mb_y + 1u64 == mb_h
+
+        for mb_x in 0u64..mb_w {
+            let x = mb_x * 16u64
+            let y = mb_y * 16u64
+            let is_slice_first = new_slice && mb_x == 0u64
+            let is_slice_last = slice_ends_this_row && mb_x + 1u64 == mb_w
+            let can_skip = !is_slice_first && !is_slice_last
+            let choose_intra = pct == 1u8
+            let use_fwd = false
+            let use_bwd = false
+            let mv_fx: i32 = 0i32
+            let mv_fy: i32 = 0i32
+            let mv_bx: i32 = 0i32
+            let mv_by: i32 = 0i32
+
+            if !choose_intra {
+                let cur_blk = mp12_enc_extract_luma_mb(src.y, src.y_w, x, y)
+                let i_sad = mp12_enc_intra_sad(cur_blk)
+                if pct == 2u8 {
+                    let fm = mp12_enc_search_mv(
+                        cur_blk, fwd_ref.y, fwd_ref.y_w, fwd_ref.y_h,
+                        x, y, search_range, f_code, pmv_fx, pmv_fy
+                    )?
+                    if i_sad + 128u64 < fm.2 {
+                        choose_intra = true
+                    } else {
+                        use_fwd = true
+                        mv_fx = fm.0
+                        mv_fy = fm.1
+                    }
+                } else {
+                    let fm = mp12_enc_search_mv(
+                        cur_blk, fwd_ref.y, fwd_ref.y_w, fwd_ref.y_h,
+                        x, y, search_range, f_code, pmv_fx, pmv_fy
+                    )?
+                    let bm = mp12_enc_search_mv(
+                        cur_blk, bwd_ref.y, bwd_ref.y_w, bwd_ref.y_h,
+                        x, y, search_range, f_code, pmv_bx, pmv_by
+                    )?
+                    let fp = mp12_enc_pred_luma_mb(fwd_ref.y, fwd_ref.y_w, x, y, fm.0, fm.1)
+                    let bp = mp12_enc_pred_luma_mb(bwd_ref.y, bwd_ref.y_w, x, y, bm.0, bm.1)
+                    let avg: [u8; 256] = [0u8; 256]
+                    for k in 0u64..256u64 {
+                        avg[k] = ((fp[k].to_u32() + bp[k].to_u32() + 1u32) >> 1u32).to_u8()
+                    }
+                    let bi_sad = media.dsp.sad_u8(cur_blk, 16u64, avg, 16u64, 16u64, 16u64)?
+                    let best_sad = fm.2
+                    let mode: u8 = 1u8 // 1=fwd, 2=bwd, 3=bidir
+                    if bm.2 < best_sad {
+                        best_sad = bm.2
+                        mode = 2u8
+                    }
+                    if bi_sad < best_sad {
+                        best_sad = bi_sad
+                        mode = 3u8
+                    }
+                    if i_sad + 128u64 < best_sad {
+                        choose_intra = true
+                    } else {
+                        mv_fx = fm.0
+                        mv_fy = fm.1
+                        mv_bx = bm.0
+                        mv_by = bm.1
+                        use_fwd = mode == 1u8 || mode == 3u8
+                        use_bwd = mode == 2u8 || mode == 3u8
+                    }
+                }
+            }
+
+            if choose_intra {
+                mp12_enc_write_mba_inc(mut bw, pending_inc)?
+                pending_inc = 1u64
+                mp12_enc_write_mb_type(mut bw, pct, MP12_MB_INTRA)?
+                pmv_fx = 0i32
+                pmv_fy = 0i32
+                pmv_bx = 0i32
+                pmv_by = 0i32
+                prev_intra = true
+                for blk in 0u64..block_count {
+                    let pos = mp12_enc_block_pos(chroma, mb_x, mb_y, blk)
+                    let cc: u64 = if blk < 4u64 { 0u64 } else if (blk & 1u64) == 0u64 { 1u64 } else { 2u64 }
+                    let qf = if cc == 0u64 {
+                        mp12_enc_quant_intra_block(src.y, src.y_w, pos.0, pos.1, is_mpeg2, q_scale, intra_dc_precision)
+                    } else if cc == 1u64 {
+                        mp12_enc_quant_intra_block(src.cb, src.c_w, pos.0, pos.1, is_mpeg2, q_scale, intra_dc_precision)
+                    } else {
+                        mp12_enc_quant_intra_block(src.cr, src.c_w, pos.0, pos.1, is_mpeg2, q_scale, intra_dc_precision)
+                    }
+                    let diff = qf[0] - dc_pred[cc]
+                    dc_pred[cc] = qf[0]
+                    mp12_enc_write_dc_diff(mut bw, diff, cc > 0u64)?
+                    mp12_enc_write_block_ac(mut bw, is_mpeg2, true, intra_vlc_format, dct_b14, dct_b15, qf)?
+                    if need_rec {
+                        let deq = mp12_dequant_block(
+                            qf, MP12_DEFAULT_INTRA_QUANT, is_mpeg2, true, q_scale, q_scale_code, intra_dc_precision
+                        )
+                        let recon = mp12_idct_8x8(deq)
+                        if cc == 0u64 {
+                            mp12_put_or_add_block(mut rec.y, rec.y_w, pos.0, pos.1, 1u64, recon, false)
+                        } else if cc == 1u64 {
+                            mp12_put_or_add_block(mut rec.cb, rec.c_w, pos.0, pos.1, 1u64, recon, false)
+                        } else {
+                            mp12_put_or_add_block(mut rec.cr, rec.c_w, pos.0, pos.1, 1u64, recon, false)
+                        }
+                    }
+                }
+            } else {
+                // Build exact prediction into `rec` using decoder's MC functions.
+                let mv_st = mp12_mv_state_new()
+                mv_st.vec[mp12_mv_idx(0u64, 0u64, 0u64)] = mv_fx
+                mv_st.vec[mp12_mv_idx(0u64, 0u64, 1u64)] = mv_fy
+                mv_st.vec[mp12_mv_idx(0u64, 1u64, 0u64)] = mv_bx
+                mv_st.vec[mp12_mv_idx(0u64, 1u64, 1u64)] = mv_by
+                if pct == 2u8 {
+                    mp12_mc_mb_p(fwd_ref, true, fwd_ref, false, mut rec, mb_x, mb_y, 3u8, false, 0u8, false, MP12_MT_FRAME, mv_st)?
+                } else {
+                    mp12_mc_mb_b(fwd_ref, true, bwd_ref, true, mut rec, mb_x, mb_y, 3u8, MP12_MT_FRAME, use_fwd, use_bwd, mv_st)?
+                }
+                // Quantize all residual blocks and collect `pat_mask`.
+                let qfs: Vec<[i32; 64]> = Vec.with_capacity(block_count)
+                let pat_mask: u32 = 0u32
+                for blk in 0u64..block_count {
+                    let pos = mp12_enc_block_pos(chroma, mb_x, mb_y, blk)
+                    let cc: u64 = if blk < 4u64 { 0u64 } else if (blk & 1u64) == 0u64 { 1u64 } else { 2u64 }
+                    let res = if cc == 0u64 {
+                        mp12_enc_quant_inter_block(src.y, rec.y, src.y_w, pos.0, pos.1, is_mpeg2, q_scale)
+                    } else if cc == 1u64 {
+                        mp12_enc_quant_inter_block(src.cb, rec.cb, src.c_w, pos.0, pos.1, is_mpeg2, q_scale)
+                    } else {
+                        mp12_enc_quant_inter_block(src.cr, rec.cr, src.c_w, pos.0, pos.1, is_mpeg2, q_scale)
+                    }
+                    if res.1 {
+                        pat_mask = pat_mask | (1u32 << blk.to_u32())
+                    }
+                    qfs.push(res.0)
+                }
+                dc_pred = [dc_reset, dc_reset, dc_reset]
+
+                // Check skipped MB eligibility.
+                let skip_p = pct == 2u8 && can_skip && pat_mask == 0u32 && mv_fx == 0i32 && mv_fy == 0i32
+                let skip_b = pct == 3u8 && can_skip && !prev_intra && pat_mask == 0u32
+                    && use_fwd == prev_b_fwd && use_bwd == prev_b_bwd
+                    && (!use_fwd || (mv_fx == pmv_fx && mv_fy == pmv_fy))
+                    && (!use_bwd || (mv_bx == pmv_bx && mv_by == pmv_by))
+                if skip_p {
+                    pending_inc += 1u64
+                    pmv_fx = 0i32
+                    pmv_fy = 0i32
+                    prev_intra = false
+                } else if skip_b {
+                    pending_inc += 1u64
+                } else {
+                    mp12_enc_write_mba_inc(mut bw, pending_inc)?
+                    pending_inc = 1u64
+                    let flags: u8 = if pat_mask != 0u32 { MP12_MB_PATTERN } else { 0u8 }
+                    let write_fwd = if pct == 2u8 {
+                        !(mv_fx == 0i32 && mv_fy == 0i32 && pat_mask != 0u32)
+                    } else {
+                        use_fwd
+                    }
+                    if write_fwd { flags = flags | MP12_MB_FORWARD }
+                    if use_bwd { flags = flags | MP12_MB_BACKWARD }
+                    mp12_enc_write_mb_type(mut bw, pct, flags)?
+                    if write_fwd {
+                        pmv_fx = mp12_enc_write_mv_comp(mut bw, mv_fx, pmv_fx, f_code)?
+                        pmv_fy = mp12_enc_write_mv_comp(mut bw, mv_fy, pmv_fy, f_code)?
+                    } else if pct == 2u8 {
+                        pmv_fx = 0i32
+                        pmv_fy = 0i32
+                    }
+                    if use_bwd {
+                        pmv_bx = mp12_enc_write_mv_comp(mut bw, mv_bx, pmv_bx, f_code)?
+                        pmv_by = mp12_enc_write_mv_comp(mut bw, mv_by, pmv_by, f_code)?
+                    }
+                    if pat_mask != 0u32 {
+                        let cbp6: u64 = 0u64
+                        for i in 0u32..6u32 {
+                            if (pat_mask & (1u32 << i)) != 0u32 {
+                                cbp6 = cbp6 | (1u64 << (5u32 - i).to_u64())
+                            }
+                        }
+                        bw.write_bits_be(MP12_B9_ENC_CODE[cbp6].to_u64(), MP12_B9_ENC_LEN[cbp6])?
+                        if chroma == .Yuv422 {
+                            let cbp1: u64 = (if (pat_mask & 64u32) != 0u32 { 2u64 } else { 0u64 })
+                                | (if (pat_mask & 128u32) != 0u32 { 1u64 } else { 0u64 })
+                            bw.write_bits_be(cbp1, 2u8)?
+                        } else if chroma == .Yuv444 {
+                            let cbp2: u64 = 0u64
+                            for i in 0u32..6u32 {
+                                if (pat_mask & (1u32 << (6u32 + i))) != 0u32 {
+                                    cbp2 = cbp2 | (1u64 << (5u32 - i).to_u64())
+                                }
+                            }
+                            bw.write_bits_be(cbp2, 6u8)?
+                        }
+                        for blk in 0u64..block_count {
+                            if (pat_mask & (1u32 << blk.to_u32())) != 0u32 {
+                                mp12_enc_write_block_ac(mut bw, is_mpeg2, false, false, dct_b14, dct_b15, qfs[blk])?
+                                if need_rec {
+                                    let pos = mp12_enc_block_pos(chroma, mb_x, mb_y, blk)
+                                    let cc: u64 = if blk < 4u64 { 0u64 } else if (blk & 1u64) == 0u64 { 1u64 } else { 2u64 }
+                                    let deq = mp12_dequant_block(
+                                        qfs[blk], MP12_DEFAULT_NON_INTRA_QUANT, is_mpeg2, false, q_scale, q_scale_code, 0u8
+                                    )
+                                    let recon = mp12_idct_8x8(deq)
+                                    if cc == 0u64 {
+                                        mp12_put_or_add_block(mut rec.y, rec.y_w, pos.0, pos.1, 1u64, recon, true)
+                                    } else if cc == 1u64 {
+                                        mp12_put_or_add_block(mut rec.cb, rec.c_w, pos.0, pos.1, 1u64, recon, true)
+                                    } else {
+                                        mp12_put_or_add_block(mut rec.cr, rec.c_w, pos.0, pos.1, 1u64, recon, true)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    prev_intra = false
+                    if pct == 3u8 {
+                        prev_b_fwd = use_fwd
+                        prev_b_bwd = use_bwd
+                    }
+                }
+            }
+        }
+    }
+}
