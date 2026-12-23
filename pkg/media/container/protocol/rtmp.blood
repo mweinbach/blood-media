@@ -1,0 +1,717 @@
+/// Pure-framing RTMP 1.0 and Enhanced RTMP (E-RTMP) wire protocol parser and serializer (`caps: []`).
+///
+/// Covers:
+/// - Simple C0/C1/C2 and S0/S1/S2 handshake generation and echo validation (1 + 1536 bytes).
+/// - Chunk stream headers (`fmt` 0/1/2/3, 1/2/3-byte `csid`, extended 32-bit timestamps).
+/// - Protocol control messages (`SetChunkSize`, `Abort`, `Ack`, `UserControl`,
+///   `WindowAckSize`, `SetPeerBandwidth`).
+/// - Bounded incremental message reassembly (`RtmpChunkDecoder`) and chunking
+///   (`RtmpChunkEncoder`), strictly enforcing `limits.max_packet_bytes`, `limits.max_streams`,
+///   and cumulative `limits.max_output_bytes`.
+/// - AMF0 command/data message parsing & writing reusing `flv` `AmfValue` helpers, plus
+///   AMF3 envelope stub (type 17/15 stripping the leading `0x00` AMF0 selector; actual AMF3
+///   object encoding returns `Error.Unsupported`).
+/// - Enhanced RTMP FourCC video/audio message tag framing reusing `flv` FourCC helpers.
+namespace media.container
+
+/// RTMP plaintext protocol version (`0x03`).
+pub const RTMP_VERSION: u8 = 3
+
+/// Length of an RTMP C1/S1/C2/S2 handshake payload in bytes.
+pub const RTMP_HANDSHAKE_LEN: u64 = 1_536
+
+/// Default RTMP chunk payload size in bytes (128).
+pub const RTMP_DEFAULT_CHUNK_SIZE: u32 = 128
+
+/// Maximum RTMP protocol control chunk size (`0x7FFF_FFFF`).
+pub const RTMP_MAX_CHUNK_SIZE: u32 = 0x7FFF_FFFF
+
+/// RTMP message type IDs.
+pub const RTMP_MSG_SET_CHUNK_SIZE: u8 = 1
+pub const RTMP_MSG_ABORT: u8 = 2
+pub const RTMP_MSG_ACK: u8 = 3
+pub const RTMP_MSG_USER_CONTROL: u8 = 4
+pub const RTMP_MSG_WINDOW_ACK_SIZE: u8 = 5
+pub const RTMP_MSG_SET_PEER_BW: u8 = 6
+pub const RTMP_MSG_AUDIO: u8 = 8
+pub const RTMP_MSG_VIDEO: u8 = 9
+pub const RTMP_MSG_AMF3_DATA: u8 = 15
+pub const RTMP_MSG_AMF3_CMD: u8 = 17
+pub const RTMP_MSG_AMF0_DATA: u8 = 18
+pub const RTMP_MSG_AMF0_CMD: u8 = 20
+
+/// Parsed RTMP C0/C1 (or S0/S1) handshake header (12 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtmpHandshakeHeader {
+    pub version: u8
+    pub timestamp: u32
+    pub zero_or_peer_ver: u32
+}
+
+/// Decoded RTMP chunk header (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtmpChunkHeader {
+    pub fmt: u8
+    pub csid: u32
+    pub timestamp: u32
+    pub message_length: u32
+    pub message_type_id: u8
+    pub message_stream_id: u32
+    pub has_extended_ts: bool
+}
+
+/// Complete reassembled RTMP message.
+pub struct RtmpMessage {
+    pub csid: u32
+    pub timestamp: u32
+    pub type_id: u8
+    pub stream_id: u32
+    pub payload: Vec<u8>
+}
+
+/// Decoded RTMP protocol control message (`type_id` 1..=6).
+pub enum RtmpControlMessage {
+    SetChunkSize(u32)
+    Abort(u32)
+    Ack(u32)
+    UserControl { event_type: u16, data: Vec<u8> }
+    WindowAckSize(u32)
+    SetPeerBandwidth { window_size: u32, limit_type: u8 }
+}
+
+/// Decoded RTMP video tag header (legacy FLV or Enhanced RTMP FourCC, 20 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtmpVideoHeader {
+    pub is_enhanced: bool
+    pub frame_type: u8
+    pub packet_type: u8
+    pub codec_id: u8
+    pub fourcc: u32
+    pub codec: media.core.CodecId
+    pub composition_time: i32
+}
+
+/// Decoded RTMP audio tag header (legacy FLV or Enhanced RTMP FourCC, 16 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct RtmpAudioHeader {
+    pub is_enhanced: bool
+    pub sound_format: u8
+    pub packet_type: u8
+    pub rate_code: u8
+    pub is_16bit: bool
+    pub is_stereo: bool
+    pub fourcc: u32
+    pub codec: media.core.CodecId
+}
+
+// --- Handshake ---
+
+/// Builds a 1537-byte RTMP C0+C1 (or S0+S1) handshake message using `random_fill` (must be >= 1528 bytes, or repeated/zero-padded deterministically when shorter).
+pub fn crtmp_build_c0c1(timestamp: u32, random_fill: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1 + RTMP_HANDSHAKE_LEN)
+    out.push_byte(RTMP_VERSION)
+    out.push_u32_be(timestamp)
+    out.push_u32_be(0)
+    for i in 0u64..1_528u64 {
+        let b = if !random_fill.is_empty() { random_fill[i % random_fill.len()] } else { (i & 0xFF).to_u8() }
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses and validates a 1537-byte RTMP C0+C1 (or S0+S1) handshake message.
+pub fn crtmp_parse_c0c1(data: [u8]) -> RtmpHandshakeHeader fails { media.core.Error } {
+    if data.len() < 1 + RTMP_HANDSHAKE_LEN { fail .Truncated }
+    let ver = data[0]
+    if ver != RTMP_VERSION { fail .Unsupported }
+    RtmpHandshakeHeader {
+        version: ver
+        timestamp: std.bytes.load_u32_be(data, 1)
+        zero_or_peer_ver: std.bytes.load_u32_be(data, 5)
+    }
+}
+
+/// Builds a 1536-byte RTMP S2 (or C2) echo from a 1536-byte C1 (or S1) and `read_timestamp`.
+pub fn crtmp_build_c2(peer_s1: [u8], read_timestamp: u32) -> Vec<u8> fails { media.core.Error } {
+    if peer_s1.len() < RTMP_HANDSHAKE_LEN { fail .Truncated }
+    let out = std.bytes.Bytes.with_capacity(RTMP_HANDSHAKE_LEN)
+    out.push_bytes(peer_s1[0..4])
+    out.push_u32_be(read_timestamp)
+    out.push_bytes(peer_s1[8..RTMP_HANDSHAKE_LEN])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Verifies that a 1536-byte C2 (or S2) echoes the 1528-byte random block of C1 (or S1).
+pub fn crtmp_verify_echo(sent_c1: [u8], recv_s2: [u8]) -> bool {
+    if sent_c1.len() < RTMP_HANDSHAKE_LEN || recv_s2.len() < RTMP_HANDSHAKE_LEN {
+        return false
+    }
+    for i in 8u64..RTMP_HANDSHAKE_LEN {
+        if sent_c1[i] != recv_s2[i] { return false }
+    }
+    true
+}
+
+// --- Chunk header encode/decode ---
+
+/// Parses an RTMP chunk basic + message + optional extended timestamp header at `pos`.
+/// Returns `(header, next_pos)`. For `fmt` 1/2/3, inherited fields are zeroed unless updated
+/// by `RtmpChunkDecoder`; pass `prev_ext_ts = true` when decoding a `fmt 3` continuation of an
+/// extended-timestamp chunk.
+pub fn RtmpChunkHeader.parse_at(data: [u8], pos: u64, prev_ext_ts: bool) -> (RtmpChunkHeader, u64) fails { media.core.Error } {
+    if pos >= data.len() { fail .Truncated }
+    let b0 = data[pos]
+    let fmt = (b0 >> 6) & 0x03
+    let cs_low = b0 & 0x3F
+    let p = pos + 1
+    let csid: u32 = if cs_low == 0 {
+        if p >= data.len() { fail .Truncated }
+        let v = 64u32 + data[p].to_u32()
+        p += 1
+        v
+    } else if cs_low == 1 {
+        if data.len() - p < 2 { fail .Truncated }
+        let v = 64u32 + data[p].to_u32() + 256u32 * data[p + 1].to_u32()
+        p += 2
+        v
+    } else {
+        cs_low.to_u32()
+    }
+    let ts: u32 = 0
+    let mlen: u32 = 0
+    let mtype: u8 = 0
+    let msid: u32 = 0
+    let has_ext = false
+    if fmt == 0 {
+        if data.len() - p < 11 { fail .Truncated }
+        ts = std.bytes.load_u24_be(data, p)
+        mlen = std.bytes.load_u24_be(data, p + 3)
+        mtype = data[p + 6]
+        msid = std.bytes.load_u32_le(data, p + 7)
+        p += 11
+        has_ext = ts == 0x00FF_FFFF
+    } else if fmt == 1 {
+        if data.len() - p < 7 { fail .Truncated }
+        ts = std.bytes.load_u24_be(data, p)
+        mlen = std.bytes.load_u24_be(data, p + 3)
+        mtype = data[p + 6]
+        p += 7
+        has_ext = ts == 0x00FF_FFFF
+    } else if fmt == 2 {
+        if data.len() - p < 3 { fail .Truncated }
+        ts = std.bytes.load_u24_be(data, p)
+        p += 3
+        has_ext = ts == 0x00FF_FFFF
+    } else {
+        has_ext = prev_ext_ts
+    }
+    if has_ext {
+        if data.len() - p < 4 { fail .Truncated }
+        ts = std.bytes.load_u32_be(data, p)
+        p += 4
+    }
+    (RtmpChunkHeader { fmt, csid, timestamp: ts, message_length: mlen, message_type_id: mtype, message_stream_id: msid, has_extended_ts: has_ext }, p)
+}
+
+priv fn crtmp_push_basic_header(mut out: std.bytes.Bytes, fmt: u8, csid: u32) fails { media.core.Error } {
+    if fmt > 3 || csid < 2 || csid > 65_599 { fail .InvalidArgument }
+    if csid <= 63 {
+        out.push_byte((fmt << 6) | csid.to_u8())
+    } else if csid <= 319 {
+        out.push_byte(fmt << 6)
+        out.push_byte((csid - 64).to_u8())
+    } else {
+        let v = csid - 64
+        out.push_byte((fmt << 6) | 1)
+        out.push_byte((v & 0xFF).to_u8())
+        out.push_byte(((v >> 8) & 0xFF).to_u8())
+    }
+}
+
+/// Appends an encoded RTMP chunk header to `out`.
+pub fn crtmp_write_chunk_header(mut out: std.bytes.Bytes, h: RtmpChunkHeader, limit: u64) fails { media.core.Error } {
+    cproto_check_out(out, 18, limit)?
+    crtmp_push_basic_header(mut out, h.fmt, h.csid)?
+    let ext = h.has_extended_ts || (h.fmt != 3 && h.timestamp >= 0x00FF_FFFF)
+    let ts24 = if ext { 0x00FF_FFFFu32 } else { h.timestamp & 0x00FF_FFFF }
+    if h.fmt == 0 {
+        if h.message_length > 0x00FF_FFFF { fail .InvalidArgument }
+        out.push_u24_be(ts24)
+        out.push_u24_be(h.message_length)
+        out.push_byte(h.message_type_id)
+        out.push_u32_le(h.message_stream_id)
+    } else if h.fmt == 1 {
+        if h.message_length > 0x00FF_FFFF { fail .InvalidArgument }
+        out.push_u24_be(ts24)
+        out.push_u24_be(h.message_length)
+        out.push_byte(h.message_type_id)
+    } else if h.fmt == 2 {
+        out.push_u24_be(ts24)
+    }
+    if ext {
+        out.push_u32_be(h.timestamp)
+    }
+}
+
+// --- Protocol control messages ---
+
+/// Parses an RTMP protocol control message (`type_id` 1..=6).
+pub fn RtmpControlMessage.parse(type_id: u8, payload: [u8], limits: media.core.Limits) -> RtmpControlMessage fails { media.core.Error } {
+    if type_id == RTMP_MSG_SET_CHUNK_SIZE {
+        if payload.len() != 4 { fail .Malformed }
+        let sz = std.bytes.load_u32_be(payload, 0) & RTMP_MAX_CHUNK_SIZE
+        if sz == 0 { fail .Malformed }
+        .SetChunkSize(sz)
+    } else if type_id == RTMP_MSG_ABORT {
+        if payload.len() != 4 { fail .Malformed }
+        .Abort(std.bytes.load_u32_be(payload, 0))
+    } else if type_id == RTMP_MSG_ACK {
+        if payload.len() != 4 { fail .Malformed }
+        .Ack(std.bytes.load_u32_be(payload, 0))
+    } else if type_id == RTMP_MSG_USER_CONTROL {
+        if payload.len() < 2 { fail .Truncated }
+        let ev = std.bytes.load_u16_be(payload, 0)
+        let body = cproto_copy_slice(payload, 2, payload.len() - 2, limits.max_side_data_bytes)?
+        .UserControl { event_type: ev, data: move body }
+    } else if type_id == RTMP_MSG_WINDOW_ACK_SIZE {
+        if payload.len() != 4 { fail .Malformed }
+        .WindowAckSize(std.bytes.load_u32_be(payload, 0))
+    } else if type_id == RTMP_MSG_SET_PEER_BW {
+        if payload.len() != 5 { fail .Malformed }
+        .SetPeerBandwidth { window_size: std.bytes.load_u32_be(payload, 0), limit_type: payload[4] }
+    } else {
+        fail .Unsupported
+    }
+}
+
+/// Serializes an RTMP protocol control message into `(type_id, payload)`.
+pub fn RtmpControlMessage.write(ctrl: RtmpControlMessage) -> (u8, Vec<u8>) fails { media.core.Error } {
+    let b = std.bytes.Bytes.new()
+    match ctrl {
+        .SetChunkSize(sz) => {
+            if sz == 0 || sz > RTMP_MAX_CHUNK_SIZE { fail .InvalidArgument }
+            b.push_u32_be(sz)
+            (RTMP_MSG_SET_CHUNK_SIZE, std.bytes.Bytes.into_vec(move b))
+        }
+        .Abort(csid) => {
+            b.push_u32_be(csid)
+            (RTMP_MSG_ABORT, std.bytes.Bytes.into_vec(move b))
+        }
+        .Ack(seq) => {
+            b.push_u32_be(seq)
+            (RTMP_MSG_ACK, std.bytes.Bytes.into_vec(move b))
+        }
+        .UserControl { event_type, data } => {
+            b.push_u16_be(event_type)
+            b.push_bytes(data.view_of())
+            (RTMP_MSG_USER_CONTROL, std.bytes.Bytes.into_vec(move b))
+        }
+        .WindowAckSize(w) => {
+            b.push_u32_be(w)
+            (RTMP_MSG_WINDOW_ACK_SIZE, std.bytes.Bytes.into_vec(move b))
+        }
+        .SetPeerBandwidth { window_size, limit_type } => {
+            b.push_u32_be(window_size)
+            b.push_byte(limit_type)
+            (RTMP_MSG_SET_PEER_BW, std.bytes.Bytes.into_vec(move b))
+        }
+    }
+}
+
+// --- Chunk reassembly & encoding ---
+
+priv struct RtmpStreamState {
+    priv csid: u32
+    priv initialized: bool
+    priv timestamp: u32
+    priv ts_delta: u32
+    priv msg_len: u32
+    priv type_id: u8
+    priv stream_id: u32
+    priv has_ext_ts: bool
+    priv buf: Vec<u8>
+}
+
+@overflow(wrap)
+priv fn crtmp_wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+/// Bounded stateful RTMP chunk-stream reassembler (`caps: []`).
+pub struct RtmpChunkDecoder {
+    priv limits: media.core.Limits
+    priv chunk_size: u32
+    priv streams: Vec<RtmpStreamState>
+    priv buffered_bytes: u64
+    priv pending: Vec<u8>
+}
+
+/// Creates a new `RtmpChunkDecoder` enforcing `limits` (initial chunk size 128).
+pub fn RtmpChunkDecoder.new(limits: media.core.Limits) -> RtmpChunkDecoder {
+    RtmpChunkDecoder {
+        limits: limits.clone()
+        chunk_size: RTMP_DEFAULT_CHUNK_SIZE
+        streams: []
+        buffered_bytes: 0
+        pending: []
+    }
+}
+
+/// Returns the current receive chunk size.
+pub fn RtmpChunkDecoder.chunk_size(d: RtmpChunkDecoder) -> u32 { d.chunk_size }
+
+/// Updates the receive chunk size (must be `1..=RTMP_MAX_CHUNK_SIZE`).
+pub fn RtmpChunkDecoder.set_chunk_size(mut d: RtmpChunkDecoder, size: u32) fails { media.core.Error } {
+    if size == 0 || size > RTMP_MAX_CHUNK_SIZE { fail .InvalidArgument }
+    d.chunk_size = size
+}
+
+priv fn crtmp_find_stream_idx(streams: [RtmpStreamState], csid: u32) -> Option<u64> {
+    for i in 0u64..streams.len() {
+        if streams[i].csid == csid { return .Some(i) }
+    }
+    .None
+}
+
+/// Feeds incoming bytes into `d` and returns all newly completed RTMP messages.
+/// Incomplete trailing chunks remain buffered inside `d` (bounded by `limits.max_output_bytes`).
+/// Automatically applies `SetChunkSize` (type 1) and `Abort` (type 2) control messages on `csid == 2`.
+pub fn RtmpChunkDecoder.feed(mut d: RtmpChunkDecoder, data: [u8]) -> Vec<RtmpMessage> fails { media.core.Error } {
+    let next_pending = cproto_add_u64(d.pending.len(), data.len())?
+    let _ = cproto_add_limit(d.buffered_bytes, next_pending, d.limits.max_output_bytes)?
+    d.pending.push_bytes(data)
+
+    let out: Vec<RtmpMessage> = []
+    let pos: u64 = 0
+    let res = try crtmp_feed_loop(mut d, mut pos, mut out)
+    if pos > 0 {
+        let tail = cproto_own_slice(d.pending.view_of()[pos..d.pending.len()])
+        d.pending = move tail
+    }
+    match move res {
+        .Ok(_) => out
+        .Err(e) => fail e
+    }
+}
+
+priv fn crtmp_feed_loop(
+    mut d: RtmpChunkDecoder,
+    mut pos: u64,
+    mut out: Vec<RtmpMessage>,
+) fails { media.core.Error } {
+    while pos < d.pending.len() {
+        let pview = d.pending.view_of()
+        let peek_csid = crtmp_peek_csid(pview, pos)
+        let prev_ext = if peek_csid is .Some(cs) {
+            if crtmp_find_stream_idx(d.streams, cs) is .Some(si) { d.streams[si].has_ext_ts } else { false }
+        } else {
+            false
+        }
+        let parsed: Option<(RtmpChunkHeader, u64)> = try {
+            .Some(RtmpChunkHeader.parse_at(pview, pos, prev_ext)?)
+        } catch {
+            media.core.Error.Truncated => .None
+            media.core.Error.Malformed => fail .Malformed
+            media.core.Error.LimitExceeded => fail .LimitExceeded
+            media.core.Error.Unsupported => fail .Unsupported
+            media.core.Error.InvalidArgument => fail .InvalidArgument
+            media.core.Error.Eof | media.core.Error.Again | media.core.Error.ChecksumMismatch
+            | media.core.Error.BufferTooSmall | media.core.Error.NotFound | media.core.Error.Io
+            | media.core.Error.Canceled => fail .Malformed
+        }
+        let .Some(hdr_res) = parsed else { break }
+        let hdr = hdr_res.0
+        let pay_start = hdr_res.1
+
+        let existing_idx = crtmp_find_stream_idx(d.streams, hdr.csid)
+        if existing_idx is .None && hdr.fmt != 0 {
+            fail .Malformed
+        }
+        let (eff_len, in_progress, drop_buf): (u32, u64, u64) = match existing_idx {
+            .Some(si) => {
+                let st = d.streams[si]
+                let ml = if hdr.fmt == 0 || hdr.fmt == 1 { hdr.message_length } else { st.msg_len }
+                if hdr.fmt == 3 {
+                    (ml, st.buf.len(), 0u64)
+                } else {
+                    (ml, 0u64, st.buf.len())
+                }
+            }
+            .None => (hdr.message_length, 0u64, 0u64)
+        }
+        media.core.check_byte_limit(eff_len.to_u64(), d.limits.max_packet_bytes)?
+        if in_progress > eff_len.to_u64() { fail .Malformed }
+        let rem_msg = eff_len.to_u64() - in_progress
+        let take = cproto_min_u64(rem_msg, d.chunk_size.to_u64())
+        if d.pending.len() - pay_start < take {
+            break
+        }
+        if existing_idx is .None && d.streams.len() >= d.limits.max_streams.to_u64() {
+            fail .LimitExceeded
+        }
+        let _ = cproto_add_limit(d.buffered_bytes - drop_buf, take, d.limits.max_output_bytes)?
+        // Commit chunk state atomically.
+        let si: u64 = match existing_idx {
+            .Some(idx) => idx
+            .None => {
+                d.streams.push(RtmpStreamState {
+                    csid: hdr.csid
+                    initialized: true
+                    timestamp: 0
+                    ts_delta: 0
+                    msg_len: 0
+                    type_id: 0
+                    stream_id: 0
+                    has_ext_ts: false
+                    buf: []
+                })
+                d.streams.len() - 1
+            }
+        }
+        if hdr.fmt == 0 {
+            d.streams[si].timestamp = hdr.timestamp
+            d.streams[si].ts_delta = 0
+            d.streams[si].msg_len = hdr.message_length
+            d.streams[si].type_id = hdr.message_type_id
+            d.streams[si].stream_id = hdr.message_stream_id
+            d.streams[si].has_ext_ts = hdr.has_extended_ts
+            d.buffered_bytes -= drop_buf
+            d.streams[si].buf.clear()
+        } else if hdr.fmt == 1 {
+            d.streams[si].ts_delta = hdr.timestamp
+            d.streams[si].timestamp = crtmp_wrap_add_u32(d.streams[si].timestamp, hdr.timestamp)
+            d.streams[si].msg_len = hdr.message_length
+            d.streams[si].type_id = hdr.message_type_id
+            d.streams[si].has_ext_ts = hdr.has_extended_ts
+            d.buffered_bytes -= drop_buf
+            d.streams[si].buf.clear()
+        } else if hdr.fmt == 2 {
+            d.streams[si].ts_delta = hdr.timestamp
+            d.streams[si].timestamp = crtmp_wrap_add_u32(d.streams[si].timestamp, hdr.timestamp)
+            d.streams[si].has_ext_ts = hdr.has_extended_ts
+            d.buffered_bytes -= drop_buf
+            d.streams[si].buf.clear()
+        } else if d.streams[si].buf.is_empty() {
+            d.streams[si].timestamp = crtmp_wrap_add_u32(d.streams[si].timestamp, d.streams[si].ts_delta)
+        }
+        d.streams[si].buf.push_bytes(d.pending.view_of()[pay_start..(pay_start + take)])
+        d.buffered_bytes += take
+        pos = pay_start + take
+
+        if d.streams[si].buf.len() == d.streams[si].msg_len.to_u64() {
+            let payload = std.mem.take(mut d.streams[si].buf)
+            d.buffered_bytes -= payload.len()
+            let msg = RtmpMessage {
+                csid: d.streams[si].csid
+                timestamp: d.streams[si].timestamp
+                type_id: d.streams[si].type_id
+                stream_id: d.streams[si].stream_id
+                payload: move payload
+            }
+            if msg.csid == 2 && msg.stream_id == 0 {
+                if msg.type_id == RTMP_MSG_SET_CHUNK_SIZE && msg.payload.len() == 4 {
+                    let nsz = std.bytes.load_u32_be(msg.payload.view_of(), 0) & RTMP_MAX_CHUNK_SIZE
+                    if nsz == 0 { fail .Malformed }
+                    d.chunk_size = nsz
+                } else if msg.type_id == RTMP_MSG_ABORT && msg.payload.len() == 4 {
+                    let target = std.bytes.load_u32_be(msg.payload.view_of(), 0)
+                    if crtmp_find_stream_idx(d.streams, target) is .Some(ti) {
+                        d.buffered_bytes -= d.streams[ti].buf.len()
+                        d.streams[ti].buf.clear()
+                    }
+                }
+            }
+            out.push(move msg)
+        }
+    }
+}
+
+priv fn crtmp_peek_csid(data: [u8], pos: u64) -> Option<u32> {
+    if pos >= data.len() { return .None }
+    let low = data[pos] & 0x3F
+    if low == 0 {
+        if pos + 1 >= data.len() { .None } else { .Some(64 + data[pos + 1].to_u32()) }
+    } else if low == 1 {
+        if pos + 2 >= data.len() { .None } else { .Some(64 + data[pos + 1].to_u32() + 256 * data[pos + 2].to_u32()) }
+    } else {
+        .Some(low.to_u32())
+    }
+}
+
+/// Encodes an `RtmpMessage` into `fmt 0` + `fmt 3` chunks of at most `chunk_size` payload bytes.
+pub fn crtmp_encode_message(msg: RtmpMessage, chunk_size: u32, limits: media.core.Limits) -> Vec<u8> fails { media.core.Error } {
+    if chunk_size == 0 || chunk_size > RTMP_MAX_CHUNK_SIZE || msg.csid < 2 || msg.csid > 65_599 {
+        fail .InvalidArgument
+    }
+    if msg.payload.len() > 0x00FF_FFFF { fail .LimitExceeded }
+    let limit = cproto_min_u64(limits.max_packet_bytes, limits.max_output_bytes)
+    let out = std.bytes.Bytes.new()
+    let has_ext = msg.timestamp >= 0x00FF_FFFF
+    let first = RtmpChunkHeader {
+        fmt: 0
+        csid: msg.csid
+        timestamp: msg.timestamp
+        message_length: msg.payload.len().to_u32()
+        message_type_id: msg.type_id
+        message_stream_id: msg.stream_id
+        has_extended_ts: has_ext
+    }
+    crtmp_write_chunk_header(mut out, first, limit)?
+    let p: u64 = 0
+    while p < msg.payload.len() {
+        let take = cproto_min_u64(msg.payload.len() - p, chunk_size.to_u64())
+        cproto_check_out(out, take, limit)?
+        out.push_bytes(msg.payload.view_of()[p..(p + take)])
+        p += take
+        if p < msg.payload.len() {
+            let cont = RtmpChunkHeader {
+                fmt: 3
+                csid: msg.csid
+                timestamp: msg.timestamp
+                message_length: 0
+                message_type_id: 0
+                message_stream_id: 0
+                has_extended_ts: has_ext
+            }
+            crtmp_write_chunk_header(mut out, cont, limit)?
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- AMF0 / AMF3-stub command helpers (reusing `flv` `AmfValue`) ---
+
+/// Parses an RTMP AMF0 command/data message payload (or AMF3 envelope when `is_amf3 == true`
+/// and leading selector byte is `0x00`; non-zero selector or AMF3 `0x11` marker fails `.Unsupported`).
+pub fn crtmp_parse_command(payload: [u8], is_amf3: bool, limits: media.core.Limits) -> Vec<AmfValue> fails { media.core.Error } {
+    let slice = if is_amf3 {
+        if payload.is_empty() { fail .Truncated }
+        if payload[0] != 0 { fail .Unsupported }
+        payload[1..payload.len()]
+    } else {
+        payload
+    }
+    if !slice.is_empty() && slice[0] == 0x11 {
+        fail .Unsupported
+    }
+    flv_amf_parse_sequence(slice, limits)?
+}
+
+/// Encodes a sequence of `AmfValue` items as an RTMP AMF0 (or AMF3-wrapped-AMF0) command payload.
+pub fn crtmp_write_command(values: [AmfValue], is_amf3: bool, limits: media.core.Limits) -> Vec<u8> fails { media.core.Error } {
+    let out = std.bytes.Bytes.new()
+    if is_amf3 {
+        cproto_check_out(out, 1, limits.max_output_bytes)?
+        out.push_byte(0)
+    }
+    for i in 0u64..values.len() {
+        flv_amf_write_into(values[i], mut out, limits)?
+        media.core.check_byte_limit(out.len(), limits.max_output_bytes)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Enhanced RTMP video/audio tag framing ---
+
+/// Parses a legacy FLV or Enhanced RTMP video message payload header.
+/// Returns `(header, body_offset)`.
+pub fn RtmpVideoHeader.parse(payload: [u8]) -> (RtmpVideoHeader, u64) fails { media.core.Error } {
+    if payload.is_empty() { fail .Truncated }
+    let b0 = payload[0]
+    let is_ex = (b0 & FLV_VIDEO_EX_HEADER_BIT) != 0
+    if is_ex {
+        if payload.len() < 5 { fail .Truncated }
+        let frame_type = (b0 >> 4) & 0x07
+        let pkt_type = b0 & 0x0F
+        let fourcc = std.bytes.load_u32_be(payload, 1)
+        let codec = flv_video_fourcc_to_codec(fourcc)
+        let p: u64 = 5
+        let cts: i32 = 0
+        if pkt_type == FLV_EX_VIDEO_CODED_FRAMES && flv_fourcc_has_cts(fourcc) {
+            if payload.len() < 8 { fail .Truncated }
+            cts = crtmp_sign_extend_24(std.bytes.load_u24_be(payload, 5))
+            p = 8
+        }
+        (RtmpVideoHeader { is_enhanced: true, frame_type, packet_type: pkt_type, codec_id: 0, fourcc, codec, composition_time: cts }, p)
+    } else {
+        let frame_type = (b0 >> 4) & 0x0F
+        let cid = b0 & 0x0F
+        let codec: media.core.CodecId = match cid {
+            2 => .Flv1
+            4 | 5 => .Vp6
+            7 => .H264
+            _ => .Unknown
+        }
+        if cid == 7 {
+            if payload.len() < 5 { fail .Truncated }
+            let pkt_type = payload[1]
+            let cts = crtmp_sign_extend_24(std.bytes.load_u24_be(payload, 2))
+            (RtmpVideoHeader { is_enhanced: false, frame_type, packet_type: pkt_type, codec_id: cid, fourcc: 0, codec, composition_time: cts }, 5)
+        } else {
+            (RtmpVideoHeader { is_enhanced: false, frame_type, packet_type: 0, codec_id: cid, fourcc: 0, codec, composition_time: 0 }, 1)
+        }
+    }
+}
+
+/// Serializes an Enhanced RTMP video header (`isExHeader = 1`) into `out`.
+pub fn crtmp_write_ex_video_header(mut out: std.bytes.Bytes, h: RtmpVideoHeader) fails { media.core.Error } {
+    if h.frame_type > 7 || h.packet_type > 15 { fail .InvalidArgument }
+    out.push_byte(FLV_VIDEO_EX_HEADER_BIT | (h.frame_type << 4) | h.packet_type)
+    out.push_u32_be(h.fourcc)
+    if h.packet_type == FLV_EX_VIDEO_CODED_FRAMES && flv_fourcc_has_cts(h.fourcc) {
+        out.push_u24_be(crtmp_pack_24(h.composition_time))
+    }
+}
+
+/// Parses a legacy FLV or Enhanced RTMP audio message payload header.
+/// Returns `(header, body_offset)`.
+pub fn RtmpAudioHeader.parse(payload: [u8]) -> (RtmpAudioHeader, u64) fails { media.core.Error } {
+    if payload.is_empty() { fail .Truncated }
+    let b0 = payload[0]
+    let sfmt = (b0 >> 4) & 0x0F
+    if sfmt == FLV_SOUND_EX_HEADER {
+        if payload.len() < 5 { fail .Truncated }
+        let pkt_type = b0 & 0x0F
+        let fourcc = std.bytes.load_u32_be(payload, 1)
+        let codec = flv_audio_fourcc_to_codec(fourcc)
+        (RtmpAudioHeader { is_enhanced: true, sound_format: sfmt, packet_type: pkt_type, rate_code: 0, is_16bit: false, is_stereo: false, fourcc, codec }, 5)
+    } else {
+        let rate_code = (b0 >> 2) & 0x03
+        let is_16bit = ((b0 >> 1) & 1) != 0
+        let is_stereo = (b0 & 1) != 0
+        let codec: media.core.CodecId = match sfmt {
+            0 | 3 => if is_16bit { .PcmS16Le } else { .PcmU8 }
+            2 => .Mp3
+            7 => .PcmAlaw
+            8 => .PcmMulaw
+            10 => .Aac
+            11 => .Speex
+            _ => .Unknown
+        }
+        if sfmt == 10 {
+            if payload.len() < 2 { fail .Truncated }
+            (RtmpAudioHeader { is_enhanced: false, sound_format: sfmt, packet_type: payload[1], rate_code, is_16bit, is_stereo, fourcc: 0, codec }, 2)
+        } else {
+            (RtmpAudioHeader { is_enhanced: false, sound_format: sfmt, packet_type: 0, rate_code, is_16bit, is_stereo, fourcc: 0, codec }, 1)
+        }
+    }
+}
+
+/// Serializes an Enhanced RTMP audio header (`soundFormat = 9`) into `out`.
+pub fn crtmp_write_ex_audio_header(mut out: std.bytes.Bytes, packet_type: u8, fourcc: u32) fails { media.core.Error } {
+    if packet_type > 15 { fail .InvalidArgument }
+    out.push_byte((FLV_SOUND_EX_HEADER << 4) | packet_type)
+    out.push_u32_be(fourcc)
+}
+
+priv fn crtmp_sign_extend_24(v: u32) -> i32 {
+    let raw = v & 0x00FF_FFFF
+    if (raw & 0x0080_0000) != 0 {
+        let mag = 0x0100_0000u32 - raw
+        -(mag.to_i32())
+    } else {
+        raw.to_i32()
+    }
+}
+
+priv fn crtmp_pack_24(v: i32) -> u32 {
+    v.to_u32() & 0x00FF_FFFF
+}

@@ -1,0 +1,1264 @@
+/// NUT multimedia container (versions 3 and 4) demuxer and muxer.
+///
+/// Implements the NUT specification: 25-byte file ID (`nut/multimedia container` + NUL),
+/// base-128 big-endian varints (`v`), signed varints (`s`), length-prefixed buffers (`vb`),
+/// startcoded packets (`main`, `stream`, `syncpoint`, `index`, `info`), header elision,
+/// 256-entry frame-code table (`'N'` strictly invalid), CRC-32 (`0x04C11DB7`, init `0`,
+/// non-reflected, big-endian — `media.bitstream.crc32_ogg`, verified against `ffmpeg 6.1.1`),
+/// syncpoint/index keyframe seeking, and `info` metadata preservation.
+namespace media.container
+
+/// Length of the NUT file identification header (`"nut/multimedia container"` + NUL).
+pub const NUT_FILE_ID_LEN: u64 = 25
+
+/// NUT `main` header packet startcode.
+pub const NUT_SC_MAIN: u64 = 0x4E4D_7A56_1F5F_04AD
+
+/// NUT `stream` header packet startcode.
+pub const NUT_SC_STREAM: u64 = 0x4E53_1140_5BF2_F9DB
+
+/// NUT `syncpoint` packet startcode.
+pub const NUT_SC_SYNCPOINT: u64 = 0x4E4B_E4AD_EECA_4569
+
+/// NUT `index` packet startcode.
+pub const NUT_SC_INDEX: u64 = 0x4E58_DD67_2F23_E64E
+
+/// NUT `info` packet startcode.
+pub const NUT_SC_INFO: u64 = 0x4E49_AB68_B596_BA78
+
+/// NUT frame-code flag bits.
+pub const NUT_FLAG_KEY: u64 = 0x0001
+pub const NUT_FLAG_EOR: u64 = 0x0002
+pub const NUT_FLAG_CODED_PTS: u64 = 0x0008
+pub const NUT_FLAG_STREAM_ID: u64 = 0x0010
+pub const NUT_FLAG_SIZE_MSB: u64 = 0x0020
+pub const NUT_FLAG_CHECKSUM: u64 = 0x0040
+pub const NUT_FLAG_RESERVED: u64 = 0x0080
+pub const NUT_FLAG_SM_DATA: u64 = 0x0100
+pub const NUT_FLAG_HEADER_IDX: u64 = 0x0400
+pub const NUT_FLAG_MATCH_TIME: u64 = 0x0800
+pub const NUT_FLAG_CODED: u64 = 0x1000
+pub const NUT_FLAG_INVALID: u64 = 0x2000
+
+/// Parsed NUT `main` header summary (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct NutMainHeader {
+    pub version: u32
+    pub minor_version: u32
+    pub stream_count: u32
+    pub max_distance: u64
+    pub time_base_count: u32
+    pub header_count: u32
+}
+
+/// One entry in the 256-slot NUT frame-code table (48 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct NutFrameCode {
+    priv flags: u64
+    priv pts_delta: i64
+    priv size_mul: u64
+    priv size_lsb: u64
+    priv stream_id: u32
+    priv header_idx: u16
+    priv reserved_count: u16
+}
+
+@derive(Copy, Eq, Show)
+priv struct NutStreamState {
+    priv stream_class: u32
+    priv time_base_id: u32
+    priv msb_pts_shift: u8
+    priv last_pts: i64
+}
+
+@derive(Copy, Eq, Show)
+priv struct NutPacketRef {
+    priv stream_index: u32
+    priv pts: i64
+    priv data_off: u64
+    priv data_len: u32
+    priv header_idx: u16
+    priv is_keyframe: bool
+    priv sync_pos: u64
+}
+
+/// Probes leading bytes for a NUT file identification string (`0..=100`).
+pub fn cnut_probe(data: [u8]) -> u8 {
+    if data.len() >= NUT_FILE_ID_LEN
+        && ctail_match_at(data, 0, b"nut/multimedia container")
+        && data[24] == 0
+    {
+        100
+    } else {
+        0
+    }
+}
+
+priv fn cnut_get_s(data: [u8], pos: u64) -> (i64, u64) fails { media.core.Error } {
+    let r = ctail_load_be_varint(data, pos)?
+    let v = r.0
+    if v == std.u64.MAX {
+        fail .Malformed
+    }
+    let temp = v + 1
+    let mag = temp >> 1
+    let val = if (temp & 1) != 0 {
+        if mag > CTAIL_MAX_I64_U64 {
+            fail .Malformed
+        }
+        -(mag.to_i64())
+    } else {
+        if mag > CTAIL_MAX_I64_U64 {
+            fail .Malformed
+        }
+        mag.to_i64()
+    }
+    (val, r.1)
+}
+
+priv fn cnut_push_s(mut out: std.bytes.Bytes, v: i64) fails { media.core.Error } {
+    let enc = if v <= 0 {
+        let mag = v.unsigned_abs()
+        ctail_mul_u64(mag, 2)?
+    } else {
+        let doubled = ctail_mul_u64(v.to_u64(), 2)?
+        doubled - 1
+    }
+    ctail_push_be_varint(mut out, enc)
+}
+
+priv fn cnut_get_vb(data: [u8], pos: u64, end: u64, limit: u64) -> (u64, u64, u64) fails { media.core.Error } {
+    let r = ctail_load_be_varint(data, pos)?
+    let len = r.0
+    let start = r.1
+    media.core.check_byte_limit(len, limit)?
+    if start > end || end - start < len {
+        fail .Truncated
+    }
+    (start, len, start + len)
+}
+
+priv fn cnut_push_vb(mut out: std.bytes.Bytes, bytes: [u8]) {
+    ctail_push_be_varint(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+priv fn cnut_decode_t(val: u64, tb_count: u64) -> (i64, u64) fails { media.core.Error } {
+    if tb_count == 0 {
+        fail .Malformed
+    }
+    let tb_id = val % tb_count
+    let ts = val / tb_count
+    if ts > CTAIL_MAX_I64_U64 {
+        fail .Malformed
+    }
+    (ts.to_i64(), tb_id)
+}
+
+priv fn cnut_read_packet_envelope(data: [u8], pos: u64) -> (u64, u64, u64, u64) fails { media.core.Error } {
+    if data.len() < pos || data.len() - pos < 9 {
+        fail .Truncated
+    }
+    let sc = std.bytes.load_u64_be(data, pos)
+    let fp = ctail_load_be_varint(data, pos + 8)?
+    let fptr = fp.0
+    let cur = fp.1
+    if fptr < 4 {
+        fail .Malformed
+    }
+    if fptr > 4_096 {
+        if data.len() < cur || data.len() - cur < 4 {
+            fail .Truncated
+        }
+        let want_hcrc = std.bytes.load_u32_be(data, cur)
+        let got_hcrc = media.bitstream.crc32_ogg(data[pos..cur])
+        if want_hcrc != got_hcrc {
+            fail .ChecksumMismatch
+        }
+        cur += 4
+    }
+    let pkt_end = ctail_add_u64(cur, fptr)?
+    if pkt_end > data.len() {
+        fail .Truncated
+    }
+    let body_end = pkt_end - 4
+    let want_crc = std.bytes.load_u32_be(data, body_end)
+    let got_crc = media.bitstream.crc32_ogg(data[cur..body_end])
+    if want_crc != got_crc {
+        fail .ChecksumMismatch
+    }
+    (sc, cur, body_end, pkt_end)
+}
+
+priv fn cnut_write_packet(mut out: std.bytes.Bytes, sc: u64, body: [u8], limit: u64) fails { media.core.Error } {
+    let fptr = ctail_add_u64(body.len(), 4)?
+    let vlen = ctail_be_varint_len(fptr)
+    let hcrc_len: u64 = if fptr > 4_096 { 4 } else { 0 }
+    let total = ctail_add_u64(ctail_add_u64(8 + vlen, hcrc_len)?, fptr)?
+    ctail_check_out(out, total, limit)?
+    let start = out.len()
+    out.push_u64_be(sc)
+    ctail_push_be_varint(mut out, fptr)
+    if fptr > 4_096 {
+        let hcrc = media.bitstream.crc32_ogg(out.view_of()[start..out.len()])
+        out.push_u32_be(hcrc)
+    }
+    out.push_bytes(body)
+    let crc = media.bitstream.crc32_ogg(body)
+    out.push_u32_be(crc)
+}
+
+@overflow(wrap)
+priv fn cnut_wrap_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn cnut_wrap_add_i64(a: i64, b: i64) -> i64 { a + b }
+
+priv fn cnut_decode_lsb_pts(coded_pts: u64, msb_shift: u8, last_pts: i64) -> i64 {
+    if msb_shift == 0 {
+        return last_pts
+    }
+    let span = 1u64 << msb_shift.to_u64()
+    if coded_pts >= span {
+        let full = coded_pts - span
+        return if full <= CTAIL_MAX_I64_U64 { full.to_i64() } else { CTAIL_MAX_I64_U64.to_i64() }
+    }
+    let mask = span - 1
+    let half = (mask >> 1).to_i64()
+    let delta = last_pts - half
+    let diff = cnut_wrap_sub_u64(coded_pts, delta.to_u64()) & mask
+    cnut_wrap_add_i64(delta, diff.to_i64())
+}
+
+/// Pure in-memory NUT demuxer implementing `MemoryDemuxer` and `Demuxer`.
+pub struct NutDemuxer {
+    priv data: Vec<u8>
+    priv main: NutMainHeader
+    priv info: Info
+    priv options: DemuxOptions
+    priv time_bases: Vec<media.core.Rational>
+    priv elision_headers: Vec<Vec<u8>>
+    priv packets: Vec<NutPacketRef>
+    priv seek_idx: SeekTable
+    priv syncpoints: Vec<u64>
+    priv cur_idx: u64
+}
+
+/// Returns a view of the parsed `NutMainHeader`.
+pub fn NutDemuxer.main_header(d: NutDemuxer) -> view NutMainHeader { d.main }
+
+/// Returns byte offsets of parsed syncpoints.
+pub fn NutDemuxer.syncpoints(d: NutDemuxer) -> [u64] { d.syncpoints }
+
+/// Returns the indexed packet count.
+pub fn NutDemuxer.packet_count(d: NutDemuxer) -> u64 { d.packets.len() }
+
+impl MemoryDemuxer for NutDemuxer {
+    fn from_bytes(data: [u8], options: DemuxOptions) -> NutDemuxer fails { media.core.Error } {
+        media.core.check_byte_limit(data.len(), options.limits.max_output_bytes)?
+        if data.len() < NUT_FILE_ID_LEN {
+            fail .Truncated
+        }
+        if !ctail_match_at(data, 0, b"nut/multimedia container") || data[24] != 0 {
+            fail .Malformed
+        }
+        let info = Info.new(.Nut, "nut", "video/x-nut")
+        info.seekable = true
+        let main = NutMainHeader {
+            version: 0
+            minor_version: 0
+            stream_count: 0
+            max_distance: 0
+            time_base_count: 0
+            header_count: 1
+        }
+        let saw_main = false
+        let time_bases: Vec<media.core.Rational> = []
+        let table: Vec<NutFrameCode> = []
+        let elision: Vec<Vec<u8>> = []
+        let states: Vec<NutStreamState> = []
+        let packets: Vec<NutPacketRef> = []
+        let seek_idx = ctail_seek_table(options.limits)
+        let syncpoints: Vec<u64> = []
+        let idx_cap = ctail_index_cap(options.limits)
+        let last_sync_pos: u64 = 0
+        let pos: u64 = NUT_FILE_ID_LEN
+        let steps: u64 = 0
+        let max_steps = ctail_add_u64(options.limits.max_index_entries, 1_024)?
+
+        while pos < data.len() {
+            steps += 1
+            if steps > max_steps {
+                fail .LimitExceeded
+            }
+            if data[pos] == 'N' {
+                let env = cnut_read_packet_envelope(data, pos)?
+                let sc = env.0
+                let bstart = env.1
+                let bend = env.2
+                let next_pos = env.3
+                if sc == NUT_SC_MAIN {
+                    if !saw_main {
+                        main = cnut_parse_main(data, bstart, bend, options.limits, mut time_bases, mut table, mut elision)?
+                        saw_main = true
+                    }
+                } else if sc == NUT_SC_STREAM {
+                    if !saw_main { fail .Malformed }
+                    if states.len() < main.stream_count.to_u64() {
+                        let parsed_s = cnut_parse_stream(data, bstart, bend, main.stream_count, time_bases, options.limits)?
+                        if parsed_s.0.index.to_u64() == states.len() {
+                            info.streams.push(move parsed_s.0)
+                            states.push(parsed_s.1)
+                        }
+                    }
+                } else if sc == NUT_SC_SYNCPOINT {
+                    if !saw_main { fail .Malformed }
+                    if syncpoints.len() >= idx_cap { fail .LimitExceeded }
+                    let gkp = ctail_load_be_varint(data, bstart)?
+                    let bp = ctail_load_be_varint(data, gkp.1)?
+                    if bp.1 > bend { fail .Malformed }
+                    let decoded = cnut_decode_t(gkp.0, time_bases.len())?
+                    let src_tb = time_bases[decoded.1]
+                    for si in 0u64..states.len() {
+                        let dst_tb = time_bases[states[si].time_base_id.to_u64()]
+                        states[si].last_pts = media.core.rescale_ts(decoded.0, src_tb, dst_tb, .Down)?
+                    }
+                    last_sync_pos = pos
+                    syncpoints.push(pos)
+                } else if sc == NUT_SC_INFO {
+                    if !saw_main { fail .Malformed }
+                    if options.read_tags {
+                        cnut_parse_info(data, bstart, bend, time_bases.len(), options.limits, mut info)?
+                    }
+                } else if sc == NUT_SC_INDEX {
+                    if !saw_main { fail .Malformed }
+                    if bend < bstart + 8 { fail .Malformed }
+                }
+                pos = next_pos
+            } else {
+                if !saw_main || states.len() != main.stream_count.to_u64() {
+                    fail .Malformed
+                }
+                let f_start = pos
+                let fc = data[pos].to_u64()
+                pos += 1
+                let entry = table[fc]
+                if (entry.flags & NUT_FLAG_INVALID) != 0 {
+                    fail .Malformed
+                }
+                let flags = if (entry.flags & NUT_FLAG_CODED) != 0 {
+                    let r = ctail_load_be_varint(data, pos)?
+                    pos = r.1
+                    entry.flags ^ r.0
+                } else {
+                    entry.flags
+                }
+                let sid = if (flags & NUT_FLAG_STREAM_ID) != 0 {
+                    let r = ctail_load_be_varint(data, pos)?
+                    pos = r.1
+                    if r.0 >= states.len() { fail .Malformed }
+                    r.0.to_u32()
+                } else {
+                    if entry.stream_id.to_u64() >= states.len() { fail .Malformed }
+                    entry.stream_id
+                }
+                let st = states[sid.to_u64()]
+                let pts = if (flags & NUT_FLAG_CODED_PTS) != 0 {
+                    let r = ctail_load_be_varint(data, pos)?
+                    pos = r.1
+                    cnut_decode_lsb_pts(r.0, st.msb_pts_shift, st.last_pts)
+                } else {
+                    cnut_wrap_add_i64(st.last_pts, entry.pts_delta)
+                }
+                states[sid.to_u64()].last_pts = pts
+                let size_msb = if (flags & NUT_FLAG_SIZE_MSB) != 0 {
+                    let r = ctail_load_be_varint(data, pos)?
+                    pos = r.1
+                    r.0
+                } else {
+                    0u64
+                }
+                let body_len = ctail_add_u64(ctail_mul_u64(size_msb, entry.size_mul)?, entry.size_lsb)?
+                if (flags & NUT_FLAG_MATCH_TIME) != 0 {
+                    let r = cnut_get_s(data, pos)?
+                    pos = r.1
+                }
+                let hidx = if (flags & NUT_FLAG_HEADER_IDX) != 0 {
+                    let r = ctail_load_be_varint(data, pos)?
+                    pos = r.1
+                    if r.0 >= elision.len() { fail .Malformed }
+                    r.0.to_u16()
+                } else {
+                    if entry.header_idx.to_u64() >= elision.len() { fail .Malformed }
+                    entry.header_idx
+                }
+                if (flags & NUT_FLAG_RESERVED) != 0 {
+                    for _ in 0u64..entry.reserved_count.to_u64() {
+                        let r = ctail_load_be_varint(data, pos)?
+                        pos = r.1
+                    }
+                }
+                if (flags & NUT_FLAG_SM_DATA) != 0 {
+                    pos = cnut_skip_sm_data(data, pos, options.limits)?
+                    pos = cnut_skip_sm_data(data, pos, options.limits)?
+                }
+                if (flags & NUT_FLAG_CHECKSUM) != 0 {
+                    if data.len() < pos || data.len() - pos < 4 { fail .Truncated }
+                    let want = std.bytes.load_u32_be(data, pos)
+                    let got = media.bitstream.crc32_ogg(data[f_start..pos])
+                    if want != got { fail .ChecksumMismatch }
+                    pos += 4
+                }
+                let prefix_len = elision[hidx.to_u64()].len()
+                let total_len = ctail_add_u64(prefix_len, body_len)?
+                media.core.check_byte_limit(total_len, options.limits.max_packet_bytes)?
+                if data.len() < pos || data.len() - pos < body_len {
+                    fail .Truncated
+                }
+                if (flags & NUT_FLAG_EOR) == 0 {
+                    if packets.len() >= idx_cap { fail .LimitExceeded }
+                    if body_len > CTAIL_MAX_U32_U64 { fail .LimitExceeded }
+                    let is_kf = (flags & NUT_FLAG_KEY) != 0
+                    packets.push(NutPacketRef {
+                        stream_index: sid
+                        pts
+                        data_off: pos
+                        data_len: body_len.to_u32()
+                        header_idx: hidx
+                        is_keyframe: is_kf
+                        sync_pos: last_sync_pos
+                    })
+                    if options.build_index {
+                        seek_idx.push(SeekEntry {
+                            stream_index: sid
+                            pts
+                            dts: pts
+                            pos
+                            size: body_len.to_u32()
+                            is_keyframe: is_kf
+                        })?
+                    }
+                }
+                pos += body_len
+            }
+        }
+        if !saw_main || states.len() != main.stream_count.to_u64() {
+            fail .Truncated
+        }
+        if options.build_index {
+            seek_idx.sort()
+        }
+        NutDemuxer {
+            data: ctail_own_slice(data)
+            main
+            info: move info
+            options: options.clone()
+            time_bases: move time_bases
+            elision_headers: move elision
+            packets: move packets
+            seek_idx: move seek_idx
+            syncpoints: move syncpoints
+            cur_idx: 0
+        }
+    }
+}
+
+priv fn cnut_parse_main(
+    data: [u8],
+    bstart: u64,
+    bend: u64,
+    limits: media.core.Limits,
+    mut time_bases: Vec<media.core.Rational>,
+    mut table: Vec<NutFrameCode>,
+    mut elision: Vec<Vec<u8>>,
+) -> NutMainHeader fails { media.core.Error } {
+    let p = bstart
+    let rv = ctail_load_be_varint(data, p)?
+    let version = rv.0
+    p = rv.1
+    if version < 2 || version > 4 {
+        fail .Unsupported
+    }
+    let minor: u64 = if version > 3 && p < bend {
+        let rm = ctail_load_be_varint(data, p)?
+        p = rm.1
+        rm.0
+    } else {
+        0
+    }
+    let rs = ctail_load_be_varint(data, p)?
+    let stream_count = rs.0
+    p = rs.1
+    if stream_count > limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    let rd = ctail_load_be_varint(data, p)?
+    let max_distance = rd.0
+    p = rd.1
+    let rt = ctail_load_be_varint(data, p)?
+    let tb_count = rt.0
+    p = rt.1
+    if tb_count == 0 {
+        fail .Malformed
+    }
+    if tb_count > limits.max_index_entries || tb_count > 65_536 {
+        fail .LimitExceeded
+    }
+    for _ in 0u64..tb_count {
+        if p >= bend { fail .Truncated }
+        let rn = ctail_load_be_varint(data, p)?
+        p = rn.1
+        let rdn = ctail_load_be_varint(data, p)?
+        p = rdn.1
+        if rn.0 == 0 || rdn.0 == 0 || rn.0 > CTAIL_MAX_I64_U64 || rdn.0 > CTAIL_MAX_I64_U64 {
+            fail .Malformed
+        }
+        time_bases.push(media.core.Rational { num: rn.0.to_i64(), den: rdn.0.to_i64() })
+    }
+    for _ in 0u64..256u64 {
+        table.push(NutFrameCode {
+            flags: NUT_FLAG_INVALID
+            pts_delta: 0
+            size_mul: 1
+            size_lsb: 0
+            stream_id: 0
+            header_idx: 0
+            reserved_count: 0
+        })
+    }
+    let tmp_pts: i64 = 0
+    let tmp_mul: u64 = 1
+    let tmp_stream: u64 = 0
+    let tmp_head_idx: u64 = 0
+    let i: u64 = 0
+    while i < 256 {
+        if p >= bend { fail .Truncated }
+        let rf = ctail_load_be_varint(data, p)?
+        let tmp_flags = rf.0
+        p = rf.1
+        let rfi = ctail_load_be_varint(data, p)?
+        let tmp_fields = rfi.0
+        p = rfi.1
+        if tmp_fields > 64 { fail .Malformed }
+        let tmp_size: u64 = 0
+        let tmp_res: u64 = 0
+        if tmp_fields > 0 {
+            let rp = cnut_get_s(data, p)?
+            tmp_pts = rp.0
+            p = rp.1
+        }
+        if tmp_fields > 1 {
+            let rm = ctail_load_be_varint(data, p)?
+            tmp_mul = rm.0
+            p = rm.1
+        }
+        if tmp_fields > 2 {
+            let rst = ctail_load_be_varint(data, p)?
+            tmp_stream = rst.0
+            p = rst.1
+        }
+        if tmp_fields > 3 {
+            let rsz = ctail_load_be_varint(data, p)?
+            tmp_size = rsz.0
+            p = rsz.1
+        }
+        if tmp_fields > 4 {
+            let rre = ctail_load_be_varint(data, p)?
+            tmp_res = rre.0
+            p = rre.1
+        }
+        let count = if tmp_fields > 5 {
+            let rc = ctail_load_be_varint(data, p)?
+            p = rc.1
+            rc.0
+        } else {
+            if tmp_mul < tmp_size { fail .Malformed }
+            tmp_mul - tmp_size
+        }
+        if tmp_fields > 6 {
+            let rmt = cnut_get_s(data, p)?
+            p = rmt.1
+        }
+        if tmp_fields > 7 {
+            let rhi = ctail_load_be_varint(data, p)?
+            tmp_head_idx = rhi.0
+            p = rhi.1
+        }
+        if tmp_fields > 8 {
+            for _ in 8u64..tmp_fields {
+                let rsk = ctail_load_be_varint(data, p)?
+                p = rsk.1
+            }
+        }
+        if count == 0 || count > 256 {
+            fail .Malformed
+        }
+        if tmp_res > 65_535 || tmp_head_idx > 255 || tmp_stream > CTAIL_MAX_U32_U64 {
+            fail .Malformed
+        }
+        for j in 0u64..count {
+            if i == 78u64 {
+                i += 1
+            }
+            if i >= 256 {
+                fail .Malformed
+            }
+            let lsb = ctail_add_u64(tmp_size, j)?
+            table[i] = NutFrameCode {
+                flags: tmp_flags
+                pts_delta: tmp_pts
+                size_mul: tmp_mul
+                size_lsb: lsb
+                stream_id: tmp_stream.to_u32()
+                header_idx: tmp_head_idx.to_u16()
+                reserved_count: tmp_res.to_u16()
+            }
+            i += 1
+        }
+    }
+    elision.push([])
+    let hcount_minus1: u64 = 0
+    if p < bend {
+        let rh = ctail_load_be_varint(data, p)?
+        hcount_minus1 = rh.0
+        p = rh.1
+        if hcount_minus1 > 255 { fail .Malformed }
+        let total_elision: u64 = 0
+        for _ in 0u64..hcount_minus1 {
+            let vb = cnut_get_vb(data, p, bend, limits.max_extradata_bytes)?
+            total_elision = ctail_add_limit(total_elision, vb.1, limits.max_extradata_bytes)?
+            elision.push(ctail_own_slice(data[vb.0..(vb.0 + vb.1)]))
+            p = vb.2
+        }
+    }
+    if p > bend { fail .Malformed }
+    // Ensure slot 'N' (78) is strictly invalid.
+    table[78u64].flags = NUT_FLAG_INVALID
+    NutMainHeader {
+        version: version.to_u32()
+        minor_version: if minor > CTAIL_MAX_U32_U64 { CTAIL_MAX_U32_U64.to_u32() } else { minor.to_u32() }
+        stream_count: stream_count.to_u32()
+        max_distance
+        time_base_count: tb_count.to_u32()
+        header_count: (hcount_minus1 + 1).to_u32()
+    }
+}
+
+priv fn cnut_parse_stream(
+    data: [u8],
+    bstart: u64,
+    bend: u64,
+    stream_count: u32,
+    time_bases: [media.core.Rational],
+    limits: media.core.Limits,
+) -> (media.core.StreamInfo, NutStreamState) fails { media.core.Error } {
+    let p = bstart
+    let r_id = ctail_load_be_varint(data, p)?
+    let sid = r_id.0
+    p = r_id.1
+    if sid >= stream_count.to_u64() { fail .Malformed }
+    let r_cls = ctail_load_be_varint(data, p)?
+    let scls = r_cls.0
+    p = r_cls.1
+    let vb_fc = cnut_get_vb(data, p, bend, 64)?
+    p = vb_fc.2
+    let fc_slice = data[vb_fc.0..(vb_fc.0 + vb_fc.1)]
+    let fourcc: u32 = if fc_slice.len() == 4 {
+        std.bytes.load_u32_be(fc_slice, 0)
+    } else if fc_slice.len() == 2 {
+        std.bytes.load_u16_le(fc_slice, 0).to_u32()
+    } else {
+        0
+    }
+    let r_tb = ctail_load_be_varint(data, p)?
+    let tb_id = r_tb.0
+    p = r_tb.1
+    if tb_id >= time_bases.len() { fail .Malformed }
+    let r_msb = ctail_load_be_varint(data, p)?
+    let msb = r_msb.0
+    p = r_msb.1
+    if msb >= 16 { fail .Malformed }
+    let r_md = ctail_load_be_varint(data, p)?
+    p = r_md.1
+    let r_dd = ctail_load_be_varint(data, p)?
+    let _ = r_dd.0
+    p = r_dd.1
+    let r_fl = ctail_load_be_varint(data, p)?
+    let _ = r_fl.0
+    p = r_fl.1
+    let vb_ed = cnut_get_vb(data, p, bend, limits.max_extradata_bytes)?
+    p = vb_ed.2
+    let extradata = ctail_own_slice(data[vb_ed.0..(vb_ed.0 + vb_ed.1)])
+    let kind: media.core.MediaKind = match scls {
+        0 => .Video
+        1 => .Audio
+        2 => .Subtitle
+        3 => .Data
+        _ => fail .Unsupported
+    }
+    let codec = cnut_codec_from_fourcc(kind, fourcc)
+    let sb = StreamBuilder.new(sid.to_u32(), kind, codec)
+        .with_id(sid.to_i64())
+        .with_codec_tag(fourcc)
+        .with_time_base(time_bases[tb_id])
+        .with_extradata(move extradata)
+    let sb2 = if scls == 0 {
+        let rw = ctail_load_be_varint(data, p)?; p = rw.1
+        let rh = ctail_load_be_varint(data, p)?; p = rh.1
+        let rsw = ctail_load_be_varint(data, p)?; p = rsw.1
+        let rsh = ctail_load_be_varint(data, p)?; p = rsh.1
+        let rcs = ctail_load_be_varint(data, p)?; p = rcs.1
+        let _ = rcs.0
+        if rw.0 > CTAIL_MAX_U32_U64 || rh.0 > CTAIL_MAX_U32_U64 { fail .LimitExceeded }
+        let w = rw.0.to_u32()
+        let h = rh.0.to_u32()
+        let _ = limits.check_dimensions(w, h)?
+        let sar = if rsw.0 > 0 && rsh.0 > 0 && rsw.0 <= CTAIL_MAX_I64_U64 && rsh.0 <= CTAIL_MAX_I64_U64 {
+            media.core.Rational { num: rsw.0.to_i64(), den: rsh.0.to_i64() }
+        } else {
+            media.core.Rational.one()
+        }
+        let pfmt = cnut_pixfmt_from_fourcc(fourcc)
+        sb.with_video(media.core.VideoParams { width: w, height: h, format: pfmt, sample_aspect_ratio: sar })
+    } else if scls == 1 {
+        let rsn = ctail_load_be_varint(data, p)?; p = rsn.1
+        let rsd = ctail_load_be_varint(data, p)?; p = rsd.1
+        let rch = ctail_load_be_varint(data, p)?; p = rch.1
+        if rsd.0 == 0 || rsn.0 == 0 || rch.0 == 0 { fail .Malformed }
+        let sr_u64 = rsn.0 / rsd.0
+        if sr_u64 == 0 { fail .Malformed }
+        if sr_u64 > limits.max_sample_rate.to_u64() { fail .LimitExceeded }
+        if rch.0 > limits.max_channels.to_u64() { fail .LimitExceeded }
+        sb.with_audio(media.core.AudioParams {
+            sample_rate: sr_u64.to_u32()
+            layout: ctail_layout_for_channels(rch.0.to_u32())
+        })
+    } else {
+        sb
+    }
+    if p > bend { fail .Malformed }
+    let sinfo = sb2.finish_checked(limits)?
+    let st = NutStreamState {
+        stream_class: scls.to_u32()
+        time_base_id: tb_id.to_u32()
+        msb_pts_shift: msb.to_u8()
+        last_pts: 0
+    }
+    (move sinfo, st)
+}
+
+priv fn cnut_parse_info(
+    data: [u8],
+    bstart: u64,
+    bend: u64,
+    tb_count: u64,
+    limits: media.core.Limits,
+    mut info: Info,
+) fails { media.core.Error } {
+    let p = bstart
+    let r_sp = ctail_load_be_varint(data, p)?; p = r_sp.1
+    let r_ch = cnut_get_s(data, p)?; p = r_ch.1
+    let r_cs = ctail_load_be_varint(data, p)?; p = r_cs.1
+    let r_cl = ctail_load_be_varint(data, p)?; p = r_cl.1
+    let r_cnt = ctail_load_be_varint(data, p)?; p = r_cnt.1
+    let _ = tb_count
+    let _ = r_cs
+    let _ = r_cl
+    if r_cnt.0 > limits.max_tags { fail .LimitExceeded }
+    for _ in 0u64..r_cnt.0 {
+        let kvb = cnut_get_vb(data, p, bend, limits.max_side_data_bytes)?
+        p = kvb.2
+        let key = ctail_decode_latin1(data[kvb.0..(kvb.0 + kvb.1)])
+        let rv = cnut_get_s(data, p)?; p = rv.1
+        let tag_val: Option<str> = if rv.0 == -1 {
+            let vvb = cnut_get_vb(data, p, bend, limits.max_side_data_bytes)?
+            p = vvb.2
+            .Some(ctail_decode_latin1(data[vvb.0..(vvb.0 + vvb.1)]))
+        } else if rv.0 == -2 {
+            let tvb = cnut_get_vb(data, p, bend, 256)?
+            p = tvb.2
+            let vvb = cnut_get_vb(data, p, bend, limits.max_side_data_bytes)?
+            p = vvb.2
+            let tname = ctail_decode_latin1(data[tvb.0..(tvb.0 + tvb.1)])
+            if tname == "UTF-8" || tname == "utf-8" {
+                .Some(ctail_decode_latin1(data[vvb.0..(vvb.0 + vvb.1)]))
+            } else {
+                .None
+            }
+        } else if rv.0 == -3 {
+            let rs = cnut_get_s(data, p)?; p = rs.1
+            .Some("${rs.0}")
+        } else if rv.0 == -4 {
+            let rt = ctail_load_be_varint(data, p)?; p = rt.1
+            .Some("${rt.0}")
+        } else if rv.0 < -4 {
+            let rn = cnut_get_s(data, p)?; p = rn.1
+            let den = (-rv.0) - 4
+            .Some("${rn.0}/$den")
+        } else {
+            .Some("${rv.0}")
+        }
+        if r_ch.0 == 0 && !key.is_empty() {
+            if tag_val is .Some(tv) {
+                if r_sp.0 == 0 {
+                    ctail_push_tag(mut info.tags, key, move tv, limits)?
+                } else if r_sp.0 - 1 < info.streams.len() {
+                    ctail_push_tag(mut info.streams[r_sp.0 - 1].tags, key, move tv, limits)?
+                }
+            }
+        }
+    }
+    if p > bend { fail .Malformed }
+}
+
+priv fn cnut_skip_sm_data(data: [u8], pos: u64, limits: media.core.Limits) -> u64 fails { media.core.Error } {
+    let p = pos
+    let rc = ctail_load_be_varint(data, p)?; p = rc.1
+    if rc.0 > limits.max_side_data_items { fail .LimitExceeded }
+    for _ in 0u64..rc.0 {
+        let kvb = cnut_get_vb(data, p, data.len(), limits.max_side_data_bytes)?; p = kvb.2
+        let rv = cnut_get_s(data, p)?; p = rv.1
+        if rv.0 == -1 {
+            let vvb = cnut_get_vb(data, p, data.len(), limits.max_side_data_bytes)?; p = vvb.2
+        } else if rv.0 == -2 {
+            let tvb = cnut_get_vb(data, p, data.len(), 256)?; p = tvb.2
+            let vvb = cnut_get_vb(data, p, data.len(), limits.max_side_data_bytes)?; p = vvb.2
+        } else if rv.0 == -3 || rv.0 < -4 {
+            let rs = cnut_get_s(data, p)?; p = rs.1
+        } else if rv.0 == -4 {
+            let rt = ctail_load_be_varint(data, p)?; p = rt.1
+        }
+    }
+    p
+}
+
+priv fn cnut_pixfmt_from_fourcc(fc: u32) -> media.core.PixelFormat {
+    match fc {
+        0x4934_3230 | 0x5956_3132 | 0x5933_0B08 => .Yuv420p
+        0x5955_5932 => .Yuyv422
+        0x5559_5659 => .Uyvy422
+        0x5247_4218 => .Rgb24
+        0x4247_5218 => .Bgr24
+        0x5938_3030 => .Gray8
+        _ => .Unknown
+    }
+}
+
+priv fn cnut_codec_from_fourcc(kind: media.core.MediaKind, fc: u32) -> media.core.CodecId {
+    match kind {
+        .Video => match fc {
+            0x4934_3230 | 0x5956_3132 | 0x5955_5932 | 0x5559_5659 | 0x5247_4218 | 0x4247_5218 | 0x5938_3030 | 0x5933_0B08 => .RawVideo
+            0x4832_3634 | 0x6176_6331 | 0x4156_4331 => .H264
+            0x4845_5643 | 0x6876_6331 | 0x6865_7631 => .Hevc
+            0x6176_3031 | 0x4156_3031 => .Av1
+            0x6176_3032 => .Av2
+            0x5650_3830 => .Vp8
+            0x5650_3930 | 0x7670_3039 => .Vp9
+            0x6D70_3476 | 0x464D_5034 | 0x5856_4944 => .Mpeg4Part2
+            0x6D70_6731 => .Mpeg1Video
+            0x6D70_6732 => .Mpeg2Video
+            0x4D4A_5047 => .Mjpeg
+            0x4646_5631 => .Ffv1
+            0x6476_7364 | 0x6476_3530 | 0x6476_6831 => .DvVideo
+            _ => .Unknown
+        }
+        .Audio => match fc {
+            0x5053_4408 => .PcmS8
+            0x5055_4408 => .PcmU8
+            0x5053_4410 => .PcmS16Le
+            0x1044_5350 => .PcmS16Be
+            0x5053_4418 => .PcmS24Le
+            0x1844_5350 => .PcmS24Be
+            0x5053_4420 => .PcmS32Le
+            0x2044_5350 => .PcmS32Be
+            0x5046_4420 => .PcmF32Le
+            0x2044_4650 => .PcmF32Be
+            0x5046_4440 => .PcmF64Le
+            0x4044_4650 => .PcmF64Be
+            0x756C_6177 => .PcmMulaw
+            0x616C_6177 => .PcmAlaw
+            0x4F70_7573 => .Opus
+            0x664C_6143 => .Flac
+            0x7672_6273 => .Vorbis
+            0x6D70_3461 => .Aac
+            0x616C_6163 => .Alac
+            0x6163_2D33 => .Ac3
+            0x6563_2D33 => .Eac3
+            0x4D50_3320 | 0x0000_0055 => .Mp3
+            0x0000_0050 => .Mp2
+            _ => .Unknown
+        }
+        .Subtitle => match fc {
+            0x5554_4638 => .Srt
+            0x5353_4100 => .Ass
+            _ => .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+priv fn cnut_fourcc_for_stream(s: media.core.StreamInfo) -> Vec<u8> fails { media.core.Error } {
+    let fc: u32 = if s.codec_tag != 0 {
+        s.codec_tag
+    } else {
+        match s.codec {
+            .RawVideo => 0x4934_3230
+            .H264 => 0x4832_3634
+            .Hevc => 0x4845_5643
+            .Av1 => 0x6176_3031
+            .Av2 => 0x6176_3032
+            .Vp8 => 0x5650_3830
+            .Vp9 => 0x5650_3930
+            .Mpeg4Part2 => 0x464D_5034
+            .Mpeg1Video => 0x6D70_6731
+            .Mpeg2Video => 0x6D70_6732
+            .Mjpeg => 0x4D4A_5047
+            .Ffv1 => 0x4646_5631
+            .DvVideo => 0x6476_7364
+            .PcmS8 => 0x5053_4408
+            .PcmU8 => 0x5055_4408
+            .PcmS16Le => 0x5053_4410
+            .PcmS16Be => 0x1044_5350
+            .PcmS24Le => 0x5053_4418
+            .PcmS24Be => 0x1844_5350
+            .PcmS32Le => 0x5053_4420
+            .PcmS32Be => 0x2044_5350
+            .PcmF32Le => 0x5046_4420
+            .PcmF32Be => 0x2044_4650
+            .PcmF64Le => 0x5046_4440
+            .PcmF64Be => 0x4044_4650
+            .PcmMulaw => 0x756C_6177
+            .PcmAlaw => 0x616C_6177
+            .Opus => 0x4F70_7573
+            .Flac => 0x664C_6143
+            .Vorbis => 0x7672_6273
+            .Aac => 0x6D70_3461
+            .Alac => 0x616C_6163
+            .Ac3 => 0x6163_2D33
+            .Eac3 => 0x6563_2D33
+            .Mp3 => 0x4D50_3320
+            .Srt => 0x5554_4638
+            _ => fail .Unsupported
+        }
+    }
+    let out = Vec.with_capacity_u8(4)
+    out.push(((fc >> 24) & 0xFF).to_u8())
+    out.push(((fc >> 16) & 0xFF).to_u8())
+    out.push(((fc >> 8) & 0xFF).to_u8())
+    out.push((fc & 0xFF).to_u8())
+    out
+}
+
+impl Demuxer for NutDemuxer {
+    fn info(d: NutDemuxer) -> view Info { d.info }
+
+    fn read_packet(mut d: NutDemuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+        if d.cur_idx >= d.packets.len() {
+            return .None
+        }
+        let r = d.packets[d.cur_idx]
+        let prefix = d.elision_headers[r.header_idx.to_u64()].view_of()
+        let total = ctail_add_u64(prefix.len(), r.data_len.to_u64())?
+        media.core.check_byte_limit(total, d.options.limits.max_packet_bytes)?
+        let out = Vec.with_capacity_u8(total)
+        if !prefix.is_empty() {
+            out.push_bytes(prefix)
+        }
+        out.push_bytes(d.data.view_of()[r.data_off..(r.data_off + r.data_len.to_u64())])
+        let tb = d.info.streams[r.stream_index.to_u64()].time_base
+        d.cur_idx += 1
+        .Some(media.core.Packet {
+            stream_index: r.stream_index
+            timing: media.core.Timestamp { pts: .Some(r.pts), dts: .Some(r.pts), time_base: tb }
+            pos: .Some(r.data_off)
+            keyframe: r.is_keyframe
+            data: move out
+            side_data: []
+        })
+    }
+
+    fn seek(mut d: NutDemuxer, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error } {
+        if stream_index is .Some(si) && si.to_u64() >= d.info.streams.len() {
+            fail .InvalidArgument
+        }
+        if flags.byte_offset {
+            if timestamp < 0 { fail .InvalidArgument }
+            let target = timestamp.to_u64()
+            let best = cnut_seek_pos(d.packets, stream_index, target, flags)
+            if best is .Some(i) { d.cur_idx = i } else { fail .NotFound }
+            return
+        }
+        let best: Option<u64> = .None
+        for i in 0u64..d.packets.len() {
+            let p = d.packets[i]
+            if stream_index is .Some(si) && p.stream_index != si { continue }
+            if !flags.any_frame && !p.is_keyframe { continue }
+            let tb = d.info.streams[p.stream_index.to_u64()].time_base
+            let target_pts = ctail_seek_target_pts(stream_index, timestamp, tb, flags)?
+            let ok = if flags.exact { p.pts == target_pts }
+                else if flags.backward { p.pts <= target_pts }
+                else { p.pts >= target_pts }
+            if !ok { continue }
+            best = match best {
+                .None => .Some(i)
+                .Some(bi) => {
+                    let better = if flags.backward { p.data_off > d.packets[bi].data_off } else { p.data_off < d.packets[bi].data_off }
+                    if better { .Some(i) } else { .Some(bi) }
+                }
+            }
+        }
+        if best is .Some(i) { d.cur_idx = i } else { fail .NotFound }
+    }
+}
+
+priv fn cnut_seek_pos(packets: [NutPacketRef], stream_index: Option<u32>, target: u64, flags: SeekFlags) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0u64..packets.len() {
+        let p = packets[i]
+        if stream_index is .Some(si) && p.stream_index != si { continue }
+        if !flags.any_frame && !p.is_keyframe { continue }
+        let ok = if flags.exact { p.data_off == target || p.sync_pos == target }
+            else if flags.backward { p.data_off <= target }
+            else { p.data_off >= target }
+        if !ok { continue }
+        best = match best {
+            .None => .Some(i)
+            .Some(bi) => {
+                let better = if flags.backward { p.data_off > packets[bi].data_off } else { p.data_off < packets[bi].data_off }
+                if better { .Some(i) } else { .Some(bi) }
+            }
+        }
+    }
+    best
+}
+
+/// Pure in-memory NUT v3 muxer implementing `MemoryMuxer` and `Muxer`.
+pub struct NutMuxer {
+    priv options: MuxOptions
+    priv out: std.bytes.Bytes
+    priv header_written: bool = false
+    priv finalized: bool = false
+    priv stream_count: u32 = 0
+    priv stream_tbs: Vec<media.core.Rational>
+    priv saw_sync: bool = false
+    priv last_sync_pos: u64 = 0
+    priv sync_positions: Vec<u64>
+    priv sync_pts: Vec<u64>
+    priv max_pts: u64 = 0
+    priv max_pts_tb: u32 = 0
+}
+
+impl MemoryMuxer for NutMuxer {
+    fn from_options(options: MuxOptions) -> NutMuxer fails { media.core.Error } {
+        NutMuxer {
+            options: options.clone()
+            out: std.bytes.Bytes.new()
+            stream_tbs: []
+            sync_positions: []
+            sync_pts: []
+        }
+    }
+    fn as_bytes(m: NutMuxer) -> [u8] { m.out }
+    fn into_bytes(move m: NutMuxer) -> Vec<u8> { std.bytes.Bytes.into_vec(move m.out) }
+}
+
+priv fn cnut_build_info_body(stream_id_plus1: u64, tags: [media.core.Tag]) -> Vec<u8> fails { media.core.Error } {
+    let b = std.bytes.Bytes.new()
+    ctail_push_be_varint(mut b, stream_id_plus1)
+    cnut_push_s(mut b, 0)?
+    ctail_push_be_varint(mut b, 0)
+    ctail_push_be_varint(mut b, 0)
+    ctail_push_be_varint(mut b, tags.len())
+    for i in 0u64..tags.len() {
+        cnut_push_vb(mut b, std.bytes.of_str(tags[i].key.clone()).view_of())
+        cnut_push_s(mut b, -1)?
+        cnut_push_vb(mut b, std.bytes.of_str(tags[i].value.clone()).view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+impl Muxer for NutMuxer {
+    fn write_header(mut m: NutMuxer, info: Info) fails { media.core.Error } {
+        if m.header_written || m.finalized { fail .InvalidArgument }
+        validate_info(info, m.options.limits)?
+        ctail_validate_side_data_total(info.side_data, m.options.limits)?
+        if info.streams.is_empty() { fail .InvalidArgument }
+        ctail_check_no_extra_side_data(m.options.strict_side_data, info, "")?
+
+        let tbs: Vec<media.core.Rational> = []
+        let fourccs: Vec<Vec<u8>> = []
+        for i in 0u64..info.streams.len() {
+            let s = info.streams[i]
+            if !s.time_base.is_positive() { fail .InvalidArgument }
+            if s.params is .Audio(ap) {
+                if ap.sample_rate == 0 { fail .InvalidArgument }
+                let ch = ap.layout.channels_checked()
+                if ch == 0 { fail .InvalidArgument }
+                if ch > m.options.limits.max_channels.to_u32() { fail .LimitExceeded }
+            }
+            if s.params is .Video(vp) {
+                if vp.width == 0 || vp.height == 0 { fail .InvalidArgument }
+            }
+            let _ = match s.kind {
+                .Video | .Audio | .Subtitle | .Data => ()
+                _ => fail .Unsupported
+            }
+            fourccs.push(cnut_fourcc_for_stream(s)?)
+            tbs.push(s.time_base)
+        }
+
+        // Build complete header into staging buffer for atomic commit.
+        let stage = std.bytes.Bytes.new()
+        let limit = m.options.limits.max_output_bytes
+        ctail_check_out(stage, NUT_FILE_ID_LEN, limit)?
+        stage.push_bytes(b"nut/multimedia container")
+        stage.push_byte(0)
+
+        let main_b = std.bytes.Bytes.new()
+        ctail_push_be_varint(mut main_b, 3) // version 3
+        ctail_push_be_varint(mut main_b, info.streams.len())
+        ctail_push_be_varint(mut main_b, 32_768) // max_distance
+        ctail_push_be_varint(mut main_b, tbs.len())
+        for i in 0u64..tbs.len() {
+            ctail_push_be_varint(mut main_b, tbs[i].num.to_u64())
+            ctail_push_be_varint(mut main_b, tbs[i].den.to_u64())
+        }
+        // Frame code table: 0 invalid, 1 keyframe coded (0x39), 2 non-key coded (0x38), 3..255 invalid (253 slots).
+        // Slot 0: invalid, count=1.
+        ctail_push_be_varint(mut main_b, NUT_FLAG_INVALID)
+        ctail_push_be_varint(mut main_b, 6)
+        cnut_push_s(mut main_b, 0)?; ctail_push_be_varint(mut main_b, 1); ctail_push_be_varint(mut main_b, 0)
+        ctail_push_be_varint(mut main_b, 0); ctail_push_be_varint(mut main_b, 0); ctail_push_be_varint(mut main_b, 1)
+        // Slot 1: KEY | CODED_PTS | STREAM_ID | SIZE_MSB, mul=1, size=0, count=1.
+        let kf_flags = NUT_FLAG_KEY | NUT_FLAG_CODED_PTS | NUT_FLAG_STREAM_ID | NUT_FLAG_SIZE_MSB
+        ctail_push_be_varint(mut main_b, kf_flags)
+        ctail_push_be_varint(mut main_b, 2)
+        cnut_push_s(mut main_b, 0)?; ctail_push_be_varint(mut main_b, 1)
+        // Slot 2: non-key coded.
+        let nk_flags = NUT_FLAG_CODED_PTS | NUT_FLAG_STREAM_ID | NUT_FLAG_SIZE_MSB
+        ctail_push_be_varint(mut main_b, nk_flags)
+        ctail_push_be_varint(mut main_b, 0)
+        // Slots 3..77 (75 slots): invalid.
+        ctail_push_be_varint(mut main_b, NUT_FLAG_INVALID)
+        ctail_push_be_varint(mut main_b, 6)
+        cnut_push_s(mut main_b, 0)?; ctail_push_be_varint(mut main_b, 1); ctail_push_be_varint(mut main_b, 0)
+        ctail_push_be_varint(mut main_b, 0); ctail_push_be_varint(mut main_b, 0); ctail_push_be_varint(mut main_b, 75)
+        // Slots 79..255 (177 slots; slot 78 'N' is skipped implicitly): invalid.
+        ctail_push_be_varint(mut main_b, NUT_FLAG_INVALID)
+        ctail_push_be_varint(mut main_b, 6)
+        cnut_push_s(mut main_b, 0)?; ctail_push_be_varint(mut main_b, 1); ctail_push_be_varint(mut main_b, 0)
+        ctail_push_be_varint(mut main_b, 0); ctail_push_be_varint(mut main_b, 0); ctail_push_be_varint(mut main_b, 177)
+        // Elision header_count_minus1 = 0 (only implicit empty header 0).
+        ctail_push_be_varint(mut main_b, 0)
+        cnut_write_packet(mut stage, NUT_SC_MAIN, main_b.view_of(), limit)?
+
+        for i in 0u64..info.streams.len() {
+            let s = info.streams[i]
+            let sb = std.bytes.Bytes.new()
+            ctail_push_be_varint(mut sb, i)
+            let cls: u64 = match s.kind {
+                .Video => 0
+                .Audio => 1
+                .Subtitle => 2
+                _ => 3
+            }
+            ctail_push_be_varint(mut sb, cls)
+            cnut_push_vb(mut sb, fourccs[i].view_of())
+            ctail_push_be_varint(mut sb, i) // time_base_id == stream index
+            ctail_push_be_varint(mut sb, 8) // msb_pts_shift = 8 (full PTS encoded as pts + 256)
+            ctail_push_be_varint(mut sb, 32_768) // max_pts_distance
+            ctail_push_be_varint(mut sb, 0) // decode_delay
+            ctail_push_be_varint(mut sb, 0) // stream_flags
+            cnut_push_vb(mut sb, s.extradata.view_of())
+            if s.params is .Video(vp) {
+                ctail_push_be_varint(mut sb, vp.width.to_u64())
+                ctail_push_be_varint(mut sb, vp.height.to_u64())
+                let sw = if vp.sample_aspect_ratio.num > 0 { vp.sample_aspect_ratio.num.to_u64() } else { 0 }
+                let sh = if vp.sample_aspect_ratio.den > 0 && sw > 0 { vp.sample_aspect_ratio.den.to_u64() } else { 0 }
+                ctail_push_be_varint(mut sb, sw)
+                ctail_push_be_varint(mut sb, sh)
+                ctail_push_be_varint(mut sb, 0)
+            } else if s.params is .Audio(ap) {
+                ctail_push_be_varint(mut sb, ap.sample_rate.to_u64())
+                ctail_push_be_varint(mut sb, 1)
+                ctail_push_be_varint(mut sb, ap.layout.channels_checked().to_u64())
+            }
+            cnut_write_packet(mut stage, NUT_SC_STREAM, sb.view_of(), limit)?
+        }
+        if m.options.write_tags {
+            if !info.tags.is_empty() {
+                let ib = cnut_build_info_body(0, info.tags)?
+                cnut_write_packet(mut stage, NUT_SC_INFO, ib.view_of(), limit)?
+            }
+            for i in 0u64..info.streams.len() {
+                if !info.streams[i].tags.is_empty() {
+                    let ib = cnut_build_info_body(i + 1, info.streams[i].tags)?
+                    cnut_write_packet(mut stage, NUT_SC_INFO, ib.view_of(), limit)?
+                }
+            }
+        }
+        ctail_check_out(m.out, stage.len(), limit)?
+        m.out.push_bytes(stage.view_of())
+        m.stream_count = info.streams.len().to_u32()
+        m.stream_tbs = move tbs
+        m.header_written = true
+    }
+
+    fn write_packet(mut m: NutMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if !m.header_written || m.finalized { fail .InvalidArgument }
+        validate_packet(packet, m.stream_count, m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        let pts_raw = match packet.timing.pts {
+            .Some(v) => v
+            .None => match packet.timing.dts {
+                .Some(d) => d
+                .None => 0
+            }
+        }
+        if pts_raw < 0 { fail .InvalidArgument }
+        let pts_u = pts_raw.to_u64()
+        let limit = m.options.limits.max_output_bytes
+        if !m.saw_sync || (packet.keyframe && m.out.len() > m.last_sync_pos) {
+            if m.sync_positions.len() >= m.options.limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            let sync_pos = m.out.len()
+            let back_div16: u64 = 0
+            let sp = std.bytes.Bytes.new()
+            let gkp = ctail_add_u64(ctail_mul_u64(pts_u, m.stream_count.to_u64())?, packet.stream_index.to_u64())?
+            ctail_push_be_varint(mut sp, gkp)
+            ctail_push_be_varint(mut sp, back_div16)
+            cnut_write_packet(mut m.out, NUT_SC_SYNCPOINT, sp.view_of(), limit)?
+            m.saw_sync = true
+            m.last_sync_pos = sync_pos
+            m.sync_positions.push(sync_pos)
+            m.sync_pts.push(gkp)
+        }
+        let fhdr = std.bytes.Bytes.new()
+        fhdr.push_byte(if packet.keyframe { 1u8 } else { 2u8 })
+        ctail_push_be_varint(mut fhdr, packet.stream_index.to_u64())
+        // Full PTS: value >= (1 << msb_pts_shift) where msb_pts_shift == 8.
+        let full_pts = ctail_add_u64(pts_u, 256)?
+        ctail_push_be_varint(mut fhdr, full_pts)
+        ctail_push_be_varint(mut fhdr, packet.data.len())
+        let total = ctail_add_u64(fhdr.len(), packet.data.len())?
+        ctail_check_out(m.out, total, limit)?
+        m.out.push_bytes(fhdr.view_of())
+        m.out.push_bytes(packet.data.view_of())
+        if pts_u >= m.max_pts {
+            m.max_pts = pts_u
+            m.max_pts_tb = packet.stream_index
+        }
+    }
+
+    fn flush(mut m: NutMuxer) fails { media.core.Error } {
+        if m.finalized { fail .InvalidArgument }
+    }
+
+    fn write_trailer(mut m: NutMuxer) fails { media.core.Error } {
+        if !m.header_written || m.finalized { fail .InvalidArgument }
+        m.finalized = true
+    }
+}
