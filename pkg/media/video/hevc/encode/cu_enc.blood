@@ -1,0 +1,1180 @@
+/// H.265 / HEVC slice segment, CTU/CU quadtree, intra/inter PU mode decision, and TU
+/// transform/quantization/reconstruction encoder (ITU-T H.265 §7.3.8, §8.4..§8.7).
+///
+/// Reuses the decoder's normative `predict_intra_block`, `predict_inter_pu`, `derive_intra_mpm`,
+/// `derive_intra_chroma_mode`, `derive_merge_candidate`, `derive_amvp`, `tx_reconstruct_residual`,
+/// `tx_add_residual`, `deblock_frame`, and `FrameState` helpers for 0-drift closed-loop coding.
+namespace media.video.hevc
+
+/// Coded-block flags for a single TU (slot 0) or 4-way split TU (slots 0..3) (`20` bytes, `<= 64`).
+@derive(Copy, Eq, Show)
+priv struct EncTuCbfs {
+    pub y: [bool; 4] = [false; 4]
+    pub cb: [bool; 4] = [false; 4]
+    pub cb_bot: [bool; 4] = [false; 4]
+    pub cr: [bool; 4] = [false; 4]
+    pub cr_bot: [bool; 4] = [false; 4]
+}
+
+priv fn enc_cbfs_any_nz(c: EncTuCbfs) -> bool {
+    for i in 0u64..4u64 {
+        if c.y[i] || c.cb[i] || c.cb_bot[i] || c.cr[i] || c.cr_bot[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// Encodes one full-picture independent HEVC slice NAL (2-byte header + escaped RBSP), updates
+/// `pic` with the closed-loop reconstructed (and deblocked) samples, and enforces `slice_nal_budget`.
+priv fn enc_encode_slice_nal(
+    src_y: [u16],
+    src_cb: [u16],
+    src_cr: [u16],
+    mut pic: Picture,
+    mut fs: FrameState,
+    mut work: EncWork,
+    dpb: Dpb,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    hdr: SliceHeader,
+    sps: Sps,
+    pps: Pps,
+    params: EncParams,
+    slice_nal_budget: u64,
+) -> Vec<u8> fails { media.core.Error } {
+    if slice_nal_budget <= 4 {
+        fail .LimitExceeded
+    }
+    let hdr_bw = enc_bw_new(slice_nal_budget - 2)
+    enc_write_slice_header(mut hdr_bw, hdr, sps, pps)?
+    let hdr_rbsp = enc_bw_into_vec(move hdr_bw)?
+    let hdr_esc_min = checked_add_u64(2, hdr_rbsp.len())?
+    if hdr_esc_min >= slice_nal_budget {
+        fail .LimitExceeded
+    }
+    let cab_budget = slice_nal_budget - hdr_esc_min
+
+    fs.slices.push(SliceFilterInfo {
+        deblock_disabled: hdr.deblocking_filter_disabled_flag
+        beta_offset_div2: hdr.beta_offset_div2
+        tc_offset_div2: hdr.tc_offset_div2
+        lf_across_slices: hdr.loop_filter_across_slices_enabled_flag
+        sao_luma: false
+        sao_chroma: false
+    })
+    fs.cur_slice_addr = 0
+    fs.cur_slice_id = 0
+    fs.no_backward_pred = compute_no_backward_pred(dpb, hdr, ref_l0, ref_l1)
+    ctu_reset_qg(mut fs, hdr.slice_qp_y)
+
+    let cab = enc_cabac_init(hdr.cabac_init_type(), hdr.slice_qp_y, cab_budget)
+    let ctb_log2 = sps.ctb_log2_size_y()
+    let ctb_size = 1u64 << ctb_log2.to_u64()
+    let total_ctbs = sps.pic_size_in_ctbs()
+    let lambda = enc_lambda_for_qp(hdr.slice_qp_y, params.bit_depth)
+    let lambda_sse = enc_lambda_sse_for_qp(hdr.slice_qp_y, params.bit_depth)
+
+    for ctb_rs in 0..total_ctbs {
+        let rx = ctb_rs % fs.ctb_w
+        let ry = ctb_rs / fs.ctb_w
+        let idx = ctb_rs.to_u64()
+        fs.ctb_slice_addr[idx] = 0
+        fs.ctb_slice_id[idx] = 0
+        enc_coding_quadtree(
+            mut cab, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+            dpb, ref_l0, ref_l1, hdr, sps, pps, params, lambda, lambda_sse,
+            rx.to_u64() * ctb_size, ry.to_u64() * ctb_size, ctb_log2, 0,
+        )?
+        fs.ctb_decoded[idx] = true
+        enc_cabac_terminate(mut cab, ctb_rs + 1 == total_ctbs)?
+    }
+
+    let bd = params.bit_depth.to_u64()
+    let chroma_bits: u64 = if params.chroma_format_idc == 0 {
+        0u64
+    } else {
+        (128u64 * bd) / (params.sub_w.to_u64() * params.sub_h.to_u64())
+    }
+    let raw_min_cu_bits = 64u64 * bd + chroma_bits
+    let num_min_cus = (params.coded_w.to_u64() / 8) * (params.coded_h.to_u64() / 8)
+    let cab_rbsp = enc_cabac_finish(move cab, raw_min_cu_bits, num_min_cus, hdr_rbsp.len())?
+
+    let raw_rbsp_len = checked_add_u64(hdr_rbsp.len(), cab_rbsp.len())?
+    media.core.check_byte_limit(checked_add_u64(2, raw_rbsp_len)?, slice_nal_budget)?
+    let combined = std.bytes.Bytes.with_capacity(raw_rbsp_len)
+    combined.push_bytes(hdr_rbsp.view_of())
+    combined.push_bytes(cab_rbsp.view_of())
+    let full_rbsp = std.bytes.Bytes.into_vec(move combined)
+    let nal = enc_wrap_nal(hdr.unit_type, 1, full_rbsp.view_of(), slice_nal_budget)?
+
+    if !hdr.deblocking_filter_disabled_flag {
+        deblock_frame(mut pic, fs, sps, pps)
+    }
+    nal
+}
+
+/// Fast heuristic deciding whether to split a fully in-bounds CU of size `cb_size` (`16..=64`).
+priv fn enc_should_split_cu(
+    src_y: [u16],
+    stride: u64,
+    x0: u64,
+    y0: u64,
+    cb_size: u64,
+    log2_cb_size: u8,
+    params: EncParams,
+    hdr: SliceHeader,
+    dpb: Dpb,
+    ref_l0: [i32],
+) -> bool {
+    let shift = (params.bit_depth - 8).to_i32()
+    // In inter slices, keep large CUs intact when co-located L0[0] already matches closely.
+    if !(hdr.slice_type is .I) && !ref_l0.is_empty() {
+        let s0 = ref_l0[0]
+        if s0 >= 0 && s0.to_u64() < dpb.slots.len() {
+            let sad = enc_sad_block(
+                src_y, stride, x0, y0,
+                dpb.slots[s0.to_u64()].y.view_of(), stride, x0, y0,
+                cb_size, cb_size,
+            )
+            let mean_sad = (sad >> shift.to_u64()) / (cb_size * cb_size)
+            if mean_sad == 0 {
+                return false
+            }
+            if !params.lossless {
+                let thresh: u64 = if log2_cb_size == 6 { 2 } else if log2_cb_size == 5 { 4 } else { 6 }
+                if mean_sad <= thresh {
+                    return false
+                }
+            }
+        }
+    }
+    let var = enc_block_variance(src_y, stride, x0, y0, cb_size, params.bit_depth)
+    if params.lossless {
+        if log2_cb_size >= 5 { var > 16 } else { var > 120 }
+    } else if log2_cb_size == 6 {
+        var > 48
+    } else if log2_cb_size == 5 {
+        var > 120
+    } else {
+        var > 320
+    }
+}
+
+priv fn enc_coding_quadtree(
+    mut cab: EncCabac,
+    src_y: [u16],
+    src_cb: [u16],
+    src_cr: [u16],
+    mut pic: Picture,
+    mut fs: FrameState,
+    mut work: EncWork,
+    dpb: Dpb,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    hdr: SliceHeader,
+    sps: Sps,
+    pps: Pps,
+    params: EncParams,
+    lambda: u64,
+    lambda_sse: u64,
+    x0: u64,
+    y0: u64,
+    log2_cb_size: u8,
+    cqt_depth: u8,
+) fails { media.core.Error } {
+    let pic_w = sps.pic_width_in_luma_samples.to_u64()
+    let pic_h = sps.pic_height_in_luma_samples.to_u64()
+    let cb_size = 1u64 << log2_cb_size.to_u64()
+    let min_cb_log2 = sps.min_cb_log2_size_y()
+    let can_signal = x0 + cb_size <= pic_w && y0 + cb_size <= pic_h && log2_cb_size > min_cb_log2
+    let split = if can_signal {
+        let want = enc_should_split_cu(src_y, pic_w, x0, y0, cb_size, log2_cb_size, params, hdr, dpb, ref_l0)
+        let xi = x0.to_i32()
+        let yi = y0.to_i32()
+        let inc: u64 = 0
+        if ctu_same_slice_tile(fs, sps, xi, yi, xi - 1, yi) {
+            let l_idx = (y0 >> 2) * fs.b4_stride.to_u64() + ((x0 >> 2) - 1)
+            if fs.b4_ct_depth[l_idx] > cqt_depth { inc += 1 }
+        }
+        if ctu_same_slice_tile(fs, sps, xi, yi, xi, yi - 1) {
+            let t_idx = ((y0 >> 2) - 1) * fs.b4_stride.to_u64() + (x0 >> 2)
+            if fs.b4_ct_depth[t_idx] > cqt_depth { inc += 1 }
+        }
+        enc_cabac_bin(mut cab, CTX_SPLIT_CU + inc, want)?
+        want
+    } else {
+        log2_cb_size > min_cb_log2
+    }
+
+    if split {
+        let half = cb_size >> 1
+        let sub_log2 = log2_cb_size - 1
+        let sub_d = cqt_depth + 1
+        enc_coding_quadtree(
+            mut cab, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+            dpb, ref_l0, ref_l1, hdr, sps, pps, params, lambda, lambda_sse,
+            x0, y0, sub_log2, sub_d,
+        )?
+        if x0 + half < pic_w {
+            enc_coding_quadtree(
+                mut cab, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+                dpb, ref_l0, ref_l1, hdr, sps, pps, params, lambda, lambda_sse,
+                x0 + half, y0, sub_log2, sub_d,
+            )?
+        }
+        if y0 + half < pic_h {
+            enc_coding_quadtree(
+                mut cab, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+                dpb, ref_l0, ref_l1, hdr, sps, pps, params, lambda, lambda_sse,
+                x0, y0 + half, sub_log2, sub_d,
+            )?
+        }
+        if x0 + half < pic_w && y0 + half < pic_h {
+            enc_coding_quadtree(
+                mut cab, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+                dpb, ref_l0, ref_l1, hdr, sps, pps, params, lambda, lambda_sse,
+                x0 + half, y0 + half, sub_log2, sub_d,
+            )?
+        }
+    } else {
+        enc_coding_unit(
+            mut cab, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+            dpb, ref_l0, ref_l1, hdr, sps, pps, params, lambda, lambda_sse,
+            x0, y0, log2_cb_size, cqt_depth,
+        )?
+    }
+}
+
+priv fn enc_intra_mode_bits(mode: u8, mpm: [u8; 3]) -> u64 {
+    if mode == mpm[0] {
+        2
+    } else if mode == mpm[1] || mode == mpm[2] {
+        3
+    } else {
+        6
+    }
+}
+
+/// Evaluates candidate intra luma modes (MPM + Planar/DC/H/V + coarse angular + ±1 refinement)
+/// and returns `(best_mode, best_cost)` using `predict_intra_block`.
+priv fn enc_pick_intra_luma_mode(
+    src_y: [u16],
+    mut pic: Picture,
+    fs: FrameState,
+    sps: Sps,
+    pps: Pps,
+    x0: u64,
+    y0: u64,
+    log2_cb_size: u8,
+    lambda: u64,
+    mpm: [u8; 3],
+) -> (u8, u64) {
+    let cw = pic.coded_w.to_u64()
+    let bdy = pic.bit_depth_y
+    let eval_l2: u8 = if log2_cb_size > 5 { 5 } else { log2_cb_size }
+    let n = 1u64 << eval_l2.to_u64()
+    let tested: [bool; 35] = [false; 35]
+    let best_mode: u8 = INTRA_PLANAR
+    let best_cost: u64 = std.u64.MAX
+
+    let coarse: [u8; 14] = [
+        mpm[0], mpm[1], mpm[2],
+        INTRA_PLANAR, INTRA_DC, INTRA_HORIZ, INTRA_VERT,
+        2, 6, 14, 18, 22, 30, 34,
+    ]
+    for i in 0u64..14u64 {
+        let m = coarse[i]
+        if m >= 35 || tested[m.to_u64()] {
+            continue
+        }
+        tested[m.to_u64()] = true
+        predict_intra_block(mut pic.y, cw, x0, y0, eval_l2, 0, m, bdy, fs, sps, pps)
+        let dist = if eval_l2 <= 3 {
+            enc_satd_block(src_y, cw, x0, y0, pic.y.view_of(), cw, x0, y0, n)
+        } else {
+            enc_sad_block(src_y, cw, x0, y0, pic.y.view_of(), cw, x0, y0, n, n)
+        }
+        let cost = dist + lambda * enc_intra_mode_bits(m, mpm)
+        if cost < best_cost {
+            best_cost = cost
+            best_mode = m
+        }
+    }
+    // Refine ±1/±2 around the best angular mode.
+    if best_mode >= 2 {
+        let center = best_mode.to_i32()
+        let offs: [i32; 4] = [-2, -1, 1, 2]
+        for i in 0u64..4u64 {
+            let cm = center + offs[i]
+            if cm < 2 || cm > 34 {
+                continue
+            }
+            let m = cm.to_u8()
+            if tested[m.to_u64()] {
+                continue
+            }
+            tested[m.to_u64()] = true
+            predict_intra_block(mut pic.y, cw, x0, y0, eval_l2, 0, m, bdy, fs, sps, pps)
+            let dist = if eval_l2 <= 3 {
+                enc_satd_block(src_y, cw, x0, y0, pic.y.view_of(), cw, x0, y0, n)
+            } else {
+                enc_sad_block(src_y, cw, x0, y0, pic.y.view_of(), cw, x0, y0, n, n)
+            }
+            let cost = dist + lambda * enc_intra_mode_bits(m, mpm)
+            if cost < best_cost {
+                best_cost = cost
+                best_mode = m
+            }
+        }
+    }
+    // Scale cost when `log2_cb_size == 6` evaluated only the top-left 32x32 quadrant.
+    if log2_cb_size == 6 && best_cost < std.u64.MAX / 4 {
+        (best_mode, best_cost * 4)
+    } else {
+        (best_mode, best_cost)
+    }
+}
+
+/// Evaluates all 5 `intra_chroma_pred_mode` codes (`0..=4`) and returns `(best_code, derived_mode)`.
+priv fn enc_pick_intra_chroma_mode(
+    src_cb: [u16],
+    src_cr: [u16],
+    mut pic: Picture,
+    fs: FrameState,
+    sps: Sps,
+    pps: Pps,
+    x0: u64,
+    y0: u64,
+    log2_cb_size: u8,
+    luma_mode: u8,
+    lambda: u64,
+) -> (u8, u8) {
+    let cat = sps.chroma_array_type()
+    let sx = sps.sub_width_c().to_u64()
+    let sy = sps.sub_height_c().to_u64()
+    let cx = x0 / sx
+    let cy = y0 / sy
+    let log2_c: u8 = if cat == 3 {
+        if log2_cb_size > 5 { 5 } else { log2_cb_size }
+    } else if log2_cb_size > 5 {
+        4
+    } else {
+        log2_cb_size - 1
+    }
+    let nc = 1u64 << log2_c.to_u64()
+    let cw = pic.chroma_w.to_u64()
+    let bdc = pic.bit_depth_c
+    let best_code: u8 = 4
+    let best_mode = derive_intra_chroma_mode(4, luma_mode, sps.chroma_format_idc)
+    let best_cost: u64 = std.u64.MAX
+    for code in 0u8..5u8 {
+        let mode = derive_intra_chroma_mode(code, luma_mode, sps.chroma_format_idc)
+        predict_intra_block(mut pic.cb, cw, cx, cy, log2_c, 1, mode, bdc, fs, sps, pps)
+        predict_intra_block(mut pic.cr, cw, cx, cy, log2_c, 2, mode, bdc, fs, sps, pps)
+        let d = enc_sad_block(src_cb, cw, cx, cy, pic.cb.view_of(), cw, cx, cy, nc, nc)
+            + enc_sad_block(src_cr, cw, cx, cy, pic.cr.view_of(), cw, cx, cy, nc, nc)
+        let bits: u64 = if code == 4 { 1 } else { 3 }
+        let cost = d + lambda * bits
+        if cost < best_cost {
+            best_cost = cost
+            best_code = code
+            best_mode = mode
+        }
+    }
+    (best_code, best_mode)
+}
+
+/// Predicts (for intra), forward-transforms, quantizes, and reconstructs one leaf TU into `pic`,
+/// writing quantized levels into `work.q_{y,cb,cr}` at `slot * 1024` and recording `cbfs[slot]`.
+/// Mirrors `decode_transform_unit` (`ctu.blood:1279-1458`) including `ctu_mark_decoded` ordering.
+priv fn enc_tu_prepare_leaf(
+    slot: u64,
+    src_y: [u16],
+    src_cb: [u16],
+    src_cr: [u16],
+    mut pic: Picture,
+    mut fs: FrameState,
+    mut work: EncWork,
+    sps: Sps,
+    pps: Pps,
+    x0: u64,
+    y0: u64,
+    x_base: u64,
+    y_base: u64,
+    log2_size: u8,
+    blk_idx: u8,
+    qp_y: i32,
+    mut cbfs: EncTuCbfs,
+) {
+    let cat = sps.chroma_array_type()
+    let has_chroma_tu = cat != 0 && (log2_size > 2 || cat == 3 || blk_idx == 3)
+    let log2_c: u8 = if cat == 3 { log2_size } else if log2_size > 2 { log2_size - 1 } else { 2 }
+    let tq_bypass = fs.cu_tq_bypass
+    let is_intra = fs.cu_is_intra
+    let n_y = 1u64 << log2_size.to_u64()
+    let total_y = n_y * n_y
+    let cw = pic.coded_w.to_u64()
+    let bdy = pic.bit_depth_y
+    let max_y = (1i32 << bdy.to_i32()) - 1
+    let qp_prime_y = qp_y + sps.qp_bd_offset_y()
+    let bx0 = x0 >> 2
+    let by0 = y0 >> 2
+    let nb = n_y >> 2
+    let s = fs.b4_stride.to_u64()
+    let mode_y = fs.b4_intra_mode_y[by0 * s + bx0]
+    let q_base = slot * 1_024
+
+    ctu_mark_edges(mut fs, x0, y0, n_y, n_y, B4_TU_EDGE_V, B4_TU_EDGE_H)
+    if is_intra {
+        predict_intra_block(mut pic.y, cw, x0, y0, log2_size, 0, mode_y, bdy, fs, sps, pps)
+    }
+    let cbf_y = enc_tx_quant_block(
+        src_y, cw, x0, y0, pic.y.view_of(), cw, log2_size, 0, is_intra, tq_bypass,
+        qp_prime_y, bdy, mut fs.tu_tmp, mut work.q_y, q_base,
+    )
+    cbfs.y[slot] = cbf_y
+    if cbf_y {
+        tx_reconstruct_residual(
+            work.q_y[q_base..q_base + total_y], mut fs.tu_tmp, mut fs.tu_res_y,
+            log2_size, 0, is_intra, tq_bypass, false, mode_y, false, 0,
+            qp_prime_y, bdy, sps, fs.sl,
+        )
+        tx_add_residual(mut pic.y, cw, x0, y0, n_y, fs.tu_res_y.view_of(), max_y)
+        for dy in 0..nb {
+            let row = (by0 + dy) * s + bx0
+            for dx in 0..nb {
+                fs.b4_flags[row + dx] = fs.b4_flags[row + dx] | B4_CBF_Y
+            }
+        }
+    }
+
+    if has_chroma_tu {
+        let lx_c = if log2_size == 2 && cat != 3 { x_base } else { x0 }
+        let ly_c = if log2_size == 2 && cat != 3 { y_base } else { y0 }
+        let sx = sps.sub_width_c().to_u64()
+        let sy = sps.sub_height_c().to_u64()
+        let cx = lx_c / sx
+        let cy = ly_c / sy
+        let n_c = 1u64 << log2_c.to_u64()
+        let total_c = n_c * n_c
+        let chroma_w = pic.chroma_w.to_u64()
+        let bdc = pic.bit_depth_c
+        let max_c = (1i32 << bdc.to_i32()) - 1
+        let mode_c = fs.cu_chroma_modes[0]
+        let qp_cb = derive_qp_c(qp_y + pps.cb_qp_offset.to_i32(), cat, sps.qp_bd_offset_c())
+        let qp_cr = derive_qp_c(qp_y + pps.cr_qp_offset.to_i32(), cat, sps.qp_bd_offset_c())
+        let num_sub_c: u64 = if cat == 2 { 2 } else { 1 }
+
+        for sub in 0..num_sub_c {
+            let sy_c = cy + sub * n_c
+            let off_c = q_base + sub * 512
+            if is_intra {
+                predict_intra_block(mut pic.cb, chroma_w, cx, sy_c, log2_c, 1, mode_c, bdc, fs, sps, pps)
+            }
+            let hc = enc_tx_quant_block(
+                src_cb, chroma_w, cx, sy_c, pic.cb.view_of(), chroma_w, log2_c, 1, is_intra, tq_bypass,
+                qp_cb, bdc, mut fs.tu_tmp, mut work.q_cb, off_c,
+            )
+            if sub == 0 { cbfs.cb[slot] = hc } else { cbfs.cb_bot[slot] = hc }
+            if hc {
+                tx_reconstruct_residual(
+                    work.q_cb[off_c..off_c + total_c], mut fs.tu_tmp, mut fs.tu_res_c,
+                    log2_c, 1, is_intra, tq_bypass, false, mode_c, false, 0,
+                    qp_cb, bdc, sps, fs.sl,
+                )
+                tx_add_residual(mut pic.cb, chroma_w, cx, sy_c, n_c, fs.tu_res_c.view_of(), max_c)
+            }
+            if is_intra && cat == 2 && sub == 0 {
+                ctu_mark_decoded(mut fs, lx_c, ly_c, n_c * sx, n_c * sy)
+            }
+        }
+
+        for sub in 0..num_sub_c {
+            let sy_c = cy + sub * n_c
+            let off_c = q_base + sub * 512
+            if is_intra {
+                predict_intra_block(mut pic.cr, chroma_w, cx, sy_c, log2_c, 2, mode_c, bdc, fs, sps, pps)
+            }
+            let hc = enc_tx_quant_block(
+                src_cr, chroma_w, cx, sy_c, pic.cr.view_of(), chroma_w, log2_c, 2, is_intra, tq_bypass,
+                qp_cr, bdc, mut fs.tu_tmp, mut work.q_cr, off_c,
+            )
+            if sub == 0 { cbfs.cr[slot] = hc } else { cbfs.cr_bot[slot] = hc }
+            if hc {
+                tx_reconstruct_residual(
+                    work.q_cr[off_c..off_c + total_c], mut fs.tu_tmp, mut fs.tu_res_c,
+                    log2_c, 2, is_intra, tq_bypass, false, mode_c, false, 0,
+                    qp_cr, bdc, sps, fs.sl,
+                )
+                tx_add_residual(mut pic.cr, chroma_w, cx, sy_c, n_c, fs.tu_res_c.view_of(), max_c)
+            }
+        }
+    }
+
+    if is_intra {
+        ctu_mark_decoded(mut fs, x0, y0, n_y, n_y)
+    }
+}
+
+/// Prepares either a single TU or 4-way split TU for a `PART_2NX2N` CU at `(x0, y0, log2_cb_size)`.
+priv fn enc_tu_prepare_cu(
+    split_tu: bool,
+    src_y: [u16],
+    src_cb: [u16],
+    src_cr: [u16],
+    mut pic: Picture,
+    mut fs: FrameState,
+    mut work: EncWork,
+    sps: Sps,
+    pps: Pps,
+    x0: u64,
+    y0: u64,
+    log2_cb_size: u8,
+    qp_y: i32,
+) -> EncTuCbfs {
+    let cbfs = EncTuCbfs {}
+    if !split_tu {
+        enc_tu_prepare_leaf(
+            0, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+            sps, pps, x0, y0, x0, y0, log2_cb_size, 0, qp_y, mut cbfs,
+        )
+        return cbfs
+    }
+    let half = 1u64 << (log2_cb_size - 1).to_u64()
+    let sl2 = log2_cb_size - 1
+    for blk in 0u64..4u64 {
+        let bx = x0 + (if (blk & 1) != 0 { half } else { 0 })
+        let by = y0 + (if (blk & 2) != 0 { half } else { 0 })
+        enc_tu_prepare_leaf(
+            blk, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+            sps, pps, bx, by, x0, y0, sl2, blk.to_u8(), qp_y, mut cbfs,
+        )
+    }
+    cbfs
+}
+
+/// Emits CABAC `residual_coding` payloads for one prepared leaf TU slot (`0..4`).
+priv fn enc_tu_emit_leaf(
+    mut cab: EncCabac,
+    slot: u64,
+    work: EncWork,
+    cbfs: EncTuCbfs,
+    log2_size: u8,
+    blk_idx: u8,
+    is_intra: bool,
+    cat: u8,
+    mode_y: u8,
+    mode_c: u8,
+) fails { media.core.Error } {
+    let q_base = slot * 1_024
+    let n_y = 1u64 << log2_size.to_u64()
+    let total_y = n_y * n_y
+    if cbfs.y[slot] {
+        let scan_y = derive_scan_idx(is_intra, log2_size, 0, cat, mode_y)
+        enc_cabac_residual_coding(mut cab, work.q_y[q_base..q_base + total_y], log2_size, 0, scan_y)?
+    }
+    let has_chroma_tu = cat != 0 && (log2_size > 2 || cat == 3 || blk_idx == 3)
+    if has_chroma_tu {
+        let log2_c: u8 = if cat == 3 { log2_size } else if log2_size > 2 { log2_size - 1 } else { 2 }
+        let n_c = 1u64 << log2_c.to_u64()
+        let total_c = n_c * n_c
+        let scan_c = derive_scan_idx(is_intra, log2_c, 1, cat, mode_c)
+        let num_sub_c: u64 = if cat == 2 { 2 } else { 1 }
+        for sub in 0..num_sub_c {
+            let hc = if sub == 0 { cbfs.cb[slot] } else { cbfs.cb_bot[slot] }
+            if hc {
+                let off_c = q_base + sub * 512
+                enc_cabac_residual_coding(mut cab, work.q_cb[off_c..off_c + total_c], log2_c, 1, scan_c)?
+            }
+        }
+        for sub in 0..num_sub_c {
+            let hc = if sub == 0 { cbfs.cr[slot] } else { cbfs.cr_bot[slot] }
+            if hc {
+                let off_c = q_base + sub * 512
+                enc_cabac_residual_coding(mut cab, work.q_cr[off_c..off_c + total_c], log2_c, 2, scan_c)?
+            }
+        }
+    }
+}
+
+/// Emits CABAC `transform_tree()` for a `PART_2NX2N` CU (matching `decode_transform_tree`
+/// with `max_transform_hierarchy_depth_intra == 1` and `max_transform_hierarchy_depth_inter == 1`).
+priv fn enc_emit_transform_tree(
+    mut cab: EncCabac,
+    split_tu: bool,
+    work: EncWork,
+    cbfs: EncTuCbfs,
+    log2_cb_size: u8,
+    is_intra: bool,
+    sps: Sps,
+    mode_y: u8,
+    mode_c: u8,
+) fails { media.core.Error } {
+    let cat = sps.chroma_array_type()
+    let min_tb = sps.min_tb_log2_size_y()
+    let max_tb = sps.max_tb_log2_size_y()
+    let can_signal_split = log2_cb_size <= max_tb && log2_cb_size > min_tb
+    if can_signal_split {
+        enc_cabac_bin(mut cab, CTX_SPLIT_TRANSFORM + (5 - log2_cb_size).to_u64(), split_tu)?
+    }
+
+    if !split_tu {
+        let cb0 = cbfs.cb[0]
+        let cb0b = cbfs.cb_bot[0]
+        let cr0 = cbfs.cr[0]
+        let cr0b = cbfs.cr_bot[0]
+        if cat != 0 {
+            enc_cabac_bin(mut cab, CTX_CBF_CHROMA, cb0)?
+            if cat == 2 {
+                enc_cabac_bin(mut cab, CTX_CBF_CHROMA, cb0b)?
+            }
+            enc_cabac_bin(mut cab, CTX_CBF_CHROMA, cr0)?
+            if cat == 2 {
+                enc_cabac_bin(mut cab, CTX_CBF_CHROMA, cr0b)?
+            }
+        }
+        let any_chroma = cb0 || cb0b || cr0 || cr0b
+        if is_intra || any_chroma {
+            enc_cabac_bin(mut cab, CTX_CBF_LUMA + 1, cbfs.y[0])?
+        }
+        enc_tu_emit_leaf(mut cab, 0, work, cbfs, log2_cb_size, 0, is_intra, cat, mode_y, mode_c)?
+        return
+    }
+
+    let sl2 = log2_cb_size - 1
+    let p_cb = false
+    let p_cr = false
+    if cat != 0 {
+        if log2_cb_size == 3 && cat != 3 {
+            // Shared 4x4 chroma TU (or two stacked 4x4 for 4:2:2) coded at depth 0, emitted on blk 3.
+            p_cb = cbfs.cb[3]
+            let p_cb_bot = cbfs.cb_bot[3]
+            p_cr = cbfs.cr[3]
+            let p_cr_bot = cbfs.cr_bot[3]
+            enc_cabac_bin(mut cab, CTX_CBF_CHROMA, p_cb)?
+            if cat == 2 {
+                enc_cabac_bin(mut cab, CTX_CBF_CHROMA, p_cb_bot)?
+            }
+            enc_cabac_bin(mut cab, CTX_CBF_CHROMA, p_cr)?
+            if cat == 2 {
+                enc_cabac_bin(mut cab, CTX_CBF_CHROMA, p_cr_bot)?
+            }
+        } else {
+            for blk in 0u64..4u64 {
+                if cbfs.cb[blk] || cbfs.cb_bot[blk] { p_cb = true }
+                if cbfs.cr[blk] || cbfs.cr_bot[blk] { p_cr = true }
+            }
+            enc_cabac_bin(mut cab, CTX_CBF_CHROMA, p_cb)?
+            enc_cabac_bin(mut cab, CTX_CBF_CHROMA, p_cr)?
+        }
+    }
+
+    for blk in 0u64..4u64 {
+        if (sl2 > 2 && cat != 0) || cat == 3 {
+            if p_cb {
+                enc_cabac_bin(mut cab, CTX_CBF_CHROMA + 1, cbfs.cb[blk])?
+                if cat == 2 {
+                    enc_cabac_bin(mut cab, CTX_CBF_CHROMA + 1, cbfs.cb_bot[blk])?
+                }
+            }
+            if p_cr {
+                enc_cabac_bin(mut cab, CTX_CBF_CHROMA + 1, cbfs.cr[blk])?
+                if cat == 2 {
+                    enc_cabac_bin(mut cab, CTX_CBF_CHROMA + 1, cbfs.cr_bot[blk])?
+                }
+            }
+        }
+        enc_cabac_bin(mut cab, CTX_CBF_LUMA, cbfs.y[blk])?
+        enc_tu_emit_leaf(mut cab, blk, work, cbfs, sl2, blk.to_u8(), is_intra, cat, mode_y, mode_c)?
+    }
+}
+
+/// Evaluates whether an 8x8 intra CU (`log2_cb_size == 3`) prefers a 4x4 split TU (DST-VII for luma)
+/// over a single 8x8 TU, leaving `pic`, `fs`, and `work` populated with the winner.
+priv fn enc_prepare_intra_8x8(
+    src_y: [u16],
+    src_cb: [u16],
+    src_cr: [u16],
+    mut pic: Picture,
+    mut fs: FrameState,
+    mut work: EncWork,
+    sps: Sps,
+    pps: Pps,
+    x0: u64,
+    y0: u64,
+    qp_y: i32,
+    extra_f: u8,
+    lambda_sse: u64,
+) -> (bool, EncTuCbfs) {
+    let cw = pic.coded_w.to_u64()
+    // 1. Try single 8x8 TU.
+    let cbfs_8 = enc_tu_prepare_cu(
+        false, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+        sps, pps, x0, y0, 3, qp_y,
+    )
+    let sse_8 = enc_sse_block(src_y, cw, x0, y0, pic.y.view_of(), cw, x0, y0, 8, 8)
+    let nz_8: u64 = 0
+    for i in 0u64..64u64 {
+        if work.q_y[i] != 0 { nz_8 += 1 }
+    }
+    let cost_8 = sse_8 + lambda_sse * (nz_8 * 4 + 1)
+
+    // 2. Reset CU `b4_decoded`/`b4_flags` and try 4x4 split TU (exercises 4x4 DST-VII).
+    let bx0 = x0 >> 2
+    let by0 = y0 >> 2
+    let s = fs.b4_stride.to_u64()
+    for dy in 0u64..2u64 {
+        let row = (by0 + dy) * s + bx0
+        for dx in 0u64..2u64 {
+            fs.b4_decoded[row + dx] = false
+            fs.b4_flags[row + dx] = extra_f
+        }
+    }
+    ctu_mark_edges(mut fs, x0, y0, 8, 8, B4_PU_EDGE_V, B4_PU_EDGE_H)
+    let cbfs_4 = enc_tu_prepare_cu(
+        true, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+        sps, pps, x0, y0, 3, qp_y,
+    )
+    let sse_4 = enc_sse_block(src_y, cw, x0, y0, pic.y.view_of(), cw, x0, y0, 8, 8)
+    let nz_4: u64 = 0
+    for blk in 0u64..4u64 {
+        let base = blk * 1_024
+        for i in 0u64..16u64 {
+            if work.q_y[base + i] != 0 { nz_4 += 1 }
+        }
+    }
+    let cost_4 = sse_4 + lambda_sse * (nz_4 * 4 + 6)
+    if cost_4 < cost_8 {
+        return (true, cbfs_4)
+    }
+
+    // 3. Single 8x8 won: reset flags and re-prepare 8x8 cleanly into `pic` and `work`.
+    for dy in 0u64..2u64 {
+        let row = (by0 + dy) * s + bx0
+        for dx in 0u64..2u64 {
+            fs.b4_decoded[row + dx] = false
+            fs.b4_flags[row + dx] = extra_f
+        }
+    }
+    ctu_mark_edges(mut fs, x0, y0, 8, 8, B4_PU_EDGE_V, B4_PU_EDGE_H)
+    let _ = cbfs_8
+    let final_8 = enc_tu_prepare_cu(
+        false, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+        sps, pps, x0, y0, 3, qp_y,
+    )
+    (false, final_8)
+}
+
+/// Evaluates luma distortion of a single `MvInfo` candidate using `mc_luma_block`.
+priv fn enc_score_mv_info(
+    src_y: [u16],
+    mut fs: FrameState,
+    mut work: EncWork,
+    pic: Picture,
+    dpb: Dpb,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    x0: u64,
+    y0: u64,
+    n: u64,
+    mv: MvInfo,
+) -> u64 {
+    let rw = pic.coded_w.to_i32()
+    let rh = pic.coded_h.to_i32()
+    let stride = pic.coded_w.to_u64()
+    let bdy = pic.bit_depth_y
+    let count = n * n
+    let has0 = mv.ref_l0 >= 0 && mv.ref_l0.to_u64() < ref_l0.len()
+    let has1 = mv.ref_l1 >= 0 && mv.ref_l1.to_u64() < ref_l1.len()
+    let mid_int = (1i32 << (bdy.to_i32() - 1)) << (14 - bdy).to_i32()
+    if has0 {
+        let s0 = ref_l0[mv.ref_l0.to_u64()]
+        if s0 >= 0 && s0.to_u64() < dpb.slots.len() && pic_compat(dpb.slots[s0.to_u64()], pic) {
+            mc_luma_block(dpb.slots[s0.to_u64()].y.view_of(), rw, rh, x0.to_i32(), y0.to_i32(), n, n, mv.mv_l0_x, mv.mv_l0_y, bdy, mut fs.mc_tmp, mut fs.mc_buf0)
+        } else {
+            for i in 0..count { fs.mc_buf0[i] = mid_int }
+        }
+    }
+    if has1 {
+        let s1 = ref_l1[mv.ref_l1.to_u64()]
+        if s1 >= 0 && s1.to_u64() < dpb.slots.len() && pic_compat(dpb.slots[s1.to_u64()], pic) {
+            mc_luma_block(dpb.slots[s1.to_u64()].y.view_of(), rw, rh, x0.to_i32(), y0.to_i32(), n, n, mv.mv_l1_x, mv.mv_l1_y, bdy, mut fs.mc_tmp, mut fs.mc_buf1)
+        } else {
+            for i in 0..count { fs.mc_buf1[i] = mid_int }
+        }
+    }
+    if has0 && has1 {
+        let shift2 = (15 - bdy).to_i64()
+        let off2 = 1i64 << (shift2 - 1)
+        let max_v = (1i64 << bdy.to_i64()) - 1
+        for i in 0..count {
+            let v = (fs.mc_buf0[i].to_i64() + fs.mc_buf1[i].to_i64() + off2) >> shift2
+            work.pred_tmp[i] = clip_sample_i64(v, max_v)
+        }
+    } else if has0 {
+        enc_round_mc_uni(fs.mc_buf0.view_of(), count, bdy, mut work.pred_tmp)
+    } else if has1 {
+        enc_round_mc_uni(fs.mc_buf1.view_of(), count, bdy, mut work.pred_tmp)
+    } else {
+        return std.u64.MAX / 4
+    }
+    if n <= 16 {
+        enc_satd_block(src_y, stride, x0, y0, work.pred_tmp.view_of(), n, 0, 0, n)
+    } else {
+        enc_sad_block(src_y, stride, x0, y0, work.pred_tmp.view_of(), n, 0, 0, n, n)
+    }
+}
+
+priv fn enc_coding_unit(
+    mut cab: EncCabac,
+    src_y: [u16],
+    src_cb: [u16],
+    src_cr: [u16],
+    mut pic: Picture,
+    mut fs: FrameState,
+    mut work: EncWork,
+    dpb: Dpb,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    hdr: SliceHeader,
+    sps: Sps,
+    pps: Pps,
+    params: EncParams,
+    lambda: u64,
+    lambda_sse: u64,
+    x0: u64,
+    y0: u64,
+    log2_cb_size: u8,
+    cqt_depth: u8,
+) fails { media.core.Error } {
+    let cb_size = 1u64 << log2_cb_size.to_u64()
+    let bx0 = x0 >> 2
+    let by0 = y0 >> 2
+    let nb = cb_size >> 2
+    let s = fs.b4_stride.to_u64()
+    for dy in 0..nb {
+        let row = (by0 + dy) * s + bx0
+        for dx in 0..nb {
+            fs.b4_ct_depth[row + dx] = cqt_depth
+            fs.b4_flags[row + dx] = 0
+            fs.b4_decoded[row + dx] = false
+        }
+    }
+
+    let tq_bypass = pps.transquant_bypass_enabled_flag
+    if tq_bypass {
+        enc_cabac_bin(mut cab, CTX_TRANSQUANT_BYPASS, true)?
+    }
+    fs.cu_tq_bypass = tq_bypass
+    fs.cu_x0 = x0
+    fs.cu_y0 = y0
+    fs.cu_log2_size = log2_cb_size
+    let extra_f: u8 = if tq_bypass { B4_TQ_BYPASS } else { 0 }
+
+    let is_i = hdr.slice_type is .I
+    let is_b = hdr.slice_type is .B
+    let mpm = derive_intra_mpm(fs, sps, x0.to_i32(), y0.to_i32())
+    let qp_y = hdr.slice_qp_y
+    let cat = sps.chroma_array_type()
+    let min_cb_log2 = sps.min_cb_log2_size_y()
+
+    // `cu_skip_flag` context index (only used in P/B slices).
+    let skip_inc: u64 = if !is_i {
+        let xi = x0.to_i32()
+        let yi = y0.to_i32()
+        let inc: u64 = 0
+        if ctu_same_slice_tile(fs, sps, xi, yi, xi - 1, yi) {
+            if fs.b4_pred_mode[by0 * s + bx0 - 1] == PM_SKIP { inc += 1 }
+        }
+        if ctu_same_slice_tile(fs, sps, xi, yi, xi, yi - 1) {
+            if fs.b4_pred_mode[(by0 - 1) * s + bx0] == PM_SKIP { inc += 1 }
+        }
+        inc
+    } else {
+        0
+    }
+
+    // Mode choice: 0 = intra, 1 = merge/skip, 2 = AMVP L0, 3 = AMVP L1, 4 = AMVP Bi.
+    let best_kind: u8 = 0
+    let intra_pick = if is_i {
+        enc_pick_intra_luma_mode(src_y, mut pic, fs, sps, pps, x0, y0, log2_cb_size, lambda, mpm)
+    } else {
+        (INTRA_PLANAR, std.u64.MAX)
+    }
+    let best_cost = intra_pick.1
+    let best_merge_idx: u8 = 0
+    let best_merge_mv = MvInfo {}
+    let best_amvp_mv = MvInfo {}
+    let best_mvp_f0 = false
+    let best_mvp_f1 = false
+
+    if !is_i {
+        // 1. Evaluate all merge candidates (`0..hdr.max_num_merge_cand`).
+        let max_mc = hdr.max_num_merge_cand
+        for mi in 0..max_mc {
+            let mv = derive_merge_candidate(
+                fs, dpb, hdr, sps, pps, ref_l0, ref_l1, fs.no_backward_pred,
+                x0.to_i32(), y0.to_i32(), cb_size.to_i32(),
+                x0.to_i32(), y0.to_i32(), cb_size.to_i32(), cb_size.to_i32(),
+                PART_2NX2N, 0, mi,
+            )
+            let dist = enc_score_mv_info(src_y, mut fs, mut work, pic, dpb, ref_l0, ref_l1, x0, y0, cb_size, mv)
+            let cost = dist + lambda * (mi.to_u64() + 2)
+            if cost < best_cost {
+                best_cost = cost
+                best_kind = 1
+                best_merge_idx = mi
+                best_merge_mv = mv
+            }
+        }
+        // 2. Evaluate AMVP L0 (and L1 + Bi for B slices), skipping search on exact 0-dist merge match.
+        let exact_merge = best_kind == 1 && best_cost <= lambda * (best_merge_idx.to_u64() + 2)
+        if !exact_merge {
+            let l0_res = enc_me_search_list(
+                src_y, mut fs, mut work, pic, dpb, hdr, sps, ref_l0, ref_l1,
+                false, x0, y0, cb_size, lambda,
+            )
+            if l0_res is .Some(r0) {
+                let c0 = r0.cost + lambda * (if is_b { 5 } else { 4 })
+                if c0 < best_cost {
+                    best_cost = c0
+                    best_kind = 2
+                    best_amvp_mv = MvInfo { mv_l0_x: r0.mv_x, mv_l0_y: r0.mv_y, ref_l0: r0.ref_idx, ref_l1: -1 }
+                    best_mvp_f0 = r0.mvp_flag
+                }
+            }
+            if is_b {
+                let l1_res = enc_me_search_list(
+                    src_y, mut fs, mut work, pic, dpb, hdr, sps, ref_l0, ref_l1,
+                    true, x0, y0, cb_size, lambda,
+                )
+                if l1_res is .Some(r1) {
+                    let c1 = r1.cost + lambda * 5
+                    if c1 < best_cost {
+                        best_cost = c1
+                        best_kind = 3
+                        best_amvp_mv = MvInfo { mv_l1_x: r1.mv_x, mv_l1_y: r1.mv_y, ref_l0: -1, ref_l1: r1.ref_idx }
+                        best_mvp_f1 = r1.mvp_flag
+                    }
+                    if l0_res is .Some(r0) {
+                        let bi_mv = MvInfo {
+                            mv_l0_x: r0.mv_x
+                            mv_l0_y: r0.mv_y
+                            mv_l1_x: r1.mv_x
+                            mv_l1_y: r1.mv_y
+                            ref_l0: r0.ref_idx
+                            ref_l1: r1.ref_idx
+                        }
+                        let bi_dist = enc_score_mv_info(src_y, mut fs, mut work, pic, dpb, ref_l0, ref_l1, x0, y0, cb_size, bi_mv)
+                        let bi_bits = enc_ref_bits(r0.ref_idx, ref_l0.len()) + enc_ref_bits(r1.ref_idx, ref_l1.len()) + 8
+                        let c_bi = bi_dist + lambda * bi_bits
+                        if c_bi < best_cost {
+                            best_cost = c_bi
+                            best_kind = 4
+                            best_amvp_mv = bi_mv
+                            best_mvp_f0 = r0.mvp_flag
+                            best_mvp_f1 = r1.mvp_flag
+                        }
+                    }
+                }
+            }
+            // 3. Evaluate intra fallback when inter isn't a near-exact match.
+            let ip = enc_pick_intra_luma_mode(src_y, mut pic, fs, sps, pps, x0, y0, log2_cb_size, lambda, mpm)
+            if ip.1 + lambda * 3 < best_cost {
+                intra_pick = ip
+                best_kind = 0
+            }
+        }
+    }
+
+    // --- Commit Intra CU ---
+    if best_kind == 0 {
+        let mode_y = intra_pick.0
+        if !is_i {
+            enc_cabac_bin(mut cab, CTX_CU_SKIP + skip_inc, false)?
+            enc_cabac_bin(mut cab, CTX_PRED_MODE, true)?
+        }
+        fs.cu_is_intra = true
+        fs.cu_part_mode = PART_2NX2N
+        if log2_cb_size == min_cb_log2 {
+            enc_cabac_bin(mut cab, CTX_PART_MODE, true)? // PART_2NX2N
+        }
+        if mode_y == mpm[0] {
+            enc_cabac_bin(mut cab, CTX_PREV_INTRA_LUMA, true)?
+            enc_cabac_tu_bypass(mut cab, 0, 2)?
+        } else if mode_y == mpm[1] {
+            enc_cabac_bin(mut cab, CTX_PREV_INTRA_LUMA, true)?
+            enc_cabac_tu_bypass(mut cab, 1, 2)?
+        } else if mode_y == mpm[2] {
+            enc_cabac_bin(mut cab, CTX_PREV_INTRA_LUMA, true)?
+            enc_cabac_tu_bypass(mut cab, 2, 2)?
+        } else {
+            enc_cabac_bin(mut cab, CTX_PREV_INTRA_LUMA, false)?
+            let a = mpm[0]
+            let b = mpm[1]
+            let c = mpm[2]
+            if a > b { let t = a; a = b; b = t }
+            if b > c { let t = b; b = c; c = t }
+            if a > b { let t = a; a = b; b = t }
+            let rem = mode_y
+            if mode_y > c { rem -= 1 }
+            if mode_y > b { rem -= 1 }
+            if mode_y > a { rem -= 1 }
+            enc_cabac_bypass_bits(mut cab, rem.to_u32(), 5)?
+        }
+
+        for dy in 0..nb {
+            let row = (by0 + dy) * s + bx0
+            for dx in 0..nb {
+                fs.b4_pred_mode[row + dx] = PM_INTRA
+                fs.b4_intra_mode_y[row + dx] = mode_y
+                fs.b4_flags[row + dx] = extra_f
+            }
+        }
+        ctu_mark_edges(mut fs, x0, y0, cb_size, cb_size, B4_PU_EDGE_V, B4_PU_EDGE_H)
+
+        let col_w = pic.col_w.to_u64()
+        for dy in 0..nb {
+            let by = by0 + dy
+            if (by & 3) == 0 {
+                for dx in 0..nb {
+                    let bx = bx0 + dx
+                    if (bx & 3) == 0 {
+                        pic.col_flags[(by >> 2) * col_w + (bx >> 2)] = 0
+                    }
+                }
+            }
+        }
+
+        let mode_c: u8 = 0
+        if cat != 0 {
+            let cp = enc_pick_intra_chroma_mode(src_cb, src_cr, mut pic, fs, sps, pps, x0, y0, log2_cb_size, mode_y, lambda)
+            let code_c = cp.0
+            mode_c = cp.1
+            if code_c == 4 {
+                enc_cabac_bin(mut cab, CTX_INTRA_CHROMA, false)?
+            } else {
+                enc_cabac_bin(mut cab, CTX_INTRA_CHROMA, true)?
+                enc_cabac_bypass_bits(mut cab, code_c.to_u32(), 2)?
+            }
+            for i in 0u64..4u64 {
+                fs.cu_chroma_modes[i] = mode_c
+                fs.cu_chroma_dm[i] = code_c == 4
+            }
+        }
+
+        let (split_tu, cbfs) = if log2_cb_size > sps.max_tb_log2_size_y() {
+            let c = enc_tu_prepare_cu(true, src_y, src_cb, src_cr, mut pic, mut fs, mut work, sps, pps, x0, y0, log2_cb_size, qp_y)
+            (true, c)
+        } else if log2_cb_size == 3 && !tq_bypass {
+            enc_prepare_intra_8x8(src_y, src_cb, src_cr, mut pic, mut fs, mut work, sps, pps, x0, y0, qp_y, extra_f, lambda_sse)
+        } else {
+            let c = enc_tu_prepare_cu(false, src_y, src_cb, src_cr, mut pic, mut fs, mut work, sps, pps, x0, y0, log2_cb_size, qp_y)
+            (false, c)
+        }
+        enc_emit_transform_tree(mut cab, split_tu, work, cbfs, log2_cb_size, true, sps, mode_y, mode_c)?
+        ctu_write_qp_y(mut fs, x0, y0, cb_size, qp_y)
+        fs.last_qg_qp_y = qp_y
+        ctu_mark_decoded(mut fs, x0, y0, cb_size, cb_size)
+        return
+    }
+
+    // --- Commit Inter CU (Merge/Skip or AMVP) ---
+    let is_merge = best_kind == 1
+    let chosen_mv = if is_merge { best_merge_mv } else { best_amvp_mv }
+    fs.cu_is_intra = false
+    fs.cu_part_mode = PART_2NX2N
+
+    // Compute exact AMVP predictors BEFORE `ctu_fill_pu` / `ctu_mark_decoded` mutate `fs`.
+    let mvd0_x: i32 = 0
+    let mvd0_y: i32 = 0
+    let mvd1_x: i32 = 0
+    let mvd1_y: i32 = 0
+    if !is_merge {
+        if chosen_mv.ref_l0 >= 0 {
+            let p0 = derive_amvp(fs, dpb, hdr, sps, ref_l0, ref_l1, fs.no_backward_pred, x0.to_i32(), y0.to_i32(), cb_size.to_i32(), cb_size.to_i32(), chosen_mv.ref_l0, false, best_mvp_f0)
+            mvd0_x = chosen_mv.mv_l0_x.to_i32() - p0.0.to_i32()
+            mvd0_y = chosen_mv.mv_l0_y.to_i32() - p0.1.to_i32()
+        }
+        if chosen_mv.ref_l1 >= 0 {
+            let p1 = derive_amvp(fs, dpb, hdr, sps, ref_l0, ref_l1, fs.no_backward_pred, x0.to_i32(), y0.to_i32(), cb_size.to_i32(), cb_size.to_i32(), chosen_mv.ref_l1, true, best_mvp_f1)
+            mvd1_x = chosen_mv.mv_l1_x.to_i32() - p1.0.to_i32()
+            mvd1_y = chosen_mv.mv_l1_y.to_i32() - p1.1.to_i32()
+        }
+    }
+
+    predict_inter_pu(mut pic, mut fs, dpb, hdr, sps, pps, ref_l0, ref_l1, x0, y0, cb_size, cb_size, chosen_mv)
+    let split_tu = log2_cb_size > sps.max_tb_log2_size_y()
+    let cbfs = enc_tu_prepare_cu(
+        split_tu, src_y, src_cb, src_cr, mut pic, mut fs, mut work,
+        sps, pps, x0, y0, log2_cb_size, qp_y,
+    )
+    let any_nz = enc_cbfs_any_nz(cbfs)
+
+    if !any_nz {
+        // Clear inner TU edges written by `enc_tu_prepare_cu` if a 64x64 CU ended up all-zero,
+        // matching `cu_skip` / `rqt_root_cbf == 0` in `ctu.blood:684, 846`.
+        for dy in 0..nb {
+            let row = (by0 + dy) * s + bx0
+            for dx in 0..nb {
+                fs.b4_flags[row + dx] = 0
+            }
+        }
+    }
+
+    if is_merge && !any_nz {
+        enc_cabac_bin(mut cab, CTX_CU_SKIP + skip_inc, true)?
+        enc_cabac_merge_idx(mut cab, best_merge_idx, hdr.max_num_merge_cand)?
+        ctu_fill_pu(mut fs, mut pic, dpb, hdr, ref_l0, ref_l1, x0, y0, cb_size, cb_size, PM_SKIP, chosen_mv, extra_f)
+        ctu_mark_edges(mut fs, x0, y0, cb_size, cb_size, B4_TU_EDGE_V, B4_TU_EDGE_H)
+        ctu_write_qp_y(mut fs, x0, y0, cb_size, qp_y)
+        fs.last_qg_qp_y = qp_y
+        ctu_mark_decoded(mut fs, x0, y0, cb_size, cb_size)
+        return
+    }
+
+    enc_cabac_bin(mut cab, CTX_CU_SKIP + skip_inc, false)?
+    enc_cabac_bin(mut cab, CTX_PRED_MODE, false)?
+    enc_cabac_bin(mut cab, CTX_PART_MODE, true)? // PART_2NX2N
+
+    if is_merge {
+        enc_cabac_bin(mut cab, CTX_MERGE_FLAG, true)?
+        enc_cabac_merge_idx(mut cab, best_merge_idx, hdr.max_num_merge_cand)?
+        // `rqt_root_cbf` is inferred `true` for `PART_2NX2N && merge_flag == true` (H.265 §7.3.8.5).
+    } else {
+        enc_cabac_bin(mut cab, CTX_MERGE_FLAG, false)?
+        let use_l0 = chosen_mv.ref_l0 >= 0
+        let use_l1 = chosen_mv.ref_l1 >= 0
+        if is_b {
+            let ct_d = (sps.ctb_log2_size_y() - log2_cb_size).to_u64()
+            if use_l0 && use_l1 {
+                enc_cabac_bin(mut cab, CTX_INTER_PRED_IDC + ct_d, true)?
+            } else {
+                enc_cabac_bin(mut cab, CTX_INTER_PRED_IDC + ct_d, false)?
+                enc_cabac_bin(mut cab, CTX_INTER_PRED_IDC + 4, use_l1)?
+            }
+        }
+        if use_l0 {
+            enc_cabac_ref_idx(mut cab, chosen_mv.ref_l0, hdr.num_ref_idx_l0_active)?
+            enc_cabac_mvd(mut cab, mvd0_x, mvd0_y)?
+            enc_cabac_bin(mut cab, CTX_MVP_IDX, best_mvp_f0)?
+        }
+        if use_l1 {
+            enc_cabac_ref_idx(mut cab, chosen_mv.ref_l1, hdr.num_ref_idx_l1_active)?
+            enc_cabac_mvd(mut cab, mvd1_x, mvd1_y)?
+            enc_cabac_bin(mut cab, CTX_MVP_IDX, best_mvp_f1)?
+        }
+        enc_cabac_bin(mut cab, CTX_RQT_ROOT_CBF, any_nz)?
+    }
+
+    ctu_fill_pu(mut fs, mut pic, dpb, hdr, ref_l0, ref_l1, x0, y0, cb_size, cb_size, PM_INTER, chosen_mv, extra_f)
+    if any_nz {
+        enc_emit_transform_tree(mut cab, split_tu, work, cbfs, log2_cb_size, false, sps, 0, 0)?
+    } else {
+        ctu_mark_edges(mut fs, x0, y0, cb_size, cb_size, B4_TU_EDGE_V, B4_TU_EDGE_H)
+    }
+    ctu_write_qp_y(mut fs, x0, y0, cb_size, qp_y)
+    fs.last_qg_qp_y = qp_y
+    ctu_mark_decoded(mut fs, x0, y0, cb_size, cb_size)
+}

@@ -1,0 +1,461 @@
+/// H.265 / HEVC encoder transient scratch (`EncWork`), distortion metrics (SAD, SATD, SSE,
+/// variance), and strictly bounded integer + half-pel + quarter-pel motion estimation.
+namespace media.video.hevc
+
+/// Maximum integer-pel motion search radius per axis (16 pels = 64 qpel).
+priv const ENC_ME_RADIUS: i32 = 16
+
+/// Exact byte footprint of `EncWork` heap allocations (accounted against `limits.max_output_bytes`).
+/// `q_y` (4096*4) + `q_cb` (4096*4) + `q_cr` (4096*4) + `pred_tmp` (4096*2) = 57,344 bytes.
+priv const ENC_WORK_BYTES: u64 = 57_344u64
+
+/// Reusable per-picture encoder scratch buffers (allocated once per frame after budget check).
+priv struct EncWork {
+    /// 4 child TU slots × 1024 `i32` for quantized luma coefficients.
+    pub q_y: Vec<i32>
+    /// 4 child TU slots × 1024 `i32` for quantized Cb coefficients (4:2:2 stores sub1 at `+512`).
+    pub q_cb: Vec<i32>
+    /// 4 child TU slots × 1024 `i32` for quantized Cr coefficients (4:2:2 stores sub1 at `+512`).
+    pub q_cr: Vec<i32>
+    /// Scratch prediction block (`<= 64x64` `u16`) for ME and merge/bi-pred evaluation.
+    pub pred_tmp: Vec<u16>
+}
+
+priv fn enc_work_new() -> EncWork {
+    EncWork {
+        q_y: Vec.filled(4_096u64, 0i32)
+        q_cb: Vec.filled(4_096u64, 0i32)
+        q_cr: Vec.filled(4_096u64, 0i32)
+        pred_tmp: Vec.filled(4_096u64, 0u16)
+    }
+}
+
+/// Motion search result for one reference list (`16` bytes, `<= 64`).
+@derive(Copy, Eq, Show)
+priv struct EncMvResult {
+    pub ref_idx: i8
+    pub mvp_flag: bool
+    pub mv_x: i16
+    pub mv_y: i16
+    pub cost: u64
+}
+
+/// Approximate bit cost for one HEVC `mvd_coding` component (`abs_mvd_gt0`, `gt1`, `EG1`, `sign`).
+priv fn enc_mvd_bits(v: i32) -> u64 {
+    if v == 0 {
+        return 1
+    }
+    let a = abs_i32(v).to_u64()
+    if a == 1 {
+        return 3
+    }
+    let rem = a - 2
+    let code = rem + 2
+    let bits = 64 - code.leading_zeros()
+    3 + bits * 2 - 1
+}
+
+/// Approximate unary bit cost for `ref_idx`.
+priv fn enc_ref_bits(ref_idx: i8, num_active: u64) -> u64 {
+    if num_active <= 1 || ref_idx <= 0 {
+        return 0
+    }
+    ref_idx.to_u64() + 1
+}
+
+/// 4x4 Hadamard SATD `(sum |H_4 * D * H_4^T| + 1) >> 1`.
+priv fn enc_satd_4x4(
+    src: [u16],
+    s_stride: u64,
+    sx: u64,
+    sy: u64,
+    pred: [u16],
+    p_stride: u64,
+    px: u64,
+    py: u64,
+) -> u64 {
+    let tmp: [i32; 16] = [0; 16]
+    for r in 0u64..4u64 {
+        let sr = (sy + r) * s_stride + sx
+        let pr = (py + r) * p_stride + px
+        let d0 = src[sr].to_i32() - pred[pr].to_i32()
+        let d1 = src[sr + 1].to_i32() - pred[pr + 1].to_i32()
+        let d2 = src[sr + 2].to_i32() - pred[pr + 2].to_i32()
+        let d3 = src[sr + 3].to_i32() - pred[pr + 3].to_i32()
+        let a0 = d0 + d1
+        let a1 = d0 - d1
+        let a2 = d2 + d3
+        let a3 = d2 - d3
+        let b = r * 4
+        tmp[b] = a0 + a2
+        tmp[b + 1] = a1 + a3
+        tmp[b + 2] = a0 - a2
+        tmp[b + 3] = a1 - a3
+    }
+    let sum: u64 = 0
+    for c in 0u64..4u64 {
+        let a0 = tmp[c] + tmp[4 + c]
+        let a1 = tmp[c] - tmp[4 + c]
+        let a2 = tmp[8 + c] + tmp[12 + c]
+        let a3 = tmp[8 + c] - tmp[12 + c]
+        sum += abs_i32(a0 + a2).to_u64()
+        sum += abs_i32(a1 + a3).to_u64()
+        sum += abs_i32(a0 - a2).to_u64()
+        sum += abs_i32(a1 - a3).to_u64()
+    }
+    (sum + 1) >> 1
+}
+
+/// Sum of absolute differences over a rectangular `bw x bh` block.
+priv fn enc_sad_block(
+    src: [u16],
+    s_stride: u64,
+    sx: u64,
+    sy: u64,
+    pred: [u16],
+    p_stride: u64,
+    px: u64,
+    py: u64,
+    bw: u64,
+    bh: u64,
+) -> u64 {
+    let sum: u64 = 0
+    for r in 0..bh {
+        let sr = (sy + r) * s_stride + sx
+        let pr = (py + r) * p_stride + px
+        for c in 0..bw {
+            sum += abs_i32(src[sr + c].to_i32() - pred[pr + c].to_i32()).to_u64()
+        }
+    }
+    sum
+}
+
+/// Sum of 4x4 SATDs over an `n x n` block (`n` multiple of 4).
+priv fn enc_satd_block(
+    src: [u16],
+    s_stride: u64,
+    sx: u64,
+    sy: u64,
+    pred: [u16],
+    p_stride: u64,
+    px: u64,
+    py: u64,
+    n: u64,
+) -> u64 {
+    let sum: u64 = 0
+    let by: u64 = 0
+    while by < n {
+        let bx: u64 = 0
+        while bx < n {
+            sum += enc_satd_4x4(src, s_stride, sx + bx, sy + by, pred, p_stride, px + bx, py + by)
+            bx += 4
+        }
+        by += 4
+    }
+    sum
+}
+
+/// Sum of squared errors over a `bw x bh` block.
+priv fn enc_sse_block(
+    src: [u16],
+    s_stride: u64,
+    sx: u64,
+    sy: u64,
+    rec: [u16],
+    r_stride: u64,
+    rx: u64,
+    ry: u64,
+    bw: u64,
+    bh: u64,
+) -> u64 {
+    let sum: u64 = 0
+    for r in 0..bh {
+        let sr = (sy + r) * s_stride + sx
+        let rr = (ry + r) * r_stride + rx
+        for c in 0..bw {
+            let d = src[sr + c].to_i64() - rec[rr + c].to_i64()
+            sum += (d * d).to_u64()
+        }
+    }
+    sum
+}
+
+/// Returns mean-normalized variance of an `n x n` block in 8-bit units (`0..=65025`).
+priv fn enc_block_variance(src: [u16], stride: u64, x0: u64, y0: u64, n: u64, bit_depth: u8) -> u64 {
+    let shift = (bit_depth - 8).to_i32()
+    let sum: u64 = 0
+    let sq: u64 = 0
+    let step: u64 = if n >= 32 { 2 } else { 1 }
+    let cnt: u64 = 0
+    let r: u64 = 0
+    while r < n {
+        let row = (y0 + r) * stride + x0
+        let c: u64 = 0
+        while c < n {
+            let v = (src[row + c].to_i32() >> shift).to_u64()
+            sum += v
+            sq += v * v
+            cnt += 1
+            c += step
+        }
+        r += step
+    }
+    if cnt == 0 {
+        return 0
+    }
+    let mean = sum / cnt
+    let mean_sq = sq / cnt
+    if mean_sq > mean * mean { mean_sq - mean * mean } else { 0 }
+}
+
+/// Picks the cheaper AMVP index (`false` = 0, `true` = 1) for target MV `(mx, my)`.
+priv fn enc_best_amvp_flag(p0: (i16, i16), p1: (i16, i16), mx: i32, my: i32) -> (bool, u64) {
+    let c0 = enc_mvd_bits(mx - p0.0.to_i32()) + enc_mvd_bits(my - p0.1.to_i32()) + 1
+    let c1 = enc_mvd_bits(mx - p1.0.to_i32()) + enc_mvd_bits(my - p1.1.to_i32()) + 1
+    if c1 < c0 { (true, c1) } else { (false, c0) }
+}
+
+/// Evaluates an `n x n` block in `ref_y` with clamped integer coordinates `(ix, iy)`.
+priv fn enc_sad_clamped(
+    src_y: [u16],
+    stride: u64,
+    x0: u64,
+    y0: u64,
+    ref_y: [u16],
+    rw: i32,
+    rh: i32,
+    ix: i32,
+    iy: i32,
+    n: u64,
+) -> u64 {
+    let ni = n.to_i32()
+    if ix >= 0 && iy >= 0 && ix + ni <= rw && iy + ni <= rh {
+        return enc_sad_block(src_y, stride, x0, y0, ref_y, stride, ix.to_u64(), iy.to_u64(), n, n)
+    }
+    let rw_m1 = rw - 1
+    let rh_m1 = rh - 1
+    let sum: u64 = 0
+    for r in 0..n {
+        let sr = (y0 + r) * stride + x0
+        let rr = clip3(0, rh_m1, iy + r.to_i32()).to_u64() * stride
+        for c in 0..n {
+            let rx = clip3(0, rw_m1, ix + c.to_i32()).to_u64()
+            sum += abs_i32(src_y[sr + c].to_i32() - ref_y[rr + rx].to_i32()).to_u64()
+        }
+    }
+    sum
+}
+
+/// Rounds a `precInternal = 14` uni-pred buffer into `dst_u16` (`n * n`).
+priv fn enc_round_mc_uni(buf: [i32], count: u64, bit_depth: u8, mut dst: [u16]) {
+    let shift1 = (14 - bit_depth).to_i64()
+    let offset = if shift1 > 0 { 1i64 << (shift1 - 1) } else { 0 }
+    let max_val = (1i64 << bit_depth.to_i64()) - 1
+    for i in 0..count {
+        dst[i] = clip_sample_i64((buf[i].to_i64() + offset) >> shift1, max_val)
+    }
+}
+
+/// Integer diamond + half-pel + quarter-pel `n x n` motion search across a single reference plane.
+priv fn enc_me_search_ref(
+    src_y: [u16],
+    ref_y: [u16],
+    rw: i32,
+    rh: i32,
+    x0: i32,
+    y0: i32,
+    n: u64,
+    p0: (i16, i16),
+    p1: (i16, i16),
+    bit_depth: u8,
+    lambda: u64,
+    ref_idx: i8,
+    ref_penalty: u64,
+    mut mc_tmp: [i32],
+    mut mc_buf: [i32],
+    mut pred_tmp: [u16],
+) -> EncMvResult {
+    let stride = rw.to_u64()
+    let x0u = x0.to_u64()
+    let y0u = y0.to_u64()
+    let ni = n.to_i32()
+    let min_ix = max_i32(-x0 - ni, -ENC_ME_RADIUS)
+    let max_ix = min_i32(rw - x0, ENC_ME_RADIUS)
+    let min_iy = max_i32(-y0 - ni, -ENC_ME_RADIUS)
+    let max_iy = min_i32(rh - y0, ENC_ME_RADIUS)
+
+    let best_ix: i32 = 0
+    let best_iy: i32 = 0
+    let b0 = enc_best_amvp_flag(p0, p1, 0, 0).1
+    let best_cost = enc_sad_clamped(src_y, stride, x0u, y0u, ref_y, rw, rh, x0, y0, n)
+        + lambda * b0 + ref_penalty
+
+    // Test rounded AMVP predictors when distinct from zero.
+    let preds: [(i16, i16); 2] = [p0, p1]
+    for pi in 0u64..2u64 {
+        let pmx = clip3(min_ix, max_ix, (preds[pi].0.to_i32() + 2) >> 2)
+        let pmy = clip3(min_iy, max_iy, (preds[pi].1.to_i32() + 2) >> 2)
+        if pmx != 0 || pmy != 0 {
+            let pb = enc_best_amvp_flag(p0, p1, pmx * 4, pmy * 4).1
+            let c = enc_sad_clamped(src_y, stride, x0u, y0u, ref_y, rw, rh, x0 + pmx, y0 + pmy, n)
+                + lambda * pb + ref_penalty
+            if c < best_cost {
+                best_cost = c
+                best_ix = pmx
+                best_iy = pmy
+            }
+        }
+    }
+
+    // Multi-step diamond search (steps 8, 4, 2, 1).
+    let step: i32 = 8
+    while step >= 1 {
+        let iters: u32 = if step == 1 { 6 } else { 2 }
+        for _ in 0..iters {
+            let cx = best_ix
+            let cy = best_iy
+            let dxs: [i32; 4] = [-step, step, 0, 0]
+            let dys: [i32; 4] = [0, 0, -step, step]
+            for d in 0u64..4u64 {
+                let nx = cx + dxs[d]
+                let ny = cy + dys[d]
+                if nx < min_ix || nx > max_ix || ny < min_iy || ny > max_iy {
+                    continue
+                }
+                let nb = enc_best_amvp_flag(p0, p1, nx * 4, ny * 4).1
+                let c = enc_sad_clamped(src_y, stride, x0u, y0u, ref_y, rw, rh, x0 + nx, y0 + ny, n)
+                    + lambda * nb + ref_penalty
+                if c < best_cost {
+                    best_cost = c
+                    best_ix = nx
+                    best_iy = ny
+                }
+            }
+            if best_ix == cx && best_iy == cy {
+                break
+            }
+        }
+        step >>= 1
+    }
+
+    // Sub-pel refinement (half-pel step 2, then quarter-pel step 1) scored with SATD (or SAD for 64x64).
+    let best_qx = best_ix * 4
+    let best_qy = best_iy * 4
+    let q_lim = ENC_ME_RADIUS * 4
+    let count = n * n
+    mc_luma_block(ref_y, rw, rh, x0, y0, n, n, best_qx.to_i16(), best_qy.to_i16(), bit_depth, mut mc_tmp, mut mc_buf)
+    enc_round_mc_uni(mc_buf, count, bit_depth, mut pred_tmp)
+    let init_f = enc_best_amvp_flag(p0, p1, best_qx, best_qy)
+    let best_flag = init_f.0
+    let init_dist = if n <= 16 {
+        enc_satd_block(src_y, stride, x0u, y0u, pred_tmp, n, 0, 0, n)
+    } else {
+        enc_sad_block(src_y, stride, x0u, y0u, pred_tmp, n, 0, 0, n, n)
+    }
+    let best_sub_cost = init_dist + lambda * init_f.1 + ref_penalty
+
+    let sub_steps: [i32; 2] = [2, 1]
+    let oxs: [i32; 8] = [-1, 0, 1, -1, 1, -1, 0, 1]
+    let oys: [i32; 8] = [-1, -1, -1, 0, 0, 1, 1, 1]
+    for si in 0u64..2u64 {
+        let s = sub_steps[si]
+        let cx = best_qx
+        let cy = best_qy
+        for d in 0u64..8u64 {
+            let nx = cx + oxs[d] * s
+            let ny = cy + oys[d] * s
+            if abs_i32(nx) > q_lim || abs_i32(ny) > q_lim {
+                continue
+            }
+            mc_luma_block(ref_y, rw, rh, x0, y0, n, n, nx.to_i16(), ny.to_i16(), bit_depth, mut mc_tmp, mut mc_buf)
+            enc_round_mc_uni(mc_buf, count, bit_depth, mut pred_tmp)
+            let fl = enc_best_amvp_flag(p0, p1, nx, ny)
+            let dist = if n <= 16 {
+                enc_satd_block(src_y, stride, x0u, y0u, pred_tmp, n, 0, 0, n)
+            } else {
+                enc_sad_block(src_y, stride, x0u, y0u, pred_tmp, n, 0, 0, n, n)
+            }
+            let c = dist + lambda * fl.1 + ref_penalty
+            if c < best_sub_cost {
+                best_sub_cost = c
+                best_qx = nx
+                best_qy = ny
+                best_flag = fl.0
+            }
+        }
+    }
+
+    EncMvResult {
+        ref_idx
+        mvp_flag: best_flag
+        mv_x: best_qx.to_i16()
+        mv_y: best_qy.to_i16()
+        cost: best_sub_cost
+    }
+}
+
+/// Searches all active references in `ref_list` (`is_l1 = false` for L0, `true` for L1).
+priv fn enc_me_search_list(
+    src_y: [u16],
+    mut fs: FrameState,
+    mut work: EncWork,
+    pic: Picture,
+    dpb: Dpb,
+    hdr: SliceHeader,
+    sps: Sps,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    is_l1: bool,
+    x0: u64,
+    y0: u64,
+    n: u64,
+    lambda: u64,
+) -> Option<EncMvResult> {
+    let ref_list = if is_l1 { ref_l1 } else { ref_l0 }
+    if ref_list.is_empty() {
+        return .None
+    }
+    let rw = pic.coded_w.to_i32()
+    let rh = pic.coded_h.to_i32()
+    let x0i = x0.to_i32()
+    let y0i = y0.to_i32()
+    let ni = n.to_i32()
+    let num_active = ref_list.len()
+    let best: Option<EncMvResult> = .None
+    for r in 0..num_active {
+        let slot_i = ref_list[r]
+        if slot_i < 0 || slot_i.to_u64() >= dpb.slots.len() || !pic_compat(dpb.slots[slot_i.to_u64()], pic) {
+            continue
+        }
+        let ri = r.to_i8()
+        let p0 = derive_amvp(fs, dpb, hdr, sps, ref_l0, ref_l1, fs.no_backward_pred, x0i, y0i, ni, ni, ri, is_l1, false)
+        let p1 = derive_amvp(fs, dpb, hdr, sps, ref_l0, ref_l1, fs.no_backward_pred, x0i, y0i, ni, ni, ri, is_l1, true)
+        let pen = lambda * enc_ref_bits(ri, num_active)
+        let cand = enc_me_search_ref(
+            src_y,
+            dpb.slots[slot_i.to_u64()].y.view_of(),
+            rw,
+            rh,
+            x0i,
+            y0i,
+            n,
+            p0,
+            p1,
+            pic.bit_depth_y,
+            lambda,
+            ri,
+            pen,
+            mut fs.mc_tmp,
+            mut fs.mc_buf0,
+            mut work.pred_tmp,
+        )
+        let take = match best {
+            .None => true
+            .Some(prev) => cand.cost < prev.cost
+        }
+        if take {
+            best = .Some(cand)
+        }
+    }
+    best
+}
