@@ -1,0 +1,737 @@
+/// Polyphase Kaiser-windowed sinc resampler with linear, intermediate, and minimum phase.
+namespace media.resample
+
+/// Default maximum number of exact polyphase branches before switching to cubic interpolation.
+priv const DEFAULT_MAX_EXACT_PHASES: u64 = 1_024
+
+/// Number of phases baked into the cubic-interpolated polyphase bank for arbitrary ratios.
+/// 4-point Lagrange cubic interpolation at 512 phases keeps interpolation error below -225 dB.
+priv const INTERP_BANK_PHASES: u64 = 512
+
+/// Maximum prototype length fed directly into the cepstrum FFT before using a decimated design grid.
+priv const MAX_CEPSTRUM_PROTO: u64 = 16_384
+
+/// Returns the cepstrum design oversampling factor used when `phases * taps > MAX_CEPSTRUM_PROTO`.
+/// `Mastering` uses 256 (cubic image < -200 dB, preserving > 185 dB minimum-phase stopband) and
+/// `VeryHigh` uses 128 (cubic image < -176 dB).
+priv fn cepstrum_design_phases(quality: Quality) -> u64 {
+    match quality {
+        .Mastering => 256
+        .VeryHigh => 128
+        _ => 64
+    }
+}
+
+/// Returns the greatest common divisor of two positive `u64` integers.
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+/// Returns `(base_taps_per_phase, base_cutoff_cycles, kaiser_beta)` for `quality`.
+priv fn quality_params(quality: Quality) -> (u64, f64, f64) {
+    match quality {
+        .Quick => (16, 0.380, 5.6)
+        .Low => (32, 0.410, 8.0)
+        .Medium => (64, 0.430, 10.6)
+        .High => (112, 0.455, 13.0)
+        .VeryHigh => (160, 0.465, 15.6)
+        .Mastering => (256, 0.470, 20.0)
+    }
+}
+
+/// Smallest power of two greater than or equal to `n` (with overflow checked against `limit`).
+priv fn next_pow2_checked(n: u64, limit: u64) -> u64 fails { media.core.Error } {
+    let p = 1u64
+    while p < n {
+        if p > limit / 2 {
+            fail .LimitExceeded
+        }
+        p *= 2
+    }
+    if p > limit {
+        fail .LimitExceeded
+    }
+    p
+}
+
+/// In-place iterative radix-2 Cooley-Tukey FFT (`re.len() == im.len()`, power of two).
+priv fn fft_radix2(mut re: Vec<f64>, mut im: Vec<f64>, inverse: bool) {
+    let n = re.len()
+    if n <= 1 {
+        return
+    }
+    let j = 0u64
+    for i in 1u64..n {
+        let bit = n >> 1
+        while (j & bit) != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j ^= bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+
+    let sign = if inverse { 1.0 } else { -1.0 }
+    let len = 2u64
+    while len <= n {
+        let half = len >> 1
+        let ang = (sign * media.dsp.TAU) / len.to_f64()
+        let (wlen_i, wlen_r) = std.f64.sin_cos(ang)
+        let i = 0u64
+        while i < n {
+            let wr = 1.0
+            let wi = 0.0
+            for k in 0u64..half {
+                let idx_u = i + k
+                let idx_v = idx_u + half
+                let ur = re[idx_u]
+                let ui = im[idx_u]
+                let vr = re[idx_v] * wr - im[idx_v] * wi
+                let vi = re[idx_v] * wi + im[idx_v] * wr
+                re[idx_u] = ur + vr
+                im[idx_u] = ui + vi
+                re[idx_v] = ur - vr
+                im[idx_v] = ui - vi
+                let next_wr = wr * wlen_r - wi * wlen_i
+                wi = wr * wlen_i + wi * wlen_r
+                wr = next_wr
+            }
+            i += len
+        }
+        len <<= 1
+    }
+
+    if inverse {
+        let inv_n = 1.0 / n.to_f64()
+        for i in 0u64..n {
+            re[i] *= inv_n
+            im[i] *= inv_n
+        }
+    }
+}
+
+/// Evaluates a 4-point Lagrange cubic sample of `src` at fractional index `x` (zero-padded).
+priv fn sample_cubic(src: Vec<f64>, x: f64) -> f64 {
+    let n = src.len()
+    let fl = std.f64.floor(x)
+    let p0 = fl.to_i64()
+    let f = x - fl
+    let fm1 = f - 1.0
+    let fm2 = f - 2.0
+    let fp1 = f + 1.0
+    let c0 = (-f * fm1 * fm2) / 6.0
+    let c1 = (fp1 * fm1 * fm2) / 2.0
+    let c2 = (-fp1 * f * fm2) / 2.0
+    let c3 = (fp1 * f * fm1) / 6.0
+
+    let n_i = n.to_i64()
+    let y0 = if p0 - 1 >= 0 && p0 - 1 < n_i { src[(p0 - 1).to_u64()] } else { 0.0 }
+    let y1 = if p0 >= 0 && p0 < n_i { src[p0.to_u64()] } else { 0.0 }
+    let y2 = if p0 + 1 >= 0 && p0 + 1 < n_i { src[(p0 + 1).to_u64()] } else { 0.0 }
+    let y3 = if p0 + 2 >= 0 && p0 + 2 < n_i { src[(p0 + 2).to_u64()] } else { 0.0 }
+    c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3
+}
+
+/// Transforms a symmetric prototype `h` using the real cepstrum with phase blend `alpha`
+/// (`1.0` = minimum phase, `0.5` = intermediate phase).
+priv fn cepstrum_phase_convert(
+    h: Vec<f64>,
+    alpha: f64,
+    max_frame_bytes: u64
+) -> Vec<f64> fails { media.core.Error } {
+    let len = h.len()
+    let max_fft = max_frame_bytes / 16
+    let want = check_mul_u64(len, 4)?
+    let n_fft = next_pow2_checked(if want < 256 { 256 } else { want }, max_fft)?
+
+    let re: Vec<f64> = Vec.filled(n_fft, 0.0)
+    let im: Vec<f64> = Vec.filled(n_fft, 0.0)
+    for i in 0u64..len {
+        re[i] = h[i]
+    }
+    fft_radix2(mut re, mut im, false)
+    let eps = 1.0e-12
+    for i in 0u64..n_fft {
+        let mag = std.f64.sqrt(re[i] * re[i] + im[i] * im[i])
+        re[i] = std.f64.ln(if mag > eps { mag } else { eps })
+        im[i] = 0.0
+    }
+    fft_radix2(mut re, mut im, true)
+
+    let half = n_fft >> 1
+    let pos_gain = 1.0 + alpha
+    let neg_gain = 1.0 - alpha
+    for i in 1u64..half {
+        re[i] *= pos_gain
+        im[i] *= pos_gain
+    }
+    for i in (half + 1)..n_fft {
+        re[i] *= neg_gain
+        im[i] *= neg_gain
+    }
+    fft_radix2(mut re, mut im, false)
+    for i in 0u64..n_fft {
+        let amp = std.f64.exp(re[i])
+        let (s, c) = std.f64.sin_cos(im[i])
+        re[i] = amp * c
+        im[i] = amp * s
+    }
+    fft_radix2(mut re, mut im, true)
+
+    let shift = 0u64
+    if alpha < 1.0 {
+        let cur = 0.0
+        for i in 0u64..len {
+            let v = re[i]
+            cur += v * v
+        }
+        let best_e = cur
+        for s in 1u64..len {
+            let add_v = re[n_fft - s]
+            let sub_v = re[len - s]
+            cur += add_v * add_v - sub_v * sub_v
+            if cur > best_e {
+                best_e = cur
+                shift = s
+            }
+        }
+    }
+
+    let out: Vec<f64> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        let src_i = (i + n_fft - shift) % n_fft
+        out.push(re[src_i])
+    }
+    out
+}
+
+/// Builds a linear-phase Kaiser-windowed sinc prototype of length `phases * taps_per_phase`
+/// with normalized DC gain equal to `phases`.
+priv fn build_linear_prototype(phases: u64, taps_per_phase: u64, fc_base: f64, beta: f64) -> Vec<f64> {
+    let len = phases * taps_per_phase
+    if len <= 1 {
+        return [1.0]
+    }
+    let half = 0.5 * (len - 1).to_f64()
+    let inv_i0 = 1.0 / bessel_i0(beta)
+    let fc = fc_base / phases.to_f64()
+    let h: Vec<f64> = Vec.with_capacity(len)
+    let sum = 0.0
+    for n in 0u64..len {
+        let t = n.to_f64() - half
+        let u = t / half
+        let arg = 1.0 - u * u
+        let w = bessel_i0(beta * std.f64.sqrt(if arg > 0.0 { arg } else { 0.0 })) * inv_i0
+        let s = if std.f64.abs(t) < 1.0e-12 {
+            2.0 * fc
+        } else {
+            std.f64.sin(media.dsp.TAU * fc * t) / (media.dsp.PI * t)
+        }
+        let v = w * s
+        h.push(v)
+        sum += v
+    }
+    let scale = phases.to_f64() / sum
+    for n in 0u64..len {
+        h[n] *= scale
+    }
+    h
+}
+
+/// Computes `(taps_per_phase, fc_base, beta)` for `quality` and `ratio`, checking against `max_frame_bytes`.
+priv fn prototype_shape(quality: Quality, ratio: f64, max_frame_bytes: u64) -> (u64, f64, f64) fails { media.core.Error } {
+    let (base_taps, base_fc, beta) = quality_params(quality)
+    if ratio < 1.0 {
+        let scale = 1.0 / ratio
+        let scaled_f = std.f64.ceil(base_taps.to_f64() * scale)
+        if !std.f64.is_finite(scaled_f) || scaled_f > (max_frame_bytes / 8).to_f64() {
+            fail .LimitExceeded
+        }
+        let raw = scaled_f.to_u64()
+        let even = if (raw & 1) == 1 { raw + 1 } else { raw }
+        (even, base_fc * ratio, beta)
+    } else {
+        (base_taps, base_fc, beta)
+    }
+}
+
+/// Checks that the real-cepstrum radix-2 FFT workspace for `len` taps fits within `max_frame_bytes`.
+priv fn check_cepstrum_budget(len: u64, max_frame_bytes: u64) fails { media.core.Error } {
+    let max_fft = max_frame_bytes / 16
+    let want = check_mul_u64(len, 4)?
+    let _ = next_pow2_checked(if want < 256 { 256 } else { want }, max_fft)?
+}
+
+/// Designs a polyphase lowpass prototype for `quality`, `phase`, `phases`, and `ratio`
+/// (`out_rate / in_rate`). Returns `(prototype, taps_per_phase)` where DC gain sums to `phases`.
+///
+/// Note: `PhaseResponse.Linear` and `PhaseResponse.Minimum` achieve the full stopband targets
+/// (`VeryHigh >= 140 dB`, `Mastering >= 175 dB`). `PhaseResponse.Intermediate` (`alpha = 0.5`)
+/// truncates the blended cepstrum tail to `phases * taps_per_phase`, trading ultimate stopband
+/// floor (`~111 dB` at `VeryHigh`, `~128 dB` at `Mastering` for `phases = 8`) for reduced delay.
+pub fn design_prototype(
+    quality: Quality,
+    phase: PhaseResponse,
+    phases: u64,
+    ratio: f64,
+    limits: media.core.Limits
+) -> (Vec<f64>, u64) fails { media.core.Error } {
+    if phases == 0 || !std.f64.is_finite(ratio) || ratio <= 0.0 {
+        fail .InvalidArgument
+    }
+    let (taps, fc_base, beta) = prototype_shape(quality, ratio, limits.max_frame_bytes)?
+
+    let total_taps = check_mul_u64(phases, taps)?
+    let total_bytes = check_mul_u64(total_taps, 8)?
+    media.core.check_byte_limit(total_bytes, limits.max_frame_bytes)?
+
+    let proto = match phase {
+        .Linear => build_linear_prototype(phases, taps, fc_base, beta)
+        .Intermediate | .Minimum => {
+            let alpha = match phase {
+                .Minimum => 1.0
+                _ => 0.5
+            }
+            let p_des = cepstrum_design_phases(quality)
+            if total_taps <= MAX_CEPSTRUM_PROTO || phases <= p_des {
+                check_cepstrum_budget(total_taps, limits.max_frame_bytes)?
+                let lin = build_linear_prototype(phases, taps, fc_base, beta)
+                cepstrum_phase_convert(lin, alpha, limits.max_frame_bytes)?
+            } else {
+                // Design on a smooth oversampled grid and interpolate to the full phase bank.
+                let des_taps = check_mul_u64(p_des, taps)?
+                check_cepstrum_budget(des_taps, limits.max_frame_bytes)?
+                let lin = build_linear_prototype(p_des, taps, fc_base, beta)
+                let shaped = cepstrum_phase_convert(lin, alpha, limits.max_frame_bytes)?
+                let out: Vec<f64> = Vec.with_capacity(total_taps)
+                let step = p_des.to_f64() / phases.to_f64()
+                for i in 0u64..total_taps {
+                    out.push(sample_cubic(shaped, i.to_f64() * step))
+                }
+                out
+            }
+        }
+    }
+    (move proto, taps)
+}
+
+/// Polyphase mode selected by `Resampler`.
+@derive(Copy, Eq, Show)
+priv enum BankMode {
+    Bypass
+    Exact
+    Interpolated
+}
+
+/// Streaming planar `f64` polyphase Kaiser-windowed sinc sample-rate converter.
+pub struct Resampler {
+    priv in_rate: u32
+    priv out_rate: u32
+    priv channels: u16
+    priv mode: BankMode
+    priv up: u64
+    priv down: u64
+    priv phases: u64
+    priv taps: u64
+    priv peak_idx: u64
+    priv max_frame_bytes: u64
+    // Reversed polyphase branches: `bank_rev[p * taps + k] = h[p + (taps - 1 - k) * phases]`.
+    priv bank_rev: Vec<f64>
+    priv phase_sums: Vec<f64>
+    // Doubled per-channel ring buffers (`channels * 2 * taps`) for contiguous forward dot products.
+    priv hist: Vec<f64>
+    priv hist_pos: u64
+    priv phase_rem: u64
+    priv skip_inputs: u64
+    priv tail_remaining: u64
+}
+
+/// Creates a `Resampler` converting `channels` planar `f64` streams from `in_rate` to `out_rate`.
+/// Uses an exact reduced-rational polyphase bank when the upsampling factor is `<= 1024` and
+/// switches to a 4-point Lagrange cubic-interpolated 512-phase bank for arbitrary ratios.
+pub fn Resampler.new(
+    in_rate: u32,
+    out_rate: u32,
+    channels: u16,
+    quality: Quality,
+    phase: PhaseResponse,
+    limits: media.core.Limits
+) -> Resampler fails { media.core.Error } {
+    Resampler.new_with_max_phases(in_rate, out_rate, channels, quality, phase, DEFAULT_MAX_EXACT_PHASES, limits)?
+}
+
+/// Creates a `Resampler` with an explicit ceiling on exact rational phase branches before
+/// falling back to the interpolated polyphase bank.
+pub fn Resampler.new_with_max_phases(
+    in_rate: u32,
+    out_rate: u32,
+    channels: u16,
+    quality: Quality,
+    phase: PhaseResponse,
+    max_exact_phases: u64,
+    limits: media.core.Limits
+) -> Resampler fails { media.core.Error } {
+    if in_rate == 0 || out_rate == 0 || channels == 0 {
+        fail .InvalidArgument
+    }
+    if in_rate > limits.max_sample_rate || out_rate > limits.max_sample_rate || channels > limits.max_channels {
+        fail .LimitExceeded
+    }
+    if in_rate == out_rate {
+        return Resampler {
+            in_rate
+            out_rate
+            channels
+            mode: .Bypass
+            up: 1
+            down: 1
+            phases: 1
+            taps: 1
+            peak_idx: 0
+            max_frame_bytes: limits.max_frame_bytes
+            bank_rev: [1.0]
+            phase_sums: [1.0]
+            hist: []
+            hist_pos: 0
+            phase_rem: 0
+            skip_inputs: 0
+            tail_remaining: 0
+        }
+    }
+
+    let g = gcd_u64(in_rate.to_u64(), out_rate.to_u64())
+    let up = out_rate.to_u64() / g
+    let down = in_rate.to_u64() / g
+    let use_exact = up <= max_exact_phases
+    let mode: BankMode = if use_exact { .Exact } else { .Interpolated }
+    let phases = if use_exact { up } else { INTERP_BANK_PHASES }
+    let ratio = out_rate.to_f64() / in_rate.to_f64()
+
+    let (est_taps, _, _) = prototype_shape(quality, ratio, limits.max_frame_bytes)?
+    let est_total_taps = check_mul_u64(phases, est_taps)?
+    let ch = channels.to_u64()
+    let hist_elems = check_mul_u64(ch, check_mul_u64(est_taps, 2)?)?
+    let bank_bytes = check_mul_u64(est_total_taps, 8)?
+    let sums_bytes = check_mul_u64(phases, 8)?
+    let hist_bytes = check_mul_u64(hist_elems, 8)?
+    let needed = check_add_u64(check_add_u64(bank_bytes, sums_bytes)?, hist_bytes)?
+    media.core.check_byte_limit(needed, limits.max_frame_bytes)?
+
+    let (proto, taps) = design_prototype(quality, phase, phases, ratio, limits)?
+    let total_taps = phases * taps
+
+    let peak_idx = 0u64
+    let peak_abs = -1.0
+    for i in 0u64..total_taps {
+        let a = std.f64.abs(proto[i])
+        if a > peak_abs {
+            peak_abs = a
+            peak_idx = i
+        }
+    }
+
+    let bank_rev: Vec<f64> = Vec.filled(total_taps, 0.0)
+    let phase_sums: Vec<f64> = Vec.filled(phases, 1.0)
+    for p in 0u64..phases {
+        let p_sum = 0.0
+        for j in 0u64..taps {
+            p_sum += proto[p + j * phases]
+        }
+        let scale = if use_exact && std.f64.abs(p_sum) > 1.0e-15 { 1.0 / p_sum } else { 1.0 }
+        phase_sums[p] = if use_exact { 1.0 } else { p_sum }
+        let base = p * taps
+        for k in 0u64..taps {
+            let j = taps - 1 - k
+            bank_rev[base + k] = proto[p + j * phases] * scale
+        }
+    }
+
+    Resampler {
+        in_rate
+        out_rate
+        channels
+        mode
+        up
+        down
+        phases
+        taps
+        peak_idx
+        max_frame_bytes: limits.max_frame_bytes
+        bank_rev
+        phase_sums
+        hist: Vec.filled(hist_elems, 0.0)
+        hist_pos: 0
+        phase_rem: 0
+        skip_inputs: 0
+        tail_remaining: 0
+    }
+}
+
+/// Returns the configured input sample rate in Hz.
+pub fn Resampler.in_rate(r: Resampler) -> u32 { r.in_rate }
+
+/// Returns the configured output sample rate in Hz.
+pub fn Resampler.out_rate(r: Resampler) -> u32 { r.out_rate }
+
+/// Returns the channel count.
+pub fn Resampler.channels(r: Resampler) -> u16 { r.channels }
+
+/// Returns the number of polyphase branches in the filter bank.
+pub fn Resampler.phase_count(r: Resampler) -> u64 { r.phases }
+
+/// Returns the number of taps per polyphase branch.
+pub fn Resampler.taps_per_phase(r: Resampler) -> u64 { r.taps }
+
+/// True when the resampler uses the cubic-interpolated polyphase bank.
+pub fn Resampler.is_interpolated(r: Resampler) -> bool { r.mode == .Interpolated }
+
+/// Returns the approximate group delay in output samples.
+pub fn Resampler.latency_samples(r: Resampler) -> u64 {
+    match r.mode {
+        .Bypass => 0
+        .Exact => r.peak_idx / r.down
+        .Interpolated => {
+            let in_delay = r.peak_idx.to_f64() / r.phases.to_f64()
+            let out_delay = in_delay * (r.up.to_f64() / r.down.to_f64())
+            std.f64.floor(out_delay).to_u64()
+        }
+    }
+}
+
+/// Reconstructs the flat prototype filter stored inside `r` (length `phases * taps_per_phase`).
+pub fn Resampler.prototype_coeffs(r: Resampler) -> Vec<f64> {
+    let total = r.phases * r.taps
+    let out = Vec.filled(total, 0.0)
+    for p in 0u64..r.phases {
+        let base = p * r.taps
+        for k in 0u64..r.taps {
+            let j = r.taps - 1 - k
+            out[p + j * r.phases] = r.bank_rev[base + k]
+        }
+    }
+    out
+}
+
+/// Clears all per-channel delay history and phase state without rebuilding the filter bank.
+pub fn Resampler.reset(mut r: Resampler) {
+    for sample in mut r.hist {
+        sample = 0.0
+    }
+    r.hist_pos = 0
+    r.phase_rem = 0
+    r.skip_inputs = 0
+    r.tail_remaining = 0
+}
+
+/// Evaluates one shifted polyphase branch `p_signed` (in `-1..=phases + 1`) on `hist[h_base..]`.
+priv fn eval_phase_shifted(
+    bank_rev: Vec<f64>,
+    phases: u64,
+    taps: u64,
+    hist: Vec<f64>,
+    h_start: u64,
+    p_signed: i64
+) -> f64 {
+    let p_i = phases.to_i64()
+    if p_signed < 0 {
+        let p = (p_signed + p_i).to_u64()
+        let b_base = p * taps
+        let acc = 0.0
+        for k in 0u64..(taps - 1) {
+            acc += bank_rev[b_base + k + 1] * hist[h_start + k]
+        }
+        acc
+    } else if p_signed >= p_i {
+        let p = (p_signed - p_i).to_u64()
+        let b_base = p * taps
+        let acc = 0.0
+        for k in 1u64..taps {
+            acc += bank_rev[b_base + k - 1] * hist[h_start + k]
+        }
+        acc
+    } else {
+        let b_base = p_signed.to_u64() * taps
+        let acc = 0.0
+        for k in 0u64..taps {
+            acc += bank_rev[b_base + k] * hist[h_start + k]
+        }
+        acc
+    }
+}
+
+/// Returns the coefficient sum of shifted polyphase branch `p_signed` for DC-gain normalization.
+priv fn phase_sum_shifted(
+    bank_rev: Vec<f64>,
+    phase_sums: Vec<f64>,
+    phases: u64,
+    taps: u64,
+    p_signed: i64
+) -> f64 {
+    let p_i = phases.to_i64()
+    if p_signed < 0 {
+        let p = (p_signed + p_i).to_u64()
+        phase_sums[p] - bank_rev[p * taps]
+    } else if p_signed >= p_i {
+        let p = (p_signed - p_i).to_u64()
+        phase_sums[p] - bank_rev[p * taps + taps - 1]
+    } else {
+        phase_sums[p_signed.to_u64()]
+    }
+}
+
+/// Emits all output frames belonging to the current input sample (already written into `r.hist`).
+priv fn emit_for_current_input(mut r: Resampler, start: u64, mut output: Vec<Vec<f64>>) -> u64 {
+    if r.skip_inputs > 0 {
+        r.skip_inputs -= 1
+        return 0
+    }
+    let ch = r.channels.to_u64()
+    let taps = r.taps
+    let stride = taps * 2
+    let emitted = 0u64
+    let is_exact = r.mode == .Exact
+
+    while r.phase_rem < r.up {
+        if is_exact {
+            let b_base = r.phase_rem * taps
+            for c in 0u64..ch {
+                let h_start = c * stride + start
+                let acc = 0.0
+                for k in 0u64..taps {
+                    acc += r.bank_rev[b_base + k] * r.hist[h_start + k]
+                }
+                output[c].push(acc)
+            }
+        } else {
+            let u = (r.phase_rem.to_f64() * r.phases.to_f64()) / r.up.to_f64()
+            let fl = std.f64.floor(u)
+            let p0_u = fl.to_u64()
+            let p0 = (if p0_u >= r.phases { r.phases - 1 } else { p0_u }).to_i64()
+            let f = u - p0.to_f64()
+            let fm1 = f - 1.0
+            let fm2 = f - 2.0
+            let fp1 = f + 1.0
+            let c0 = (-f * fm1 * fm2) / 6.0
+            let c1 = (fp1 * fm1 * fm2) / 2.0
+            let c2 = (-fp1 * f * fm2) / 2.0
+            let c3 = (fp1 * f * fm1) / 6.0
+            let dc = c0 * phase_sum_shifted(r.bank_rev, r.phase_sums, r.phases, taps, p0 - 1)
+                + c1 * phase_sum_shifted(r.bank_rev, r.phase_sums, r.phases, taps, p0)
+                + c2 * phase_sum_shifted(r.bank_rev, r.phase_sums, r.phases, taps, p0 + 1)
+                + c3 * phase_sum_shifted(r.bank_rev, r.phase_sums, r.phases, taps, p0 + 2)
+            let inv_dc = if std.f64.abs(dc) > 1.0e-15 { 1.0 / dc } else { 1.0 }
+            for c in 0u64..ch {
+                let h_start = c * stride + start
+                let y0 = eval_phase_shifted(r.bank_rev, r.phases, taps, r.hist, h_start, p0 - 1)
+                let y1 = eval_phase_shifted(r.bank_rev, r.phases, taps, r.hist, h_start, p0)
+                let y2 = eval_phase_shifted(r.bank_rev, r.phases, taps, r.hist, h_start, p0 + 1)
+                let y3 = eval_phase_shifted(r.bank_rev, r.phases, taps, r.hist, h_start, p0 + 2)
+                output[c].push((c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3) * inv_dc)
+            }
+        }
+        emitted += 1
+        r.phase_rem += r.down
+    }
+    let advance = r.phase_rem / r.up
+    r.phase_rem %= r.up
+    r.skip_inputs = advance - 1
+    emitted
+}
+
+/// Streams planar `f64` input frames through `r`, appending resampled frames to `output`
+/// (initializing `output` if empty) and returning the number of frames emitted per channel.
+pub fn Resampler.process(
+    mut r: Resampler,
+    input: Vec<Vec<f64>>,
+    mut output: Vec<Vec<f64>>
+) -> u64 fails { media.core.Error } {
+    let ch = r.channels.to_u64()
+    if input.len() != ch {
+        fail .InvalidArgument
+    }
+    let in_frames = input[0].len()
+    for c in 1u64..ch {
+        if input[c].len() != in_frames {
+            fail .InvalidArgument
+        }
+    }
+    if r.mode == .Bypass {
+        prepare_output_planes(mut output, ch, in_frames, r.max_frame_bytes)?
+        for c in 0u64..ch {
+            for i in 0u64..in_frames {
+                output[c].push(input[c][i])
+            }
+        }
+        return in_frames
+    }
+    if in_frames == 0 {
+        prepare_output_planes(mut output, ch, 0, r.max_frame_bytes)?
+        return 0
+    }
+    let est_num = check_mul_u64(in_frames, r.up)?
+    let est_out = check_add_u64(check_add_u64(est_num, r.down - 1)? / r.down, 2)?
+    prepare_output_planes(mut output, ch, est_out, r.max_frame_bytes)?
+
+    r.tail_remaining = r.taps - 1
+    let taps = r.taps
+    let stride = taps * 2
+    let emitted = 0u64
+    for i in 0u64..in_frames {
+        let pos = r.hist_pos
+        for c in 0u64..ch {
+            let v = input[c][i]
+            let base = c * stride
+            r.hist[base + pos] = v
+            r.hist[base + pos + taps] = v
+        }
+        let next_pos = if pos + 1 == taps { 0 } else { pos + 1 }
+        r.hist_pos = next_pos
+        emitted += emit_for_current_input(mut r, next_pos, mut output)
+    }
+    emitted
+}
+
+/// Flushes the remaining FIR filter tail with trailing zeros, appending to `output` and
+/// returning the number of frames emitted per channel. Calling `flush` again returns `0`.
+pub fn Resampler.flush(mut r: Resampler, mut output: Vec<Vec<f64>>) -> u64 fails { media.core.Error } {
+    let ch = r.channels.to_u64()
+    if r.mode == .Bypass || r.tail_remaining == 0 {
+        prepare_output_planes(mut output, ch, 0, r.max_frame_bytes)?
+        return 0
+    }
+    let zeros = r.tail_remaining
+    let est_num = check_mul_u64(zeros, r.up)?
+    let est_out = check_add_u64(check_add_u64(est_num, r.down - 1)? / r.down, 2)?
+    prepare_output_planes(mut output, ch, est_out, r.max_frame_bytes)?
+
+    let taps = r.taps
+    let stride = taps * 2
+    let emitted = 0u64
+    for _ in 0u64..zeros {
+        let pos = r.hist_pos
+        for c in 0u64..ch {
+            let base = c * stride
+            r.hist[base + pos] = 0.0
+            r.hist[base + pos + taps] = 0.0
+        }
+        let next_pos = if pos + 1 == taps { 0 } else { pos + 1 }
+        r.hist_pos = next_pos
+        emitted += emit_for_current_input(mut r, next_pos, mut output)
+    }
+    r.tail_remaining = 0
+    emitted
+}

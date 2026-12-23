@@ -1,0 +1,439 @@
+/// DSD1 (1-bit PDM) to PCM multi-stage FIR decimator supporting DSD64 through DSD1024.
+namespace media.resample
+
+/// Bit transmission order within each packed DSD byte (8 1-bit samples per byte).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DsdBitOrder {
+    /// Least-significant bit is earliest in time (Sony DSF).
+    LsbFirst
+    /// Most-significant bit is earliest in time (Philips DSDIFF / DFF).
+    MsbFirst
+}
+
+/// Configuration for `DsdDecimator`.
+@derive(Copy, Eq, Show)
+pub struct DsdConfig {
+    /// Bit order of the packed 1-bit DSD stream.
+    pub bit_order: DsdBitOrder = .LsbFirst
+    /// Total decimation factor (power of two in `8..=1024`; e.g. `8` = DXD 352.8 kHz for DSD64).
+    pub decimation: u16 = 8
+    /// Number of discrete planar DSD channels.
+    pub channels: u16 = 2
+    /// Resulting output PCM sample rate in Hz (used to tune the optional ultrasonic lowpass).
+    pub out_sample_rate: u32 = 352_800
+    /// Optional 4th-order Butterworth ultrasonic lowpass cutoff in Hz (`0` disables; e.g. 30–50 kHz).
+    pub ultrasonic_cutoff_hz: u32 = 0
+}
+
+/// Number of DSD input bytes (8 bits each) spanned by the first-stage 8x LUT FIR (256 taps).
+priv const DSD_STAGE0_BYTES: u64 = 32
+
+/// LUT stride per byte slot: 256 real byte values plus index 256 = neutral `0.0` silence.
+priv const DSD_LUT_STRIDE: u64 = 257
+
+/// Sentinel slot value representing 8 neutral `0.0` samples (zero DC bias before start / on flush).
+priv const DSD_NEUTRAL_BYTE: u16 = 256
+
+/// Number of symmetric odd-tap pairs in each 2x half-band FIR stage (`4 * 24 - 1 = 95` taps).
+priv const HB_ODD_PAIRS: u64 = 24
+
+/// Returns `log2(decimation / 8)` for valid powers of two in `8..=1024`, or fails `InvalidArgument`.
+priv fn dsd_halfband_stages(decimation: u16) -> u64 fails { media.core.Error } {
+    match decimation {
+        8 => 0
+        16 => 1
+        32 => 2
+        64 => 3
+        128 => 4
+        256 => 5
+        512 => 6
+        1024 => 7
+        _ => fail .InvalidArgument
+    }
+}
+
+/// Builds the 256-tap linear-phase Kaiser lowpass lookup table for the 8x first stage.
+priv fn build_dsd_stage0_lut(bit_order: DsdBitOrder) -> Vec<f64> {
+    let taps = DSD_STAGE0_BYTES * 8
+    let half = 0.5 * (taps - 1).to_f64()
+    let beta = 13.0
+    let inv_i0 = 1.0 / bessel_i0(beta)
+    let fc = 0.36 / 8.0
+
+    let h: Vec<f64> = Vec.with_capacity(taps)
+    let sum = 0.0
+    for n in 0u64..taps {
+        let t = n.to_f64() - half
+        let u = t / half
+        let arg = 1.0 - u * u
+        let w = bessel_i0(beta * std.f64.sqrt(if arg > 0.0 { arg } else { 0.0 })) * inv_i0
+        let s = if std.f64.abs(t) < 1.0e-12 {
+            2.0 * fc
+        } else {
+            std.f64.sin(media.dsp.TAU * fc * t) / (media.dsp.PI * t)
+        }
+        let v = w * s
+        h.push(v)
+        sum += v
+    }
+    let inv_sum = 1.0 / sum
+    for n in 0u64..taps {
+        h[n] *= inv_sum
+    }
+
+    let lut = Vec.filled(DSD_STAGE0_BYTES * DSD_LUT_STRIDE, 0.0)
+    for slot in 0u64..DSD_STAGE0_BYTES {
+        let base = slot * DSD_LUT_STRIDE
+        let h_base = slot * 8
+        for b in 0u64..256u64 {
+            let acc = 0.0
+            for bit_i in 0u64..8u64 {
+                let shift = match bit_order {
+                    .LsbFirst => bit_i
+                    .MsbFirst => 7 - bit_i
+                }
+                let bit = (b >> shift) & 1
+                let sym = if bit == 1 { 1.0 } else { -1.0 }
+                acc += sym * h[h_base + bit_i]
+            }
+            lut[base + b] = acc
+        }
+    }
+    lut
+}
+
+/// Builds the positive odd-offset coefficients of a symmetric Kaiser-windowed half-band FIR.
+priv fn build_halfband_coeffs() -> Vec<f64> {
+    let half = (2 * HB_ODD_PAIRS - 1).to_f64()
+    let beta = 15.0
+    let inv_i0 = 1.0 / bessel_i0(beta)
+    let coeffs: Vec<f64> = Vec.with_capacity(HB_ODD_PAIRS)
+    let sum = 0.0
+    for k in 0u64..HB_ODD_PAIRS {
+        let d = (2 * k + 1).to_f64()
+        let u = d / half
+        let arg = 1.0 - u * u
+        let w = bessel_i0(beta * std.f64.sqrt(if arg > 0.0 { arg } else { 0.0 })) * inv_i0
+        let sign = if (k & 1) == 0 { 1.0 } else { -1.0 }
+        let c = w * sign / (media.dsp.PI * d)
+        coeffs.push(c)
+        sum += c
+    }
+    let scale = 0.25 / sum
+    for k in 0u64..HB_ODD_PAIRS {
+        coeffs[k] *= scale
+    }
+    coeffs
+}
+
+/// Designs a 2nd-order Butterworth lowpass biquad section via bilinear transform.
+priv fn butterworth_lowpass(sample_rate: f64, cutoff_hz: f64, q: f64) -> Biquad {
+    let w0 = media.dsp.TAU * cutoff_hz / sample_rate
+    let (sin_w, cos_w) = std.f64.sin_cos(w0)
+    let alpha = sin_w / (2.0 * q)
+    let a0 = 1.0 + alpha
+    let b0 = (1.0 - cos_w) / (2.0 * a0)
+    Biquad {
+        b0
+        b1: (1.0 - cos_w) / a0
+        b2: b0
+        a1: (-2.0 * cos_w) / a0
+        a2: (1.0 - alpha) / a0
+    }
+}
+
+/// One cascaded 2x half-band linear-phase decimator stage across all channels.
+priv struct HalfBandStage {
+    priv taps: u64
+    priv center: u64
+    priv hist: Vec<f64>
+    priv pos: u64
+    priv emit_next: bool
+}
+
+/// Multi-stage linear-phase DSD1 -> PCM decimator with optional ultrasonic Butterworth roll-off.
+pub struct DsdDecimator {
+    priv channels: u16
+    priv decimation: u16
+    priv max_frame_bytes: u64
+    priv stage0_lut: Vec<f64>
+    priv stage0_hist: Vec<u16>
+    priv stage0_pos: u64
+    priv hb_coeffs: Vec<f64>
+    priv hb_stages: Vec<HalfBandStage>
+    priv has_lpf: bool
+    priv lpf1: Biquad
+    priv lpf2: Biquad
+    priv lpf1_state: Vec<BiquadState>
+    priv lpf2_state: Vec<BiquadState>
+    priv seen_input: bool
+}
+
+/// Creates a `DsdDecimator` from `config`, checking workspace allocations against `limits`.
+pub fn DsdDecimator.new(config: DsdConfig, limits: media.core.Limits) -> DsdDecimator fails { media.core.Error } {
+    if config.channels == 0 {
+        fail .InvalidArgument
+    }
+    if config.channels > limits.max_channels {
+        fail .LimitExceeded
+    }
+    if config.out_sample_rate > limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    if config.ultrasonic_cutoff_hz > 0 && config.out_sample_rate == 0 {
+        fail .InvalidArgument
+    }
+    let num_hb = dsd_halfband_stages(config.decimation)?
+    let ch = config.channels.to_u64()
+
+    let lut_bytes = check_mul_u64(check_mul_u64(DSD_STAGE0_BYTES, DSD_LUT_STRIDE)?, 8)?
+    let s0_hist_elems = check_mul_u64(ch, DSD_STAGE0_BYTES * 2)?
+    let s0_hist_bytes = check_mul_u64(s0_hist_elems, 2)?
+    let hb_taps = 4 * HB_ODD_PAIRS - 1
+    let hb_stage_elems = check_mul_u64(ch, hb_taps * 2)?
+    let hb_bytes = check_mul_u64(check_mul_u64(num_hb, hb_stage_elems)?, 8)?
+    let hb_coeff_bytes = if num_hb > 0 { check_mul_u64(HB_ODD_PAIRS, 8)? } else { 0u64 }
+    let lpf_bytes = check_mul_u64(ch, 32)?
+    let base_bytes = check_add_u64(check_add_u64(lut_bytes, s0_hist_bytes)?, hb_bytes)?
+    let total_bytes = check_add_u64(check_add_u64(base_bytes, hb_coeff_bytes)?, lpf_bytes)?
+    media.core.check_byte_limit(total_bytes, limits.max_frame_bytes)?
+
+    let hb_coeffs = if num_hb > 0 { build_halfband_coeffs() } else { [] }
+    let hb_stages: Vec<HalfBandStage> = Vec.with_capacity(num_hb)
+    for _ in 0u64..num_hb {
+        hb_stages.push(HalfBandStage {
+            taps: hb_taps
+            center: 2 * HB_ODD_PAIRS - 1
+            hist: Vec.filled(hb_stage_elems, 0.0)
+            pos: 0
+            emit_next: true
+        })
+    }
+
+    let zero_bq = Biquad { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }
+    let cutoff = config.ultrasonic_cutoff_hz.to_f64()
+    let sr = config.out_sample_rate.to_f64()
+    let has_lpf = config.ultrasonic_cutoff_hz > 0 && config.out_sample_rate > 0 && cutoff < 0.48 * sr
+    let (lpf1, lpf2) = if has_lpf {
+        (
+            butterworth_lowpass(sr, cutoff, 0.5411961001461970),
+            butterworth_lowpass(sr, cutoff, 1.3065629648763766)
+        )
+    } else {
+        (zero_bq, zero_bq)
+    }
+    let lpf1_state: Vec<BiquadState> = Vec.with_capacity(ch)
+    let lpf2_state: Vec<BiquadState> = Vec.with_capacity(ch)
+    for _ in 0u64..ch {
+        lpf1_state.push(BiquadState { z1: 0.0, z2: 0.0 })
+        lpf2_state.push(BiquadState { z1: 0.0, z2: 0.0 })
+    }
+
+    DsdDecimator {
+        channels: config.channels
+        decimation: config.decimation
+        max_frame_bytes: limits.max_frame_bytes
+        stage0_lut: build_dsd_stage0_lut(config.bit_order)
+        stage0_hist: Vec.filled(s0_hist_elems, DSD_NEUTRAL_BYTE)
+        stage0_pos: 0
+        hb_coeffs
+        hb_stages
+        has_lpf
+        lpf1
+        lpf2
+        lpf1_state
+        lpf2_state
+        seen_input: false
+    }
+}
+
+/// Returns the total decimation ratio (8..=1024).
+pub fn DsdDecimator.decimation(d: DsdDecimator) -> u16 {
+    d.decimation
+}
+
+/// Returns the channel count.
+pub fn DsdDecimator.channels(d: DsdDecimator) -> u16 {
+    d.channels
+}
+
+/// Returns the linear-phase FIR group delay in output PCM samples (excluding any analog-style LPF).
+pub fn DsdDecimator.latency_samples(d: DsdDecimator) -> u64 {
+    let delay_dsd = 0.5 * (DSD_STAGE0_BYTES * 8 - 1).to_f64()
+    let rate_scale = 8.0
+    for s in 0u64..d.hb_stages.len() {
+        delay_dsd += d.hb_stages[s].center.to_f64() * rate_scale
+        rate_scale *= 2.0
+    }
+    std.f64.round(delay_dsd / d.decimation.to_f64()).to_u64()
+}
+
+/// Clears all filter delay lines to neutral silence without reallocating lookup tables.
+pub fn DsdDecimator.reset(mut d: DsdDecimator) {
+    for slot in mut d.stage0_hist {
+        slot = DSD_NEUTRAL_BYTE
+    }
+    d.stage0_pos = 0
+    for stage in mut d.hb_stages {
+        for sample in mut stage.hist {
+            sample = 0.0
+        }
+        stage.pos = 0
+        stage.emit_next = true
+    }
+    for c in 0u64..d.lpf1_state.len() {
+        d.lpf1_state[c] = BiquadState { z1: 0.0, z2: 0.0 }
+        d.lpf2_state[c] = BiquadState { z1: 0.0, z2: 0.0 }
+    }
+    d.seen_input = false
+}
+
+/// Pushes one frame of stage-0 samples (one per channel) through the cascaded half-band stages
+/// and optional ultrasonic lowpass, appending to `output` when a final sample is emitted.
+priv fn dsd_push_stage0_frame(
+    mut d: DsdDecimator,
+    mut scratch: Vec<f64>,
+    mut output: Vec<Vec<f64>>
+) -> u64 {
+    let ch = d.channels.to_u64()
+    let num_hb = d.hb_stages.len()
+    for s in 0u64..num_hb {
+        let taps = d.hb_stages[s].taps
+        let stride = taps * 2
+        let center = d.hb_stages[s].center
+        let pos = d.hb_stages[s].pos
+        for c in 0u64..ch {
+            let base = c * stride
+            let v = scratch[c]
+            d.hb_stages[s].hist[base + pos] = v
+            d.hb_stages[s].hist[base + pos + taps] = v
+        }
+        let next_pos = if pos + 1 == taps { 0 } else { pos + 1 }
+        d.hb_stages[s].pos = next_pos
+        let emit = d.hb_stages[s].emit_next
+        d.hb_stages[s].emit_next = !emit
+        if !emit {
+            return 0
+        }
+        let mid = next_pos + center
+        for c in 0u64..ch {
+            let base = c * stride
+            let acc = 0.5 * d.hb_stages[s].hist[base + mid]
+            for k in 0u64..HB_ODD_PAIRS {
+                let off = 2 * k + 1
+                acc += d.hb_coeffs[k] * (
+                    d.hb_stages[s].hist[base + mid - off]
+                    + d.hb_stages[s].hist[base + mid + off]
+                )
+            }
+            scratch[c] = acc
+        }
+    }
+    if d.has_lpf {
+        for c in 0u64..ch {
+            let y1 = biquad_step(d.lpf1, mut d.lpf1_state[c], scratch[c])
+            let y2 = biquad_step(d.lpf2, mut d.lpf2_state[c], y1)
+            output[c].push(y2)
+        }
+    } else {
+        for c in 0u64..ch {
+            output[c].push(scratch[c])
+        }
+    }
+    1
+}
+
+/// Evaluates the 8x first stage for one channel at mirrored ring offset `start`.
+priv fn dsd_eval_stage0(lut: Vec<f64>, hist: Vec<u16>, base: u64, start: u64) -> f64 {
+    let acc = 0.0
+    for slot in 0u64..DSD_STAGE0_BYTES {
+        let b = hist[base + start + slot].to_u64()
+        acc += lut[slot * DSD_LUT_STRIDE + b]
+    }
+    acc
+}
+
+/// Streams planar packed DSD1 bytes (8 bits per byte per channel) into planar `f64` PCM,
+/// appending to `output` (initializing it if empty) and returning frames emitted per channel.
+pub fn DsdDecimator.process(
+    mut d: DsdDecimator,
+    dsd_planes: Vec<Vec<u8>>,
+    mut output: Vec<Vec<f64>>
+) -> u64 fails { media.core.Error } {
+    let ch = d.channels.to_u64()
+    if dsd_planes.len() != ch {
+        fail .InvalidArgument
+    }
+    let byte_len = dsd_planes[0].len()
+    for c in 1u64..ch {
+        if dsd_planes[c].len() != byte_len {
+            fail .InvalidArgument
+        }
+    }
+    let hb_div = (d.decimation / 8u16).to_u64()
+    let max_out = if byte_len == 0 { 0 } else { (byte_len / hb_div) + 2 }
+    prepare_output_planes(mut output, ch, max_out, d.max_frame_bytes)?
+    if byte_len == 0 {
+        return 0
+    }
+    d.seen_input = true
+
+    let stride = DSD_STAGE0_BYTES * 2
+    let scratch: Vec<f64> = Vec.filled(ch, 0.0)
+    let emitted = 0u64
+    for i in 0u64..byte_len {
+        let pos = d.stage0_pos
+        for c in 0u64..ch {
+            let b = dsd_planes[c][i].to_u16()
+            let base = c * stride
+            d.stage0_hist[base + pos] = b
+            d.stage0_hist[base + pos + DSD_STAGE0_BYTES] = b
+        }
+        let next_pos = if pos + 1 == DSD_STAGE0_BYTES { 0 } else { pos + 1 }
+        d.stage0_pos = next_pos
+        for c in 0u64..ch {
+            scratch[c] = dsd_eval_stage0(d.stage0_lut, d.stage0_hist, c * stride, next_pos)
+        }
+        emitted += dsd_push_stage0_frame(mut d, mut scratch, mut output)
+    }
+    emitted
+}
+
+/// Flushes the internal FIR delay lines with neutral silence (`0.0`), appending to `output`
+/// and returning frames emitted per channel. Subsequent calls without new input return `0`.
+pub fn DsdDecimator.flush(mut d: DsdDecimator, mut output: Vec<Vec<f64>>) -> u64 fails { media.core.Error } {
+    let ch = d.channels.to_u64()
+    if !d.seen_input {
+        prepare_output_planes(mut output, ch, 0, d.max_frame_bytes)?
+        return 0
+    }
+    let tail_bytes = DSD_STAGE0_BYTES - 1
+    let scale = 1u64
+    for s in 0u64..d.hb_stages.len() {
+        tail_bytes += (d.hb_stages[s].taps - 1) * scale
+        scale *= 2
+    }
+    let hb_div = (d.decimation / 8u16).to_u64()
+    let max_out = (tail_bytes / hb_div) + 2
+    prepare_output_planes(mut output, ch, max_out, d.max_frame_bytes)?
+
+    let stride = DSD_STAGE0_BYTES * 2
+    let scratch: Vec<f64> = Vec.filled(ch, 0.0)
+    let emitted = 0u64
+    for _ in 0u64..tail_bytes {
+        let pos = d.stage0_pos
+        for c in 0u64..ch {
+            let base = c * stride
+            d.stage0_hist[base + pos] = DSD_NEUTRAL_BYTE
+            d.stage0_hist[base + pos + DSD_STAGE0_BYTES] = DSD_NEUTRAL_BYTE
+        }
+        let next_pos = if pos + 1 == DSD_STAGE0_BYTES { 0 } else { pos + 1 }
+        d.stage0_pos = next_pos
+        for c in 0u64..ch {
+            scratch[c] = dsd_eval_stage0(d.stage0_lut, d.stage0_hist, c * stride, next_pos)
+        }
+        emitted += dsd_push_stage0_frame(mut d, mut scratch, mut output)
+    }
+    d.seen_input = false
+    emitted
+}
