@@ -1,0 +1,1174 @@
+/// MPEG-1/2/2.5 Layer III (MP3) decoder (ISO/IEC 11172-3 §2.4.3.4 & ISO/IEC 13818-3 §2.4.3.4).
+namespace media.audio
+
+priv const AMPG_RESERVOIR_MAX: u64 = 511
+priv const AMPG_INV_SQRT2: f64 = 0.70710678118654752440
+
+/// Persistent Layer III decoder state across frames (bit reservoir + IMDCT overlap-add store).
+priv struct AmpgLayer3State {
+    /// Sliding byte buffer holding up to 511 trailing bytes of previous frames' `main_data`.
+    priv reservoir: Vec<u8>
+    /// IMDCT overlap-add memory: `2 channels * 32 subbands * 18 samples = 1152`.
+    priv overlap: Vec<f64>
+    /// MPEG-1 persistent long scalefactors per channel for `scfsi` reuse (`2 * 21 = 42`).
+    priv sf_l_prev: Vec<u8>
+}
+
+/// Decoded granule-channel side information (ISO/IEC 11172-3 §2.4.2.7).
+@derive(Copy)
+priv struct AmpgGrInfo {
+    priv part2_3_length: u32
+    priv big_values: u32
+    priv global_gain: u8
+    priv scalefac_compress: u16
+    priv window_switching: bool
+    priv block_type: u8
+    priv mixed_block: bool
+    priv table_select: [u8; 3]
+    priv subblock_gain: [u8; 3]
+    priv region0_count: u8
+    priv region1_count: u8
+    priv preflag: bool
+    priv scalefac_scale: bool
+    priv count1_table_b: bool
+}
+
+/// Decoded Layer III frame side information.
+priv struct AmpgSideInfo {
+    priv main_data_begin: u64
+    /// `scfsi[ch * 4 + band]` (only populated for MPEG-1).
+    priv scfsi: [bool; 8]
+    /// Granule info indexed by `gr * 2 + ch`.
+    priv gr: Vec<AmpgGrInfo>
+}
+
+/// Creates a zero-initialized Layer III persistent state.
+priv fn ampg_l3_new() -> AmpgLayer3State {
+    AmpgLayer3State {
+        reservoir: Vec.with_capacity<u8>(AMPG_RESERVOIR_MAX)
+        overlap: ampg_zeros_f64(2 * 32 * 18)
+        sf_l_prev: ampg_zeros_u8(2 * 22)
+    }
+}
+
+/// Clears bit reservoir and IMDCT overlap-add state (call on flush or seek).
+priv fn ampg_l3_reset(mut st: AmpgLayer3State) {
+    st.reservoir.clear()
+    for elem in mut st.overlap {
+        elem = 0.0
+    }
+    for elem in mut st.sf_l_prev {
+        elem = 0
+    }
+}
+
+/// Clears channel 1 overlap-add and `scfsi` scalefactor history (used on stereo-to-mono switch).
+priv fn ampg_l3_clear_channel1(mut st: AmpgLayer3State) {
+    for i in 576..1152u64 {
+        st.overlap[i] = 0.0
+    }
+    for i in 22..44u64 {
+        st.sf_l_prev[i] = 0
+    }
+}
+
+/// Returns a blank `AmpgGrInfo` placeholder.
+priv fn ampg_gr_default() -> AmpgGrInfo {
+    AmpgGrInfo {
+        part2_3_length: 0
+        big_values: 0
+        global_gain: 0
+        scalefac_compress: 0
+        window_switching: false
+        block_type: 0
+        mixed_block: false
+        table_select: [0, 0, 0]
+        subblock_gain: [0, 0, 0]
+        region0_count: 0
+        region1_count: 0
+        preflag: false
+        scalefac_scale: false
+        count1_table_b: false
+    }
+}
+
+/// Parses Layer III side information (MPEG-1: 17/32B, MPEG-2/2.5: 9/17B) at byte offset `start`.
+priv fn ampg_parse_side_info(
+    frame: [u8],
+    header: MpegAudioHeader,
+    start: u64,
+) -> AmpgSideInfo fails { media.core.Error } {
+    let channels = header.channels().to_u64()
+    let is_mpeg1 = header.version is .Mpeg1
+    let granules: u64 = if is_mpeg1 { 2 } else { 1 }
+    let pos = media.bitstream.BitPos.at_byte(start)?
+    let main_data_begin = ampg_read_bits(frame, mut pos, if is_mpeg1 { 9 } else { 8 })?.to_u64()
+    let priv_bits: u8 = if is_mpeg1 {
+        if channels == 1 { 5 } else { 3 }
+    } else if channels == 1 { 1 } else { 2 }
+    let _ = ampg_read_bits(frame, mut pos, priv_bits)?
+
+    let scfsi: [bool; 8] = [false, false, false, false, false, false, false, false]
+    if is_mpeg1 {
+        for ch in 0..channels {
+            for b in 0..4u64 {
+                scfsi[ch * 4 + b] = ampg_read_bits(frame, mut pos, 1)? != 0
+            }
+        }
+    }
+
+    let gr_list = Vec.with_capacity<AmpgGrInfo>(4)
+    for _ in 0..4u64 {
+        gr_list.push(ampg_gr_default())
+    }
+    for g in 0..granules {
+        for ch in 0..channels {
+            let p23 = ampg_read_bits(frame, mut pos, 12)?
+            let bv = ampg_read_bits(frame, mut pos, 9)?
+            if bv > 288 {
+                fail .Malformed
+            }
+            let gg = ampg_read_bits(frame, mut pos, 8)?.to_u8()
+            let sfc = ampg_read_bits(frame, mut pos, if is_mpeg1 { 4 } else { 9 })?.to_u16()
+            let ws = ampg_read_bits(frame, mut pos, 1)? != 0
+            let bt: u8 = 0
+            let mb = false
+            let ts: [u8; 3] = [0, 0, 0]
+            let sbg: [u8; 3] = [0, 0, 0]
+            let r0: u8 = 0
+            let r1: u8 = 0
+            if ws {
+                bt = ampg_read_bits(frame, mut pos, 2)?.to_u8()
+                if bt == 0 {
+                    fail .Malformed
+                }
+                mb = ampg_read_bits(frame, mut pos, 1)? != 0
+                ts[0] = ampg_read_bits(frame, mut pos, 5)?.to_u8()
+                ts[1] = ampg_read_bits(frame, mut pos, 5)?.to_u8()
+                sbg[0] = ampg_read_bits(frame, mut pos, 3)?.to_u8()
+                sbg[1] = ampg_read_bits(frame, mut pos, 3)?.to_u8()
+                sbg[2] = ampg_read_bits(frame, mut pos, 3)?.to_u8()
+                r0 = if bt == 2 && !mb { 8 } else { 7 }
+                r1 = 20 - r0
+            } else {
+                ts[0] = ampg_read_bits(frame, mut pos, 5)?.to_u8()
+                ts[1] = ampg_read_bits(frame, mut pos, 5)?.to_u8()
+                ts[2] = ampg_read_bits(frame, mut pos, 5)?.to_u8()
+                r0 = ampg_read_bits(frame, mut pos, 4)?.to_u8()
+                r1 = ampg_read_bits(frame, mut pos, 3)?.to_u8()
+            }
+            let preflag = if is_mpeg1 { ampg_read_bits(frame, mut pos, 1)? != 0 } else { false }
+            let sf_scale = ampg_read_bits(frame, mut pos, 1)? != 0
+            let c1_b = ampg_read_bits(frame, mut pos, 1)? != 0
+            gr_list[g * 2 + ch] = AmpgGrInfo {
+                part2_3_length: p23
+                big_values: bv
+                global_gain: gg
+                scalefac_compress: sfc
+                window_switching: ws
+                block_type: bt
+                mixed_block: mb
+                table_select: ts
+                subblock_gain: sbg
+                region0_count: r0
+                region1_count: r1
+                preflag
+                scalefac_scale: sf_scale
+                count1_table_b: c1_b
+            }
+        }
+    }
+    AmpgSideInfo {
+        main_data_begin
+        scfsi
+        gr: move gr_list
+    }
+}
+
+/// Decoded scalefactors for one `(granule, channel)` plus illegal-IS-position sentinels.
+priv struct AmpgScaleFactors {
+    priv long_sf: Vec<u8>
+    priv short_sf: Vec<u8>
+    /// Illegal intensity-stereo sentinel per long band (`7` for MPEG-1, `255` for MPEG-2/2.5).
+    priv long_illegal: Vec<u8>
+    /// Illegal intensity-stereo sentinel per short `(sfb * 3 + win)`.
+    priv short_illegal: Vec<u8>
+    priv preflag: bool
+    priv intensity_scale: bool
+    /// True when reading scalefactors would have crossed the granule's `part2_3_length` boundary.
+    priv overrun: bool
+}
+
+/// Reads `bits` (`0..=8`) MSB-first bits bounded by `bit_end`, setting `overrun` without reading past it.
+priv fn ampg_read_sf_bits(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    bits: u8,
+    bit_end: u64,
+    mut overrun: bool,
+) -> u8 {
+    if bits == 0 || overrun {
+        return 0
+    }
+    let want = bits.to_u64()
+    if pos.bit_offset > bit_end || want > bit_end - pos.bit_offset {
+        overrun = true
+        return 0
+    }
+    let out: u32 = 0
+    let cur = pos.bit_offset
+    for _ in 0..want {
+        let b = data[cur >> 3]
+        let shift = (7u64 - (cur & 7u64)).to_u8()
+        out = (out << 1) | ((b >> shift) & 1u8).to_u32()
+        cur += 1
+    }
+    pos.bit_offset = cur
+    out.to_u8()
+}
+
+/// Reads MPEG-1 scalefactors bounded by `bit_end` (ISO/IEC 11172-3 §2.4.2.7).
+/// Leaves `sf_l_prev` untouched if the read would overrun `bit_end`.
+priv fn ampg_read_sf_mpeg1(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    bit_end: u64,
+    gi: AmpgGrInfo,
+    scfsi: [bool; 8],
+    gr: u64,
+    ch: u64,
+    mut sf_l_prev: Vec<u8>,
+) -> AmpgScaleFactors {
+    let slen1 = AMPG_SLEN1[gi.scalefac_compress.to_u64()]
+    let slen2 = AMPG_SLEN2[gi.scalefac_compress.to_u64()]
+    let long_sf = ampg_zeros_u8(22)
+    let short_sf = ampg_zeros_u8(39)
+    let long_illegal = Vec.with_capacity<u8>(22)
+    for _ in 0..22u64 { long_illegal.push(7) }
+    let short_illegal = Vec.with_capacity<u8>(39)
+    for _ in 0..39u64 { short_illegal.push(7) }
+    let overrun = false
+
+    if gi.window_switching && gi.block_type == 2 {
+        if gi.mixed_block {
+            for sfb in 0..8u64 {
+                long_sf[sfb] = ampg_read_sf_bits(data, mut pos, slen1, bit_end, mut overrun)
+            }
+            for sfb in 3..6u64 {
+                for w in 0..3u64 {
+                    short_sf[sfb * 3 + w] = ampg_read_sf_bits(data, mut pos, slen1, bit_end, mut overrun)
+                }
+            }
+        } else {
+            for sfb in 0..6u64 {
+                for w in 0..3u64 {
+                    short_sf[sfb * 3 + w] = ampg_read_sf_bits(data, mut pos, slen1, bit_end, mut overrun)
+                }
+            }
+        }
+        for sfb in 6..12u64 {
+            for w in 0..3u64 {
+                short_sf[sfb * 3 + w] = ampg_read_sf_bits(data, mut pos, slen2, bit_end, mut overrun)
+            }
+        }
+    } else {
+        let prev_base = ch * 22
+        let ranges: [u64; 5] = [0, 6, 11, 16, 21]
+        for band in 0..4u64 {
+            let bits = if band < 2 { slen1 } else { slen2 }
+            let reuse = gr == 1 && scfsi[ch * 4 + band]
+            for sfb in ranges[band]..ranges[band + 1] {
+                if reuse {
+                    long_sf[sfb] = sf_l_prev[prev_base + sfb]
+                } else {
+                    long_sf[sfb] = ampg_read_sf_bits(data, mut pos, bits, bit_end, mut overrun)
+                }
+            }
+        }
+        if !overrun {
+            for sfb in 0..21u64 {
+                sf_l_prev[prev_base + sfb] = long_sf[sfb]
+            }
+        }
+    }
+    AmpgScaleFactors {
+        long_sf: move long_sf
+        short_sf: move short_sf
+        long_illegal: move long_illegal
+        short_illegal: move short_illegal
+        preflag: gi.preflag
+        intensity_scale: false
+        overrun
+    }
+}
+
+/// Reads MPEG-2/2.5 (LSF) scalefactors bounded by `bit_end` (ISO/IEC 13818-3 §2.4.3.4).
+priv fn ampg_read_sf_mpeg2(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    bit_end: u64,
+    gi: AmpgGrInfo,
+    is_right_intensity: bool,
+) -> AmpgScaleFactors {
+    let sfc = gi.scalefac_compress.to_u32()
+    let is_short = gi.window_switching && gi.block_type == 2 && !gi.mixed_block
+    let is_mixed = gi.window_switching && gi.block_type == 2 && gi.mixed_block
+    let slen: [u8; 4] = [0, 0, 0, 0]
+    let nr: [u64; 4] = [0, 0, 0, 0]
+    let preflag = false
+    let intensity_scale = false
+
+    if !is_right_intensity {
+        if sfc < 400 {
+            slen[0] = ((sfc >> 4) / 5).to_u8()
+            slen[1] = ((sfc >> 4) % 5).to_u8()
+            slen[2] = ((sfc % 16) >> 2).to_u8()
+            slen[3] = (sfc % 4).to_u8()
+            if is_short { nr = [9, 9, 9, 9] }
+            else if is_mixed { nr = [6, 9, 9, 9] }
+            else { nr = [6, 5, 5, 5] }
+        } else if sfc < 500 {
+            let t = sfc - 400
+            slen[0] = ((t >> 2) / 5).to_u8()
+            slen[1] = ((t >> 2) % 5).to_u8()
+            slen[2] = (t % 4).to_u8()
+            if is_short { nr = [9, 9, 12, 6] }
+            else if is_mixed { nr = [6, 9, 12, 6] }
+            else { nr = [6, 5, 7, 3] }
+        } else {
+            let t = sfc - 500
+            slen[0] = (t / 3).to_u8()
+            slen[1] = (t % 3).to_u8()
+            preflag = true
+            if is_short { nr = [18, 18, 0, 0] }
+            else if is_mixed { nr = [15, 18, 0, 0] }
+            else { nr = [11, 10, 0, 0] }
+        }
+    } else {
+        intensity_scale = (sfc & 1u32) != 0
+        let isfc = sfc >> 1
+        if isfc < 180 {
+            slen[0] = (isfc / 36).to_u8()
+            slen[1] = ((isfc % 36) / 6).to_u8()
+            slen[2] = ((isfc % 36) % 6).to_u8()
+            if is_short { nr = [12, 12, 12, 0] }
+            else if is_mixed { nr = [6, 15, 12, 0] }
+            else { nr = [7, 7, 7, 0] }
+        } else if isfc < 244 {
+            let t = isfc - 180
+            slen[0] = ((t % 64) >> 4).to_u8()
+            slen[1] = ((t % 16) >> 2).to_u8()
+            slen[2] = (t % 4).to_u8()
+            if is_short { nr = [12, 9, 9, 6] }
+            else if is_mixed { nr = [6, 12, 9, 6] }
+            else { nr = [6, 6, 6, 3] }
+        } else {
+            let t = isfc - 244
+            slen[0] = (t / 3).to_u8()
+            slen[1] = (t % 3).to_u8()
+            if is_short { nr = [15, 12, 9, 0] }
+            else if is_mixed { nr = [6, 18, 9, 0] }
+            else { nr = [8, 8, 5, 0] }
+        }
+    }
+
+    let raw_vals = ampg_zeros_u8(54)
+    let overrun = false
+    let idx: u64 = 0
+    for p in 0..4u64 {
+        let bits = slen[p]
+        for _ in 0..nr[p] {
+            if idx < 54 {
+                raw_vals[idx] = ampg_read_sf_bits(data, mut pos, bits, bit_end, mut overrun)
+                idx += 1
+            }
+        }
+    }
+
+    let long_sf = ampg_zeros_u8(22)
+    let short_sf = ampg_zeros_u8(39)
+    let long_illegal = Vec.with_capacity<u8>(22)
+    for _ in 0..22u64 { long_illegal.push(255u8) }
+    let short_illegal = Vec.with_capacity<u8>(39)
+    for _ in 0..39u64 { short_illegal.push(255u8) }
+    if is_short {
+        let k: u64 = 0
+        for sfb in 0..12u64 {
+            for w in 0..3u64 {
+                short_sf[sfb * 3 + w] = raw_vals[k]
+                k += 1
+            }
+        }
+    } else if is_mixed {
+        let k: u64 = 0
+        for sfb in 0..6u64 {
+            long_sf[sfb] = raw_vals[k]
+            k += 1
+        }
+        for sfb in 3..12u64 {
+            for w in 0..3u64 {
+                short_sf[sfb * 3 + w] = raw_vals[k]
+                k += 1
+            }
+        }
+    } else {
+        for sfb in 0..21u64 {
+            long_sf[sfb] = raw_vals[sfb]
+        }
+    }
+    AmpgScaleFactors {
+        long_sf: move long_sf
+        short_sf: move short_sf
+        long_illegal: move long_illegal
+        short_illegal: move short_illegal
+        preflag
+        intensity_scale
+        overrun
+    }
+}
+
+/// Decodes one MSB-first symbol from the packed ISO 11172-3 Huffman trie starting at `root`.
+/// Fails `.Truncated` if reading would cross `bit_end`.
+priv fn ampg_huff_decode_bounded(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    root: u16,
+    bit_end: u64,
+) -> u8 fails { media.core.Error } {
+    let cur = pos.bit_offset
+    let node = root.to_u64()
+    loop {
+        if cur >= bit_end {
+            fail .Truncated
+        }
+        let b = data[cur >> 3]
+        let shift = (7u64 - (cur & 7u64)).to_u8()
+        cur += 1
+        let next = if ((b >> shift) & 1u8) != 0 { AMPG_HUFF_RIGHT[node] } else { AMPG_HUFF_LEFT[node] }
+        if next < 0 {
+            pos.bit_offset = cur
+            return (-(next + 1)).to_u8()
+        }
+        node = next.to_u64()
+    }
+}
+
+/// Reads `count` MSB-first bits bounded by `bit_end`, failing `.Truncated` if crossing `bit_end`.
+priv fn ampg_read_bits_bounded(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    count: u8,
+    bit_end: u64,
+) -> u32 fails { media.core.Error } {
+    if count == 0 {
+        return 0
+    }
+    if pos.bit_offset + count.to_u64() > bit_end {
+        fail .Truncated
+    }
+    let out: u32 = 0
+    let cur = pos.bit_offset
+    for _ in 0..count.to_u64() {
+        let b = data[cur >> 3]
+        let shift = (7u64 - (cur & 7u64)).to_u8()
+        out = (out << 1) | ((b >> shift) & 1u8).to_u32()
+        cur += 1
+    }
+    pos.bit_offset = cur
+    out
+}
+
+/// Decodes the 576 signed integer Huffman spectral lines for one `(granule, channel)` and returns
+/// `rzero` (first line of the trailing all-zero region).
+priv fn ampg_decode_huffman(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    bit_end: u64,
+    gi: AmpgGrInfo,
+    sfreq_idx: u64,
+    is_mpeg1: bool,
+    mut is_vals: Vec<i32>,
+) -> u64 {
+    for i in 0..576u64 {
+        is_vals[i] = 0
+    }
+    let l_base = sfreq_idx * 23
+    let s_base = sfreq_idx * 14
+    let r1_start: u64 = if gi.window_switching && gi.block_type == 2 {
+        if !gi.mixed_block {
+            AMPG_SFB_S_START[s_base + 3].to_u64() * 3
+        } else if is_mpeg1 {
+            AMPG_SFB_L_START[l_base + 8].to_u64()
+        } else {
+            // MPEG-2/2.5 mixed block: 6 long bands (36 lines at 16/22.05/24/11/12k, 72 at 8k) or sfb_l[8].
+            if sfreq_idx == 8 { 72 } else { 36 }
+        }
+    } else if gi.window_switching {
+        AMPG_SFB_L_START[l_base + 8].to_u64()
+    } else {
+        let idx1 = gi.region0_count.to_u64() + 1
+        AMPG_SFB_L_START[l_base + (if idx1 < 22 { idx1 } else { 22 })].to_u64()
+    }
+    let r2_start: u64 = if gi.window_switching {
+        576
+    } else {
+        let idx2 = gi.region0_count.to_u64() + gi.region1_count.to_u64() + 2
+        AMPG_SFB_L_START[l_base + (if idx2 < 22 { idx2 } else { 22 })].to_u64()
+    }
+
+    let bv_end = gi.big_values.to_u64() * 2
+    let i: u64 = 0
+    while i < bv_end && i + 1 < 576 {
+        let tbl_id = if i < r1_start {
+            gi.table_select[0].to_u64()
+        } else if i < r2_start {
+            gi.table_select[1].to_u64()
+        } else {
+            gi.table_select[2].to_u64()
+        }
+        let root = AMPG_HUFF_ROOT[tbl_id]
+        if root == 65535 {
+            i += 2
+            continue
+        }
+        let linbits = AMPG_HUFF_LINBITS[tbl_id]
+        let saved = pos
+        let pair_opt: Option<(i32, i32)> = try {
+            let sym = ampg_huff_decode_bounded(data, mut pos, root, bit_end)?
+            let x = ((sym >> 4) & 0x0Fu8).to_i32()
+            let y = (sym & 0x0Fu8).to_i32()
+            if x == 15 && linbits > 0 {
+                x += ampg_read_bits_bounded(data, mut pos, linbits, bit_end)?.to_i32()
+            }
+            if x != 0 && ampg_read_bits_bounded(data, mut pos, 1, bit_end)? != 0 {
+                x = -x
+            }
+            if y == 15 && linbits > 0 {
+                y += ampg_read_bits_bounded(data, mut pos, linbits, bit_end)?.to_i32()
+            }
+            if y != 0 && ampg_read_bits_bounded(data, mut pos, 1, bit_end)? != 0 {
+                y = -y
+            }
+            .Some((x, y))
+        } catch {
+            media.core.Error.Truncated => .None
+            media.core.Error.Eof | media.core.Error.Again | media.core.Error.Malformed
+            | media.core.Error.Unsupported | media.core.Error.ChecksumMismatch | media.core.Error.InvalidArgument
+            | media.core.Error.LimitExceeded | media.core.Error.BufferTooSmall | media.core.Error.NotFound
+            | media.core.Error.Io | media.core.Error.Canceled => .None
+        }
+        let .Some(pair) = pair_opt else {
+            pos = saved
+            return i
+        }
+        is_vals[i] = pair.0
+        is_vals[i + 1] = pair.1
+        i += 2
+    }
+
+    // Count1 quadruple region.
+    while pos.bit_offset < bit_end && i + 3 < 576 {
+        let saved = pos
+        let quad_opt: Option<(i32, i32, i32, i32)> = try {
+            let sym: u8 = if gi.count1_table_b {
+                (ampg_read_bits_bounded(data, mut pos, 4, bit_end)? ^ 0x0Fu32).to_u8()
+            } else {
+                ampg_huff_decode_bounded(data, mut pos, AMPG_HUFF_QUADA_ROOT, bit_end)?
+            }
+            let v: i32 = if (sym & 8u8) != 0 { 1 } else { 0 }
+            let w: i32 = if (sym & 4u8) != 0 { 1 } else { 0 }
+            let x: i32 = if (sym & 2u8) != 0 { 1 } else { 0 }
+            let y: i32 = if (sym & 1u8) != 0 { 1 } else { 0 }
+            if v != 0 && ampg_read_bits_bounded(data, mut pos, 1, bit_end)? != 0 { v = -1 }
+            if w != 0 && ampg_read_bits_bounded(data, mut pos, 1, bit_end)? != 0 { w = -1 }
+            if x != 0 && ampg_read_bits_bounded(data, mut pos, 1, bit_end)? != 0 { x = -1 }
+            if y != 0 && ampg_read_bits_bounded(data, mut pos, 1, bit_end)? != 0 { y = -1 }
+            .Some((v, w, x, y))
+        } catch {
+            media.core.Error.Truncated => .None
+            media.core.Error.Eof | media.core.Error.Again | media.core.Error.Malformed
+            | media.core.Error.Unsupported | media.core.Error.ChecksumMismatch | media.core.Error.InvalidArgument
+            | media.core.Error.LimitExceeded | media.core.Error.BufferTooSmall | media.core.Error.NotFound
+            | media.core.Error.Io | media.core.Error.Canceled => .None
+        }
+        let .Some(q) = quad_opt else {
+            pos = saved
+            break
+        }
+        is_vals[i] = q.0
+        is_vals[i + 1] = q.1
+        is_vals[i + 2] = q.2
+        is_vals[i + 3] = q.3
+        i += 4
+    }
+    i
+}
+
+/// Requantizes 576 decoded integer lines in SFB order (before short-block reordering).
+priv fn ampg_requantize(
+    is_vals: [i32],
+    rzero: u64,
+    gi: AmpgGrInfo,
+    sf: AmpgScaleFactors,
+    sfreq_idx: u64,
+    is_mpeg1: bool,
+    tbl: AmpgDspTables,
+    mut xr: Vec<f64>,
+) {
+    for i in 0..576u64 {
+        xr[i] = 0.0
+    }
+    let global_exp = 0.25 * (gi.global_gain.to_f64() - 210.0)
+    let sf_mul = if gi.scalefac_scale { -1.0 } else { -0.5 }
+    let l_base = sfreq_idx * 23
+    let s_base = sfreq_idx * 14
+
+    if gi.window_switching && gi.block_type == 2 {
+        let pos: u64 = 0
+        let short_start_sfb: u64 = 0
+        if gi.mixed_block {
+            let n_long: u64 = if is_mpeg1 { 8 } else { 6 }
+            for sfb in 0..n_long {
+                let start = AMPG_SFB_L_START[l_base + sfb].to_u64()
+                let stop = AMPG_SFB_L_START[l_base + sfb + 1].to_u64()
+                let pre: u64 = if sf.preflag { AMPG_PRETAB[sfb].to_u64() } else { 0 }
+                let gain = std.f64.exp2(global_exp + sf_mul * (sf.long_sf[sfb].to_u64() + pre).to_f64())
+                for i in start..stop {
+                    if i < rzero && is_vals[i] != 0 {
+                        let v = is_vals[i]
+                        let mag = if v < 0 { (-v).to_u64() } else { v.to_u64() }
+                        let val = ampg_pow43(tbl, mag) * gain
+                        xr[i] = if v < 0 { -val } else { val }
+                    }
+                }
+                pos = stop
+            }
+            short_start_sfb = 3
+        }
+        for sfb in short_start_sfb..13u64 {
+            let width = (AMPG_SFB_S_START[s_base + sfb + 1] - AMPG_SFB_S_START[s_base + sfb]).to_u64()
+            for w in 0..3u64 {
+                let sbg = gi.subblock_gain[w].to_f64()
+                let sfv = if sfb < 12 { sf.short_sf[sfb * 3 + w].to_f64() } else { 0.0 }
+                let gain = std.f64.exp2(global_exp - 2.0 * sbg + sf_mul * sfv)
+                for k in 0..width {
+                    let i = pos + k
+                    if i < rzero && i < 576 && is_vals[i] != 0 {
+                        let v = is_vals[i]
+                        let mag = if v < 0 { (-v).to_u64() } else { v.to_u64() }
+                        let val = ampg_pow43(tbl, mag) * gain
+                        xr[i] = if v < 0 { -val } else { val }
+                    }
+                }
+                pos += width
+            }
+        }
+    } else {
+        for sfb in 0..22u64 {
+            let start = AMPG_SFB_L_START[l_base + sfb].to_u64()
+            let stop = AMPG_SFB_L_START[l_base + sfb + 1].to_u64()
+            if start >= rzero {
+                break
+            }
+            let pre: u64 = if sf.preflag { AMPG_PRETAB[sfb].to_u64() } else { 0 }
+            let sfv: u64 = if sfb < 21 { sf.long_sf[sfb].to_u64() } else { 0 }
+            let gain = std.f64.exp2(global_exp + sf_mul * (sfv + pre).to_f64())
+            let lim = if stop < rzero { stop } else { rzero }
+            for i in start..lim {
+                let v = is_vals[i]
+                if v != 0 {
+                    let mag = if v < 0 { (-v).to_u64() } else { v.to_u64() }
+                    let val = ampg_pow43(tbl, mag) * gain
+                    xr[i] = if v < 0 { -val } else { val }
+                }
+            }
+        }
+    }
+}
+
+/// Computes `(kl, kr)` intensity stereo gains for MPEG-2/2.5 (ISO/IEC 13818-3 §2.4.3.4).
+priv fn ampg_mpeg2_is_gains(is_pos: u8, intensity_scale: bool) -> (f64, f64) {
+    if is_pos == 0 {
+        return (1.0, 1.0)
+    }
+    let step = if intensity_scale { -0.5 } else { -0.25 }
+    if (is_pos & 1u8) != 0 {
+        let p = ((is_pos.to_u32() + 1u32) / 2u32).to_f64()
+        (std.f64.exp2(step * p), 1.0)
+    } else {
+        let p = (is_pos.to_u32() / 2u32).to_f64()
+        (1.0, std.f64.exp2(step * p))
+    }
+}
+
+/// Applies stereo decoding to one contiguous line range `[start..stop)` in decoded SFB order.
+priv fn ampg_stereo_band(
+    mut xr_l: Vec<f64>,
+    mut xr_r: Vec<f64>,
+    start: u64,
+    stop: u64,
+    in_is_zone: bool,
+    ms_stereo: bool,
+    is_mpeg1: bool,
+    is_pos: u8,
+    illegal: u8,
+    intensity_scale: bool,
+    tbl: AmpgDspTables,
+) {
+    if in_is_zone && is_pos < illegal {
+        let (kl, kr) = if is_mpeg1 {
+            (tbl.is_m1_l[is_pos.to_u64()], tbl.is_m1_r[is_pos.to_u64()])
+        } else {
+            ampg_mpeg2_is_gains(is_pos, intensity_scale)
+        }
+        for i in start..stop {
+            let v = xr_l[i]
+            xr_l[i] = v * kl
+            xr_r[i] = v * kr
+        }
+    } else if ms_stereo {
+        for i in start..stop {
+            let m = xr_l[i]
+            let s = xr_r[i]
+            xr_l[i] = (m + s) * AMPG_INV_SQRT2
+            xr_r[i] = (m - s) * AMPG_INV_SQRT2
+        }
+    }
+}
+
+/// Applies Layer III joint stereo (MS and/or MPEG-1 & MPEG-2/2.5 intensity stereo) before reordering.
+priv fn ampg_stereo_process(
+    mut xr_l: Vec<f64>,
+    mut xr_r: Vec<f64>,
+    is_r: [i32],
+    gi_l: AmpgGrInfo,
+    sf_r: AmpgScaleFactors,
+    ms_stereo: bool,
+    i_stereo: bool,
+    sfreq_idx: u64,
+    is_mpeg1: bool,
+    tbl: AmpgDspTables,
+) {
+    if !ms_stereo && !i_stereo {
+        return
+    }
+    if !i_stereo {
+        for i in 0..576u64 {
+            let m = xr_l[i]
+            let s = xr_r[i]
+            xr_l[i] = (m + s) * AMPG_INV_SQRT2
+            xr_r[i] = (m - s) * AMPG_INV_SQRT2
+        }
+        return
+    }
+
+    let l_base = sfreq_idx * 23
+    let s_base = sfreq_idx * 14
+    if gi_l.window_switching && gi_l.block_type == 2 {
+        let n_long: u64 = if !gi_l.mixed_block { 0 } else if is_mpeg1 { 8 } else { 6 }
+        let short_start_sfb: u64 = if gi_l.mixed_block { 3 } else { 0 }
+        let max_l: u64 = 0
+        let pos: u64 = 0
+        for sfb in 0..n_long {
+            let stop = AMPG_SFB_L_START[l_base + sfb + 1].to_u64()
+            for i in pos..stop {
+                if is_r[i] != 0 {
+                    max_l = sfb + 1
+                }
+            }
+            pos = stop
+        }
+        let short_base_pos = pos
+        let max_s: [u64; 3] = [short_start_sfb, short_start_sfb, short_start_sfb]
+        let any_short_nz = false
+        for sfb in short_start_sfb..13u64 {
+            let width = (AMPG_SFB_S_START[s_base + sfb + 1] - AMPG_SFB_S_START[s_base + sfb]).to_u64()
+            for w in 0..3u64 {
+                for k in 0..width {
+                    if pos + k < 576 && is_r[pos + k] != 0 {
+                        max_s[w] = sfb + 1
+                        any_short_nz = true
+                    }
+                }
+                pos += width
+            }
+        }
+        if any_short_nz {
+            max_l = n_long
+        }
+        pos = 0
+        for sfb in 0..n_long {
+            let stop = AMPG_SFB_L_START[l_base + sfb + 1].to_u64()
+            ampg_stereo_band(
+                mut xr_l, mut xr_r, pos, stop, sfb >= max_l, ms_stereo, is_mpeg1,
+                sf_r.long_sf[sfb], sf_r.long_illegal[sfb], sf_r.intensity_scale, tbl,
+            )
+            pos = stop
+        }
+        pos = short_base_pos
+        for sfb in short_start_sfb..13u64 {
+            let width = (AMPG_SFB_S_START[s_base + sfb + 1] - AMPG_SFB_S_START[s_base + sfb]).to_u64()
+            for w in 0..3u64 {
+                let stop = if pos + width <= 576 { pos + width } else { 576 }
+                let src_sfb = if sfb < 12 { sfb } else { 11 }
+                let ip = sf_r.short_sf[src_sfb * 3 + w]
+                let ill = sf_r.short_illegal[src_sfb * 3 + w]
+                ampg_stereo_band(
+                    mut xr_l, mut xr_r, pos, stop, sfb >= max_s[w], ms_stereo, is_mpeg1,
+                    ip, ill, sf_r.intensity_scale, tbl,
+                )
+                pos += width
+            }
+        }
+    } else {
+        let max_l: u64 = 0
+        for sfb in 0..22u64 {
+            let start = AMPG_SFB_L_START[l_base + sfb].to_u64()
+            let stop = AMPG_SFB_L_START[l_base + sfb + 1].to_u64()
+            for i in start..stop {
+                if is_r[i] != 0 {
+                    max_l = sfb + 1
+                }
+            }
+        }
+        for sfb in 0..22u64 {
+            let start = AMPG_SFB_L_START[l_base + sfb].to_u64()
+            let stop = AMPG_SFB_L_START[l_base + sfb + 1].to_u64()
+            let src_sfb = if sfb < 21 { sfb } else { 20 }
+            ampg_stereo_band(
+                mut xr_l, mut xr_r, start, stop, sfb >= max_l, ms_stereo, is_mpeg1,
+                sf_r.long_sf[src_sfb], sf_r.long_illegal[src_sfb], sf_r.intensity_scale, tbl,
+            )
+        }
+    }
+}
+
+/// Reorders short-block lines from `[sfb][win][k]` into `[subband * 18 + win * 6 + off]`.
+priv fn ampg_reorder(
+    mut xr: Vec<f64>,
+    mut tmp: Vec<f64>,
+    gi: AmpgGrInfo,
+    sfreq_idx: u64,
+) {
+    if !(gi.window_switching && gi.block_type == 2) {
+        return
+    }
+    let s_base = sfreq_idx * 14
+    let start_sfb: u64 = if gi.mixed_block { 3 } else { 0 }
+    let start_line = AMPG_SFB_S_START[s_base + start_sfb].to_u64()
+    let src = start_line * 3
+    let sb_line = start_line
+    for i in 0..576u64 {
+        tmp[i] = xr[i]
+    }
+    for sfb in start_sfb..13u64 {
+        let width = (AMPG_SFB_S_START[s_base + sfb + 1] - AMPG_SFB_S_START[s_base + sfb]).to_u64()
+        for k in 0..width {
+            let dst_base = (sb_line / 6) * 18 + (sb_line % 6)
+            for w in 0..3u64 {
+                let si = src + w * width + k
+                let di = dst_base + w * 6
+                if si < 576 && di < 576 {
+                    xr[di] = tmp[si]
+                }
+            }
+            sb_line += 1
+        }
+        src += width * 3
+    }
+}
+
+/// Applies the 8-butterfly antialiasing filter between adjacent long subbands (Table 3-B.9).
+priv fn ampg_antialias(mut xr: Vec<f64>, gi: AmpgGrInfo, sfreq_idx: u64, tbl: AmpgDspTables) {
+    if gi.window_switching && gi.block_type == 2 && !gi.mixed_block {
+        return
+    }
+    let sblim: u64 = if gi.window_switching && gi.block_type == 2 && gi.mixed_block {
+        if sfreq_idx == 8 { 3 } else { 1 }
+    } else {
+        31
+    }
+    for sb in 0..sblim {
+        let hi_end = sb * 18 + 17
+        let lo_start = (sb + 1) * 18
+        for i in 0..8u64 {
+            let bu = xr[hi_end - i]
+            let bd = xr[lo_start + i]
+            let cs = tbl.alias_cs[i]
+            let ca = tbl.alias_ca[i]
+            xr[hi_end - i] = bu * cs - bd * ca
+            xr[lo_start + i] = bd * cs + bu * ca
+        }
+    }
+}
+
+/// Runs hybrid 36-point / 12-point IMDCT, overlap-add, and odd-subband/odd-sample frequency inversion.
+priv fn ampg_hybrid(
+    xr: [f64],
+    gi: AmpgGrInfo,
+    ch: u64,
+    sfreq_idx: u64,
+    tbl: AmpgDspTables,
+    mut overlap: Vec<f64>,
+    mut out: Vec<f64>,
+    mut raw: Vec<f64>,
+) {
+    let ov_ch = ch * 32 * 18
+    let long_sbs: u64 = if sfreq_idx == 8 { 4 } else { 2 }
+    for sb in 0..32u64 {
+        let bt: u8 = if gi.window_switching && gi.mixed_block && sb < long_sbs { 0 } else { gi.block_type }
+        let sb_base = sb * 18
+        for i in 0..36u64 {
+            raw[i] = 0.0
+        }
+        if bt == 2 {
+            for w in 0..3u64 {
+                let w_base = sb_base + w * 6
+                let out_off = 6 + w * 6
+                for i in 0..12u64 {
+                    let row = i * 6
+                    let sum = 0.0
+                    for k in 0..6u64 {
+                        sum += xr[w_base + k] * tbl.imdct12_cos[row + k]
+                    }
+                    raw[out_off + i] += sum * tbl.win_short[i]
+                }
+            }
+        } else {
+            for i in 0..36u64 {
+                let row = i * 18
+                let sum = 0.0
+                for k in 0..18u64 {
+                    sum += xr[sb_base + k] * tbl.imdct36_cos[row + k]
+                }
+                let win = if bt == 1 { tbl.win_start[i] } else if bt == 3 { tbl.win_stop[i] } else { tbl.win_long[i] }
+                raw[i] = sum * win
+            }
+        }
+        let odd_sb = (sb & 1u64) == 1u64
+        for i in 0..18u64 {
+            let v = raw[i] + overlap[ov_ch + sb_base + i]
+            overlap[ov_ch + sb_base + i] = raw[18 + i]
+            out[sb_base + i] = if odd_sb && (i & 1u64) == 1u64 { -v } else { v }
+        }
+    }
+}
+
+/// Decodes one Layer III (MP3) frame. Returns `.None` when the bit reservoir is still priming
+/// (e.g. first frame after a mid-stream seek with `main_data_begin > reservoir.len()`).
+priv fn ampg_decode_layer3(
+    frame: [u8],
+    header: MpegAudioHeader,
+    verify_crc: bool,
+    tbl: AmpgDspTables,
+    mut l3: AmpgLayer3State,
+    mut synth: Vec<AmpgSynthState>,
+) -> Option<Vec<Vec<f64>>> fails { media.core.Error } {
+    let channels = header.channels().to_u64()
+    let is_mpeg1 = header.version is .Mpeg1
+    let granules = ampg_granules(header)
+    let crc_bytes: u64 = if header.has_crc { 2 } else { 0 }
+    let si_bytes = header.side_info_bytes()
+    let header_end = 4 + crc_bytes + si_bytes
+    if frame.len() < header_end {
+        fail .Truncated
+    }
+
+    if header.has_crc && verify_crc {
+        let expected = std.bytes.load_u16_be(frame, 4)
+        let seed = ampg_crc16_header_seed(frame)
+        let actual = media.bitstream.crc16_flac_from(seed, frame[6..(6 + si_bytes)])
+        if actual != expected {
+            fail .ChecksumMismatch
+        }
+    }
+
+    let side = ampg_parse_side_info(frame, header, 4 + crc_bytes)?
+    let slot_start = header_end
+    let slot_end = if header.frame_bytes > 0 {
+        let fb = header.frame_bytes.to_u64()
+        if fb < header_end { fail .Malformed }
+        if frame.len() < fb { fail .Truncated }
+        fb
+    } else {
+        frame.len()
+    }
+    let slot_len = slot_end - slot_start
+
+    let res_len = l3.reservoir.len()
+    let full_len = res_len + slot_len
+    if side.main_data_begin > res_len {
+        // Not enough reservoir yet (mid-stream seek); retain trailing 511 bytes and wait.
+        let keep = if full_len < AMPG_RESERVOIR_MAX { full_len } else { AMPG_RESERVOIR_MAX }
+        let drop = full_len - keep
+        let next_res = Vec.with_capacity<u8>(keep)
+        if drop < res_len {
+            for i in drop..res_len {
+                next_res.push(l3.reservoir[i])
+            }
+            for i in 0..slot_len {
+                next_res.push(frame[slot_start + i])
+            }
+        } else {
+            for i in (drop - res_len)..slot_len {
+                next_res.push(frame[slot_start + i])
+            }
+        }
+        l3.reservoir = move next_res
+        return .None
+    }
+    let main_data = Vec.with_capacity<u8>(side.main_data_begin + slot_len)
+
+    let res_from = res_len - side.main_data_begin
+    for i in res_from..res_len {
+        main_data.push(l3.reservoir[i])
+    }
+    for i in 0..slot_len {
+        main_data.push(frame[slot_start + i])
+    }
+
+    // Update persistent sliding reservoir to the last `min(511, full_len)` bytes.
+    let keep = if full_len < AMPG_RESERVOIR_MAX { full_len } else { AMPG_RESERVOIR_MAX }
+    let drop = full_len - keep
+    let next_res = Vec.with_capacity<u8>(keep)
+    if drop < res_len {
+        for i in drop..res_len {
+            next_res.push(l3.reservoir[i])
+        }
+        for i in 0..slot_len {
+            next_res.push(frame[slot_start + i])
+        }
+    } else {
+        for i in (drop - res_len)..slot_len {
+            next_res.push(frame[slot_start + i])
+        }
+    }
+    l3.reservoir = move next_res
+
+    let total_bits = main_data.len() * 8
+    let pos = media.bitstream.BitPos.new()
+    let sfreq_idx = ampg_sfreq_table_index(header)
+    let ms_stereo = (header.channel_mode is .JointStereo) && (header.mode_extension & 2u8) != 0
+    let i_stereo = (header.channel_mode is .JointStereo) && (header.mode_extension & 1u8) != 0
+
+    let pcm = Vec.with_capacity<Vec<f64>>(channels)
+    for _ in 0..channels {
+        pcm.push(Vec.with_capacity<f64>(header.samples_per_frame.to_u64()))
+    }
+    let is_l = Vec.with_capacity<i32>(576)
+    let is_r = Vec.with_capacity<i32>(576)
+    for _ in 0..576u64 {
+        is_l.push(0)
+        is_r.push(0)
+    }
+    let xr_l = ampg_zeros_f64(576)
+    let xr_r = ampg_zeros_f64(576)
+    let tmp = ampg_zeros_f64(576)
+    let hyb = ampg_zeros_f64(576)
+    let raw = ampg_zeros_f64(36)
+    let sub_buf = ampg_zeros_f64(32)
+
+    for g in 0..granules {
+        let gi_l = side.gr[g * 2]
+        let start_l = pos.bit_offset
+        let end_l = start_l + gi_l.part2_3_length.to_u64()
+        let clamped_end_l = if end_l <= total_bits { end_l } else { total_bits }
+        let sf_l = if is_mpeg1 {
+            ampg_read_sf_mpeg1(main_data, mut pos, clamped_end_l, gi_l, side.scfsi, g, 0, mut l3.sf_l_prev)
+        } else {
+            ampg_read_sf_mpeg2(main_data, mut pos, clamped_end_l, gi_l, false)
+        }
+        let rzero_l = if !sf_l.overrun && pos.bit_offset <= clamped_end_l {
+            ampg_decode_huffman(main_data, mut pos, clamped_end_l, gi_l, sfreq_idx, is_mpeg1, mut is_l)
+        } else {
+            for elem in mut is_l {
+                elem = 0
+            }
+            0
+        }
+        pos.bit_offset = clamped_end_l
+        ampg_requantize(is_l, rzero_l, gi_l, sf_l, sfreq_idx, is_mpeg1, tbl, mut xr_l)
+
+        if channels == 2 {
+            let gi_r = side.gr[g * 2 + 1]
+            let start_r = pos.bit_offset
+            let end_r = start_r + gi_r.part2_3_length.to_u64()
+            let clamped_end_r = if end_r <= total_bits { end_r } else { total_bits }
+            let sf_r = if is_mpeg1 {
+                ampg_read_sf_mpeg1(main_data, mut pos, clamped_end_r, gi_r, side.scfsi, g, 1, mut l3.sf_l_prev)
+            } else {
+                ampg_read_sf_mpeg2(main_data, mut pos, clamped_end_r, gi_r, i_stereo)
+            }
+            let rzero_r = if !sf_r.overrun && pos.bit_offset <= clamped_end_r {
+                ampg_decode_huffman(main_data, mut pos, clamped_end_r, gi_r, sfreq_idx, is_mpeg1, mut is_r)
+            } else {
+                for elem in mut is_r {
+                    elem = 0
+                }
+                0
+            }
+            pos.bit_offset = clamped_end_r
+            ampg_requantize(is_r, rzero_r, gi_r, sf_r, sfreq_idx, is_mpeg1, tbl, mut xr_r)
+            ampg_stereo_process(mut xr_l, mut xr_r, is_r, gi_l, sf_r, ms_stereo, i_stereo, sfreq_idx, is_mpeg1, tbl)
+        }
+
+        // Reorder, antialias, hybrid IMDCT, and polyphase synthesis for channel 0 (and 1).
+        ampg_reorder(mut xr_l, mut tmp, gi_l, sfreq_idx)
+        ampg_antialias(mut xr_l, gi_l, sfreq_idx, tbl)
+        ampg_hybrid(xr_l, gi_l, 0, sfreq_idx, tbl, mut l3.overlap, mut hyb, mut raw)
+        for s in 0..18u64 {
+            for sb in 0..32u64 {
+                sub_buf[sb] = hyb[sb * 18 + s]
+            }
+            ampg_synth_subband(mut synth[0], tbl, sub_buf, mut pcm[0])
+        }
+
+        if channels == 2 {
+            let gi_r = side.gr[g * 2 + 1]
+            ampg_reorder(mut xr_r, mut tmp, gi_r, sfreq_idx)
+            ampg_antialias(mut xr_r, gi_r, sfreq_idx, tbl)
+            ampg_hybrid(xr_r, gi_r, 1, sfreq_idx, tbl, mut l3.overlap, mut hyb, mut raw)
+            for s in 0..18u64 {
+                for sb in 0..32u64 {
+                    sub_buf[sb] = hyb[sb * 18 + s]
+                }
+                ampg_synth_subband(mut synth[1], tbl, sub_buf, mut pcm[1])
+            }
+        }
+    }
+
+    .Some(move pcm)
+}
+
+/// Flushes `MP3_DECODER_DELAY` (529) zero-input samples through the Layer III hybrid IMDCT and
+/// polyphase synthesis filterbank to drain buffered delay-line samples at end-of-stream.
+priv fn ampg_l3_flush_delay(
+    channels: u64,
+    tbl: AmpgDspTables,
+    mut l3: AmpgLayer3State,
+    mut synth: Vec<AmpgSynthState>,
+) -> Vec<Vec<f64>> {
+    let pcm = Vec.with_capacity<Vec<f64>>(channels)
+    for _ in 0..channels {
+        pcm.push(Vec.with_capacity<f64>(576))
+    }
+    let zeros = ampg_zeros_f64(576)
+    let hyb = ampg_zeros_f64(576)
+    let raw = ampg_zeros_f64(36)
+    let sub_buf = ampg_zeros_f64(32)
+    let gi = ampg_gr_default()
+    for ch in 0..channels {
+        ampg_hybrid(zeros, gi, ch, 0, tbl, mut l3.overlap, mut hyb, mut raw)
+        for s in 0..18u64 {
+            for sb in 0..32u64 {
+                sub_buf[sb] = hyb[sb * 18 + s]
+            }
+            ampg_synth_subband(mut synth[ch], tbl, sub_buf, mut pcm[ch])
+        }
+    }
+    // Truncate from 576 to the exact 529-sample MP3 decoder delay.
+    for ch in 0..channels {
+        pcm[ch].truncate(529)
+    }
+    pcm
+}

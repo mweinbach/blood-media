@@ -1,0 +1,977 @@
+/// Vorbis I audio packet decoder: Floor 0/1, Residue 0/1/2, coupling, IMDCT, and overlap-add (Vorbis I §4.3, §6–§9).
+namespace media.audio
+
+/// Options for creating a [`VorbisDecoder`].
+@derive(Eq, Show)
+pub struct VorbisConfig {
+    pub limits: media.core.Limits = media.core.Limits {}
+    /// Reorders 3–8 channel outputs from Vorbis I §4.3.9 stream order to standard SMPTE/WAV order
+    /// matching `media.core.ChannelLayout` (e.g. 5.1 `[FL, FC, FR, RL, RR, LFE]` -> `[FL, FR, FC, LFE, RL, RR]`).
+    pub reorder_channels: bool = true
+}
+
+/// Decoded per-channel floor payload held between floor decode and curve synthesis.
+priv enum AvorbFloorData {
+    Unused
+    Floor0 { amplitude: u64, coefficients: Vec<f64> }
+    Floor1 { y_values: Vec<i32> }
+}
+
+/// Stateful Xiph Vorbis I audio decoder outputting planar `F32p` (little-endian IEEE-754) frames.
+pub struct VorbisDecoder {
+    priv setup: VorbisSetup
+    priv max_packet_bytes: u64
+    priv reorder_channels: bool
+    priv mdct_0: media.dsp.MdctPlan
+    priv mdct_1: media.dsp.MdctPlan
+    priv has_prev: bool
+    priv prev_blocksize: u64
+    priv prev_right: Vec<Vec<f64>>
+}
+
+/// Creates a `VorbisDecoder` from the three Vorbis I header packets (ident, comment, setup).
+pub fn VorbisDecoder.new(
+    ident_pkt: [u8],
+    comment_pkt: [u8],
+    setup_pkt: [u8],
+    config: DecodeConfig,
+) -> VorbisDecoder fails { media.core.Error } {
+    let setup = VorbisSetup.from_headers(ident_pkt, comment_pkt, setup_pkt, config.limits)?
+    avorb_decoder_from_setup(move setup, config.limits, true)?
+}
+
+/// Creates a `VorbisDecoder` from Matroska/FFmpeg Xiph-laced `CodecPrivate` extradata.
+pub fn VorbisDecoder.from_xiph_extradata(
+    extradata: [u8],
+    config: DecodeConfig,
+) -> VorbisDecoder fails { media.core.Error } {
+    let setup = VorbisSetup.from_xiph_extradata(extradata, config.limits)?
+    avorb_decoder_from_setup(move setup, config.limits, true)?
+}
+
+/// Creates a `VorbisDecoder` from an already-parsed [`VorbisSetup`] and [`VorbisConfig`].
+pub fn VorbisDecoder.from_setup(
+    move setup: VorbisSetup,
+    config: VorbisConfig,
+) -> VorbisDecoder fails { media.core.Error } {
+    avorb_decoder_from_setup(move setup, config.limits, config.reorder_channels)?
+}
+
+/// Internal constructor borrowing `limits` without moving it.
+priv fn avorb_decoder_from_setup(
+    move setup: VorbisSetup,
+    limits: media.core.Limits,
+    reorder_channels: bool,
+) -> VorbisDecoder fails { media.core.Error } {
+    if setup.ident.channels == 0 || setup.ident.sample_rate == 0 {
+        fail .Malformed
+    }
+    if setup.ident.channels.to_u16() > limits.max_channels || setup.ident.sample_rate > limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    let bs0 = setup.ident.blocksize_0.to_u64()
+    let bs1 = setup.ident.blocksize_1.to_u64()
+    let frame_bytes = avorb_checked_mul(avorb_checked_mul(setup.ident.channels.to_u64(), bs1)?, 8u64)?
+    media.core.check_byte_limit(frame_bytes, limits.max_frame_bytes)?
+    let mdct_0 = media.dsp.MdctPlan.new(bs0, limits)?
+    let mdct_1 = media.dsp.MdctPlan.new(bs1, limits)?
+    let ch = setup.ident.channels.to_u64()
+    let prev_right = Vec.with_capacity<Vec<f64>>(ch)
+    for _ in 0..ch {
+        prev_right.push(avorb_zeros_f64(bs1 / 2))
+    }
+    VorbisDecoder {
+        setup: move setup
+        max_packet_bytes: limits.max_packet_bytes
+        reorder_channels
+        mdct_0: move mdct_0
+        mdct_1: move mdct_1
+        has_prev: false
+        prev_blocksize: 0
+        prev_right: move prev_right
+    }
+}
+
+/// Clears overlap-add state (call after seeking).
+pub fn VorbisDecoder.reset(mut dec: VorbisDecoder) {
+    dec.has_prev = false
+    dec.prev_blocksize = 0
+    for c in 0..dec.prev_right.len() {
+        for i in 0..dec.prev_right[c].len() {
+            dec.prev_right[c][i] = 0.0
+        }
+    }
+}
+
+/// Returns the parsed identification header.
+pub fn VorbisDecoder.ident(dec: VorbisDecoder) -> VorbisIdent {
+    dec.setup.ident
+}
+
+/// Returns the canonical output `media.core.ChannelLayout`.
+pub fn VorbisDecoder.channel_layout(dec: VorbisDecoder) -> media.core.ChannelLayout {
+    dec.setup.ident.channel_layout()
+}
+
+/// Returns the vendor string from the comment header.
+pub fn VorbisDecoder.vendor(dec: VorbisDecoder) -> view str {
+    dec.setup.comment.vendor
+}
+
+/// Returns the comment tags from the comment header.
+pub fn VorbisDecoder.tags(dec: VorbisDecoder) -> [media.core.Tag] {
+    dec.setup.comment.tags
+}
+
+/// Allocates a zero-filled `Vec<f64>` of length `len`.
+priv fn avorb_zeros_f64(len: u64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(len)
+    for _ in 0..len {
+        v.push(0.0)
+    }
+    v
+}
+
+/// Vorbis I §6.2.3 Bark scale helper (with Errata 20150227 parenthesization).
+priv fn avorb_bark(x: f64) -> f64 {
+    13.1 * std.f64.atan(0.00074 * x) + 2.24 * std.f64.atan(1.85e-8 * x * x) + 0.0001 * x
+}
+
+/// Vorbis I §9.2.6 `render_point`.
+priv fn avorb_render_point(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
+    let dy = y1 - y0
+    let adx = x1 - x0
+    if adx == 0 {
+        return y0
+    }
+    let ady = if dy < 0 { -dy } else { dy }
+    let err = ady.to_i64() * (x - x0).to_i64()
+    let off = (err / adx.to_i64()).to_i32()
+    if dy < 0 { y0 - off } else { y0 + off }
+}
+
+/// Vorbis I §9.2.7 `render_line`, clamped so writes stay inside `0..out.len()`.
+priv fn avorb_render_line(x0: i32, y0: i32, x1: i32, y1: i32, mut out: [i32]) {
+    let dy = y1 - y0
+    let adx = x1 - x0
+    if adx <= 0 {
+        return
+    }
+    let ady0 = if dy < 0 { -dy } else { dy }
+    let base = dy / adx
+    let sy = if dy < 0 { base - 1 } else { base + 1 }
+    let abs_base = if base < 0 { -base } else { base }
+    let ady = ady0 - abs_base * adx
+    let y = y0
+    let err: i32 = 0
+    let limit = out.len().to_i32()
+    if x0 >= 0 && x0 < limit {
+        out[x0.to_u64()] = y
+    }
+    let stop = if x1 < limit { x1 } else { limit }
+    let x = x0 + 1
+    while x < stop {
+        err += ady
+        if err >= adx {
+            err -= adx
+            y += sy
+        } else {
+            y += base
+        }
+        if x >= 0 {
+            out[x.to_u64()] = y
+        }
+        x += 1
+    }
+}
+
+/// Decodes a Floor 0 packet payload (Vorbis I §6.2.2).
+priv fn avorb_decode_floor0(
+    fl: AvorbFloor0,
+    codebooks: [AvorbCodebook],
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+) -> AvorbFloorData fails { media.core.Error } {
+    if fl.amplitude_bits == 0 {
+        return .Unused
+    }
+    let amplitude = media.bitstream.read_bits_le(data, mut pos, fl.amplitude_bits)?
+    if amplitude == 0 {
+        return .Unused
+    }
+    let book_bits = avorb_ilog(fl.books.len().to_u32())
+    let book_idx = avorb_read_bits(data, mut pos, book_bits)?.to_u64()
+    if book_idx >= fl.books.len() {
+        fail .Malformed
+    }
+    let cb_idx = fl.books[book_idx].to_u64()
+    let dims = codebooks[cb_idx].dimensions.to_u64()
+    if codebooks[cb_idx].lookup_type == 0 || dims == 0 {
+        fail .Malformed
+    }
+    let order = fl.order.to_u64()
+    if order == 0 {
+        return .Floor0 { amplitude, coefficients: [] }
+    }
+    let coeffs = Vec.with_capacity<f64>(order)
+    let tmp_len = if dims < order { dims } else { order }
+    let tmp = avorb_zeros_f64(tmp_len)
+    let last = 0.0
+    while coeffs.len() < order {
+        let rem = order - coeffs.len()
+        let need = if dims < rem { dims } else { rem }
+        let ts = tmp.slice_mut(0, need)
+        avorb_decode_vq(codebooks[cb_idx], data, mut pos, mut ts)?
+        for k in 0..need {
+            coeffs.push(tmp[k] + last)
+        }
+        last = coeffs[coeffs.len() - 1]
+    }
+    .Floor0 { amplitude, coefficients: move coeffs }
+}
+
+/// Synthesizes Floor 0 curve and multiplies it in-place into `spectrum` (Vorbis I §6.2.3).
+priv fn avorb_apply_floor0(
+    fl: AvorbFloor0,
+    amplitude: u64,
+    coefficients: [f64],
+    mut spectrum: [f64],
+) {
+    let n = spectrum.len()
+    if amplitude == 0 || n == 0 || fl.amplitude_bits == 0 {
+        for i in 0..n {
+            spectrum[i] = 0.0
+        }
+        return
+    }
+    let order = fl.order.to_u64()
+    let rate_f = fl.rate.to_f64()
+    let bms_f = fl.bark_map_size.to_f64()
+    let bms_i = fl.bark_map_size.to_i32()
+    let bark_den = avorb_bark(0.5 * rate_f)
+    if bark_den == 0.0 {
+        for i in 0..n {
+            spectrum[i] = 0.0
+        }
+        return
+    }
+    let map = Vec.with_capacity<i32>(n + 1)
+    let nf = n.to_f64()
+    for i in 0..n {
+        let foobar = std.f64.floor(avorb_bark(rate_f * i.to_f64() / (2.0 * nf)) * bms_f / bark_den).to_i32()
+        let clamped = if foobar < 0 { 0 } else if foobar > bms_i - 1 { bms_i - 1 } else { foobar }
+        map.push(clamped)
+    }
+    map.push(-1)
+
+    let max_amp = ((1u64 << fl.amplitude_bits.to_u64()) - 1u64).to_f64()
+    let amp_off = fl.amplitude_offset.to_f64()
+    let amp_scale = amplitude.to_f64() * amp_off / max_amp
+    let odd = (order & 1u64) == 1u64
+    let cos_c = Vec.with_capacity<f64>(order)
+    for k in 0..order {
+        cos_c.push(std.f64.cos(coefficients[k]))
+    }
+
+    let i: u64 = 0
+    while i < n {
+        let m = map[i]
+        let omega = std.f64.PI * m.to_f64() / bms_f
+        let cos_w = std.f64.cos(omega)
+        let p: f64 = 1.0
+        let q: f64 = 1.0
+        if odd {
+            p = 1.0 - cos_w * cos_w
+            q = 0.25
+            let j: u64 = 0
+            while 2 * j + 1 < order {
+                let dp = cos_c[2 * j + 1] - cos_w
+                p *= 4.0 * dp * dp
+                j += 1
+            }
+            let k: u64 = 0
+            while 2 * k < order {
+                let dq = cos_c[2 * k] - cos_w
+                q *= 4.0 * dq * dq
+                k += 1
+            }
+        } else {
+            p = 0.5 * (1.0 - cos_w)
+            q = 0.5 * (1.0 + cos_w)
+            let half_ord = order >> 1
+            for j in 0..half_ord {
+                let dp = cos_c[2 * j + 1] - cos_w
+                let dq = cos_c[2 * j] - cos_w
+                p *= 4.0 * dp * dp
+                q *= 4.0 * dq * dq
+            }
+        }
+        let denom = std.f64.sqrt(p + q)
+        let val = if denom == 0.0 {
+            0.0
+        } else {
+            std.f64.exp(0.11512925 * (amp_scale / denom - amp_off))
+        }
+        let cur = m
+        while i < n && map[i] == cur {
+            spectrum[i] *= val
+            i += 1
+        }
+    }
+}
+
+/// Decodes a Floor 1 packet payload (Vorbis I §7.2.3).
+priv fn avorb_decode_floor1(
+    fl: AvorbFloor1,
+    codebooks: [AvorbCodebook],
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+) -> AvorbFloorData fails { media.core.Error } {
+    let nonzero = avorb_read_bits(data, mut pos, 1)?
+    if nonzero == 0 {
+        return .Unused
+    }
+    let range: u32 = match fl.multiplier {
+        1 => 256
+        2 => 128
+        3 => 86
+        _ => 64
+    }
+    let bits = avorb_ilog(range - 1u32)
+    let total = fl.x_list.len()
+    let y_values = Vec.with_capacity<i32>(total)
+    for _ in 0..total {
+        y_values.push(0)
+    }
+    y_values[0] = avorb_read_bits(data, mut pos, bits)?.to_i32()
+    y_values[1] = avorb_read_bits(data, mut pos, bits)?.to_i32()
+    let offset: u64 = 2
+    for i in 0..fl.partitions.to_u64() {
+        let cls = fl.partition_class[i].to_u64()
+        let cdim = fl.class_dimensions[cls].to_u64()
+        let cbits = fl.class_subclasses[cls]
+        let csub = (1u32 << cbits.to_u32()) - 1u32
+        let cval: u32 = 0
+        if cbits > 0 {
+            let master = fl.class_masterbooks[cls].to_u64()
+            cval = avorb_decode_scalar(codebooks[master], data, mut pos)?
+        }
+        for j in 0..cdim {
+            let book = fl.subclass_books[cls * 8 + (cval & csub).to_u64()]
+            cval = cval >> cbits.to_u32()
+            if book >= 0 {
+                y_values[offset + j] = avorb_decode_scalar(codebooks[book.to_u64()], data, mut pos)?.to_i32()
+            } else {
+                y_values[offset + j] = 0
+            }
+        }
+        offset += cdim
+    }
+    .Floor1 { y_values: move y_values }
+}
+
+/// Synthesizes Floor 1 curve and multiplies it in-place into `spectrum` (Vorbis I §7.2.4).
+priv fn avorb_apply_floor1(fl: AvorbFloor1, y_values: [i32], mut spectrum: [f64]) {
+    let n = spectrum.len()
+    let total = fl.x_list.len()
+    let range: i32 = match fl.multiplier {
+        1 => 256
+        2 => 128
+        3 => 86
+        _ => 64
+    }
+    let step2 = Vec.with_capacity<bool>(total)
+    let final_y = Vec.with_capacity<i32>(total)
+    for _ in 0..total {
+        step2.push(false)
+        final_y.push(0)
+    }
+    step2[0] = true
+    step2[1] = true
+    final_y[0] = y_values[0]
+    final_y[1] = y_values[1]
+    for i in 2..total {
+        let lo = fl.low_neighbors[i].to_u64()
+        let hi = fl.high_neighbors[i].to_u64()
+        let pred = avorb_render_point(
+            fl.x_list[lo].to_i32(),
+            final_y[lo],
+            fl.x_list[hi].to_i32(),
+            final_y[hi],
+            fl.x_list[i].to_i32(),
+        )
+        let val = y_values[i]
+        let highroom = range - pred
+        let lowroom = pred
+        let room = if highroom < lowroom { highroom * 2 } else { lowroom * 2 }
+        if val != 0 {
+            step2[lo] = true
+            step2[hi] = true
+            step2[i] = true
+            let fy = if val >= room {
+                if highroom > lowroom {
+                    val - lowroom + pred
+                } else {
+                    pred - val + highroom - 1
+                }
+            } else if (val & 1) != 0 {
+                pred - ((val + 1) / 2)
+            } else {
+                pred + (val / 2)
+            }
+            final_y[i] = fy
+        } else {
+            step2[i] = false
+            final_y[i] = pred
+        }
+    }
+    // Clamp per Vorbis I §7.2.4 security note against crafted out-of-range setup/codebooks.
+    for i in 0..total {
+        if final_y[i] < 0 {
+            final_y[i] = 0
+        } else if final_y[i] >= range {
+            final_y[i] = range - 1
+        }
+    }
+
+    let curve = Vec.with_capacity<i32>(n)
+    for _ in 0..n {
+        curve.push(0)
+    }
+    let mult = fl.multiplier.to_i32()
+    let hx: i32 = 0
+    let lx: i32 = 0
+    let ly = final_y[fl.sorted_order[0].to_u64()] * mult
+    let hy = ly
+    for i in 1..total {
+        let idx = fl.sorted_order[i].to_u64()
+        if step2[idx] {
+            hy = final_y[idx] * mult
+            hx = fl.x_list[idx].to_i32()
+            let cs = curve.slice_mut(0, n)
+            avorb_render_line(lx, ly, hx, hy, mut cs)
+            lx = hx
+            ly = hy
+        }
+    }
+    let ni = n.to_i32()
+    if hx < ni {
+        let cs = curve.slice_mut(0, n)
+        avorb_render_line(hx, hy, ni, hy, mut cs)
+    }
+    for i in 0..n {
+        let c = curve[i]
+        let clamped = if c < 0 { 0u64 } else if c > 255 { 255u64 } else { c.to_u64() }
+        spectrum[i] *= AVORB_FLOOR1_INVERSE_DB[clamped]
+    }
+}
+
+/// Decodes Residue 0 or 1 into `vecs` (`ch` vectors of length `vec_len`).
+/// Returns cleanly on end-of-packet (nominal per Vorbis I §8.6.2).
+priv fn avorb_decode_residue_01(
+    res: AvorbResidue,
+    is_format_1: bool,
+    codebooks: [AvorbCodebook],
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    ch: u64,
+    vec_len: u64,
+    do_not_decode: [bool],
+    mut vecs: Vec<Vec<f64>>,
+    mut vq_buf: Vec<f64>,
+) fails { media.core.Error } {
+    let lim_begin = if res.begin.to_u64() < vec_len { res.begin.to_u64() } else { vec_len }
+    let lim_end = if res.end.to_u64() < vec_len { res.end.to_u64() } else { vec_len }
+    if lim_end <= lim_begin {
+        return
+    }
+    let part_size = res.partition_size.to_u64()
+    let partitions_to_read = (lim_end - lim_begin) / part_size
+    if partitions_to_read == 0 {
+        return
+    }
+    let classbook_idx = res.classbook.to_u64()
+    let classwords = codebooks[classbook_idx].dimensions.to_u64()
+    if classwords == 0 {
+        fail .Malformed
+    }
+    let n_cls = res.classifications.to_u64()
+    let total_cls = avorb_checked_mul(ch, partitions_to_read)?
+    let cls_arr = Vec.with_capacity<u8>(total_cls)
+    for _ in 0..total_cls {
+        cls_arr.push(0)
+    }
+
+    let max_pass: u64 = 0
+    for c in 0..n_cls {
+        let mask = res.cascade[c]
+        for p in 0..8u64 {
+            if ((mask >> p.to_u8()) & 1u8) != 0 && p + 1 > max_pass {
+                max_pass = p + 1
+            }
+        }
+    }
+
+    for pass in 0..max_pass {
+        let part_count: u64 = 0
+        while part_count < partitions_to_read {
+            if pass == 0 {
+                for j in 0..ch {
+                    if !do_not_decode[j] {
+                        let tmp_opt: Option<u32> = try {
+                            .Some(avorb_decode_scalar(codebooks[classbook_idx], data, mut pos)?)
+                        } catch {
+                            media.core.Error.Truncated => .None
+                            e => fail e
+                        }
+                        let .Some(tmp_u32) = tmp_opt else { return }
+                        if n_cls > 1 {
+                            let tmp = tmp_u32.to_u64()
+                            let i = classwords
+                            while i > 0 {
+                                i -= 1
+                                let digit = (tmp % n_cls).to_u8()
+                                tmp /= n_cls
+                                if part_count + i < partitions_to_read {
+                                    cls_arr[j * partitions_to_read + part_count + i] = digit
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for _ in 0..classwords {
+                if part_count >= partitions_to_read {
+                    break
+                }
+                let offset = lim_begin + part_count * part_size
+                for j in 0..ch {
+                    if !do_not_decode[j] {
+                        let vq_cls = cls_arr[j * partitions_to_read + part_count].to_u64()
+                        let vq_book = res.books[vq_cls * 8 + pass]
+                        if vq_book >= 0 {
+                            let bk = vq_book.to_u64()
+                            let dim = codebooks[bk].dimensions.to_u64()
+                            if is_format_1 {
+                                let max_need = if dim < part_size { dim } else { part_size }
+                                if vq_buf.len() < max_need {
+                                    vq_buf = avorb_zeros_f64(max_need)
+                                }
+                                let i: u64 = 0
+                                while i < part_size {
+                                    let rem = part_size - i
+                                    let need = if dim < rem { dim } else { rem }
+                                    let vs = vq_buf.slice_mut(0, need)
+                                    let ok = try {
+                                        avorb_decode_vq(codebooks[bk], data, mut pos, mut vs)?
+                                        true
+                                    } catch {
+                                        media.core.Error.Truncated => false
+                                        e => fail e
+                                    }
+                                    if !ok {
+                                        return
+                                    }
+                                    for k in 0..need {
+                                        vecs[j][offset + i + k] += vq_buf[k]
+                                    }
+                                    i += need
+                                }
+                            } else {
+                                let step = part_size / dim
+                                if step > 0 && vq_buf.len() < dim {
+                                    vq_buf = avorb_zeros_f64(dim)
+                                }
+                                for i in 0..step {
+                                    let vs = vq_buf.slice_mut(0, dim)
+                                    let ok = try {
+                                        avorb_decode_vq(codebooks[bk], data, mut pos, mut vs)?
+                                        true
+                                    } catch {
+                                        media.core.Error.Truncated => false
+                                        e => fail e
+                                    }
+                                    if !ok {
+                                        return
+                                    }
+                                    for k in 0..dim {
+                                        vecs[j][offset + i + k * step] += vq_buf[k]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                part_count += 1
+            }
+        }
+    }
+}
+
+/// Applies the Vorbis I §4.3.1 asymmetric slope window and scales IMDCT output to match Vorbis I.
+/// Note: `media.dsp.MdctPlan.inverse` applies `4 / N`, whereas Vorbis I IMDCT is unnormalized (`* N / 4`).
+priv fn avorb_window_block(
+    mut block: [f64],
+    blockflag: bool,
+    prev_flag: bool,
+    next_flag: bool,
+    bs0: u64,
+) {
+    let n = block.len()
+    let center = n >> 1
+    let left_start: u64 = if blockflag && !prev_flag { (n >> 2) - (bs0 >> 2) } else { 0 }
+    let left_end: u64 = if blockflag && !prev_flag { (n >> 2) + (bs0 >> 2) } else { center }
+    let left_n: u64 = if blockflag && !prev_flag { bs0 >> 1 } else { center }
+    let right_start: u64 = if blockflag && !next_flag { (n * 3 >> 2) - (bs0 >> 2) } else { center }
+    let right_end: u64 = if blockflag && !next_flag { (n * 3 >> 2) + (bs0 >> 2) } else { n }
+    let right_n: u64 = if blockflag && !next_flag { bs0 >> 1 } else { center }
+
+    let half_pi = std.f64.HALF_PI
+    let imdct_scale = (n >> 2).to_f64()
+    for i in 0..left_start {
+        block[i] = 0.0
+    }
+    let ln_f = left_n.to_f64()
+    for i in left_start..left_end {
+        let s = std.f64.sin(((i - left_start).to_f64() + 0.5) / ln_f * half_pi)
+        let w = std.f64.sin(half_pi * s * s) * imdct_scale
+        block[i] *= w
+    }
+    for i in left_end..right_start {
+        block[i] *= imdct_scale
+    }
+    let rn_f = right_n.to_f64()
+    for i in right_start..right_end {
+        let s = std.f64.sin(((i - right_start).to_f64() + 0.5) / rn_f * half_pi + half_pi)
+        let w = std.f64.sin(half_pi * s * s) * imdct_scale
+        block[i] *= w
+    }
+    for i in right_end..n {
+        block[i] = 0.0
+    }
+}
+
+/// Maps output channel index `out_ch` to the source Vorbis I §4.3.9 stream channel index.
+priv fn avorb_map_channel(channels: u64, out_ch: u64, reorder: bool) -> u64 {
+    if !reorder {
+        return out_ch
+    }
+    if channels == 3 {
+        // [FL, FC, FR] -> [FL, FR, FC]
+        match out_ch { 1 => 2, 2 => 1, _ => out_ch }
+    } else if channels == 5 {
+        // [FL, FC, FR, RL, RR] -> [FL, FR, FC, RL, RR]
+        match out_ch { 1 => 2, 2 => 1, _ => out_ch }
+    } else if channels == 6 {
+        // [FL, FC, FR, RL, RR, LFE] -> [FL, FR, FC, LFE, RL, RR]
+        match out_ch { 0 => 0, 1 => 2, 2 => 1, 3 => 5, 4 => 3, _ => 4 }
+    } else if channels == 7 {
+        // [FL, FC, FR, SL, SR, BC, LFE] -> [FL, FR, FC, LFE, BC, SL, SR]
+        match out_ch { 0 => 0, 1 => 2, 2 => 1, 3 => 6, 4 => 5, 5 => 3, _ => 4 }
+    } else if channels == 8 {
+        // [FL, FC, FR, SL, SR, RL, RR, LFE] -> [FL, FR, FC, LFE, RL, RR, SL, SR]
+        match out_ch { 0 => 0, 1 => 2, 2 => 1, 3 => 7, 4 => 5, 5 => 6, 6 => 3, _ => 4 }
+    } else {
+        out_ch
+    }
+}
+
+/// Decodes one raw Vorbis I audio packet into an `F32p` `AudioFrame`.
+/// Returns `.None` for the initial priming packet (Vorbis I §4.3.8).
+pub fn VorbisDecoder.decode_bytes(
+    mut dec: VorbisDecoder,
+    packet: [u8],
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    dec.decode_bytes_with_meta(packet, media.core.Timestamp {}, [])?
+}
+
+/// Decodes one `media.core.Packet`, preserving its `timing` and `side_data` on the emitted frame.
+/// Returns `.None` for the initial priming packet (Vorbis I §4.3.8).
+pub fn VorbisDecoder.decode_packet(
+    mut dec: VorbisDecoder,
+    move packet: media.core.Packet,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    dec.decode_bytes_with_meta(packet.data, packet.timing, move packet.side_data)?
+}
+
+/// Shared packet decode implementation carrying explicit `timing` and `side_data`.
+priv fn VorbisDecoder.decode_bytes_with_meta(
+    mut dec: VorbisDecoder,
+    packet: [u8],
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    media.core.check_byte_limit(packet.len(), dec.max_packet_bytes)?
+    if packet.is_empty() {
+        fail .Truncated
+    }
+    let pos = media.bitstream.BitPos.new()
+    let pkt_type = avorb_read_bits(packet, mut pos, 1)?
+    if pkt_type != 0 {
+        fail .Malformed
+    }
+    let mode_bits = avorb_ilog((dec.setup.modes.len() - 1).to_u32())
+    let mode_num = avorb_read_bits(packet, mut pos, mode_bits)?.to_u64()
+    if mode_num >= dec.setup.modes.len() {
+        fail .Malformed
+    }
+    let mode = dec.setup.modes[mode_num]
+    let bs0 = dec.setup.ident.blocksize_0.to_u64()
+    let bs1 = dec.setup.ident.blocksize_1.to_u64()
+    let n = if mode.blockflag { bs1 } else { bs0 }
+    let half_n = n >> 1
+    let prev_flag = if mode.blockflag { avorb_read_bits(packet, mut pos, 1)? != 0 } else { false }
+    let next_flag = if mode.blockflag { avorb_read_bits(packet, mut pos, 1)? != 0 } else { false }
+
+    let channels = dec.setup.ident.channels.to_u64()
+    let mapping_idx = mode.mapping.to_u64()
+
+    // §4.3.2: Decode floor curve payloads in channel order.
+    let floor_data = Vec.with_capacity<AvorbFloorData>(channels)
+    let no_residue = Vec.with_capacity<bool>(channels)
+    let floor_unused = Vec.with_capacity<bool>(channels)
+    let floor_eop = false
+    for c in 0..channels {
+        if floor_eop {
+            floor_data.push(.Unused)
+            no_residue.push(true)
+            floor_unused.push(true)
+        } else {
+            let submap = dec.setup.mappings[mapping_idx].mux[c].to_u64()
+            let fl_idx = dec.setup.mappings[mapping_idx].submap_floor[submap].to_u64()
+            let decoded_opt: Option<AvorbFloorData> = try {
+                let fd = match dec.setup.floors[fl_idx] {
+                    .Floor0(f0) => avorb_decode_floor0(f0, dec.setup.codebooks, packet, mut pos)?
+                    .Floor1(f1) => avorb_decode_floor1(f1, dec.setup.codebooks, packet, mut pos)?
+                }
+                .Some(move fd)
+            } catch {
+                media.core.Error.Truncated => .None
+                            e => fail e
+            }
+            match move decoded_opt {
+                .None => {
+                    floor_eop = true
+                    floor_data.push(.Unused)
+                    no_residue.push(true)
+                    floor_unused.push(true)
+                }
+                .Some(fd) => {
+                    let is_unused = fd is .Unused
+                    floor_data.push(move fd)
+                    no_residue.push(is_unused)
+                    floor_unused.push(is_unused)
+                }
+            }
+        }
+    }
+
+    let spectra = Vec.with_capacity<Vec<f64>>(channels)
+    for _ in 0..channels {
+        spectra.push(avorb_zeros_f64(half_n))
+    }
+
+    if !floor_eop {
+        // §4.3.3: Nonzero vector propagate across coupled pairs.
+        let coupling_steps = dec.setup.mappings[mapping_idx].coupling_magnitude.len()
+        for i in 0..coupling_steps {
+            let mag = dec.setup.mappings[mapping_idx].coupling_magnitude[i].to_u64()
+            let ang = dec.setup.mappings[mapping_idx].coupling_angle[i].to_u64()
+            if !no_residue[mag] || !no_residue[ang] {
+                no_residue[mag] = false
+                no_residue[ang] = false
+            }
+        }
+
+        // §4.3.4: Residue decode in submap order.
+        let submaps = dec.setup.mappings[mapping_idx].submaps.to_u64()
+        let vq_buf: Vec<f64> = []
+        for s in 0..submaps {
+            let dnd: Vec<bool> = []
+            let ch_in_sub: Vec<u64> = []
+            for c in 0..channels {
+                if dec.setup.mappings[mapping_idx].mux[c].to_u64() == s {
+                    dnd.push(no_residue[c])
+                    ch_in_sub.push(c)
+                }
+            }
+            let sub_ch = ch_in_sub.len()
+            if sub_ch == 0 {
+                continue
+            }
+            let res_idx = dec.setup.mappings[mapping_idx].submap_residue[s].to_u64()
+            let rkind = dec.setup.residues[res_idx].kind
+            if rkind == 2 {
+                let any_active = for k in 0..sub_ch {
+                    if !dnd[k] {
+                        break true
+                    }
+                } else { false }
+                if any_active {
+                    let inter_len = sub_ch * half_n
+                    let single: Vec<Vec<f64>> = [avorb_zeros_f64(inter_len)]
+                    let single_dnd: Vec<bool> = [false]
+                    avorb_decode_residue_01(
+                        dec.setup.residues[res_idx],
+                        true,
+                        dec.setup.codebooks,
+                        packet,
+                        mut pos,
+                        1,
+                        inter_len,
+                        single_dnd,
+                        mut single,
+                        mut vq_buf,
+                    )?
+                    for k in 0..sub_ch {
+                        let dst_c = ch_in_sub[k]
+                        for i in 0..half_n {
+                            spectra[dst_c][i] = single[0][i * sub_ch + k]
+                        }
+                    }
+                }
+            } else {
+                let bundle = Vec.with_capacity<Vec<f64>>(sub_ch)
+                for _ in 0..sub_ch {
+                    bundle.push(avorb_zeros_f64(half_n))
+                }
+                avorb_decode_residue_01(
+                    dec.setup.residues[res_idx],
+                    rkind == 1,
+                    dec.setup.codebooks,
+                    packet,
+                    mut pos,
+                    sub_ch,
+                    half_n,
+                    dnd,
+                    mut bundle,
+                    mut vq_buf,
+                )?
+                for k in 0..sub_ch {
+                    let dst_c = ch_in_sub[k]
+                    for i in 0..half_n {
+                        spectra[dst_c][i] = bundle[k][i]
+                    }
+                }
+            }
+        }
+
+        // §4.3.5: Inverse channel coupling (descending order).
+        let ci = coupling_steps
+        while ci > 0 {
+            ci -= 1
+            let mag = dec.setup.mappings[mapping_idx].coupling_magnitude[ci].to_u64()
+            let ang = dec.setup.mappings[mapping_idx].coupling_angle[ci].to_u64()
+            for k in 0..half_n {
+                let m = spectra[mag][k]
+                let a = spectra[ang][k]
+                if m > 0.0 {
+                    if a > 0.0 {
+                        spectra[ang][k] = m - a
+                    } else {
+                        spectra[ang][k] = m
+                        spectra[mag][k] = m + a
+                    }
+                } else {
+                    if a > 0.0 {
+                        spectra[ang][k] = m + a
+                    } else {
+                        spectra[ang][k] = m
+                        spectra[mag][k] = m - a
+                    }
+                }
+            }
+        }
+
+        // §4.3.6: Floor curve synthesis and elementwise dot product with residue.
+        for c in 0..channels {
+            if floor_unused[c] {
+                for k in 0..half_n {
+                    spectra[c][k] = 0.0
+                }
+            } else {
+                let submap = dec.setup.mappings[mapping_idx].mux[c].to_u64()
+                let fl_idx = dec.setup.mappings[mapping_idx].submap_floor[submap].to_u64()
+                let sp = spectra[c].slice_mut(0, half_n)
+                match dec.setup.floors[fl_idx] {
+                    .Floor0(f0) => {
+                        if floor_data[c] is .Floor0 { amplitude, coefficients } {
+                            avorb_apply_floor0(f0, amplitude, coefficients, mut sp)
+                        }
+                    }
+                    .Floor1(f1) => {
+                        if floor_data[c] is .Floor1 { y_values } {
+                            avorb_apply_floor1(f1, y_values, mut sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // §4.3.7 & §4.3.8: Inverse MDCT, asymmetric windowing, and overlap-add.
+    let time_blocks = Vec.with_capacity<Vec<f64>>(channels)
+    for c in 0..channels {
+        if floor_eop || floor_unused[c] {
+            time_blocks.push(avorb_zeros_f64(n))
+        } else {
+            let td = if mode.blockflag {
+                dec.mdct_1.inverse(spectra[c])?
+            } else {
+                dec.mdct_0.inverse(spectra[c])?
+            }
+            let ts = td.slice_mut(0, n)
+            avorb_window_block(mut ts, mode.blockflag, prev_flag, next_flag, bs0)
+            time_blocks.push(move td)
+        }
+    }
+
+    let out_frame: Option<media.core.AudioFrame> = .None
+    if dec.has_prev {
+        let prev_n = dec.prev_blocksize
+        let prev_half = prev_n >> 1
+        let prev_q = prev_n >> 2
+        let cur_q = n >> 2
+        let out_samples = prev_q + cur_q
+        // Align 3/4 point of previous window (`prev_right[prev_q]`) with 1/4 point of current (`time[cur_q]`).
+        // Output index `i` maps to `prev_right[i]` (for `i < prev_half`) and `time[i + cur_q - prev_q]`.
+        let planes = Vec.with_capacity<Vec<u8>>(channels)
+        for oc in 0..channels {
+            let sc = avorb_map_channel(channels, oc, dec.reorder_channels)
+            let buf = std.bytes.Bytes.with_capacity(out_samples * 4)
+            for i in 0..out_samples {
+                let s = 0.0
+                if i < prev_half {
+                    s += dec.prev_right[sc][i]
+                }
+                if i + cur_q >= prev_q {
+                    let ci = i + cur_q - prev_q
+                    if ci < half_n {
+                        s += time_blocks[sc][ci]
+                    }
+                }
+                buf.push_u32_le(s.to_f32().to_bits())
+            }
+            planes.push(std.bytes.Bytes.into_vec(move buf))
+        }
+        out_frame = .Some(media.core.AudioFrame {
+            sample_rate: dec.setup.ident.sample_rate
+            sample_count: out_samples.to_u32()
+            format: .F32p
+            layout: dec.setup.ident.channel_layout()
+            planes: move planes
+            timing
+            side_data: move side_data
+        })
+    }
+
+    // Cache right half of current block `[half_n .. n)`.
+    for c in 0..channels {
+        for i in 0..half_n {
+            dec.prev_right[c][i] = time_blocks[c][half_n + i]
+        }
+    }
+    dec.has_prev = true
+    dec.prev_blocksize = n
+    out_frame
+}
