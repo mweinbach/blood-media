@@ -1,0 +1,690 @@
+/// MPEG-1 Layer III (MP3) encoder types, options, reverse Huffman tables, and frame helpers
+/// (ISO/IEC 11172-3).
+namespace media.audio
+
+/// Number of PCM samples per channel in one MPEG-1 Layer III frame (2 granules x 576 lines).
+pub const MP3_FRAME_SAMPLES: u32 = 1_152
+
+/// Algorithmic encoder delay in samples when `short_blocks` is `false` (PQMF + hybrid MDCT).
+/// Combined with `MP3_DECODER_DELAY` (529), total round-trip latency is 1057 samples.
+pub const MP3_ENCODER_DELAY_LONG: u32 = 528
+
+/// Algorithmic encoder delay in samples when `short_blocks` is `true` (adds 1-granule lookahead).
+/// Combined with `MP3_DECODER_DELAY` (529), total round-trip latency is 1633 samples.
+pub const MP3_ENCODER_DELAY_SWITCH: u32 = 1_104
+
+priv const MPE_GRANULE_LEN: u64 = 576
+priv const MPE_FRAME_LEN: u64 = 1_152
+priv const MPE_SUBBANDS: u64 = 32
+priv const MPE_SUBBAND_LEN: u64 = 18
+priv const MPE_MAX_QUANT: i32 = 8_191
+/// `8191^(4/3)` maximum scaled spectral magnitude representable within `MPE_MAX_QUANT`.
+priv const MPE_MAX_QUANT_MAG: f64 = 165_140.0
+/// ISO/IEC 11172-3 §C.1.5.4.3.2 quantization rounding magic constant.
+priv const MPE_QUANT_MAGIC: f64 = 0.4054
+/// Maximum finite PCM sample magnitude retained after rejecting `NaN`/`Inf`.
+priv const MPE_PCM_CLAMP: f64 = 1.0e4
+/// Maximum ISO/IEC 11172-3 MPEG-1 Layer III buffer size in bits (`960` bytes).
+priv const MPE_ISO_BUFFER_BYTES: u64 = 960
+/// Maximum `part2_3_length` encodable in its 12-bit side-information field.
+priv const MPE_MAX_PART23_BITS: u64 = 4_095
+
+/// Configuration options for opening an [`Mp3Encoder`].
+@derive(Eq, Show)
+pub struct Mp3EncodeOptions {
+    /// Output sampling rate in Hz: `32_000`, `44_100`, or `48_000` (MPEG-1).
+    pub sample_rate: u32 = 44_100
+    /// Channel count: `1` (mono) or `2` (stereo).
+    pub channels: u8 = 2
+    /// Standard MPEG-1 Layer III CBR bitrate in kbps (`32..=320`, default `192`).
+    pub bitrate_kbps: u16 = 192
+    /// Enables adaptive Mid/Side joint stereo when `channels == 2`.
+    pub joint_stereo: bool = true
+    /// Emits an ISO/IEC 11172-3 CRC-16 checksum after the 4-byte frame header.
+    pub crc: bool = false
+    /// Enables the MPEG-1 Layer III bit reservoir (up to 511 bytes, starting at `0`).
+    /// Set to `false` to emit strictly standalone frames (`main_data_begin == 0`) immediately.
+    pub bit_reservoir: bool = true
+    /// Enables 1-granule lookahead transient detection and short-block window switching.
+    pub short_blocks: bool = true
+    /// Resource bounds enforced across input PCM, packets, output bytes, and side data.
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Returns default [`Mp3EncodeOptions`] (44.1 kHz, stereo, 192 kbps, joint stereo).
+pub fn Mp3EncodeOptions.default() -> Mp3EncodeOptions {
+    Mp3EncodeOptions {}
+}
+
+/// Maps MP3 Huffman pair table ID `0..31` to one of the 15 unique trie slots (`-1` = unused/zero).
+priv const MPE_TBL_TREE: [i8; 32] = [
+    -1, 0, 1, 2, -1, 3, 4, 5, 6, 7, 8, 9, 10, 11, -1, 12,
+    13, 13, 13, 13, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14
+]
+
+/// Reverse Huffman lookup table extracted directly from `AMPG_HUFF_LEFT` / `AMPG_HUFF_RIGHT`.
+priv struct MpeHuffBook {
+    priv codes: Vec<u32>
+    priv lens: Vec<u8>
+}
+
+/// Precomputed floating-point DSP and Huffman tables for [`Mp3Encoder`].
+priv struct MpeTables {
+    /// Analysis polyphase window `C[i] = D[i] / 32.0` (ISO/IEC 11172-3 Table 3-B.1 / 3-B.3).
+    priv ana_win: Vec<f64>
+    /// Analysis polyphase matrix `M[k][i] = cos((2 * k + 1) * (i - 16) * PI / 64)` (`32 * 64`).
+    priv ana_cos: Vec<f64>
+    /// Forward 36-point MDCT cosine matrix `(1/9) * cos(PI/72 * (2*i + 19) * (2*k + 1))` (`18 * 36`).
+    priv mdct36_cos: Vec<f64>
+    /// Forward 12-point MDCT cosine matrix `(1/3) * cos(PI/24 * (2*i + 7) * (2*k + 1))` (`6 * 12`).
+    priv mdct12_cos: Vec<f64>
+    /// Long, start, stop (36 each), and short (12) analysis windows matching `ampg_hybrid`.
+    priv win_long: Vec<f64>
+    priv win_start: Vec<f64>
+    priv win_stop: Vec<f64>
+    priv win_short: Vec<f64>
+    /// Antialias butterfly `cs[0..7]` and `ca[0..7]` (Table 3-B.9).
+    priv alias_cs: Vec<f64>
+    priv alias_ca: Vec<f64>
+    /// `i^(4/3)` table for `0..=255` (larger values use `x * cbrt(x)`).
+    priv pow43: Vec<f64>
+    /// Flattened `[slot * 256 + sym]` codeword lengths and codes for fast allocation-free lookup
+    /// across the `15` unique pair Huffman trees indexed via `MPE_TBL_TREE`.
+    priv pair_lens: Vec<u8>
+    priv pair_codes: Vec<u32>
+    /// Count1 quadruple table A (`16` entries).
+    priv quad_a: MpeHuffBook
+    /// Long-block absolute threshold of hearing weight per SFB (`22` entries) for `sample_rate`.
+    priv ath_long: Vec<f64>
+    /// Long-block SFB start indices (`23` entries) cached for `sr_index`.
+    priv sfb_l: Vec<u64>
+}
+
+/// Compact side-info summary for one encoded `(granule, channel)` (`<= 64` bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct MpeGrInfo {
+    priv part2_3_length: u16
+    priv part2_bits: u16
+    priv big_values: u16
+    priv c1_end: u16
+    priv global_gain: u8
+    priv scalefac_compress: u8
+    priv window_switching: bool
+    priv block_type: u8
+    priv table_select: [u8; 3]
+    priv subblock_gain: [u8; 3]
+    priv region0_count: u8
+    priv region1_count: u8
+    priv preflag: bool
+    priv scalefac_scale: bool
+    priv count1_table_b: bool
+}
+
+/// Best Huffman region partitioning returned by `mpe_choose_regions` (`<= 64` bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct MpeRegionPlan {
+    priv t0: u8
+    priv t1: u8
+    priv t2: u8
+    priv r0: u8
+    priv r1: u8
+    priv r1_start: u16
+    priv r2_start: u16
+    priv bits: u32
+}
+
+/// Compact header/format configuration shared across frames (`<= 64` bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct MpeFormatInfo {
+    priv sample_rate: u32
+    priv bitrate_kbps: u16
+    priv bitrate_bps: u32
+    priv channels: u8
+    priv sr_index: u8
+    priv br_index: u8
+    priv joint_stereo: bool
+    priv crc: bool
+    priv bit_reservoir: bool
+    priv short_blocks: bool
+    priv side_info_bytes: u8
+    priv base_frame_bytes: u16
+    priv pad_rem_step: u32
+    priv max_res_bytes: u16
+}
+
+/// Encoded quantized spectral state for one `(granule, channel)`.
+priv struct MpeGrEncoded {
+    priv info: MpeGrInfo
+    priv sf_long: Vec<u8>
+    priv sf_short: Vec<u8>
+    priv quant: Vec<i32>
+}
+
+/// Per-channel filterbank and lookahead buffer state.
+priv struct MpeChanState {
+    priv x_fifo: Vec<f64>
+    priv x_pos: u64
+    priv prev_sb: Vec<f64>
+    priv look_pcm: Vec<f64>
+    priv prev_energy: f64
+}
+
+/// Queued frame waiting for the bit-reservoir `payload` FIFO to fill its `slot_len` bytes.
+priv struct MpePendingFrame {
+    priv prefix: Vec<u8>
+    priv slot_len: u64
+    priv timing: media.core.Timestamp
+    priv side_data: Vec<media.core.SideData>
+}
+
+/// Complete mutable encoding state cloned prior to mutation for atomic error handling.
+priv struct MpeEncState {
+    priv chans: Vec<MpeChanState>
+    priv prev_bt: u8
+    priv cur_transient: bool
+    priv pad_rem: u64
+    priv pending: Vec<MpePendingFrame>
+    priv pending_slot_sum: u64
+    priv payload: Vec<u8>
+    priv samples_in: u64
+    priv frames_queued: u64
+    priv frames_emitted: u64
+    priv bytes_emitted: u64
+    priv has_input: bool
+    priv trailing_padding: u32
+}
+
+/// Stateful pure-Blood MPEG-1 Layer III (MP3) CBR encoder with optional bit reservoir,
+/// adaptive M/S joint stereo, CRC-16 protection, and transient short-block switching.
+pub struct Mp3Encoder {
+    priv fmt: MpeFormatInfo
+    priv limits: media.core.Limits
+    priv tbl: MpeTables
+    priv state: MpeEncState
+}
+
+/// Checked `u64` addition bounded by `limit`.
+priv fn mpe_checked_add(a: u64, b: u64, limit: u64) -> u64 fails { media.core.Error } {
+    if b > limit || a > limit - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+/// Checked `u64` multiplication returning `.LimitExceeded` on overflow.
+priv fn mpe_checked_mul(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        fail .LimitExceeded
+    }
+    a * b
+}
+
+/// Clones a `Vec<u8>`.
+priv fn mpe_clone_u8(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+/// Clones a `Vec<f64>`.
+priv fn mpe_clone_f64(src: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(src.len())
+    for v in src {
+        out.push(v)
+    }
+    out
+}
+
+/// Allocates a zero-filled `Vec<i32>` of length `len`.
+priv fn mpe_zeros_i32(len: u64) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(len)
+    for _ in 0..len {
+        out.push(0)
+    }
+    out
+}
+
+/// Clones a single `media.core.SideData`.
+priv fn mpe_clone_sd_item(item: media.core.SideData) -> media.core.SideData {
+    media.core.SideData {
+        kind: item.kind
+        tag: item.tag.clone()
+        data: mpe_clone_u8(item.data)
+    }
+}
+
+/// Clones a slice of `media.core.SideData`.
+priv fn mpe_clone_sd_list(items: [media.core.SideData]) -> Vec<media.core.SideData> {
+    let out = Vec.with_capacity<media.core.SideData>(items.len())
+    for i in 0..items.len() {
+        out.push(mpe_clone_sd_item(items[i]))
+    }
+    out
+}
+
+/// Computes `(item_count, total_bytes)` (including `tag.len()`) of `items`, validating against `limits`.
+priv fn mpe_measure_sd(
+    items: [media.core.SideData],
+    base_items: u64,
+    base_bytes: u64,
+    limits: media.core.Limits,
+) -> (u64, u64) fails { media.core.Error } {
+    let cnt = mpe_checked_add(base_items, items.len(), limits.max_side_data_items)?
+    let total = base_bytes
+    for i in 0..items.len() {
+        total = mpe_checked_add(total, items[i].tag.len(), limits.max_side_data_bytes)?
+        total = mpe_checked_add(total, items[i].data.len(), limits.max_side_data_bytes)?
+    }
+    (cnt, total)
+}
+
+/// Clones `MpeEncState` for atomic staging prior to commit.
+priv fn mpe_state_clone(st: MpeEncState) -> MpeEncState {
+    let chans = Vec.with_capacity<MpeChanState>(st.chans.len())
+    for c in 0..st.chans.len() {
+        chans.push(MpeChanState {
+            x_fifo: mpe_clone_f64(st.chans[c].x_fifo)
+            x_pos: st.chans[c].x_pos
+            prev_sb: mpe_clone_f64(st.chans[c].prev_sb)
+            look_pcm: mpe_clone_f64(st.chans[c].look_pcm)
+            prev_energy: st.chans[c].prev_energy
+        })
+    }
+    let pending = Vec.with_capacity<MpePendingFrame>(st.pending.len())
+    for i in 0..st.pending.len() {
+        pending.push(MpePendingFrame {
+            prefix: mpe_clone_u8(st.pending[i].prefix)
+            slot_len: st.pending[i].slot_len
+            timing: st.pending[i].timing
+            side_data: mpe_clone_sd_list(st.pending[i].side_data)
+        })
+    }
+    MpeEncState {
+        chans: move chans
+        prev_bt: st.prev_bt
+        cur_transient: st.cur_transient
+        pad_rem: st.pad_rem
+        pending: move pending
+        pending_slot_sum: st.pending_slot_sum
+        payload: mpe_clone_u8(st.payload)
+        samples_in: st.samples_in
+        frames_queued: st.frames_queued
+        frames_emitted: st.frames_emitted
+        bytes_emitted: st.bytes_emitted
+        has_input: st.has_input
+        trailing_padding: st.trailing_padding
+    }
+}
+
+/// Creates a fresh zero-initialized `MpeEncState` for `channels` channels.
+priv fn mpe_state_new(channels: u8, short_blocks: bool) -> MpeEncState {
+    let n_ch = channels.to_u64()
+    let chans = Vec.with_capacity<MpeChanState>(n_ch)
+    for _ in 0..n_ch {
+        let look = if short_blocks { ampg_zeros_f64(MPE_GRANULE_LEN) } else { [] }
+        chans.push(MpeChanState {
+            x_fifo: ampg_zeros_f64(512)
+            x_pos: 0
+            prev_sb: ampg_zeros_f64(MPE_GRANULE_LEN)
+            look_pcm: move look
+            prev_energy: 0.0
+        })
+    }
+    MpeEncState {
+        chans: move chans
+        prev_bt: 0
+        cur_transient: false
+        pad_rem: 0
+        pending: []
+        pending_slot_sum: 0
+        payload: []
+        samples_in: 0
+        frames_queued: 0
+        frames_emitted: 0
+        bytes_emitted: 0
+        has_input: false
+        trailing_padding: 0
+    }
+}
+
+/// Returns a blank `MpeGrInfo`.
+priv fn mpe_gr_info_default() -> MpeGrInfo {
+    MpeGrInfo {
+        part2_3_length: 0
+        part2_bits: 0
+        big_values: 0
+        c1_end: 0
+        global_gain: 0
+        scalefac_compress: 0
+        window_switching: false
+        block_type: 0
+        table_select: [0, 0, 0]
+        subblock_gain: [0, 0, 0]
+        region0_count: 0
+        region1_count: 0
+        preflag: false
+        scalefac_scale: false
+        count1_table_b: false
+    }
+}
+
+/// Returns a silent encoded granule.
+priv fn mpe_gr_silent(block_type: u8) -> MpeGrEncoded {
+    let info = mpe_gr_info_default()
+    info.window_switching = block_type != 0
+    info.block_type = block_type
+    MpeGrEncoded {
+        info
+        sf_long: ampg_zeros_u8(22)
+        sf_short: ampg_zeros_u8(39)
+        quant: mpe_zeros_i32(MPE_GRANULE_LEN)
+    }
+}
+
+/// Walks the decoder's packed binary Huffman trie (passed as pre-bound slices) to build an encoder table.
+priv fn mpe_extract_huff_book(hl: [i16], hr: [i16], root: u16, size: u64) -> MpeHuffBook {
+    let codes = Vec.with_capacity<u32>(size)
+    let lens = ampg_zeros_u8(size)
+    for _ in 0..size {
+        codes.push(0u32)
+    }
+    let stack_node = Vec.with_capacity<i16>(64)
+    let stack_code = Vec.with_capacity<u32>(64)
+    let stack_depth = Vec.with_capacity<u8>(64)
+    stack_node.push(root.to_i16())
+    stack_code.push(0u32)
+    stack_depth.push(0u8)
+    while !stack_node.is_empty() {
+        let last = stack_node.len() - 1u64
+        let node = stack_node[last]
+        let code = stack_code[last]
+        let depth = stack_depth[last]
+        stack_node.truncate(last)
+        stack_code.truncate(last)
+        stack_depth.truncate(last)
+        if node < 0 {
+            let sym = (-(node + 1)).to_u64()
+            if sym < size {
+                codes[sym] = code
+                lens[sym] = depth
+            }
+        } else {
+            let idx = node.to_u64()
+            let nd = depth + 1u8
+            stack_node.push(hr[idx])
+            stack_code.push((code << 1u32) | 1u32)
+            stack_depth.push(nd)
+            stack_node.push(hl[idx])
+            stack_code.push(code << 1u32)
+            stack_depth.push(nd)
+        }
+    }
+    MpeHuffBook { codes: move codes, lens: move lens }
+}
+
+/// Approximates Terhardt absolute threshold of hearing in dB SPL (relative to 0 dBFS = 96 dB SPL).
+priv fn mpe_ath_linear_sq(freq_hz: f64) -> f64 {
+    let f = std.f64.clamp(freq_hz, 20.0, 22_000.0) * 0.001
+    let ath_db = 3.64 * std.f64.pow(f, -0.8)
+        - 6.5 * std.f64.exp(-0.6 * (f - 3.3) * (f - 3.3))
+        + 0.001 * f * f * f * f
+    let rel_db = std.f64.clamp(ath_db - 108.0, -140.0, -10.0)
+    std.f64.pow(10.0, rel_db * 0.1)
+}
+
+/// Builds all precomputed MP3 encoder DSP and Huffman tables for `sample_rate` and `sr_index`.
+priv fn mpe_build_tables(sample_rate: u32, sr_index: u8) -> MpeTables {
+    let pi = std.f64.PI
+    let sw = AMPG_SYNTH_WINDOW_Q16
+    let ana_win = Vec.with_capacity<f64>(512)
+    let inv_scale = 1.0 / (65536.0 * 32.0)
+    for i in 0..512u64 {
+        ana_win.push(sw[i].to_f64() * inv_scale)
+    }
+
+    let ana_cos = Vec.with_capacity<f64>(32 * 64)
+    for k in 0..32u64 {
+        for i in 0..64u64 {
+            let ang = ((2 * k + 1).to_f64()) * (i.to_f64() - 16.0) * pi / 64.0
+            ana_cos.push(std.f64.cos(ang))
+        }
+    }
+
+    let mdct36_cos = Vec.with_capacity<f64>(18 * 36)
+    for k in 0..18u64 {
+        for i in 0..36u64 {
+            let ang = pi / 72.0 * (2 * i + 19).to_f64() * (2 * k + 1).to_f64()
+            mdct36_cos.push(std.f64.cos(ang) / 9.0)
+        }
+    }
+
+    let mdct12_cos = Vec.with_capacity<f64>(6 * 12)
+    for k in 0..6u64 {
+        for i in 0..12u64 {
+            let ang = pi / 24.0 * (2 * i + 7).to_f64() * (2 * k + 1).to_f64()
+            mdct12_cos.push(std.f64.cos(ang) / 3.0)
+        }
+    }
+
+    let win_long = Vec.with_capacity<f64>(36)
+    let win_start = Vec.with_capacity<f64>(36)
+    let win_stop = Vec.with_capacity<f64>(36)
+    for i in 0..36u64 {
+        let fi = i.to_f64()
+        win_long.push(std.f64.sin(pi / 36.0 * (fi + 0.5)))
+        let ws = if i < 18 {
+            std.f64.sin(pi / 36.0 * (fi + 0.5))
+        } else if i < 24 {
+            1.0
+        } else if i < 30 {
+            std.f64.sin(pi / 12.0 * (fi - 17.5))
+        } else {
+            0.0
+        }
+        win_start.push(ws)
+        let wp = if i < 6 {
+            0.0
+        } else if i < 12 {
+            std.f64.sin(pi / 12.0 * (fi - 5.5))
+        } else if i < 18 {
+            1.0
+        } else {
+            std.f64.sin(pi / 36.0 * (fi + 0.5))
+        }
+        win_stop.push(wp)
+    }
+
+    let win_short = Vec.with_capacity<f64>(12)
+    for i in 0..12u64 {
+        win_short.push(std.f64.sin(pi / 12.0 * (i.to_f64() + 0.5)))
+    }
+
+    let alias_cs = Vec.with_capacity<f64>(8)
+    let alias_ca = Vec.with_capacity<f64>(8)
+    for i in 0..8u64 {
+        let c = AMPG_ALIAS_CI[i]
+        let inv = 1.0 / std.f64.sqrt(1.0 + c * c)
+        alias_cs.push(inv)
+        alias_ca.push(c * inv)
+    }
+
+    let pow43 = Vec.with_capacity<f64>(256)
+    pow43.push(0.0)
+    for i in 1..256u64 {
+        let x = i.to_f64()
+        pow43.push(x * std.f64.cbrt(x))
+    }
+
+    let hl = AMPG_HUFF_LEFT
+    let hr = AMPG_HUFF_RIGHT
+    let hroot = AMPG_HUFF_ROOT
+    let unique_ids: [u64; 15] = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 24]
+    let pair_lens = Vec.with_capacity<u8>(15u64 * 256u64)
+    let pair_codes = Vec.with_capacity<u32>(15u64 * 256u64)
+    for id in unique_ids {
+        let bk = mpe_extract_huff_book(hl, hr, hroot[id], 256)
+        for s in 0u64..256u64 {
+            pair_lens.push(bk.lens[s])
+            pair_codes.push(bk.codes[s])
+        }
+    }
+    let quad_a = mpe_extract_huff_book(hl, hr, AMPG_HUFF_QUADA_ROOT, 16)
+
+    let ath_long = Vec.with_capacity<f64>(22)
+    let l_base = sr_index.to_u64() * 23u64
+    let sfb_tbl = AMPG_SFB_L_START
+    let sfb_l = Vec.with_capacity<u64>(23)
+    for i in 0u64..23u64 {
+        sfb_l.push(sfb_tbl[l_base + i].to_u64())
+    }
+    let nyq = sample_rate.to_f64() * 0.5
+    for sfb in 0..22u64 {
+        let s = sfb_l[sfb]
+        let e = sfb_l[sfb + 1u64]
+        let mid_f = nyq * ((s + e).to_f64() * 0.5 + 0.5) / 576.0
+        ath_long.push(mpe_ath_linear_sq(mid_f) * (e - s).to_f64())
+    }
+
+    MpeTables {
+        ana_win: move ana_win
+        ana_cos: move ana_cos
+        mdct36_cos: move mdct36_cos
+        mdct12_cos: move mdct12_cos
+        win_long: move win_long
+        win_start: move win_start
+        win_stop: move win_stop
+        win_short: move win_short
+        alias_cs: move alias_cs
+        alias_ca: move alias_ca
+        pow43: move pow43
+        pair_lens: move pair_lens
+        pair_codes: move pair_codes
+        quad_a: move quad_a
+        ath_long: move ath_long
+        sfb_l: move sfb_l
+    }
+}
+
+/// Validates [`Mp3EncodeOptions`] against `options.limits` and returns [`MpeFormatInfo`].
+priv fn mpe_validate_options(options: Mp3EncodeOptions) -> MpeFormatInfo fails { media.core.Error } {
+    let sr_index: u8 = if options.sample_rate == 44_100 {
+        0
+    } else if options.sample_rate == 48_000 {
+        1
+    } else if options.sample_rate == 32_000 {
+        2
+    } else {
+        fail .InvalidArgument
+    }
+    if options.sample_rate > options.limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    if options.channels != 1 && options.channels != 2 {
+        fail .InvalidArgument
+    }
+    if options.channels.to_u16() > options.limits.max_channels {
+        fail .LimitExceeded
+    }
+    let br_index: u8 = 0
+    for i in 1u64..15u64 {
+        if AMPG_BITRATES_KBPS[32u64 + i] == options.bitrate_kbps {
+            br_index = i.to_u8()
+            break
+        }
+    }
+    if br_index == 0 {
+        fail .InvalidArgument
+    }
+    let frame_pcm_bytes = mpe_checked_mul(mpe_checked_mul(options.channels.to_u64(), MPE_FRAME_LEN)?, 8u64)?
+    media.core.check_byte_limit(frame_pcm_bytes, options.limits.max_frame_bytes)?
+
+    let bitrate_bps = options.bitrate_kbps.to_u32() * 1_000u32
+    let num = 144u64 * bitrate_bps.to_u64()
+    let sr64 = options.sample_rate.to_u64()
+    let base_frame_bytes = (num / sr64).to_u16()
+    let pad_rem_step = (num % sr64).to_u32()
+    let side_info_bytes: u8 = if options.channels == 1 { 17 } else { 32 }
+    let worst_frame_bytes = base_frame_bytes.to_u64() + (if pad_rem_step > 0 { 1u64 } else { 0u64 })
+    let max_res: u64 = if !options.bit_reservoir {
+        0
+    } else if worst_frame_bytes >= MPE_ISO_BUFFER_BYTES {
+        0
+    } else {
+        let iso_slack = MPE_ISO_BUFFER_BYTES - worst_frame_bytes
+        if iso_slack < AMPG_RESERVOIR_MAX { iso_slack } else { AMPG_RESERVOIR_MAX }
+    }
+
+    MpeFormatInfo {
+        sample_rate: options.sample_rate
+        bitrate_kbps: options.bitrate_kbps
+        bitrate_bps
+        channels: options.channels
+        sr_index
+        br_index
+        joint_stereo: options.joint_stereo && options.channels == 2
+        crc: options.crc
+        bit_reservoir: options.bit_reservoir
+        short_blocks: options.short_blocks
+        side_info_bytes
+        base_frame_bytes
+        pad_rem_step
+        max_res_bytes: max_res.to_u16()
+    }
+}
+
+/// Packs a 4-byte MPEG-1 Layer III frame header into `out`.
+priv fn mpe_pack_header(
+    fmt: MpeFormatInfo,
+    br_index: u8,
+    padded: bool,
+    ms_stereo: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let prot_bit: u32 = if fmt.crc { 0 } else { 1 }
+    let pad_bit: u32 = if padded { 1 } else { 0 }
+    let mode_bits: u32 = if fmt.channels == 1 {
+        3
+    } else if ms_stereo {
+        1
+    } else {
+        0
+    }
+    let mode_ext: u32 = if ms_stereo { 2 } else { 0 }
+    let word: u32 = 0xFFE0_0000u32
+        | (3u32 << 19)
+        | (1u32 << 17)
+        | (prot_bit << 16)
+        | (br_index.to_u32() << 12)
+        | (fmt.sr_index.to_u32() << 10)
+        | (pad_bit << 9)
+        | (mode_bits << 6)
+        | (mode_ext << 4)
+        | (1u32 << 2)
+    out.push_u32_be(word)
+}
+
+/// Computes the ISO/IEC 11172-3 Layer III CRC-16 over header bytes `2..4` and side info `side_info`.
+priv fn mpe_compute_crc16(header4: [u8], side_info: [u8]) -> u16 {
+    let seed = ampg_crc16_header_seed(header4)
+    media.bitstream.crc16_flac_from(seed, side_info)
+}
+
+/// Computes a standard LAME Info-tag reflected CRC-16/IBM (poly `0xA001`, init `0x0000`).
+priv fn mpe_lame_info_crc(data: [u8]) -> u16 {
+    media.bitstream.crc16_ibm_from(0u16, data)
+}
+
+/// Returns `mag^(4/3)` using the cached 256-entry table with exact `x * cbrt(x)` fallback.
+priv fn mpe_pow43(tbl: MpeTables, mag: u64) -> f64 {
+    if mag < 256 {
+        tbl.pow43[mag]
+    } else {
+        let x = mag.to_f64()
+        x * std.f64.cbrt(x)
+    }
+}

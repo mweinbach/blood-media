@@ -1,0 +1,596 @@
+/// Public [`Mp3Encoder`] API: frame encoding, bit-reservoir multiplexing, gapless flushing,
+/// `AudioFrame` conversion with `SideData` preservation, and LAME/Info Xing header emission.
+namespace media.audio
+
+/// Opens a new [`Mp3Encoder`] after validating `options` against `options.limits`.
+pub fn Mp3Encoder.new(options: Mp3EncodeOptions) -> Mp3Encoder fails { media.core.Error } {
+    let fmt = mpe_validate_options(options)?
+    let tbl = mpe_build_tables(fmt.sample_rate, fmt.sr_index)
+    let state = mpe_state_new(fmt.channels, fmt.short_blocks)
+    Mp3Encoder {
+        fmt
+        limits: ampg_copy_limits(options.limits)
+        tbl: move tbl
+        state: move state
+    }
+}
+
+/// Returns the encoder algorithmic delay in samples (`528` long-only, `1104` with short blocks).
+/// Does not include `MP3_DECODER_DELAY` (529).
+pub fn Mp3Encoder.encoder_delay_samples(enc: Mp3Encoder) -> u32 {
+    if enc.fmt.short_blocks { MP3_ENCODER_DELAY_SWITCH } else { MP3_ENCODER_DELAY_LONG }
+}
+
+/// Returns the PCM frame size per channel in samples (`1152`).
+pub fn Mp3Encoder.frame_samples(_enc: Mp3Encoder) -> u32 {
+    MP3_FRAME_SAMPLES
+}
+
+/// Returns the trailing padding in samples computed by the last `flush` (`0` before flush).
+pub fn Mp3Encoder.trailing_padding_samples(enc: Mp3Encoder) -> u32 {
+    enc.state.trailing_padding
+}
+
+/// Returns the configured sampling rate in Hz.
+pub fn Mp3Encoder.sample_rate(enc: Mp3Encoder) -> u32 {
+    enc.fmt.sample_rate
+}
+
+/// Returns the configured channel count (`1` or `2`).
+pub fn Mp3Encoder.channels(enc: Mp3Encoder) -> u8 {
+    enc.fmt.channels
+}
+
+/// Returns the configured CBR bitrate in kbps.
+pub fn Mp3Encoder.bitrate_kbps(enc: Mp3Encoder) -> u16 {
+    enc.fmt.bitrate_kbps
+}
+
+/// Returns the total number of completed MP3 audio frames emitted so far.
+pub fn Mp3Encoder.frames_emitted(enc: Mp3Encoder) -> u64 {
+    enc.state.frames_emitted
+}
+
+/// Returns the total number of MP3 audio frame bytes emitted so far.
+pub fn Mp3Encoder.bytes_emitted(enc: Mp3Encoder) -> u64 {
+    enc.state.bytes_emitted
+}
+
+/// Resets filterbanks, lookahead, bit reservoir, padding accumulator, and counters.
+pub fn Mp3Encoder.reset(mut enc: Mp3Encoder) {
+    enc.state = mpe_state_new(enc.fmt.channels, enc.fmt.short_blocks)
+}
+
+/// Computes perceptual allocation weight for one granule-channel spectrum.
+priv fn mpe_granule_weight(xr: [f64], sr_index: u8, block_type: u8) -> f64 {
+    let max_a = 0.0
+    for i in 0u64..MPE_GRANULE_LEN {
+        let a = std.f64.abs(xr[i])
+        if a > max_a { max_a = a }
+    }
+    if max_a <= 1.0e-12 {
+        return 0.0
+    }
+    let w = 0.5
+    if block_type == 2 {
+        let e = 0.0
+        for i in 0u64..MPE_GRANULE_LEN {
+            e += xr[i] * xr[i]
+        }
+        w += 10.0 * std.f64.log1p(e * 1.0e4)
+    } else {
+        let sfb_tbl = AMPG_SFB_L_START
+        let l_base = sr_index.to_u64() * 23u64
+        for sfb in 0u64..22u64 {
+            let s = sfb_tbl[l_base + sfb].to_u64()
+            let e = sfb_tbl[l_base + sfb + 1u64].to_u64()
+            let en = 0.0
+            for i in s..e {
+                en += xr[i] * xr[i]
+            }
+            w += std.f64.log1p(en * 1.0e5)
+        }
+    }
+    if std.f64.is_finite(w) && w > 0.0 { w } else { 1.0 }
+}
+
+/// Encodes one 1152-sample frame into `staged` (either real audio or flush silence) and appends
+/// any newly completed frames to `emitted`. Does not modify `enc.state`.
+priv fn mpe_push_frame_staged(
+    fmt: MpeFormatInfo,
+    tbl: MpeTables,
+    limits: media.core.Limits,
+    mut staged: MpeEncState,
+    pcm: [Vec<f64>],
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+    is_flush: bool,
+    mut emitted: Vec<media.core.Packet>,
+    mut out_bytes_used: u64,
+) fails { media.core.Error } {
+    let n_ch = fmt.channels.to_u64()
+    let padded = false
+    if fmt.pad_rem_step > 0 {
+        staged.pad_rem += fmt.pad_rem_step.to_u64()
+        if staged.pad_rem >= fmt.sample_rate.to_u64() {
+            padded = true
+            staged.pad_rem -= fmt.sample_rate.to_u64()
+        }
+    }
+    let frame_bytes = fmt.base_frame_bytes.to_u64() + (if padded { 1u64 } else { 0u64 })
+    media.core.check_byte_limit(frame_bytes, limits.max_packet_bytes)?
+    let pend_fb = mpe_pending_frame_bytes(staged)
+    let (pend_sd_cnt, pend_sd_bytes) = mpe_pending_sd_totals(staged)
+    let (_, cur_sd_bytes) = mpe_measure_sd(side_data, pend_sd_cnt, pend_sd_bytes, limits)?
+    let live_out = mpe_checked_add(out_bytes_used, pend_fb, limits.max_output_bytes)?
+    let live_out2 = mpe_checked_add(live_out, frame_bytes, limits.max_output_bytes)?
+    let _ = mpe_checked_add(live_out2, cur_sd_bytes, limits.max_output_bytes)?
+    let crc_bytes: u64 = if fmt.crc { 2 } else { 0 }
+    let header_len = 4u64 + crc_bytes + fmt.side_info_bytes.to_u64()
+    if frame_bytes < header_len {
+        fail .InvalidArgument
+    }
+    let slot_len = frame_bytes - header_len
+    let avail_res = staged.pending_slot_sum - staged.payload.len()
+    let max_res = fmt.max_res_bytes.to_u64()
+
+    // Analyze both granules (2 x 576 samples per channel).
+    let bts: [u8; 2] = [0, 0]
+    let spectra = Vec.with_capacity<Vec<f64>>(2u64 * n_ch)
+    for g in 0u64..2u64 {
+        let g_off = g * MPE_GRANULE_LEN
+        let bt: u8 = 0
+        let next_tr = false
+        if fmt.short_blocks {
+            for c in 0u64..n_ch {
+                let slice = pcm[c][g_off..(g_off + MPE_GRANULE_LEN)]
+                if mpe_detect_transient(slice, mut staged.chans[c].prev_energy) {
+                    next_tr = true
+                }
+            }
+            bt = mpe_next_block_type(staged.prev_bt, staged.cur_transient, next_tr)
+            staged.prev_bt = bt
+            staged.cur_transient = next_tr
+        }
+        bts[g] = bt
+        for c in 0u64..n_ch {
+            let xr = if fmt.short_blocks {
+                let feed = mpe_clone_f64(staged.chans[c].look_pcm)
+                for i in 0u64..MPE_GRANULE_LEN {
+                    staged.chans[c].look_pcm[i] = pcm[c][g_off + i]
+                }
+                mpe_analyze_granule(mut staged.chans[c], tbl, feed, bt, fmt.sr_index)
+            } else {
+                mpe_analyze_granule(mut staged.chans[c], tbl, pcm[c][g_off..(g_off + MPE_GRANULE_LEN)], bt, fmt.sr_index)
+            }
+            spectra.push(move xr)
+        }
+    }
+
+    let ms_stereo = false
+    if fmt.joint_stereo && n_ch == 2 {
+        if mpe_should_use_ms(spectra[0], spectra[1], spectra[2], spectra[3]) {
+            ms_stereo = true
+            let s0 = mpe_clone_f64(spectra[0])
+            let s1 = mpe_clone_f64(spectra[1])
+            mpe_apply_ms(mut s0, mut s1)
+            spectra[0] = move s0
+            spectra[1] = move s1
+            let s2 = mpe_clone_f64(spectra[2])
+            let s3 = mpe_clone_f64(spectra[3])
+            mpe_apply_ms(mut s2, mut s3)
+            spectra[2] = move s2
+            spectra[3] = move s3
+        }
+    }
+
+    // Target bit budget for this frame, accounting for bit-reservoir slack (byte-aligned margin).
+    let hard_bytes = avail_res + slot_len
+    let hard_bits = hard_bytes * 8u64
+    let slot_bits = slot_len * 8u64
+    let any_short = bts[0] == 2 || bts[1] == 2
+    let target_res = max_res / 2u64
+    let desired_bits: u64 = if max_res == 0 {
+        slot_bits
+    } else if any_short {
+        let bonus = avail_res * 6u64
+        if slot_bits + bonus < hard_bits { slot_bits + bonus } else { hard_bits }
+    } else if avail_res > target_res {
+        let bonus = (avail_res - target_res) * 4u64
+        if slot_bits + bonus < hard_bits { slot_bits + bonus } else { hard_bits }
+    } else if avail_res < target_res / 2u64 && slot_bits > 128u64 {
+        slot_bits - slot_bits / 8u64
+    } else {
+        slot_bits
+    }
+    let total_gr = 2u64 * n_ch
+    let max_all_gr = total_gr * MPE_MAX_PART23_BITS
+    let frame_budget = if desired_bits < max_all_gr { desired_bits } else { max_all_gr }
+    // Ensure cumulative bits + byte-alignment (at most 7 bits) fit inside `hard_bytes`.
+    let safe_hard_bits = if hard_bits >= 7u64 { hard_bits - 7u64 } else { 0u64 }
+    if frame_budget > safe_hard_bits {
+        frame_budget = safe_hard_bits
+    }
+
+    let weights = ampg_zeros_f64(total_gr)
+    let sum_w = 0.0
+    for idx in 0u64..total_gr {
+        let g = idx / n_ch
+        let w = mpe_granule_weight(spectra[idx], fmt.sr_index, bts[g])
+        weights[idx] = w
+        sum_w += w
+    }
+
+    let granules = Vec.with_capacity<MpeGrEncoded>(total_gr)
+    let rem_bits = frame_budget
+    let rem_w = sum_w
+    let used_bits_total: u64 = 0
+    for idx in 0u64..total_gr {
+        let g = idx / n_ch
+        let w = weights[idx]
+        if w <= 0.0 || rem_bits == 0 || rem_w <= 0.0 {
+            granules.push(mpe_gr_silent(bts[g]))
+        } else {
+            let share_f = rem_bits.to_f64() * (w / rem_w)
+            let share = if !std.f64.is_finite(share_f) || share_f <= 0.0 {
+                0u64
+            } else if share_f >= rem_bits.to_f64() {
+                rem_bits
+            } else {
+                share_f.to_u64()
+            }
+            let avail_hard = if safe_hard_bits > used_bits_total { safe_hard_bits - used_bits_total } else { 0u64 }
+            let gr_budget = if share < avail_hard { share } else { avail_hard }
+            let enc_gr = mpe_encode_granule(tbl, spectra[idx], bts[g], fmt.sr_index, gr_budget)
+            let spent = enc_gr.info.part2_3_length.to_u64()
+            used_bits_total += spent
+            rem_bits = if rem_bits > spent { rem_bits - spent } else { 0u64 }
+            rem_w -= w
+            granules.push(move enc_gr)
+        }
+    }
+
+    let main_data = mpe_write_main_data(tbl, fmt, granules)?
+    let side_info = mpe_write_side_info(fmt, avail_res, granules)?
+    let prefix = std.bytes.Bytes.with_capacity(header_len)
+    mpe_pack_header(fmt, fmt.br_index, padded, ms_stereo, mut prefix)
+    if fmt.crc {
+        let crc = mpe_compute_crc16(prefix.view_of(), side_info)
+        prefix.push_u16_be(crc)
+    }
+    prefix.push_bytes(side_info)
+
+    for b in main_data {
+        staged.payload.push(b)
+    }
+    staged.pending.push(MpePendingFrame {
+        prefix: std.bytes.Bytes.into_vec(move prefix)
+        slot_len
+        timing
+        side_data: move side_data
+    })
+    staged.pending_slot_sum += slot_len
+    staged.frames_queued += 1u64
+    if !is_flush {
+        staged.samples_in += MPE_FRAME_LEN
+        staged.has_input = true
+    }
+
+    // Cap unused trailing reservoir slack to `max_res` by appending zero ancillary bytes.
+    let free_after = staged.pending_slot_sum - staged.payload.len()
+    if free_after > max_res {
+        let pad_n = free_after - max_res
+        for _ in 0u64..pad_n {
+            staged.payload.push(0u8)
+        }
+    }
+
+    mpe_drain_ready(limits, mut staged, mut emitted, mut out_bytes_used)?
+}
+
+/// Emits all pending frames whose `slot_len` bytes are now present in `staged.payload`.
+priv fn mpe_drain_ready(
+    limits: media.core.Limits,
+    mut staged: MpeEncState,
+    mut emitted: Vec<media.core.Packet>,
+    mut out_bytes_used: u64,
+) fails { media.core.Error } {
+    let consumed_frames: u64 = 0
+    let consumed_bytes: u64 = 0
+    let avail = staged.payload.len()
+    while consumed_frames < staged.pending.len() {
+        let sl = staged.pending[consumed_frames].slot_len
+        if avail - consumed_bytes < sl {
+            break
+        }
+        let pref_len = staged.pending[consumed_frames].prefix.len()
+        let pkt_len = mpe_checked_add(pref_len, sl, limits.max_packet_bytes)?
+        let sd_len = mpe_measure_sd(staged.pending[consumed_frames].side_data, 0u64, 0u64, limits)?.1
+        out_bytes_used = mpe_checked_add(out_bytes_used, pkt_len, limits.max_output_bytes)?
+        out_bytes_used = mpe_checked_add(out_bytes_used, sd_len, limits.max_output_bytes)?
+        let frame_buf = std.bytes.Bytes.with_capacity(pkt_len)
+        frame_buf.push_bytes(staged.pending[consumed_frames].prefix)
+        frame_buf.push_bytes(staged.payload[consumed_bytes..(consumed_bytes + sl)])
+        emitted.push(media.core.Packet {
+            stream_index: 0
+            timing: staged.pending[consumed_frames].timing
+            keyframe: true
+            data: std.bytes.Bytes.into_vec(move frame_buf)
+            side_data: mpe_clone_sd_list(staged.pending[consumed_frames].side_data)
+        })
+        consumed_bytes += sl
+        consumed_frames += 1u64
+        staged.frames_emitted += 1u64
+        staged.bytes_emitted += pkt_len
+    }
+    if consumed_frames > 0 {
+        let rem_pending = Vec.with_capacity<MpePendingFrame>(staged.pending.len() - consumed_frames)
+        for i in consumed_frames..staged.pending.len() {
+            rem_pending.push(MpePendingFrame {
+                prefix: mpe_clone_u8(staged.pending[i].prefix)
+                slot_len: staged.pending[i].slot_len
+                timing: staged.pending[i].timing
+                side_data: mpe_clone_sd_list(staged.pending[i].side_data)
+            })
+        }
+        staged.pending = move rem_pending
+        staged.pending_slot_sum -= consumed_bytes
+        let rem_payload = mpe_clone_u8(staged.payload[consumed_bytes..avail])
+        staged.payload = move rem_payload
+    }
+}
+
+/// Validates and clamps a 1152-sample planar `f64` PCM frame, rejecting `NaN`/`Inf`.
+priv fn mpe_sanitize_pcm(
+    pcm: [Vec<f64>],
+    channels: u8,
+    limits: media.core.Limits,
+) -> Vec<Vec<f64>> fails { media.core.Error } {
+    let n_ch = channels.to_u64()
+    if pcm.len() != n_ch {
+        fail .InvalidArgument
+    }
+    let frame_bytes = mpe_checked_mul(mpe_checked_mul(n_ch, MPE_FRAME_LEN)?, 8u64)?
+    media.core.check_byte_limit(frame_bytes, limits.max_frame_bytes)?
+    let out = Vec.with_capacity<Vec<f64>>(n_ch)
+    for c in 0u64..n_ch {
+        if pcm[c].len() != MPE_FRAME_LEN {
+            fail .InvalidArgument
+        }
+        let ch = Vec.with_capacity<f64>(MPE_FRAME_LEN)
+        for i in 0u64..MPE_FRAME_LEN {
+            let s = pcm[c][i]
+            if !std.f64.is_finite(s) {
+                fail .InvalidArgument
+            }
+            ch.push(std.f64.clamp(s, -MPE_PCM_CLAMP, MPE_PCM_CLAMP))
+        }
+        out.push(move ch)
+    }
+    out
+}
+
+/// Computes cumulative serialized frame bytes (`prefix.len() + slot_len`) of live queued frames.
+priv fn mpe_pending_frame_bytes(st: MpeEncState) -> u64 {
+    let bytes: u64 = 0
+    for i in 0..st.pending.len() {
+        bytes += st.pending[i].prefix.len() + st.pending[i].slot_len
+    }
+    bytes
+}
+
+/// Computes the exact serialized byte length of the next frame without mutating `pad_rem`.
+priv fn mpe_next_frame_bytes(fmt: MpeFormatInfo, pad_rem: u64) -> u64 {
+    let padded = fmt.pad_rem_step > 0
+        && pad_rem + fmt.pad_rem_step.to_u64() >= fmt.sample_rate.to_u64()
+    fmt.base_frame_bytes.to_u64() + (if padded { 1u64 } else { 0u64 })
+}
+
+/// Computes cumulative pending side-data item count and byte length across queued frames.
+priv fn mpe_pending_sd_totals(st: MpeEncState) -> (u64, u64) {
+    let cnt: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..st.pending.len() {
+        let sd = st.pending[i].side_data.view_of()
+        cnt += sd.len()
+        for j in 0..sd.len() {
+            bytes += sd[j].tag.len() + sd[j].data.len()
+        }
+    }
+    (cnt, bytes)
+}
+
+/// Encodes one 1152-sample planar `f64` PCM frame (normalized `[-1.0, 1.0]`).
+/// Returns `0` or more completed MP3 frames (always `1` standalone frame when `bit_reservoir == false`).
+/// Rejects `NaN`/`Inf` samples and leaves encoder state unchanged on any error.
+pub fn Mp3Encoder.encode_frame(
+    mut enc: Mp3Encoder,
+    pcm: Vec<Vec<f64>>,
+) -> Vec<Vec<u8>> fails { media.core.Error } {
+    let next_fb = mpe_next_frame_bytes(enc.fmt, enc.state.pad_rem)
+    media.core.check_byte_limit(next_fb, enc.limits.max_packet_bytes)?
+    let pend_fb = mpe_pending_frame_bytes(enc.state)
+    let (_, pend_sd) = mpe_pending_sd_totals(enc.state)
+    let live = mpe_checked_add(pend_fb, next_fb, enc.limits.max_output_bytes)?
+    let _ = mpe_checked_add(live, pend_sd, enc.limits.max_output_bytes)?
+    let clean = mpe_sanitize_pcm(pcm, enc.fmt.channels, enc.limits)?
+    let staged = mpe_state_clone(enc.state)
+    let emitted: Vec<media.core.Packet> = []
+    let out_used: u64 = 0
+    mpe_push_frame_staged(
+        enc.fmt, enc.tbl, enc.limits, mut staged, clean, media.core.Timestamp {}, [], false, mut emitted, mut out_used,
+    )?
+    let bytes_out = Vec.with_capacity<Vec<u8>>(emitted.len())
+    for pkt in move emitted {
+        bytes_out.push(move pkt.data)
+    }
+    enc.state = move staged
+    bytes_out
+}
+
+/// Encodes one 1152-sample `media.core.AudioFrame` (`F32p`, `S16`, `F64p`, etc.), returning
+/// completed MP3 packets with original `timing` and `SideData` preserved.
+/// Leaves encoder state unchanged on any error.
+pub fn Mp3Encoder.encode_audio_frame(
+    mut enc: Mp3Encoder,
+    frame: media.core.AudioFrame,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if frame.sample_rate != enc.fmt.sample_rate || frame.sample_count != MP3_FRAME_SAMPLES {
+        fail .InvalidArgument
+    }
+    if frame.layout.channels_checked() != enc.fmt.channels.to_u32() {
+        fail .InvalidArgument
+    }
+    let frame_bytes = mpe_checked_mul(mpe_checked_mul(enc.fmt.channels.to_u64(), MPE_FRAME_LEN)?, 8u64)?
+    media.core.check_byte_limit(frame_bytes, enc.limits.max_frame_bytes)?
+    let (pend_items, pend_bytes) = mpe_pending_sd_totals(enc.state)
+    let (_, new_sd_total) = mpe_measure_sd(frame.side_data, pend_items, pend_bytes, enc.limits)?
+    // Ensure live queued reservoir frames + next frame + cumulative side data fit before cloning.
+    let next_fb = mpe_next_frame_bytes(enc.fmt, enc.state.pad_rem)
+    media.core.check_byte_limit(next_fb, enc.limits.max_packet_bytes)?
+    let pend_fb = mpe_pending_frame_bytes(enc.state)
+    let live = mpe_checked_add(pend_fb, next_fb, enc.limits.max_output_bytes)?
+    let _ = mpe_checked_add(live, new_sd_total, enc.limits.max_output_bytes)?
+    let sd_clone = mpe_clone_sd_list(frame.side_data)
+    let planar = media.resample.frame_to_planar(frame, .Little, enc.limits)?
+    let clean = mpe_sanitize_pcm(planar, enc.fmt.channels, enc.limits)?
+
+    let staged = mpe_state_clone(enc.state)
+    let emitted: Vec<media.core.Packet> = []
+    let out_used: u64 = 0
+    mpe_push_frame_staged(
+        enc.fmt, enc.tbl, enc.limits, mut staged, clean, frame.timing, move sd_clone, false, mut emitted, mut out_used,
+    )?
+    enc.state = move staged
+    emitted
+}
+
+/// Flushes buffered lookahead, filterbank delay, and bit-reservoir frames, returning completed
+/// `media.core.Packet`s (preserving any queued `timing` and `SideData`).
+/// Updates `trailing_padding_samples()` for gapless playback (`1200` with short blocks, `624` long-only).
+/// Leaves encoder state unchanged on any error.
+pub fn Mp3Encoder.flush_packets(mut enc: Mp3Encoder) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if !enc.state.has_input && enc.state.pending.is_empty() {
+        return []
+    }
+    let staged = mpe_state_clone(enc.state)
+    let emitted: Vec<media.core.Packet> = []
+    let out_used: u64 = 0
+    let n_ch = enc.fmt.channels.to_u64()
+    let delay = enc.encoder_delay_samples().to_u64()
+    // Ensure trailing padding is strictly greater than `MP3_DECODER_DELAY` (529) so standard
+    // gapless decoders (`MpegAudioDecoder`, `ffmpeg`, `mpg123`) drain cleanly.
+    let pad_frames: u64 = if enc.fmt.short_blocks { 2 } else { 1 }
+    let silent = Vec.with_capacity<Vec<f64>>(n_ch)
+    for _ in 0u64..n_ch {
+        silent.push(ampg_zeros_f64(MPE_FRAME_LEN))
+    }
+    for _ in 0u64..pad_frames {
+        mpe_push_frame_staged(
+            enc.fmt, enc.tbl, enc.limits, mut staged, silent, media.core.Timestamp {}, [], true, mut emitted, mut out_used,
+        )?
+    }
+    // Zero-pad any remaining unfilled bytes in the bit-reservoir queue and emit all pending frames.
+    if staged.pending_slot_sum > staged.payload.len() {
+        let rem = staged.pending_slot_sum - staged.payload.len()
+        for _ in 0u64..rem {
+            staged.payload.push(0u8)
+        }
+    }
+    mpe_drain_ready(enc.limits, mut staged, mut emitted, mut out_used)?
+
+    let total_emitted = staged.frames_emitted
+    let total_bytes = staged.bytes_emitted
+    let trailing = (pad_frames * MPE_FRAME_LEN - delay).to_u32()
+    enc.state = mpe_state_new(enc.fmt.channels, enc.fmt.short_blocks)
+    enc.state.frames_emitted = total_emitted
+    enc.state.bytes_emitted = total_bytes
+    enc.state.trailing_padding = trailing
+    emitted
+}
+
+/// Flushes buffered lookahead, filterbank delay, and bit-reservoir frames, returning raw MP3 frames.
+/// Leaves encoder state unchanged on any error.
+pub fn Mp3Encoder.flush(mut enc: Mp3Encoder) -> Vec<Vec<u8>> fails { media.core.Error } {
+    let pkts = enc.flush_packets()?
+    let out = Vec.with_capacity<Vec<u8>>(pkts.len())
+    for pkt in move pkts {
+        out.push(move pkt.data)
+    }
+    out
+}
+
+/// Builds a valid CBR `"Info"` (Xing/LAME-compatible) metadata frame carrying `total_frames`,
+/// `total_bytes`, `encoder_delay_samples()`, and `encoder_padding` (each 12-bit `<= 4095`).
+/// Prepend this frame before the audio frames for sample-accurate gapless playback.
+pub fn Mp3Encoder.xing_frame(
+    enc: Mp3Encoder,
+    total_frames: u32,
+    total_bytes: u32,
+    encoder_padding: u16,
+) -> Vec<u8> fails { media.core.Error } {
+    let delay = enc.encoder_delay_samples()
+    if delay > 4_095 || encoder_padding > 4_095 {
+        fail .InvalidArgument
+    }
+    // Per LAME/FFmpeg/mpg123 convention, the Info/Xing metadata frame omits the optional 2-byte
+    // CRC-16 even when audio frames are CRC-protected so the tag stays at fixed offset `4 + si`.
+    let si_bytes = enc.fmt.side_info_bytes.to_u64()
+    let xing_off = 4u64 + si_bytes
+    // `"Info"` (4) + flags (4) + frames (4) + bytes (4) + LAME tag (36) = 52 bytes.
+    let min_frame = xing_off + 52u64
+    let br_idx = enc.fmt.br_index
+    let sr64 = enc.fmt.sample_rate.to_u64()
+    let frame_bytes = (144u64 * AMPG_BITRATES_KBPS[32u64 + br_idx.to_u64()].to_u64() * 1_000u64) / sr64
+    while frame_bytes < min_frame && br_idx < 14u8 {
+        br_idx += 1u8
+        frame_bytes = (144u64 * AMPG_BITRATES_KBPS[32u64 + br_idx.to_u64()].to_u64() * 1_000u64) / sr64
+    }
+    media.core.check_byte_limit(frame_bytes, enc.limits.max_packet_bytes)?
+    media.core.check_byte_limit(frame_bytes, enc.limits.max_output_bytes)?
+
+    let frame = ampg_zeros_u8(frame_bytes)
+    let xing_fmt = MpeFormatInfo { crc: false, ..enc.fmt }
+    let hdr_buf = std.bytes.Bytes.with_capacity(4)
+    mpe_pack_header(xing_fmt, br_idx, false, false, mut hdr_buf)
+    let hdr_v = std.bytes.Bytes.into_vec(move hdr_buf)
+    for i in 0u64..4u64 {
+        frame[i] = hdr_v[i]
+    }
+    // `"Info"` tag (CBR) with flags = 0x0000_0003 (frames + bytes).
+    frame[xing_off] = 0x49u8
+    frame[xing_off + 1u64] = 0x6Eu8
+    frame[xing_off + 2u64] = 0x66u8
+    frame[xing_off + 3u64] = 0x6Fu8
+    frame[xing_off + 7u64] = 0x03u8
+    let f_at = xing_off + 8u64
+    frame[f_at] = ((total_frames >> 24) & 0xFFu32).to_u8()
+    frame[f_at + 1u64] = ((total_frames >> 16) & 0xFFu32).to_u8()
+    frame[f_at + 2u64] = ((total_frames >> 8) & 0xFFu32).to_u8()
+    frame[f_at + 3u64] = (total_frames & 0xFFu32).to_u8()
+    let b_at = xing_off + 12u64
+    frame[b_at] = ((total_bytes >> 24) & 0xFFu32).to_u8()
+    frame[b_at + 1u64] = ((total_bytes >> 16) & 0xFFu32).to_u8()
+    frame[b_at + 2u64] = ((total_bytes >> 8) & 0xFFu32).to_u8()
+    frame[b_at + 3u64] = (total_bytes & 0xFFu32).to_u8()
+
+    // 36-byte LAME-compatible extension block (`"LAME3.100"` version prefix + gapless delay/padding).
+    let lame_at = xing_off + 16u64
+    let tag: [u8; 9] = [0x4Cu8, 0x41u8, 0x4Du8, 0x45u8, 0x33u8, 0x2Eu8, 0x31u8, 0x30u8, 0x30u8]
+    for i in 0u64..9u64 {
+        frame[lame_at + i] = tag[i]
+    }
+    // Tag revision 0, VBR method 1 (CBR).
+    frame[lame_at + 9u64] = 0x01u8
+    // Encoding flags: `nogap` clear; bitrate byte (clamped to 255 for 320 kbps per LAME spec).
+    frame[lame_at + 20u64] = if enc.fmt.bitrate_kbps > 255 { 255u8 } else { enc.fmt.bitrate_kbps.to_u8() }
+    let d16 = delay.to_u16()
+    frame[lame_at + 21u64] = ((d16 >> 4) & 0xFFu16).to_u8()
+    frame[lame_at + 22u64] = (((d16 & 0x0Fu16) << 4) | ((encoder_padding >> 8) & 0x0Fu16)).to_u8()
+    frame[lame_at + 23u64] = (encoder_padding & 0xFFu16).to_u8()
+    // Info-tag CRC-16 over bytes `0..(lame_at + 34)` (big-endian).
+    let info_crc = mpe_lame_info_crc(frame[0..(lame_at + 34u64)])
+    frame[lame_at + 34u64] = ((info_crc >> 8) & 0xFFu16).to_u8()
+    frame[lame_at + 35u64] = (info_crc & 0xFFu16).to_u8()
+    frame
+}

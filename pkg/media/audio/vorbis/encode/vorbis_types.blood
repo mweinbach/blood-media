@@ -1,0 +1,536 @@
+/// Xiph.Org Vorbis I encoder types, options, exact `float32_pack`, length-limited Huffman
+/// builder, and leftmost-assigned Vorbis codebook encoding (Vorbis I §3 & §9).
+namespace media.audio
+
+priv const VBE_PART_SIZE: u64 = 16
+priv const VBE_NUM_CLASSES: u64 = 8
+priv const VBE_NUM_PASSES: u64 = 8
+priv const VBE_FLOOR_MULT: u8 = 2
+priv const VBE_FLOOR_RANGE: i32 = 128
+priv const VBE_FLOOR_RANGE_BITS: u8 = 7
+priv const VBE_MAX_RES_QUANT: i32 = 1_704_037
+priv const VBE_PCM_CLAMP: f64 = 1.0e4
+priv const VBE_HUFF_MAX_LEN: u8 = 20
+
+/// Mixed-radix balanced-digit parameters across the 8 Vorbis residue cascade passes.
+priv const VBE_PASS_RADIX: [u32; 8] = [3, 3, 3, 5, 5, 9, 17, 33]
+priv const VBE_PASS_STEP: [i32; 8] = [1, 3, 9, 27, 135, 675, 6_075, 103_275]
+priv const VBE_PASS_DIM: [u32; 8] = [4, 4, 4, 2, 2, 1, 1, 1]
+priv const VBE_CLASS_MAX_ABS: [i32; 8] = [0, 1, 4, 13, 67, 337, 3_037, 1_704_037]
+priv const VBE_CLASS_CASCADE: [u8; 8] = [0x00, 0x01, 0x03, 0x07, 0x0F, 0x1F, 0x3F, 0xFF]
+
+/// Configuration options for opening a [`VorbisEncoder`].
+@derive(Show)
+pub struct VorbisEncodeOptions {
+    /// Output sampling rate in Hz (`8_000..=192_000`, default `48_000`).
+    pub sample_rate: u32 = 48_000
+    /// Channel count (`1..=8`, default `2`, standard SMPTE/WAV input order).
+    pub channels: u8 = 2
+    /// VBR quality in `-0.1..=1.0` (default `0.5`, ignored when `bitrate_bps > 0`).
+    pub quality: f32 = 0.5
+    /// Optional ABR target bitrate in bits per second (`0` selects VBR via `quality`).
+    pub bitrate_bps: u32 = 0
+    /// Short MDCT block size (power of 2 in `64..=8192`, `<= blocksize_1`, default `256`).
+    pub blocksize_0: u16 = 256
+    /// Long MDCT block size (power of 2 in `64..=8192`, `>= blocksize_0`, default `2048`).
+    pub blocksize_1: u16 = 2_048
+    /// Enables Mapping 0 square-polar stereo coupling when `channels == 2`.
+    pub coupled_stereo: bool = true
+    /// Vendor string written into the Vorbis comment header (`\x03vorbis`).
+    pub vendor: str = "blood-media vorbis"
+    /// Resource bounds enforced across headers, PCM frames, packets, output bytes, and side data.
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Returns default [`VorbisEncodeOptions`] (48 kHz, stereo, quality `0.5`, 256/2048 blocks).
+pub fn VorbisEncodeOptions.default() -> VorbisEncodeOptions {
+    VorbisEncodeOptions {}
+}
+
+/// Compact validated Vorbis stream parameters (`<= 64` bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct VbeFormatInfo {
+    priv sample_rate: u32
+    priv bitrate_nominal: i32
+    priv bitrate_bps: u32
+    priv blocksize_0: u16
+    priv blocksize_1: u16
+    priv exp_0: u8
+    priv exp_1: u8
+    priv channels: u8
+    priv dual_mode: bool
+    priv coupled_stereo: bool
+    priv mode_bits: u8
+}
+
+/// One Vorbis codebook with precomputed LSB-ready bit-reversed codewords and VQ metadata.
+priv struct VbeCodebook {
+    priv dimensions: u32
+    priv entries: u32
+    priv lengths: Vec<u8>
+    /// Bit-reversed codewords ready to pass straight to `LsbBitWriter.write_bits_le`.
+    priv rev_codes: Vec<u32>
+    priv lookup_type: u8
+    priv min_packed: u32
+    priv delta_packed: u32
+    priv value_bits: u8
+    priv multiplicands: Vec<u32>
+}
+
+/// Static encoder codebook/floor/residue/header table bundle.
+priv struct VbeConfig {
+    priv books: Vec<VbeCodebook>
+    priv floor_short: AvorbFloor1
+    priv floor_long: AvorbFloor1
+    priv floor_short_rangebits: u8
+    priv floor_long_rangebits: u8
+    /// Flattened `[class * 8 + pass]` holding codebook index or `-1`.
+    priv res_books: Vec<i16>
+    priv ident_pkt: Vec<u8>
+    priv comment_pkt: Vec<u8>
+    priv setup_pkt: Vec<u8>
+}
+
+/// Compact timing anchor stored from the first caller `AudioFrame` (`<= 64` bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct VbeTimingAnchor {
+    priv has_pts: bool
+    priv base_pts: i64
+    priv time_base: media.core.Rational
+}
+
+/// Complete mutable encoder state cloned prior to mutation for atomic error handling.
+priv struct VbeEncState {
+    /// Per-channel PCM sample FIFO in Vorbis I §4.3.9 stream order, starting at `buf_start`.
+    priv pcm_buf: Vec<Vec<f64>>
+    priv buf_start: u64
+    priv total_samples: u64
+    priv center: u64
+    priv has_prev: bool
+    priv prev_long: bool
+    priv cur_long: bool
+    priv prev_gp: u64
+    priv last_gp: u64
+    priv prev_energy: f64
+    priv bit_reservoir: i64
+    priv pending_sd: Vec<media.core.SideData>
+    priv has_anchor: bool
+    priv anchor: VbeTimingAnchor
+}
+
+/// Stateful pure-Blood Xiph.Org Vorbis I encoder (Floor 1, Residue 1 multi-pass cascade,
+/// Mapping 0 with optional square-polar stereo coupling, and dual-blocksize MDCT switching).
+pub struct VorbisEncoder {
+    priv fmt: VbeFormatInfo
+    priv target_scale: f64
+    priv limits: media.core.Limits
+    priv cfg: VbeConfig
+    priv mdct_0: media.dsp.MdctPlan
+    priv mdct_1: media.dsp.MdctPlan
+    priv state: VbeEncState
+}
+
+/// Checked `u64` addition bounded by `limit`.
+priv fn vbe_checked_add(a: u64, b: u64, limit: u64) -> u64 fails { media.core.Error } {
+    if b > limit || a > limit - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+/// Checked `i64` addition returning `.LimitExceeded` on overflow.
+priv fn vbe_checked_add_i64(a: i64, b: i64) -> i64 fails { media.core.Error } {
+    let max_i: i64 = 9_223_372_036_854_775_807i64
+    let min_i: i64 = -9_223_372_036_854_775_807i64 - 1i64
+    if b > 0 && a > max_i - b {
+        fail .LimitExceeded
+    }
+    if b < 0 && a < min_i - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+/// Clones a `Vec<f64>`.
+priv fn vbe_clone_f64(src: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(src.len())
+    for v in src {
+        out.push(v)
+    }
+    out
+}
+
+/// Clones a `Vec<u8>`.
+priv fn vbe_clone_u8(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+/// Clones a `media.core.Limits` value.
+priv fn vbe_copy_limits(l: media.core.Limits) -> media.core.Limits {
+    media.core.Limits { ..l }
+}
+
+/// Clones a `Vec<media.core.SideData>`.
+priv fn vbe_clone_sd(items: [media.core.SideData]) -> Vec<media.core.SideData> {
+    let out = Vec.with_capacity<media.core.SideData>(items.len())
+    for i in 0..items.len() {
+        out.push(media.core.SideData {
+            kind: items[i].kind
+            tag: items[i].tag.clone()
+            data: vbe_clone_u8(items[i].data)
+        })
+    }
+    out
+}
+
+/// Validates and measures cumulative `(item_count, total_bytes)` (incl. `tag.len()`) for `items`.
+priv fn vbe_measure_sd(
+    items: [media.core.SideData],
+    base_items: u64,
+    base_bytes: u64,
+    limits: media.core.Limits,
+) -> (u64, u64) fails { media.core.Error } {
+    let cnt = vbe_checked_add(base_items, items.len(), limits.max_side_data_items)?
+    let total = base_bytes
+    for i in 0..items.len() {
+        total = vbe_checked_add(total, items[i].tag.len(), limits.max_side_data_bytes)?
+        total = vbe_checked_add(total, items[i].data.len(), limits.max_side_data_bytes)?
+    }
+    (cnt, total)
+}
+
+/// Creates a fresh zero-initialized `VbeEncState`.
+priv fn vbe_state_new(channels: u8) -> VbeEncState {
+    let n_ch = channels.to_u64()
+    let pcm_buf = Vec.with_capacity<Vec<f64>>(n_ch)
+    for _ in 0u64..n_ch {
+        pcm_buf.push([])
+    }
+    VbeEncState {
+        pcm_buf: move pcm_buf
+        buf_start: 0
+        total_samples: 0
+        center: 0
+        has_prev: false
+        prev_long: false
+        cur_long: false
+        prev_gp: 0
+        last_gp: 0
+        prev_energy: 0.0
+        bit_reservoir: 0
+        pending_sd: []
+        has_anchor: false
+        anchor: VbeTimingAnchor {
+            has_pts: false
+            base_pts: 0
+            time_base: media.core.Rational { num: 0, den: 1 }
+        }
+    }
+}
+
+/// Clones `VbeEncState` for atomic staging prior to commit.
+priv fn vbe_state_clone(st: VbeEncState) -> VbeEncState {
+    let pcm_buf = Vec.with_capacity<Vec<f64>>(st.pcm_buf.len())
+    for c in 0..st.pcm_buf.len() {
+        pcm_buf.push(vbe_clone_f64(st.pcm_buf[c]))
+    }
+    VbeEncState {
+        pcm_buf: move pcm_buf
+        buf_start: st.buf_start
+        total_samples: st.total_samples
+        center: st.center
+        has_prev: st.has_prev
+        prev_long: st.prev_long
+        cur_long: st.cur_long
+        prev_gp: st.prev_gp
+        last_gp: st.last_gp
+        prev_energy: st.prev_energy
+        bit_reservoir: st.bit_reservoir
+        pending_sd: vbe_clone_sd(st.pending_sd)
+        has_anchor: st.has_anchor
+        anchor: st.anchor
+    }
+}
+
+/// Returns `Some(exp)` if `v == 2^exp` with `6 <= exp <= 13` (`64..=8192`).
+priv fn vbe_blocksize_exp(v: u16) -> Option<u8> {
+    if v < 64 || v > 8_192 || (v & (v - 1u16)) != 0 {
+        return .None
+    }
+    let exp: u8 = 0
+    let cur = v
+    while cur > 1u16 {
+        cur = cur >> 1
+        exp += 1u8
+    }
+    .Some(exp)
+}
+
+/// Vorbis I §9.2.2 `float32_pack`: packs `val` into Vorbis's 32-bit sign/10-bit-exp/21-bit-mantissa
+/// format (bit-exact for all integers `|val| < 2^21`).
+priv fn vbe_float32_pack(val: f64) -> u32 {
+    if val == 0.0 || !std.f64.is_finite(val) {
+        return 0
+    }
+    let sign: u32 = if val < 0.0 { 0x8000_0000u32 } else { 0u32 }
+    let a = std.f64.abs(val)
+    let e = std.f64.floor(std.f64.log2(a)).to_i32_sat() - 20
+    if e < -788 {
+        return 0
+    }
+    if e > 235 {
+        return sign | (1_023u32 << 21) | 0x001F_FFFFu32
+    }
+    let m = std.f64.clamp(std.f64.round(a * std.f64.exp2((-e).to_f64())), 0.0, 2_097_152.0).to_i32_sat().to_i64()
+    if m >= (1i64 << 21) {
+        m = m >> 1
+        e += 1
+    }
+    while m > 0 && m < (1i64 << 20) && e + 788 > 0 {
+        m = m << 1
+        e -= 1
+    }
+    let biased = e + 788
+    if biased <= 0 {
+        return 0
+    }
+    if biased > 1_023 {
+        return sign | (1_023u32 << 21) | 0x001F_FFFFu32
+    }
+    sign | (biased.to_u32() << 21) | (m.to_u32() & 0x001F_FFFFu32)
+}
+
+/// Builds complete-prefix (exact Kraft sum `1.0`) Huffman codeword lengths in `1..=max_len`
+/// for `weights` (`weights.len() >= 2`, all `>= 1`).
+priv fn vbe_build_huffman_lengths(weights: [u64], max_len: u8) -> Vec<u8> fails { media.core.Error } {
+    let n = weights.len()
+    if n < 2 || max_len == 0 || max_len > 32 {
+        fail .InvalidArgument
+    }
+    let max_l = max_len.to_u64()
+    if max_l < 63 && n > (1u64 << max_l) {
+        fail .InvalidArgument
+    }
+    let total_nodes = n * 2u64 - 1u64
+    let nw = Vec.with_capacity<u64>(total_nodes)
+    let parent = Vec.with_capacity<i32>(total_nodes)
+    let alive = Vec.with_capacity<bool>(total_nodes)
+    for i in 0u64..n {
+        let w = if weights[i] == 0 { 1u64 } else { weights[i] }
+        nw.push(w)
+        parent.push(-1)
+        alive.push(true)
+    }
+    for _ in 0u64..(n - 1u64) {
+        let a: u64 = total_nodes
+        let b: u64 = total_nodes
+        for i in 0u64..nw.len() {
+            if !alive[i] {
+                continue
+            }
+            if a == total_nodes || nw[i] < nw[a] {
+                b = a
+                a = i
+            } else if b == total_nodes || nw[i] < nw[b] {
+                b = i
+            }
+        }
+        let pid = nw.len().to_i32()
+        let sum = if nw[a] > std.u64.MAX - nw[b] { std.u64.MAX } else { nw[a] + nw[b] }
+        nw.push(sum)
+        parent.push(-1)
+        alive.push(true)
+        alive[a] = false
+        alive[b] = false
+        parent[a] = pid
+        parent[b] = pid
+    }
+
+    let lens = Vec.with_capacity<u8>(n)
+    let any_over = false
+    for i in 0u64..n {
+        let d: u64 = 0
+        let cur = i.to_i32()
+        while parent[cur.to_u64()] >= 0 {
+            d += 1u64
+            cur = parent[cur.to_u64()]
+        }
+        if d > max_l {
+            d = max_l
+            any_over = true
+        }
+        lens.push(d.to_u8())
+    }
+
+    if any_over {
+        let target = 1u64 << max_l
+        let kraft: u64 = 0
+        for i in 0u64..n {
+            kraft += 1u64 << (max_l - lens[i].to_u64())
+        }
+        // Phase 1: lengthen deepest leaves `< max_len` until `kraft <= target`.
+        while kraft > target {
+            let best: u64 = n
+            for i in 0u64..n {
+                if lens[i] >= max_len {
+                    continue
+                }
+                if best == n || lens[i] > lens[best] || (lens[i] == lens[best] && weights[i] < weights[best]) {
+                    best = i
+                }
+            }
+            if best == n {
+                fail .Malformed
+            }
+            lens[best] += 1u8
+            kraft -= 1u64 << (max_l - lens[best].to_u64())
+        }
+        // Phase 2: shorten leaves matching remaining deficit `target - kraft` (preferring high weight).
+        while kraft < target {
+            let need = target - kraft
+            let best: u64 = n
+            let best_add: u64 = 0
+            for i in 0u64..n {
+                if lens[i] <= 1u8 {
+                    continue
+                }
+                let add = 1u64 << (max_l - lens[i].to_u64())
+                if add <= need {
+                    if best == n || add > best_add || (add == best_add && weights[i] > weights[best]) {
+                        best = i
+                        best_add = add
+                    }
+                }
+            }
+            if best == n {
+                fail .Malformed
+            }
+            lens[best] -= 1u8
+            kraft += best_add
+        }
+    }
+    lens
+}
+
+/// Assigns Vorbis I §3.2.1 entry-order leftmost codewords and returns their LSB-first bit-reversed
+/// encodings (`rev = entry.reverse_bits() >> (32 - len)`), verifying exact Kraft sum `1.0`.
+priv fn vbe_assign_vorbis_codes(lengths: [u8]) -> Vec<u32> fails { media.core.Error } {
+    let n = lengths.len()
+    let rev_codes = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n {
+        rev_codes.push(0u32)
+    }
+    let marker = Vec.with_capacity<u64>(33)
+    marker.push(1u64)
+    for _ in 1u64..33u64 {
+        marker.push(0u64)
+    }
+    let full_space = 1u64 << 32u64
+    let used: u64 = 0
+    for sym in 0u64..n {
+        let len = lengths[sym]
+        if len == 0 || len > 32u8 {
+            fail .Malformed
+        }
+        let l64 = len.to_u64()
+        let weight = 1u64 << (32u64 - l64)
+        if weight > full_space - used {
+            fail .Malformed
+        }
+        used += weight
+        let entry = marker[l64]
+        if entry >= (1u64 << l64) {
+            fail .Malformed
+        }
+        let k = l64
+        while k >= 1u64 {
+            if (marker[k] & 1u64) != 0 {
+                marker[k] = marker[k - 1u64] << 1u64
+                break
+            }
+            marker[k] += 1u64
+            k -= 1u64
+        }
+        let prev = entry
+        for d in (l64 + 1u64)..33u64 {
+            if (marker[d] >> 1u64) == prev {
+                prev = marker[d]
+                marker[d] = marker[d - 1u64] << 1u64
+            } else {
+                break
+            }
+        }
+        let rev = entry.to_u32().reverse_bits() >> (32u32 - len.to_u32())
+        rev_codes[sym] = rev
+    }
+    if used != full_space {
+        fail .Malformed
+    }
+    rev_codes
+}
+
+/// Validates [`VorbisEncodeOptions`] against `options.limits`, returning `(fmt, target_scale)`.
+priv fn vbe_validate_options(options: VorbisEncodeOptions) -> (VbeFormatInfo, f64) fails { media.core.Error } {
+    if options.sample_rate < 8_000 || options.sample_rate > 192_000 {
+        fail .InvalidArgument
+    }
+    if options.sample_rate > options.limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    if options.channels < 1 || options.channels > 8 {
+        fail .InvalidArgument
+    }
+    if options.channels.to_u16() > options.limits.max_channels {
+        fail .LimitExceeded
+    }
+    if !std.f32.is_finite(options.quality) || options.quality < -0.1f32 || options.quality > 1.0f32 {
+        fail .InvalidArgument
+    }
+    let .Some(exp_0) = vbe_blocksize_exp(options.blocksize_0) else { fail .InvalidArgument }
+    let .Some(exp_1) = vbe_blocksize_exp(options.blocksize_1) else { fail .InvalidArgument }
+    if exp_0 > exp_1 {
+        fail .InvalidArgument
+    }
+    if options.vendor.len() > std.u32.MAX_U64 {
+        fail .LimitExceeded
+    }
+    let comment_len = vbe_checked_add(16u64, options.vendor.len(), options.limits.max_extradata_bytes)?
+    let hdr01_len = vbe_checked_add(30u64, comment_len, options.limits.max_extradata_bytes)?
+    // Setup header (15 codebooks + floor/residue/mapping/mode) is always strictly > 64 bytes.
+    let _ = vbe_checked_add(hdr01_len, 64u64, options.limits.max_extradata_bytes)?
+
+    let frame_bytes = avorb_checked_mul(
+        avorb_checked_mul(options.channels.to_u64(), options.blocksize_1.to_u64())?,
+        8u64,
+    )?
+    media.core.check_byte_limit(frame_bytes, options.limits.max_frame_bytes)?
+
+    let q = std.f64.clamp(options.quality.to_f64(), -0.1, 1.0)
+    let target_scale = 16.0 * std.f64.exp2(5.0 * (q + 0.1))
+    let bitrate_nominal: i32 = if options.bitrate_bps > 0 {
+        if options.bitrate_bps > 2_000_000_000u32 { 2_000_000_000i32 } else { options.bitrate_bps.to_i32() }
+    } else {
+        let per_ch = 24_000.0 * std.f64.exp2(3.2 * (q + 0.1))
+        let est = per_ch * options.channels.to_f64() * (options.sample_rate.to_f64() / 48_000.0)
+        std.f64.clamp(est, 8_000.0, 2_000_000.0).to_i32_sat()
+    }
+    let dual_mode = exp_0 < exp_1
+    let fmt = VbeFormatInfo {
+        sample_rate: options.sample_rate
+        bitrate_nominal
+        bitrate_bps: options.bitrate_bps
+        blocksize_0: options.blocksize_0
+        blocksize_1: options.blocksize_1
+        exp_0
+        exp_1
+        channels: options.channels
+        dual_mode
+        coupled_stereo: options.coupled_stereo && options.channels == 2
+        mode_bits: if dual_mode { 1 } else { 0 }
+    }
+    (fmt, target_scale)
+}
