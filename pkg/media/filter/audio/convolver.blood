@@ -1,0 +1,488 @@
+/// Partitioned overlap-save FFT convolution (`convolver` / 2-input `afir`) audio filter
+/// delegating to `media.dsp.OverlapSaveConvolver`.
+namespace media.filter
+
+/// Configuration for `convolver` / `afir`.
+@derive(Show)
+pub struct ConvolverOptions {
+    /// Optional inline impulse response (either 1 channel broadcast to all, or per-channel via `/`).
+    /// When empty, expects an impulse-response `AudioFrame` on input pad `1` (`afir` mode).
+    pub ir: Vec<Vec<f64>> = []
+    /// Optional explicit UPOLS block size (`None` selects an adaptive power-of-two `<= 256`).
+    pub block_size: Option<u64> = .None
+    pub dry: f64 = 0.0
+    pub wet: f64 = 1.0
+    pub normalize: bool = false
+    /// When `true`, `flush` also emits the `ir_len - 1` zero-padded convolution tail.
+    pub emit_tail: bool = false
+}
+
+/// Streaming state for `convolver` / `afir`.
+pub struct ConvolverState {
+    pub options: ConvolverOptions
+    priv ir: Vec<Vec<f64>>
+    priv has_ir: bool
+    priv block_size: u64
+    priv ir_len: u64
+    priv convolvers: Vec<media.dsp.OverlapSaveConvolver>
+    priv in_buf: Vec<Vec<f64>>
+    priv dry_buf: Vec<Vec<f64>>
+    priv pending_audio: Vec<media.core.AudioFrame>
+    priv sample_rate: u32
+    priv format: media.core.SampleFormat
+    priv layout: media.core.ChannelLayout
+    priv channels: u16
+    priv next_pts: i64
+    priv started: bool
+    priv flushed: bool
+    priv last_side_data: Vec<media.core.SideData>
+}
+
+priv fn fa_parse_ir_channel(raw: str, max_taps: u64) -> Vec<f64> fails { media.core.Error } {
+    let taps: Vec<f64> = []
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n {
+        while pos < n {
+            let b = raw.byte(pos)
+            if parse_is_ws(b) || b == ',' || b == '|' || b == ';' {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if pos >= n {
+            break
+        }
+        let start = pos
+        while pos < n {
+            let b = raw.byte(pos)
+            if parse_is_ws(b) || b == ',' || b == '|' || b == ';' {
+                break
+            }
+            pos += 1
+        }
+        if taps.len() >= max_taps {
+            fail .LimitExceeded
+        }
+        taps.push(fv_parse_f64(raw[start..pos])?)
+    }
+    if taps.is_empty() {
+        fail .InvalidArgument
+    }
+    taps
+}
+
+priv fn fa_parse_ir_string(raw: str, limits: media.core.Limits) -> Vec<Vec<f64>> fails { media.core.Error } {
+    media.core.check_byte_limit(raw.len(), limits.max_probe_bytes)?
+    let parts = raw.split("/")
+    if parts.is_empty() || parts.len() > limits.max_channels.to_u64() {
+        fail .LimitExceeded
+    }
+    let max_taps = limits.max_frame_bytes / 64
+    let out: Vec<Vec<f64>> = Vec.with_capacity(parts.len())
+    for p in parts {
+        out.push(fa_parse_ir_channel(p, max_taps)?)
+    }
+    let expected = out[0].len()
+    for c in 1u64..out.len() {
+        if out[c].len() != expected {
+            fail .InvalidArgument
+        }
+    }
+    out
+}
+
+/// Parses `convolver` / `afir` filter arguments (`ir`, `block_size`, `dry`, `wet`, `mix`, `normalize`, `tail`).
+pub fn parse_convolver_args(
+    args: [Arg],
+    limits: media.core.Limits,
+) -> ConvolverOptions fails { media.core.Error } {
+    let opts = ConvolverOptions {}
+    for arg in args {
+        match arg.key {
+            .None => {
+                if !opts.ir.is_empty() {
+                    fail .InvalidArgument
+                }
+                opts.ir = fa_parse_ir_string(arg.value, limits)?
+            }
+            .Some(k) => match std.text.ascii_lower_str(k) {
+                "ir" => opts.ir = fa_parse_ir_string(arg.value, limits)?
+                "block_size" | "minp" => {
+                    let b = fv_parse_u64(arg.value)?
+                    if b == 0 { fail .InvalidArgument }
+                    if b > limits.max_frame_bytes / 32 { fail .LimitExceeded }
+                    opts.block_size = .Some(b)
+                }
+                "dry" => opts.dry = fv_parse_f64(arg.value)?
+                "wet" => opts.wet = fv_parse_f64(arg.value)?
+                "mix" => {
+                    let m = fv_parse_f64(arg.value)?
+                    if m < 0.0 || m > 1.0 { fail .InvalidArgument }
+                    opts.wet = m
+                    opts.dry = 1.0 - m
+                }
+                "normalize" => opts.normalize = parse_bool(arg.value)?
+                "tail" | "emit_tail" => opts.emit_tail = parse_bool(arg.value)?
+                _ => fail .InvalidArgument
+            }
+        }
+    }
+    opts
+}
+
+priv fn fa_normalize_ir(mut ir: Vec<Vec<f64>>) {
+    let peak_e: f64 = 0.0
+    for ch in ir {
+        let e: f64 = 0.0
+        for s in ch {
+            e += s * s
+        }
+        let rms = std.f64.sqrt(e)
+        if rms > peak_e {
+            peak_e = rms
+        }
+    }
+    if peak_e > 1e-12 {
+        let inv = 1.0 / peak_e
+        for c in 0u64..ir.len() {
+            for i in 0u64..ir[c].len() {
+                ir[c][i] *= inv
+            }
+        }
+    }
+}
+
+/// Creates a new `ConvolverState`.
+pub fn ConvolverState.new(move options: ConvolverOptions) -> ConvolverState {
+    let ir = options.ir.clone()
+    let has_ir = !ir.is_empty()
+    let ir_len = if has_ir { ir[0].len() } else { 0u64 }
+    if has_ir && options.normalize {
+        fa_normalize_ir(mut ir)
+    }
+    ConvolverState {
+        options: move options
+        ir: move ir
+        has_ir
+        block_size: 0
+        ir_len
+        convolvers: []
+        in_buf: []
+        dry_buf: []
+        pending_audio: []
+        sample_rate: 0
+        format: .Unknown
+        layout: .Unspecified { channels: 0 }
+        channels: 0
+        next_pts: 0
+        started: false
+        flushed: false
+        last_side_data: []
+    }
+}
+
+priv fn fa_next_pow2_cap(n: u64, cap: u64) -> u64 {
+    let target = if n < 16 { 16 } else if n > cap { cap } else { n }
+    let p: u64 = 1
+    while p < target && p < cap {
+        p = p << 1
+    }
+    p
+}
+
+priv fn fa_conv_init(
+    mut state: ConvolverState,
+    sample_rate: u32,
+    format: media.core.SampleFormat,
+    layout: media.core.ChannelLayout,
+    channels: u16,
+    hint_samples: u64,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if !std.f64.is_finite(state.options.dry) || !std.f64.is_finite(state.options.wet) {
+        fail .InvalidArgument
+    }
+    if !state.has_ir || state.ir.is_empty() || state.ir[0].is_empty() {
+        fail .InvalidArgument
+    }
+    let ir_len = state.ir[0].len()
+    for c in 1u64..state.ir.len() {
+        if state.ir[c].len() != ir_len {
+            fail .InvalidArgument
+        }
+    }
+    let ch = channels.to_u64()
+    if ch == 0 || (state.ir.len() != 1 && state.ir.len() != ch) {
+        fail .InvalidArgument
+    }
+    let bs = match state.options.block_size {
+        .Some(b) => {
+            if b == 0 { fail .InvalidArgument }
+            b
+        }
+        .None => if hint_samples > 0 && hint_samples <= 256 && (hint_samples & (hint_samples - 1)) == 0 {
+            hint_samples
+        } else {
+            fa_next_pow2_cap(hint_samples, 256)
+        }
+    }
+    let per_ch_limit = limits.max_frame_bytes / ch
+    if per_ch_limit == 0 {
+        fail .LimitExceeded
+    }
+    let ch_limits = media.core.Limits { max_frame_bytes: per_ch_limit, ..limits }
+    let convs: Vec<media.dsp.OverlapSaveConvolver> = Vec.with_capacity(ch)
+    let ib: Vec<Vec<f64>> = Vec.with_capacity(ch)
+    let db: Vec<Vec<f64>> = Vec.with_capacity(ch)
+    for c in 0u64..ch {
+        let ir_ch = if state.ir.len() == 1 { 0u64 } else { c }
+        convs.push(media.dsp.OverlapSaveConvolver.new(state.ir[ir_ch], bs, ch_limits)?)
+        ib.push([])
+        db.push([])
+    }
+    state.ir_len = ir_len
+    state.block_size = bs
+    state.convolvers = move convs
+    state.in_buf = move ib
+    state.dry_buf = move db
+    state.sample_rate = sample_rate
+    state.format = format
+    state.layout = layout
+    state.channels = channels
+}
+
+priv fn fa_conv_drain_blocks(
+    mut state: ConvolverState,
+    limits: media.core.Limits,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    let ch = state.channels.to_u64()
+    if ch == 0 || state.block_size == 0 {
+        return .None
+    }
+    let avail = state.in_buf[0].len()
+    let bs = state.block_size
+    let blocks = avail / bs
+    if blocks == 0 {
+        return .None
+    }
+    let emit = blocks * bs
+    let out_planar: Vec<Vec<f64>> = Vec.with_capacity(ch)
+    let dry = state.options.dry
+    let wet = state.options.wet
+    for c in 0u64..ch {
+        let out_c: Vec<f64> = Vec.with_capacity(emit)
+        for b in 0u64..blocks {
+            let off = b * bs
+            let y = state.convolvers[c].process_block(state.in_buf[c][off..(off + bs)])?
+            for i in 0u64..bs {
+                out_c.push(wet * y[i] + dry * state.dry_buf[c][off + i])
+            }
+        }
+        let rem = avail - emit
+        let next_in: Vec<f64> = Vec.with_capacity(rem)
+        let next_dry: Vec<f64> = Vec.with_capacity(rem)
+        for i in 0u64..rem {
+            next_in.push(state.in_buf[c][emit + i])
+            next_dry.push(state.dry_buf[c][emit + i])
+        }
+        state.in_buf[c] = move next_in
+        state.dry_buf[c] = move next_dry
+        out_planar.push(move out_c)
+    }
+    let tb = media.core.Rational { num: 1, den: state.sample_rate.to_i64() }
+    let timing = media.core.Timestamp {
+        pts: .Some(state.next_pts)
+        dts: .Some(state.next_pts)
+        duration: .Some(emit.to_i64())
+        time_base: tb
+    }
+    state.next_pts = exec_checked_add_i64(state.next_pts, emit.to_i64())?
+    let frame = fa_planar_to_frame(
+        out_planar,
+        state.sample_rate,
+        state.format,
+        state.layout,
+        timing,
+        state.last_side_data.clone(),
+        limits,
+    )?
+    .Some(move frame)
+}
+
+priv fn fa_conv_push_ready(
+    mut state: ConvolverState,
+    move frame: media.core.AudioFrame,
+    limits: media.core.Limits,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    let ch = fa_validate_audio_frame(frame, limits)?
+    let planar = fa_frame_to_planar(frame, limits)?
+    if !state.started {
+        state.started = true
+        let tb = media.core.Rational { num: 1, den: frame.sample_rate.to_i64() }
+        state.next_pts = match frame.timing.pts {
+            .Some(p) => if frame.timing.time_base.is_positive() {
+                media.core.rescale_ts(p, frame.timing.time_base, tb, .NearHalfUp)?
+            } else {
+                0
+            }
+            .None => 0
+        }
+    }
+    if state.convolvers.is_empty()
+        || state.sample_rate != frame.sample_rate
+        || state.channels != ch
+        || state.format != frame.format
+        || state.layout != frame.layout
+    {
+        fa_conv_init(mut state, frame.sample_rate, frame.format, frame.layout, ch, frame.sample_count.to_u64(), limits)?
+    }
+    let cur_len = if state.in_buf.is_empty() { 0u64 } else { state.in_buf[0].len() }
+    let next_len = fv_checked_add(cur_len, frame.sample_count.to_u64())?
+    // Account for both `in_buf` and `dry_buf` (2 * 8 = 16 bytes per channel-sample).
+    media.core.check_byte_limit(fv_checked_mul(fv_checked_mul(ch.to_u64(), next_len)?, 16)?, limits.max_frame_bytes)?
+    state.last_side_data = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+    for c in 0u64..planar.len() {
+        for s in planar[c] {
+            state.in_buf[c].push(s)
+            state.dry_buf[c].push(s)
+        }
+    }
+    fa_conv_drain_blocks(mut state, limits)?
+}
+
+/// Supplies an impulse-response `AudioFrame` (2-input `afir` mode on pad `1`) and drains any queued pad-0 frames.
+pub fn ConvolverState.push_ir(
+    mut state: ConvolverState,
+    ir_frame: media.core.AudioFrame,
+    limits: media.core.Limits,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    let _ = fa_validate_audio_frame(ir_frame, limits)?
+    if ir_frame.sample_count == 0 {
+        fail .InvalidArgument
+    }
+    let ir_planar = fa_frame_to_planar(ir_frame, limits)?
+    if state.options.normalize {
+        fa_normalize_ir(mut ir_planar)
+    }
+    state.ir_len = ir_planar[0].len()
+    state.ir = move ir_planar
+    state.has_ir = true
+    state.convolvers = []
+    let out: Vec<media.core.AudioFrame> = []
+    while !state.pending_audio.is_empty() {
+        let .Some(f) = state.pending_audio.try_remove(0) else { break }
+        if fa_conv_push_ready(mut state, move f, limits)? is .Some(emitted) {
+            out.push(move emitted)
+        }
+    }
+    out
+}
+
+/// Pushes an audio frame (pad `0`). In 2-input `afir` mode before pad `1` delivers an IR, queues the frame.
+pub fn ConvolverState.process(
+    mut state: ConvolverState,
+    move frame: media.core.AudioFrame,
+    limits: media.core.Limits,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    if !std.f64.is_finite(state.options.dry) || !std.f64.is_finite(state.options.wet) {
+        fail .InvalidArgument
+    }
+    let _ = fa_validate_audio_frame(frame, limits)?
+    if !state.has_ir {
+        let max_q = GraphBounds.from_limits(limits).max_links
+        if state.pending_audio.len() >= max_q {
+            fail .LimitExceeded
+        }
+        let queued_bytes: u64 = 0
+        for item in state.pending_audio {
+            queued_bytes = fv_checked_add(queued_bytes, fv_frame_bytes(item.planes, item.side_data)?)?
+        }
+        queued_bytes = fv_checked_add(queued_bytes, fv_frame_bytes(frame.planes, frame.side_data)?)?
+        media.core.check_byte_limit(queued_bytes, limits.max_output_bytes)?
+        state.pending_audio.push(move frame)
+        return []
+    }
+    match fa_conv_push_ready(mut state, move frame, limits)? {
+        .Some(f) => [move f]
+        .None => []
+    }
+}
+
+/// Flushes any buffered partial block (and `ir_len - 1` tail samples when `options.emit_tail` is `true`).
+pub fn ConvolverState.flush(
+    mut state: ConvolverState,
+    limits: media.core.Limits,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    if state.flushed {
+        return .None
+    }
+    if !state.has_ir {
+        if !state.pending_audio.is_empty() {
+            fail .InvalidArgument
+        }
+        state.flushed = true
+        return .None
+    }
+    let ch = state.channels.to_u64()
+    if ch == 0 || state.block_size == 0 {
+        state.flushed = true
+        return .None
+    }
+    let rem = state.in_buf[0].len()
+    let tail_len = if state.options.emit_tail && state.ir_len > 1 { state.ir_len - 1 } else { 0u64 }
+    let want = fv_checked_add(rem, tail_len)?
+    if want == 0 {
+        state.flushed = true
+        return .None
+    }
+    let bs = state.block_size
+    let blocks = ((want - 1) / bs) + 1
+    let padded = fv_checked_mul(blocks, bs)?
+    // Account for both `in_buf` and `dry_buf` (16 bytes per channel-sample).
+    media.core.check_byte_limit(fv_checked_mul(fv_checked_mul(ch, padded)?, 16)?, limits.max_frame_bytes)?
+    state.flushed = true
+    let out_planar: Vec<Vec<f64>> = Vec.with_capacity(ch)
+    let dry = state.options.dry
+    let wet = state.options.wet
+    for c in 0u64..ch {
+        for _ in rem..padded {
+            state.in_buf[c].push(0.0)
+            state.dry_buf[c].push(0.0)
+        }
+        let out_c: Vec<f64> = Vec.with_capacity(want)
+        let produced: u64 = 0
+        for b in 0u64..blocks {
+            let off = b * bs
+            let y = state.convolvers[c].process_block(state.in_buf[c][off..(off + bs)])?
+            for i in 0u64..bs {
+                if produced < want {
+                    out_c.push(wet * y[i] + dry * state.dry_buf[c][off + i])
+                    produced += 1
+                }
+            }
+        }
+        state.in_buf[c] = []
+        state.dry_buf[c] = []
+        out_planar.push(move out_c)
+    }
+    let tb = media.core.Rational { num: 1, den: state.sample_rate.to_i64() }
+    let timing = media.core.Timestamp {
+        pts: .Some(state.next_pts)
+        dts: .Some(state.next_pts)
+        duration: .Some(want.to_i64())
+        time_base: tb
+    }
+    state.next_pts = exec_checked_add_i64(state.next_pts, want.to_i64())?
+    let frame = fa_planar_to_frame(
+        out_planar,
+        state.sample_rate,
+        state.format,
+        state.layout,
+        timing,
+        state.last_side_data.clone(),
+        limits,
+    )?
+    .Some(move frame)
+}

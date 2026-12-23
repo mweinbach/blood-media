@@ -1,0 +1,296 @@
+/// `aresample` audio filter delegating to `media.resample` (sinc resampling, remixing, format conversion, dithering).
+namespace media.filter
+
+/// Configuration for the `aresample` filter.
+@derive(Copy, Eq, Show)
+pub struct AresampleOptions {
+    pub sample_rate: Option<u32> = .None
+    pub format: Option<media.core.SampleFormat> = .None
+    pub layout: Option<media.core.ChannelLayout> = .None
+    pub quality: media.resample.Quality = .High
+    pub phase: media.resample.PhaseResponse = .Linear
+    pub dither: media.resample.AudioDither = .None
+    pub normalize: bool = false
+    pub include_lfe: bool = false
+}
+
+/// Streaming state for `aresample` (flushes the remaining FIR sinc tail on EOF).
+pub struct AresampleState {
+    pub options: AresampleOptions
+    priv resampler: Option<media.resample.Resampler>
+    priv ditherer: Option<media.resample.Ditherer>
+    priv configured_in_rate: u32
+    priv configured_out_rate: u32
+    priv configured_format: media.core.SampleFormat
+    priv configured_layout: media.core.ChannelLayout
+    priv configured_channels: u16
+    priv next_pts: i64
+    priv started: bool
+    priv last_side_data: Vec<media.core.SideData>
+}
+
+/// Parses `aresample` filter arguments (`sample_rate`/`osr`/`r`, `format`/`osf`/`sample_fmt`,
+/// `channel_layout`/`ocl`/`layout`, `quality`, `phase`, `dither`, `normalize`, `include_lfe`).
+pub fn parse_aresample_args(
+    args: [Arg],
+    limits: media.core.Limits,
+) -> AresampleOptions fails { media.core.Error } {
+    let opts = AresampleOptions {}
+    let saw_pos = false
+    for arg in args {
+        match arg.key {
+            .None => {
+                if saw_pos {
+                    fail .InvalidArgument
+                }
+                let r = fv_parse_u32(arg.value)?
+                if r == 0 {
+                    fail .InvalidArgument
+                }
+                if r > limits.max_sample_rate {
+                    fail .LimitExceeded
+                }
+                opts.sample_rate = .Some(r)
+                saw_pos = true
+            }
+            .Some(k) => match k {
+                "sample_rate" | "osr" | "out_sample_rate" | "r" => {
+                    let r = fv_parse_u32(arg.value)?
+                    if r == 0 {
+                        fail .InvalidArgument
+                    }
+                    if r > limits.max_sample_rate {
+                        fail .LimitExceeded
+                    }
+                    opts.sample_rate = .Some(r)
+                }
+                "format" | "osf" | "out_sample_fmt" | "sample_fmt" => {
+                    opts.format = .Some(parse_sample_format(arg.value)?)
+                }
+                "channel_layout" | "ocl" | "out_chlayout" | "out_channel_layout" | "layout" => {
+                    opts.layout = .Some(parse_channel_layout(arg.value, limits)?)
+                }
+                "quality" | "precision" => opts.quality = parse_resample_quality(arg.value)?
+                "phase" | "phase_response" => opts.phase = parse_phase_response(arg.value)?
+                "dither" | "dither_method" => opts.dither = parse_audio_dither(arg.value)?
+                "normalize" => opts.normalize = parse_bool(arg.value)?
+                "include_lfe" => opts.include_lfe = parse_bool(arg.value)?
+                _ => fail .InvalidArgument
+            }
+        }
+    }
+    opts
+}
+
+/// Creates a new `AresampleState`.
+pub fn AresampleState.new(options: AresampleOptions) -> AresampleState {
+    AresampleState {
+        options
+        resampler: .None
+        ditherer: .None
+        configured_in_rate: 0
+        configured_out_rate: 0
+        configured_format: .Unknown
+        configured_layout: .Unspecified { channels: 0 }
+        configured_channels: 0
+        next_pts: 0
+        started: false
+        last_side_data: []
+    }
+}
+
+priv fn fa_remix_fallback(
+    planar: Vec<Vec<f64>>,
+    src: media.core.ChannelLayout,
+    dst: media.core.ChannelLayout,
+    opts: media.resample.RemixOptions,
+    limits: media.core.Limits,
+) -> Vec<Vec<f64>> fails { media.core.Error } {
+    let _ = fa_check_layout_channels(src, limits)?
+    let _ = fa_check_layout_channels(dst, limits)?
+    try {
+        media.resample.remix_channels(planar, src, dst, opts, limits)?
+    } catch {
+        media.core.Error.Unsupported => {
+            let lfe = if opts.include_lfe { 0.7071067811865475 } else { 0.0 }
+            let mat = media.spatial.build_rematrix(src, dst, opts.normalize, lfe)?
+            media.spatial.apply_rematrix(mat, planar)?
+        }
+        media.core.Error.LimitExceeded => fail .LimitExceeded
+        media.core.Error.InvalidArgument => fail .InvalidArgument
+        media.core.Error.Truncated => fail .Truncated
+        media.core.Error.Malformed => fail .Malformed
+        media.core.Error.ChecksumMismatch => fail .ChecksumMismatch
+        media.core.Error.Eof => fail .Eof
+        media.core.Error.Again => fail .Again
+        media.core.Error.BufferTooSmall => fail .BufferTooSmall
+        media.core.Error.NotFound => fail .NotFound
+        media.core.Error.Io => fail .Io
+        media.core.Error.Canceled => fail .Canceled
+    }
+}
+
+/// Processes one `AudioFrame`, resampling, remixing, converting sample format, and dithering as configured.
+pub fn AresampleState.process(
+    mut state: AresampleState,
+    move frame: media.core.AudioFrame,
+    limits: media.core.Limits,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    let _ = fa_validate_audio_frame(frame, limits)?
+    let out_rate = state.options.sample_rate ?? frame.sample_rate
+    if out_rate == 0 {
+        fail .InvalidArgument
+    }
+    if out_rate > limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    let out_fmt = state.options.format ?? frame.format
+    let out_layout = state.options.layout ?? frame.layout
+    let out_ch = fa_check_layout_channels(out_layout, limits)?
+    let out_tb = media.core.Rational { num: 1, den: out_rate.to_i64() }
+
+    if !state.started {
+        state.started = true
+        state.next_pts = match frame.timing.pts {
+            .Some(p) => if frame.timing.time_base.is_positive() {
+                media.core.rescale_ts(p, frame.timing.time_base, out_tb, .NearHalfUp)?
+            } else {
+                0
+            }
+            .None => 0
+        }
+    }
+
+    let need_reinit = state.configured_in_rate != frame.sample_rate
+        || state.configured_out_rate != out_rate
+        || state.configured_channels != out_ch
+        || state.configured_format != out_fmt
+        || state.configured_layout != out_layout
+    if need_reinit {
+        let new_rs: Option<media.resample.Resampler> = if frame.sample_rate != out_rate {
+            .Some(media.resample.Resampler.new(
+                frame.sample_rate,
+                out_rate,
+                out_ch,
+                state.options.quality,
+                state.options.phase,
+                limits,
+            )?)
+        } else {
+            .None
+        }
+        let new_dith: Option<media.resample.Ditherer> = if state.options.dither != .None {
+            .Some(media.resample.Ditherer.new(state.options.dither, out_ch, out_rate, 0x5EED_CAFE, limits)?)
+        } else {
+            .None
+        }
+        state.configured_in_rate = frame.sample_rate
+        state.configured_out_rate = out_rate
+        state.configured_channels = out_ch
+        state.configured_format = out_fmt
+        state.configured_layout = out_layout
+        state.resampler = move new_rs
+        state.ditherer = move new_dith
+    }
+
+    let planar = fa_frame_to_planar(frame, limits)?
+    let remixed = if frame.layout != out_layout {
+        fa_remix_fallback(
+            planar,
+            frame.layout,
+            out_layout,
+            media.resample.RemixOptions { normalize: state.options.normalize, include_lfe: state.options.include_lfe },
+            limits,
+        )?
+    } else {
+        move planar
+    }
+
+    let resampled: Vec<Vec<f64>> = match std.mem.replace(mut state.resampler, .None) {
+        .Some(rs) => {
+            let out_buf: Vec<Vec<f64>> = []
+            try {
+                let _ = rs.process(remixed, mut out_buf)?
+            } catch {
+                e => {
+                    state.resampler = .Some(move rs)
+                    fail e
+                }
+            }
+            state.resampler = .Some(move rs)
+            move out_buf
+        }
+        .None => move remixed
+    }
+
+    let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+    state.last_side_data = sd.clone()
+    let count = if resampled.is_empty() { 0u64 } else { resampled[0].len() }
+    if count == 0 {
+        return .None
+    }
+    if count > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let next_pts = exec_checked_add_i64(state.next_pts, count.to_i64())?
+    let timing = media.core.Timestamp {
+        pts: .Some(state.next_pts)
+        dts: .Some(state.next_pts)
+        duration: .Some(count.to_i64())
+        time_base: out_tb
+    }
+    let out = fa_planar_to_frame_dithered(
+        resampled,
+        out_rate,
+        out_fmt,
+        out_layout,
+        timing,
+        move sd,
+        mut state.ditherer,
+        limits,
+    )?
+    state.next_pts = next_pts
+    .Some(move out)
+}
+
+/// Flushes the remaining polyphase FIR tail buffered inside the resampler.
+pub fn AresampleState.flush(
+    mut state: AresampleState,
+    limits: media.core.Limits,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    let .Some(rs) = std.mem.replace(mut state.resampler, .None) else {
+        return .None
+    }
+    let tail: Vec<Vec<f64>> = []
+    let count = try {
+        rs.flush(mut tail)?
+    } catch {
+        e => {
+            state.resampler = .Some(move rs)
+            fail e
+        }
+    }
+    state.resampler = .Some(move rs)
+    if count == 0 {
+        return .None
+    }
+    let out_tb = media.core.Rational { num: 1, den: state.configured_out_rate.to_i64() }
+    let timing = media.core.Timestamp {
+        pts: .Some(state.next_pts)
+        dts: .Some(state.next_pts)
+        duration: .Some(count.to_i64())
+        time_base: out_tb
+    }
+    state.next_pts = exec_checked_add_i64(state.next_pts, count.to_i64())?
+    let out = fa_planar_to_frame_dithered(
+        tail,
+        state.configured_out_rate,
+        state.configured_format,
+        state.configured_layout,
+        timing,
+        state.last_side_data.clone(),
+        mut state.ditherer,
+        limits,
+    )?
+    .Some(move out)
+}

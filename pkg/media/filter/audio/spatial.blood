@@ -1,0 +1,707 @@
+/// Spatial audio filters: `binaural`, `iamf_render` (AOMedia OAR v1.0), and `ambi_rotate`.
+namespace media.filter
+
+priv const FA_DEG_TO_RAD: f64 = 0.0174532925199432957692
+
+/// Configuration for the `binaural` HRTF renderer.
+@derive(Copy, Show)
+pub struct BinauralOptions {
+    /// Listener head yaw in degrees (positive = turned left).
+    pub yaw_deg: f64 = 0.0
+    /// Listener head pitch in degrees (positive = pitched up).
+    pub pitch_deg: f64 = 0.0
+    /// Listener head roll in degrees (positive = tilted right).
+    pub roll_deg: f64 = 0.0
+    pub ir_len: u32 = 64
+    pub interpolation: media.spatial.HrtfInterpolation = .InverseDistance
+    pub max_re: bool = true
+    /// Optional LFE fold-in gain to both ears (`0.0` default).
+    pub lfe_gain: f64 = 0.0
+}
+
+priv enum FaBinauralBackend {
+    Uninit
+    Speakers {
+        renderers: Vec<Option<media.spatial.BinauralRenderer>>
+        is_lfe: Vec<bool>
+    }
+    Ambisonic {
+        order: u8
+        ordering: media.core.AmbisonicOrder
+        norm: media.core.AmbisonicNorm
+        renderer: media.spatial.AmbisonicBinauralRenderer
+        head_rot: Option<Vec<f64>>
+    }
+}
+
+/// Streaming state for `binaural` (supports built-in or caller-supplied SOFA `HrtfSet`).
+pub struct BinauralState {
+    pub options: BinauralOptions
+    priv custom_hrtf: Option<media.spatial.HrtfSet>
+    priv backend: FaBinauralBackend
+    priv sample_rate: u32
+    priv layout: media.core.ChannelLayout
+}
+
+priv fn fa_parse_hrtf_interp(raw: str) -> media.spatial.HrtfInterpolation fails { media.core.Error } {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "nearest" | "nn" => .Nearest
+        "inverse_distance" | "idw" | "linear" => .InverseDistance
+        "barycentric" | "bary" => .Barycentric
+        _ => fail .InvalidArgument
+    }
+}
+
+/// Parses `binaural` filter arguments (`yaw`, `pitch`, `roll`, `ir_len`, `interp`, `max_re`, `lfe_gain`).
+pub fn parse_binaural_args(args: [Arg]) -> BinauralOptions fails { media.core.Error } {
+    let opts = BinauralOptions {}
+    for arg in args {
+        let .Some(k) = arg.key else {
+            fail .InvalidArgument
+        }
+        match std.text.ascii_lower_str(k) {
+            "yaw" => opts.yaw_deg = fv_parse_f64(arg.value)?
+            "pitch" => opts.pitch_deg = fv_parse_f64(arg.value)?
+            "roll" => opts.roll_deg = fv_parse_f64(arg.value)?
+            "ir_len" => {
+                let n = fv_parse_u32(arg.value)?
+                if n < 16 || n > 8_192 { fail .InvalidArgument }
+                opts.ir_len = n
+            }
+            "interp" | "interpolation" => opts.interpolation = fa_parse_hrtf_interp(arg.value)?
+            "max_re" => opts.max_re = parse_bool(arg.value)?
+            "lfe_gain" => {
+                let g = parse_gain(arg.value)?
+                opts.lfe_gain = g
+            }
+            _ => fail .InvalidArgument
+        }
+    }
+    opts
+}
+
+/// Creates a new `BinauralState` using `HrtfSet.builtin` by default.
+pub fn BinauralState.new(options: BinauralOptions) -> BinauralState {
+    BinauralState {
+        options
+        custom_hrtf: .None
+        backend: .Uninit
+        sample_rate: 0
+        layout: .Unspecified { channels: 0 }
+    }
+}
+
+/// Creates a `BinauralState` backed by a caller-supplied (e.g. SOFA-parsed) `HrtfSet`.
+pub fn BinauralState.with_hrtf(options: BinauralOptions, move hrtf: media.spatial.HrtfSet) -> BinauralState {
+    BinauralState {
+        options
+        custom_hrtf: .Some(move hrtf)
+        backend: .Uninit
+        sample_rate: 0
+        layout: .Unspecified { channels: 0 }
+    }
+}
+
+/// Computes row-major `R^T = R_x(-roll) * R_y(-pitch) * R_z(-yaw)` where
+/// `R = R_z(yaw) * R_y(pitch) * R_x(roll)` is listener head rotation in the AmbiX frame.
+priv fn fa_inv_head_rot_mat3(yaw_deg: f64, pitch_deg: f64, roll_deg: f64) -> [f64; 9] {
+    let (sy, cy) = std.f64.sin_cos(-yaw_deg * FA_DEG_TO_RAD)
+    let (sp, cp) = std.f64.sin_cos(-pitch_deg * FA_DEG_TO_RAD)
+    let (sr, cr) = std.f64.sin_cos(-roll_deg * FA_DEG_TO_RAD)
+    // Apply R_z(-yaw), then R_y(-pitch), then R_x(-roll) analytically to basis vectors.
+    [
+        cp * cy, -cp * sy, sp,
+        cr * sy + sr * sp * cy, cr * cy - sr * sp * sy, -sr * cp,
+        sr * sy - cr * sp * cy, sr * cy + cr * sp * sy, cr * cp,
+    ]
+}
+
+priv fn fa_inv_rotate_dir(dir: media.spatial.Vec3, yaw_deg: f64, pitch_deg: f64, roll_deg: f64) -> media.spatial.Vec3 {
+    let m = fa_inv_head_rot_mat3(yaw_deg, pitch_deg, roll_deg)
+    media.spatial.Vec3 {
+        x: m[0] * dir.x + m[1] * dir.y + m[2] * dir.z
+        y: m[3] * dir.x + m[4] * dir.y + m[5] * dir.z
+        z: m[6] * dir.x + m[7] * dir.y + m[8] * dir.z
+    }
+}
+
+/// Converts a single sample-slice of an Ambisonic frame into ACN/SN3D planar buffers.
+priv fn fa_ambi_to_acn_sn3d(
+    order: u8,
+    ordering: media.core.AmbisonicOrder,
+    norm: media.core.AmbisonicNorm,
+    move planar: Vec<Vec<f64>>,
+) -> Vec<Vec<f64>> fails { media.core.Error } {
+    if ordering == .Acn && norm == .Sn3d {
+        return planar
+    }
+    let k = planar.len()
+    let samples = if k == 0 { 0u64 } else { planar[0].len() }
+    let out: Vec<Vec<f64>> = Vec.with_capacity(k)
+    for _ in 0u64..k {
+        out.push(Vec.with_capacity(samples))
+    }
+    for i in 0u64..samples {
+        let slice: Vec<f64> = Vec.with_capacity(k)
+        for c in 0u64..k {
+            slice.push(planar[c][i])
+        }
+        let conv = if ordering == .Fuma {
+            media.spatial.fuma_to_acn_sn3d(order, slice)?
+        } else {
+            media.spatial.convert_norm(order, norm, .Sn3d, slice)?
+        }
+        for c in 0u64..k {
+            out[c].push(conv[c])
+        }
+    }
+    out
+}
+
+priv fn fa_ambi_from_acn_sn3d(
+    order: u8,
+    ordering: media.core.AmbisonicOrder,
+    norm: media.core.AmbisonicNorm,
+    move planar: Vec<Vec<f64>>,
+) -> Vec<Vec<f64>> fails { media.core.Error } {
+    if ordering == .Acn && norm == .Sn3d {
+        return planar
+    }
+    let k = planar.len()
+    let samples = if k == 0 { 0u64 } else { planar[0].len() }
+    let out: Vec<Vec<f64>> = Vec.with_capacity(k)
+    for _ in 0u64..k {
+        out.push(Vec.with_capacity(samples))
+    }
+    for i in 0u64..samples {
+        let slice: Vec<f64> = Vec.with_capacity(k)
+        for c in 0u64..k {
+            slice.push(planar[c][i])
+        }
+        let conv = if ordering == .Fuma {
+            media.spatial.acn_sn3d_to_fuma(order, slice)?
+        } else {
+            media.spatial.convert_norm(order, .Sn3d, norm, slice)?
+        }
+        for c in 0u64..k {
+            out[c].push(conv[c])
+        }
+    }
+    out
+}
+
+priv fn fa_validate_binaural_options(o: BinauralOptions) fails { media.core.Error } {
+    if !std.f64.is_finite(o.yaw_deg) || !std.f64.is_finite(o.pitch_deg) || !std.f64.is_finite(o.roll_deg)
+        || !std.f64.is_finite(o.lfe_gain) || o.lfe_gain < 0.0
+        || o.ir_len < 16 || o.ir_len > 8_192
+    {
+        fail .InvalidArgument
+    }
+}
+
+priv fn fa_binaural_init(
+    mut state: BinauralState,
+    sample_rate: u32,
+    layout: media.core.ChannelLayout,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    fa_validate_binaural_options(state.options)?
+    let _ = fa_check_layout_channels(layout, limits)?
+    let hrtf = match state.custom_hrtf {
+        .Some(h) => {
+            if h.sample_rate != sample_rate {
+                fail .InvalidArgument
+            }
+            h.clone()
+        }
+        .None => media.spatial.HrtfSet.builtin(sample_rate, state.options.ir_len)?
+    }
+    let has_rot = state.options.yaw_deg != 0.0 || state.options.pitch_deg != 0.0 || state.options.roll_deg != 0.0
+    match layout {
+        .Ambisonic { order, ordering, norm } => {
+            if order > media.spatial.MAX_AMBISONIC_ORDER {
+                fail .Unsupported
+            }
+            let r = media.spatial.AmbisonicBinauralRenderer.new(order, hrtf, state.options.interpolation, state.options.max_re)?
+            let rot: Option<Vec<f64>> = if has_rot {
+                let mat3 = fa_inv_head_rot_mat3(state.options.yaw_deg, state.options.pitch_deg, state.options.roll_deg)
+                .Some(media.spatial.rotation_matrix_from_mat3(order, mat3)?)
+            } else {
+                .None
+            }
+            state.backend = .Ambisonic { order, ordering, norm, renderer: move r, head_rot: move rot }
+        }
+        _ => {
+            let speakers = media.spatial.layout_speakers(layout)?
+            let renderers: Vec<Option<media.spatial.BinauralRenderer>> = Vec.with_capacity(speakers.len())
+            let is_lfe: Vec<bool> = Vec.with_capacity(speakers.len())
+            for sp in speakers {
+                is_lfe.push(sp.is_lfe)
+                if sp.is_lfe {
+                    renderers.push(.None)
+                } else {
+                    let base_dir = sp.position.to_unit_xyz()
+                    let dir = if has_rot {
+                        fa_inv_rotate_dir(base_dir, state.options.yaw_deg, state.options.pitch_deg, state.options.roll_deg)
+                    } else {
+                        base_dir
+                    }
+                    renderers.push(.Some(media.spatial.BinauralRenderer.from_hrtf(hrtf, dir, state.options.interpolation)?))
+                }
+            }
+            state.backend = .Speakers { renderers: move renderers, is_lfe: move is_lfe }
+        }
+    }
+    state.sample_rate = sample_rate
+    state.layout = layout
+}
+
+/// Renders a speaker-bed or Ambisonic `AudioFrame` to stereo binaural output.
+pub fn BinauralState.process(
+    mut state: BinauralState,
+    frame: media.core.AudioFrame,
+    limits: media.core.Limits,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    fa_validate_binaural_options(state.options)?
+    let _ = fa_validate_audio_frame(frame, limits)?
+    if (state.backend is .Uninit) || state.sample_rate != frame.sample_rate || state.layout != frame.layout {
+        fa_binaural_init(mut state, frame.sample_rate, frame.layout, limits)?
+    }
+    let planar = fa_frame_to_planar(frame, limits)?
+    let samples = frame.sample_count.to_u64()
+    let (out_l, out_r): (Vec<f64>, Vec<f64>) = match std.mem.replace(mut state.backend, .Uninit) {
+        .Speakers { renderers, is_lfe } => {
+            let acc_l: Vec<f64> = Vec.filled(samples, 0.0)
+            let acc_r: Vec<f64> = Vec.filled(samples, 0.0)
+            for c in 0u64..planar.len() {
+                if is_lfe[c] {
+                    let g = state.options.lfe_gain
+                    if g > 0.0 {
+                        for i in 0u64..samples {
+                            let v = planar[c][i] * g
+                            acc_l[i] += v
+                            acc_r[i] += v
+                        }
+                    }
+                } else if std.mem.replace(mut renderers[c], .None) is .Some(br) {
+                    let (bl, br_out) = br.process(planar[c])
+                    for i in 0u64..samples {
+                        acc_l[i] += bl[i]
+                        acc_r[i] += br_out[i]
+                    }
+                    renderers[c] = .Some(move br)
+                }
+            }
+            state.backend = .Speakers { renderers: move renderers, is_lfe: move is_lfe }
+            (move acc_l, move acc_r)
+        }
+        .Ambisonic { order, ordering, norm, renderer, head_rot } => {
+            let pair = try {
+                let acn = fa_ambi_to_acn_sn3d(order, ordering, norm, move planar)?
+                let rotated = match head_rot {
+                    .Some(rot) => media.spatial.rotate_ambisonic(order, rot, acn)?
+                    .None => move acn
+                }
+                renderer.process(rotated)?
+            } catch {
+                e => {
+                    state.backend = .Ambisonic { order, ordering, norm, renderer: move renderer, head_rot: move head_rot }
+                    fail e
+                }
+            }
+            state.backend = .Ambisonic { order, ordering, norm, renderer: move renderer, head_rot: move head_rot }
+            (move pair.0, move pair.1)
+        }
+        .Uninit => fail .InvalidArgument
+    }
+    let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+    fa_planar_to_frame([move out_l, move out_r], frame.sample_rate, frame.format, .Stereo, frame.timing, move sd, limits)?
+}
+
+/// Configuration for the `iamf_render` filter backed by `media.spatial.OarRenderer`.
+@derive(Show)
+pub struct IamfRenderOptions {
+    pub target: media.spatial.RenderTarget = .Loudspeakers { layout: .Stereo }
+    pub mix_presentation_id: Option<u32> = .None
+    pub sub_mix_index: u64 = 0
+    pub preferred_language: str = ""
+    pub yaw_deg: f64 = 0.0
+    pub pitch_deg: f64 = 0.0
+    pub roll_deg: f64 = 0.0
+    pub hrtf_ir_len: u32 = 64
+    pub normalize_headroom: bool = false
+    pub lfe_mix_level: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct FaSubstreamSlot {
+    pub id: u32
+    pub channels: u64
+}
+
+/// Streaming state for `iamf_render`.
+pub struct IamfRenderState {
+    pub options: IamfRenderOptions
+    priv descriptors: Option<media.spatial.IamfDescriptors>
+    priv custom_hrtf: Option<media.spatial.HrtfSet>
+    priv renderer: Option<media.spatial.OarRenderer>
+    priv slots: Vec<FaSubstreamSlot>
+    priv sample_rate: u32
+}
+
+/// Parses `iamf_render` filter arguments (`layout`, `mix_presentation_id`/`mix_id`, `sub_mix`,
+/// `language`, `yaw`, `pitch`, `roll`, `hrtf_ir_len`, `normalize`, `lfe_mix_level`).
+pub fn parse_iamf_render_args(
+    args: [Arg],
+    limits: media.core.Limits,
+) -> IamfRenderOptions fails { media.core.Error } {
+    let opts = IamfRenderOptions {}
+    for arg in args {
+        let .Some(k) = arg.key else {
+            opts.target = fa_parse_render_target(arg.value, limits)?
+            continue
+        }
+        match std.text.ascii_lower_str(k) {
+            "layout" | "target" | "channel_layout" => opts.target = fa_parse_render_target(arg.value, limits)?
+            "mix_presentation_id" | "mix_id" => opts.mix_presentation_id = .Some(fv_parse_u32(arg.value)?)
+            "sub_mix" | "sub_mix_index" => opts.sub_mix_index = fv_parse_u64(arg.value)?
+            "language" | "lang" => opts.preferred_language = arg.value.trim()
+            "yaw" => opts.yaw_deg = fv_parse_f64(arg.value)?
+            "pitch" => opts.pitch_deg = fv_parse_f64(arg.value)?
+            "roll" => opts.roll_deg = fv_parse_f64(arg.value)?
+            "hrtf_ir_len" | "ir_len" => {
+                let n = fv_parse_u32(arg.value)?
+                if n < 16 || n > 8_192 { fail .InvalidArgument }
+                opts.hrtf_ir_len = n
+            }
+            "normalize" | "normalize_headroom" => opts.normalize_headroom = parse_bool(arg.value)?
+            "lfe_mix_level" => opts.lfe_mix_level = parse_gain(arg.value)?
+            _ => fail .InvalidArgument
+        }
+    }
+    opts
+}
+
+priv fn fa_parse_render_target(
+    raw: str,
+    limits: media.core.Limits,
+) -> media.spatial.RenderTarget fails { media.core.Error } {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "binaural" || s == "headphones" {
+        return .Binaural
+    }
+    let layout = parse_channel_layout(s, limits)?
+    match layout {
+        .Ambisonic { order, .. } => {
+            if order > media.spatial.MAX_AMBISONIC_ORDER {
+                fail .Unsupported
+            }
+            .Ambisonics { order }
+        }
+        _ => .Loudspeakers { layout }
+    }
+}
+
+/// Creates a new `IamfRenderState` (expects `SideDataKind.IamfConfig` on input frames unless configured via `set_descriptors`).
+pub fn IamfRenderState.new(move options: IamfRenderOptions) -> IamfRenderState {
+    IamfRenderState {
+        options: move options
+        descriptors: .None
+        custom_hrtf: .None
+        renderer: .None
+        slots: []
+        sample_rate: 0
+    }
+}
+
+/// Creates an `IamfRenderState` pre-configured with `descriptors`.
+pub fn IamfRenderState.with_descriptors(
+    move options: IamfRenderOptions,
+    move descriptors: media.spatial.IamfDescriptors,
+) -> IamfRenderState {
+    IamfRenderState {
+        options: move options
+        descriptors: .Some(move descriptors)
+        custom_hrtf: .None
+        renderer: .None
+        slots: []
+        sample_rate: 0
+    }
+}
+
+/// Attaches a caller-supplied SOFA `HrtfSet` for binaural IAMF rendering.
+pub fn IamfRenderState.set_hrtf(mut state: IamfRenderState, move hrtf: media.spatial.HrtfSet) {
+    state.custom_hrtf = .Some(move hrtf)
+    state.renderer = .None
+}
+
+priv fn fa_parse_iamf_config_bytes(
+    data: [u8],
+    limits: media.core.Limits,
+) -> media.spatial.IamfDescriptors fails { media.core.Error } {
+    try {
+        media.spatial.iamf_parse_descriptors(data, limits)?
+    } catch {
+        media.core.Error.Malformed | media.core.Error.Truncated | media.core.Error.InvalidArgument
+        | media.core.Error.Unsupported => {
+            try {
+                let bx = media.spatial.IamfConfigBox.parse(data, limits)?
+                bx.to_descriptors(limits)?
+            } catch {
+                media.core.Error.Malformed | media.core.Error.Truncated | media.core.Error.InvalidArgument
+                | media.core.Error.Unsupported => {
+                    let bx = media.spatial.IamfConfigBox.parse_box(data, limits)?
+                    bx.to_descriptors(limits)?
+                }
+                media.core.Error.LimitExceeded => fail .LimitExceeded
+                media.core.Error.ChecksumMismatch => fail .ChecksumMismatch
+                media.core.Error.Eof | media.core.Error.Again | media.core.Error.BufferTooSmall
+                | media.core.Error.NotFound | media.core.Error.Io | media.core.Error.Canceled => fail .Malformed
+            }
+        }
+        media.core.Error.LimitExceeded => fail .LimitExceeded
+        media.core.Error.ChecksumMismatch => fail .ChecksumMismatch
+        media.core.Error.Eof | media.core.Error.Again | media.core.Error.BufferTooSmall
+        | media.core.Error.NotFound | media.core.Error.Io | media.core.Error.Canceled => fail .Malformed
+    }
+}
+
+priv fn fa_collect_substream_slots(desc: media.spatial.IamfDescriptors) -> Vec<FaSubstreamSlot> {
+    let seen: Set<u32> = Set.new()
+    let slots: Vec<FaSubstreamSlot> = []
+    for ae in desc.audio_elements {
+        match ae.config {
+            .ChannelBased(sc) => {
+                let idx: u64 = 0
+                for layer in sc.layers {
+                    let total_s = layer.substream_count.to_u64()
+                    let coupled = layer.coupled_substream_count.to_u64()
+                    for si in 0u64..total_s {
+                        if idx < ae.audio_substream_ids.len() {
+                            let id = ae.audio_substream_ids[idx]
+                            if seen.insert(id) {
+                                slots.push(FaSubstreamSlot { id, channels: if si < coupled { 2 } else { 1 } })
+                            }
+                            idx += 1
+                        }
+                    }
+                }
+            }
+            .SceneBased(_) | .ObjectBased(_) | .Extension { .. } => {
+                for id in ae.audio_substream_ids {
+                    if seen.insert(id) {
+                        slots.push(FaSubstreamSlot { id, channels: 1 })
+                    }
+                }
+            }
+        }
+    }
+    slots
+}
+
+priv fn fa_deg_to_mdeg(deg: f64) -> i32 fails { media.core.Error } {
+    if !std.f64.is_finite(deg) {
+        fail .InvalidArgument
+    }
+    let m = std.f64.round(deg * 1_000.0)
+    if m < -360_000_000.0 || m > 360_000_000.0 {
+        fail .InvalidArgument
+    }
+    m.to_i32()
+}
+
+priv fn fa_iamf_ensure_renderer(
+    mut state: IamfRenderState,
+    sample_rate: u32,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if state.renderer.is_some() && state.sample_rate == sample_rate {
+        return
+    }
+    let .Some(desc) = state.descriptors else {
+        fail .InvalidArgument
+    }
+    let cfg = media.spatial.OarConfig {
+        target: state.options.target
+        sample_rate
+        mix_presentation_id: state.options.mix_presentation_id
+        sub_mix_index: state.options.sub_mix_index
+        preferred_language: state.options.preferred_language.clone()
+        hrtf_ir_len: state.options.hrtf_ir_len
+        normalize_headroom: state.options.normalize_headroom
+        lfe_mix_level: state.options.lfe_mix_level
+        head_yaw_mdeg: fa_deg_to_mdeg(state.options.yaw_deg)?
+        head_pitch_mdeg: fa_deg_to_mdeg(state.options.pitch_deg)?
+        head_roll_mdeg: fa_deg_to_mdeg(state.options.roll_deg)?
+    }
+    let r = match state.custom_hrtf {
+        .Some(h) => media.spatial.OarRenderer.with_hrtf(desc, cfg, move h.clone(), limits)?
+        .None => media.spatial.OarRenderer.new(desc, cfg, limits)?
+    }
+    state.slots = fa_collect_substream_slots(desc)
+    state.renderer = .Some(move r)
+    state.sample_rate = sample_rate
+}
+
+priv fn fa_render_target_layout(target: media.spatial.RenderTarget) -> media.core.ChannelLayout {
+    match target {
+        .Loudspeakers { layout } => layout
+        .Binaural => .Stereo
+        .Ambisonics { order } => .Ambisonic { order, ordering: .Acn, norm: .Sn3d }
+    }
+}
+
+/// Renders explicit decoded `OarSubstreamPcm` buffers directly via `media.spatial.OarRenderer`.
+pub fn IamfRenderState.render_substreams(
+    mut state: IamfRenderState,
+    substreams: [media.spatial.OarSubstreamPcm],
+    parameter_blocks: [media.spatial.IamfParameterBlockObu],
+    sample_rate: u32,
+    num_samples: u64,
+    limits: media.core.Limits,
+) -> Vec<Vec<f64>> fails { media.core.Error } {
+    if state.options.hrtf_ir_len < 16 || state.options.hrtf_ir_len > 8_192
+        || !std.f64.is_finite(state.options.lfe_mix_level) || state.options.lfe_mix_level < 0.0
+    {
+        fail .InvalidArgument
+    }
+    fa_iamf_ensure_renderer(mut state, sample_rate, limits)?
+    let .Some(r) = std.mem.replace(mut state.renderer, .None) else { fail .InvalidArgument }
+    let out = try {
+        r.render_frame(substreams, parameter_blocks, num_samples)?
+    } catch {
+        e => {
+            state.renderer = .Some(move r)
+            fail e
+        }
+    }
+    state.renderer = .Some(move r)
+    out
+}
+
+/// Renders an `AudioFrame` carrying concatenated IAMF substream PCM channels (and optional
+/// `SideDataKind.IamfConfig` descriptors) to `options.target` via `OarRenderer`.
+pub fn IamfRenderState.process(
+    mut state: IamfRenderState,
+    frame: media.core.AudioFrame,
+    limits: media.core.Limits,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let _ = fa_validate_audio_frame(frame, limits)?
+    let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+    if state.descriptors.is_none() {
+        for item in sd {
+            if item.kind == .IamfConfig {
+                state.descriptors = .Some(fa_parse_iamf_config_bytes(item.data, limits)?)
+                break
+            }
+        }
+    }
+    if state.options.hrtf_ir_len < 16 || state.options.hrtf_ir_len > 8_192
+        || !std.f64.is_finite(state.options.lfe_mix_level) || state.options.lfe_mix_level < 0.0
+    {
+        fail .InvalidArgument
+    }
+    fa_iamf_ensure_renderer(mut state, frame.sample_rate, limits)?
+    let planar = fa_frame_to_planar(frame, limits)?
+    let needed: u64 = 0
+    for slot in state.slots {
+        needed += slot.channels
+    }
+    if planar.len() != needed {
+        fail .InvalidArgument
+    }
+    let substreams: Vec<media.spatial.OarSubstreamPcm> = Vec.with_capacity(state.slots.len())
+    let cursor: u64 = 0
+    for slot in state.slots {
+        let chs: Vec<Vec<f64>> = Vec.with_capacity(slot.channels)
+        for _ in 0u64..slot.channels {
+            chs.push(planar[cursor].clone())
+            cursor += 1
+        }
+        substreams.push(media.spatial.OarSubstreamPcm { audio_substream_id: slot.id, channels: move chs })
+    }
+    let pbs: Vec<media.spatial.IamfParameterBlockObu> = []
+    if state.descriptors is .Some(desc) {
+        for item in sd {
+            if item.kind == .Opaque && item.tag == "iamf:parameter_block" {
+                let (env, _) = media.spatial.iamf_parse_obu_with_descriptors(item.data, 0, desc, limits)?
+                if env.obu is .ParameterBlock(pb) {
+                    pbs.push(move pb)
+                }
+            }
+        }
+    }
+    let rendered = state.render_substreams(substreams, pbs, frame.sample_rate, frame.sample_count.to_u64(), limits)?
+    let out_layout = fa_render_target_layout(state.options.target)
+    fa_planar_to_frame(rendered, frame.sample_rate, frame.format, out_layout, frame.timing, move sd, limits)?
+}
+
+/// Configuration for the `ambi_rotate` filter (Euler angles in degrees).
+@derive(Copy, Show)
+pub struct AmbiRotateOptions {
+    pub yaw_deg: f64 = 0.0
+    pub pitch_deg: f64 = 0.0
+    pub roll_deg: f64 = 0.0
+}
+
+/// Parses `ambi_rotate` filter arguments (`yaw`, `pitch`, `roll` in degrees).
+pub fn parse_ambi_rotate_args(args: [Arg]) -> AmbiRotateOptions fails { media.core.Error } {
+    let opts = AmbiRotateOptions {}
+    let pos: u64 = 0
+    for arg in args {
+        match arg.key {
+            .None => {
+                let v = fv_parse_f64(arg.value)?
+                if pos == 0 {
+                    opts.yaw_deg = v
+                } else if pos == 1 {
+                    opts.pitch_deg = v
+                } else if pos == 2 {
+                    opts.roll_deg = v
+                } else {
+                    fail .InvalidArgument
+                }
+                pos += 1
+            }
+            .Some(k) => match std.text.ascii_lower_str(k) {
+                "yaw" => opts.yaw_deg = fv_parse_f64(arg.value)?
+                "pitch" => opts.pitch_deg = fv_parse_f64(arg.value)?
+                "roll" => opts.roll_deg = fv_parse_f64(arg.value)?
+                _ => fail .InvalidArgument
+            }
+        }
+    }
+    opts
+}
+
+/// Rotates an Ambisonic `AudioFrame` (`yaw`/`pitch`/`roll` in degrees) via
+/// `media.spatial.rotation_matrix` and `media.spatial.rotate_ambisonic`.
+pub fn apply_ambi_rotate(
+    frame: media.core.AudioFrame,
+    options: AmbiRotateOptions,
+    limits: media.core.Limits,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    if !std.f64.is_finite(options.yaw_deg) || !std.f64.is_finite(options.pitch_deg) || !std.f64.is_finite(options.roll_deg) {
+        fail .InvalidArgument
+    }
+    let _ = fa_validate_audio_frame(frame, limits)?
+    let (order, ordering, norm): (u8, media.core.AmbisonicOrder, media.core.AmbisonicNorm) = match frame.layout {
+        .Ambisonic { order, ordering, norm } => (order, ordering, norm)
+        _ => fail .InvalidArgument
+    }
+    if order > media.spatial.MAX_AMBISONIC_ORDER {
+        fail .Unsupported
+    }
+    let planar = fa_frame_to_planar(frame, limits)?
+    let acn = fa_ambi_to_acn_sn3d(order, ordering, norm, move planar)?
+    let rot = media.spatial.rotation_matrix(
+        order,
+        options.yaw_deg * FA_DEG_TO_RAD,
+        options.pitch_deg * FA_DEG_TO_RAD,
+        options.roll_deg * FA_DEG_TO_RAD,
+    )?
+    let rotated = media.spatial.rotate_ambisonic(order, rot, acn)?
+    let restored = fa_ambi_from_acn_sn3d(order, ordering, norm, move rotated)?
+    let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+    fa_planar_to_frame(restored, frame.sample_rate, frame.format, frame.layout, frame.timing, move sd, limits)?
+}
