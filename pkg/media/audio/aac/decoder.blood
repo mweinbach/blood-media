@@ -20,10 +20,12 @@ pub struct DecodeOptions {
     pub limits: media.core.Limits = media.core.Limits {}
     /// Leading PCM samples to discard across the initial decoded frame(s) for gapless playback.
     pub initial_padding: u32 = 0
-    /// When `true`, explicitly signaled HE-AAC (SBR/PS) streams decode their AAC-LC core cleanly
-    /// and surface raw `ID_FIL` SBR payloads; when `false`, they fail with `.Unsupported`.
+    /// When `true` (and `sbr_mode == .Auto`), HE-AAC (SBR/PS) streams decode their AAC-LC core
+    /// only and surface raw `ID_FIL` SBR payloads (backwards-compatible Wave 2 mode).
     pub allow_he_aac_core: bool = false
-    /// Preserved from `media.audio.DecodeConfig` (DRC companding is surfaced via `FillPayload` in Wave 2).
+    /// Controls HE-AAC SBR/PS decoding (`.Auto`, `.Downsampled`, `.CoreOnly`, or `.Reject`).
+    pub sbr_mode: SbrMode = .Auto
+    /// Preserved from `media.audio.DecodeConfig` (DRC companding is surfaced via `FillPayload`).
     pub apply_drc: bool = false
     /// Preserves incoming packet `SideData` on emitted `AudioFrame`s.
     pub preserve_spatial_side_data: bool = true
@@ -62,14 +64,21 @@ priv struct KeyedState {
     priv state: ChannelState
 }
 
-/// Stateful AAC-LC core decoder.
+/// Persistent SBR element decoder keyed by preceding `(ID_SCE/ID_CPE, tag)`.
+priv struct KeyedSbr {
+    priv kind: u8
+    priv tag: u8
+    priv sbr: SbrDecoder
+}
+
+/// Stateful AAC-LC / HE-AAC v1 (SBR) / HE-AAC v2 (PS) / AAC-LD / AAC-ELD decoder.
 pub struct Decoder {
     priv config: AudioSpecificConfig
     priv options: DecodeOptions
     priv table_index: u8
     priv frame_len: u64
     priv books: Codebooks
-    priv filterbank: Filterbank
+    priv filterbank: Option<Filterbank>
     priv states: Vec<KeyedState>
     priv cce_states: Vec<KeyedState>
     priv rng_state: u32
@@ -77,6 +86,14 @@ pub struct Decoder {
     priv has_explicit_sbr: bool
     priv has_explicit_ps: bool
     priv has_implicit_sbr: bool
+    priv sbr_active: bool
+    priv sbr_downsampled: bool
+    priv sbr_rate_hz: u32
+    priv ps_active: bool
+    priv out_sample_rate: u32
+    priv out_frame_len: u64
+    priv sbr_elems: Vec<KeyedSbr>
+    priv ld: Option<LdDecoder>
     priv last_fills: Vec<FillPayload>
     priv last_dse: Vec<DataStreamPayload>
     priv latm: LatmParser
@@ -147,6 +164,7 @@ priv fn validate_side_data(
     }
     let total: u64 = 0
     for i in 0..items.len() {
+        total = checked_add_u64(total, items[i].tag.len(), limits.max_side_data_bytes)?
         total = checked_add_u64(total, items[i].data.len(), limits.max_side_data_bytes)?
     }
     total
@@ -180,16 +198,26 @@ priv fn clone_decode_options(options: DecodeOptions) -> DecodeOptions {
         limits: media.core.Limits { ..options.limits }
         initial_padding: options.initial_padding
         allow_he_aac_core: options.allow_he_aac_core
+        sbr_mode: options.sbr_mode
         apply_drc: options.apply_drc
         preserve_spatial_side_data: options.preserve_spatial_side_data
     }
 }
 
-/// Validates that `config` is supported by this AAC-LC core decoder and within `options.limits`.
+priv fn effective_sbr_mode(options: DecodeOptions) -> SbrMode {
+    if options.sbr_mode is .Auto && options.allow_he_aac_core {
+        .CoreOnly
+    } else {
+        options.sbr_mode
+    }
+}
+
+/// Validates that `config` is supported by this decoder and within `options.limits`.
+/// Returns `(table_index, sbr_active, sbr_downsampled, sbr_rate_hz, out_sample_rate, out_frame_len)`.
 priv fn validate_decoder_config(
     config: AudioSpecificConfig,
     options: DecodeOptions,
-) -> u8 fails { media.core.Error } {
+) -> (u8, bool, bool, u32, u32, u64) fails { media.core.Error } {
     if config.sample_rate == 0 {
         fail .Malformed
     }
@@ -200,43 +228,118 @@ priv fn validate_decoder_config(
     if ch_count > options.limits.max_channels {
         fail .LimitExceeded
     }
+    if config.object_type == AOT_ER_LD || config.object_type == AOT_ER_ELD {
+        let ti = rate_to_table_index(config.sample_rate)?
+        let fl = config.frame_length().to_u64()
+        return (ti, false, false, config.sample_rate, config.sample_rate, fl)
+    }
     if config.object_type != AOT_LC {
         fail .Unsupported
     }
     if config.depends_on_core_coder || config.extension_flag {
         fail .Unsupported
     }
-    if config.is_he_aac() && !options.allow_he_aac_core {
+    let mode = effective_sbr_mode(options)
+    if config.is_he_aac() && (mode is .Reject) {
         fail .Unsupported
     }
     let frame_len = config.frame_length().to_u64()
-    if ch_count > 0 {
-        let frame_bytes = ch_count.to_u64() * frame_len * 4u64
+    let sbr_active = false
+    let sbr_downsampled = false
+    let sbr_rate_hz = config.sample_rate
+    let out_sr = config.sample_rate
+    let out_len = frame_len
+    if config.is_he_aac() && !(mode is .CoreOnly) {
+        let ext_sr = if config.extension_sample_rate > 0 {
+            config.extension_sample_rate
+        } else {
+            if config.sample_rate > options.limits.max_sample_rate / 2u32 {
+                fail .LimitExceeded
+            }
+            config.sample_rate * 2u32
+        }
+        let is_dual = ext_sr > config.sample_rate
+        let down = !is_dual || (mode is .Downsampled)
+        sbr_active = true
+        sbr_downsampled = down
+        sbr_rate_hz = ext_sr
+        out_sr = if down { config.sample_rate } else { ext_sr }
+        out_len = if down { frame_len } else { frame_len * 2u64 }
+        if out_sr > options.limits.max_sample_rate {
+            fail .LimitExceeded
+        }
+        if config.ps_present == 1 && !down && ch_count == 1 && options.limits.max_channels < 2 {
+            fail .LimitExceeded
+        }
+    }
+    let eff_ch = if sbr_active && !sbr_downsampled && config.ps_present == 1 && ch_count == 1 {
+        2u64
+    } else {
+        ch_count.to_u64()
+    }
+    if eff_ch > 0 {
+        let frame_bytes = eff_ch * out_len * 4u64
         media.core.check_byte_limit(frame_bytes, options.limits.max_frame_bytes)?
     }
-    rate_to_table_index(config.sample_rate)?
+    let ti = rate_to_table_index(config.sample_rate)?
+    (ti, sbr_active, sbr_downsampled, sbr_rate_hz, out_sr, out_len)
 }
 
-/// Creates a new AAC-LC `Decoder` configured by `config` and `options`.
+/// Creates a new AAC `Decoder` (LC, HE-AAC v1/v2, LD, or ELD) configured by `config` and `options`.
 pub fn Decoder.new(
     config: AudioSpecificConfig,
     options: DecodeOptions,
 ) -> Decoder fails { media.core.Error } {
-    let table_index = validate_decoder_config(config, options)?
+    let info = validate_decoder_config(config, options)?
+    let table_index = info.0
     let frame_len = config.frame_length().to_u64()
-    let books = build_codebooks()?
-    let filterbank = filterbank_new(config.frame_length_960, options.limits)?
     let has_explicit_sbr = config.sbr_present == 1
     let has_explicit_ps = config.ps_present == 1
     let rem_pad = options.initial_padding
     let latm_limits = media.core.Limits { ..options.limits }
+
+    if config.object_type == AOT_ER_LD || config.object_type == AOT_ER_ELD {
+        let ld_dec = LdDecoder.new(config, options)?
+        let out_sr = ld_dec.output_sample_rate()
+        let out_fl = ld_dec.output_frame_len()
+        let books = build_codebooks()?
+        return Decoder {
+            config: config.clone_config()
+            options: clone_decode_options(options)
+            table_index
+            frame_len
+            books: move books
+            filterbank: .None
+            states: []
+            cce_states: []
+            rng_state: 0x1F2E_3D4Cu32
+            remaining_padding: rem_pad
+            has_explicit_sbr
+            has_explicit_ps
+            has_implicit_sbr: false
+            sbr_active: false
+            sbr_downsampled: false
+            sbr_rate_hz: out_sr
+            ps_active: false
+            out_sample_rate: out_sr
+            out_frame_len: out_fl
+            sbr_elems: []
+            ld: .Some(move ld_dec)
+            last_fills: []
+            last_dse: []
+            latm: LatmParser.new(latm_limits)
+        }
+    }
+
+    let books = build_codebooks()?
+    let filterbank = filterbank_new(config.frame_length_960, options.limits)?
     Decoder {
         config: config.clone_config()
         options: clone_decode_options(options)
         table_index
         frame_len
         books: move books
-        filterbank: move filterbank
+        filterbank: .Some(move filterbank)
         states: []
         cce_states: []
         rng_state: 0x1F2E_3D4Cu32
@@ -244,6 +347,14 @@ pub fn Decoder.new(
         has_explicit_sbr
         has_explicit_ps
         has_implicit_sbr: false
+        sbr_active: info.1
+        sbr_downsampled: info.2
+        sbr_rate_hz: info.3
+        ps_active: false
+        out_sample_rate: info.4
+        out_frame_len: info.5
+        sbr_elems: []
+        ld: .None
         last_fills: []
         last_dse: []
         latm: LatmParser.new(latm_limits)
@@ -264,9 +375,32 @@ pub fn Decoder.config(dec: Decoder) -> AudioSpecificConfig {
     dec.config.clone_config()
 }
 
-/// Returns the active output channel layout.
+/// Returns the active output channel layout (`.Stereo` when Parametric Stereo is active).
 pub fn Decoder.channel_layout(dec: Decoder) -> media.core.ChannelLayout {
+    if dec.ps_active {
+        return .Stereo
+    }
     dec.config.channel_layout()
+}
+
+/// Returns the effective output PCM sample rate in Hz (accounting for SBR/LD-SBR).
+pub fn Decoder.output_sample_rate(dec: Decoder) -> u32 {
+    dec.out_sample_rate
+}
+
+/// Returns the effective per-channel output frame length in samples.
+pub fn Decoder.output_frame_len(dec: Decoder) -> u64 {
+    dec.out_frame_len
+}
+
+/// Returns `true` when SBR synthesis is currently active (explicit or implicit).
+pub fn Decoder.active_sbr(dec: Decoder) -> bool {
+    dec.sbr_active
+}
+
+/// Returns `true` when Parametric Stereo synthesis is currently active.
+pub fn Decoder.active_ps(dec: Decoder) -> bool {
+    dec.ps_active
 }
 
 /// Returns `true` if explicit SBR signaling was present in the `AudioSpecificConfig`.
@@ -294,7 +428,7 @@ pub fn Decoder.last_data_stream_payloads(dec: Decoder) -> [DataStreamPayload] {
     dec.last_dse
 }
 
-/// Resets overlap-add buffers, window shape history, PNS PRNG state, and gapless padding counter.
+/// Resets overlap-add buffers, window shape history, SBR/PS/LD state, PNS PRNG, and padding counter.
 pub fn Decoder.reset(mut dec: Decoder) {
     for entry in mut dec.states {
         channel_state_reset(mut entry.state)
@@ -302,8 +436,26 @@ pub fn Decoder.reset(mut dec: Decoder) {
     for entry in mut dec.cce_states {
         channel_state_reset(mut entry.state)
     }
+    for entry in mut dec.sbr_elems {
+        entry.sbr.reset()
+    }
+    dec.ld = match move dec.ld {
+        .Some(ld_dec) => {
+            ld_dec.reset()
+            .Some(move ld_dec)
+        }
+        .None => .None
+    }
     dec.rng_state = 0x1F2E_3D4Cu32
     dec.remaining_padding = dec.options.initial_padding
+    dec.has_implicit_sbr = false
+    dec.ps_active = false
+    let mode = effective_sbr_mode(dec.options)
+    dec.sbr_active = dec.has_explicit_sbr && !(mode is .CoreOnly) && dec.ld.is_none()
+    if !dec.sbr_active && dec.ld.is_none() {
+        dec.out_sample_rate = dec.config.sample_rate
+        dec.out_frame_len = dec.frame_len
+    }
     dec.last_fills.clear()
     dec.last_dse.clear()
     dec.latm.reset()
@@ -311,20 +463,49 @@ pub fn Decoder.reset(mut dec: Decoder) {
 
 /// Reconfigures `dec` when a new `AudioSpecificConfig` arrives (e.g. from LATM or ADTS).
 priv fn reconfigure_decoder(mut dec: Decoder, move new_config: AudioSpecificConfig) fails { media.core.Error } {
-    let table_index = validate_decoder_config(new_config, dec.options)?
+    let info = validate_decoder_config(new_config, dec.options)?
     let new_frame_len = new_config.frame_length().to_u64()
-    if new_frame_len != dec.frame_len {
-        dec.filterbank = filterbank_new(new_config.frame_length_960, dec.options.limits)?
+    if new_config.object_type == AOT_ER_LD || new_config.object_type == AOT_ER_ELD {
+        let ld_dec = LdDecoder.new(new_config, dec.options)?
+        dec.out_sample_rate = ld_dec.output_sample_rate()
+        dec.out_frame_len = ld_dec.output_frame_len()
+        dec.ld = .Some(move ld_dec)
+        dec.filterbank = .None
+        dec.sbr_elems.clear()
+        dec.states.clear()
+        dec.cce_states.clear()
+        dec.frame_len = new_frame_len
+        dec.table_index = info.0
+        dec.sbr_active = false
+        dec.ps_active = false
+        dec.has_explicit_sbr = new_config.sbr_present == 1
+        dec.has_explicit_ps = new_config.ps_present == 1
+        dec.has_implicit_sbr = false
+        dec.config = move new_config
+        return ()
+    }
+    if dec.ld.is_some() || dec.filterbank.is_none() || new_frame_len != dec.frame_len {
+        dec.filterbank = .Some(filterbank_new(new_config.frame_length_960, dec.options.limits)?)
         dec.frame_len = new_frame_len
         dec.states.clear()
         dec.cce_states.clear()
-    } else if new_config.channel_config != dec.config.channel_config {
+        dec.sbr_elems.clear()
+        dec.ld = .None
+    } else if new_config.channel_config != dec.config.channel_config || new_config.sample_rate != dec.config.sample_rate {
         dec.states.clear()
         dec.cce_states.clear()
+        dec.sbr_elems.clear()
     }
-    dec.table_index = table_index
+    dec.table_index = info.0
     dec.has_explicit_sbr = new_config.sbr_present == 1
     dec.has_explicit_ps = new_config.ps_present == 1
+    dec.has_implicit_sbr = false
+    dec.sbr_active = info.1
+    dec.sbr_downsampled = info.2
+    dec.sbr_rate_hz = info.3
+    dec.ps_active = false
+    dec.out_sample_rate = info.4
+    dec.out_frame_len = info.5
     dec.config = move new_config
 }
 
@@ -1172,7 +1353,38 @@ priv fn build_channel_order(
     (move order, layout)
 }
 
-/// Decodes one `raw_data_block()` from `data` starting at `pos` without crossing `end_bit`.
+priv fn find_or_create_sbr(
+    mut elems: Vec<KeyedSbr>,
+    kind: u8,
+    tag: u8,
+    core_sr: u32,
+    sbr_sr: u32,
+    downsampled: bool,
+    frame_len: u64,
+    limits: media.core.Limits,
+) -> u64 fails { media.core.Error } {
+    for i in 0..elems.len() {
+        if elems[i].kind == kind && elems[i].tag == tag {
+            return i
+        }
+    }
+    let idx = elems.len()
+    let sd = SbrDecoder.new(
+        SbrConfig {
+            core_sample_rate: core_sr
+            sbr_sample_rate: sbr_sr
+            is_cpe: kind == ID_CPE
+            downsampled
+            low_delay: false
+            frame_len_core: frame_len
+        },
+        limits,
+    )?
+    elems.push(KeyedSbr { kind, tag, sbr: move sd })
+    idx
+}
+
+/// Decodes one `raw_data_block()` (or LD/ELD `er_raw_data_block`) from `data` starting at `pos`.
 /// Returns `Option<AudioFrame>` (`.None` if the entire frame is consumed by `initial_padding`).
 priv fn decode_raw_block_at(
     mut dec: Decoder,
@@ -1183,6 +1395,28 @@ priv fn decode_raw_block_at(
     incoming_side_data: [media.core.SideData],
     mut out_bytes: u64,
 ) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    if data.len() > std.u64.MAX / 8u64 {
+        fail .LimitExceeded
+    }
+    if end_bit > data.len() * 8u64 || pos.bit_offset > end_bit {
+        fail .InvalidArgument
+    }
+    let prev_ld = move dec.ld
+    dec.ld = .None
+    if move prev_ld is .Some(ld_dec) {
+        let bit_len = end_bit - pos.bit_offset
+        let res = try {
+            if (pos.bit_offset & 7u64) == 0u64 && (end_bit & 7u64) == 0u64 {
+                ld_decode_block_budgeted(mut ld_dec, data[(pos.bit_offset >> 3)..(end_bit >> 3)], timing, incoming_side_data, mut out_bytes)?
+            } else {
+                let packed = copy_bits_packed(data, pos, end_bit, bit_len, dec.options.limits.max_packet_bytes)?
+                ld_decode_block_budgeted(mut ld_dec, packed, timing, incoming_side_data, mut out_bytes)?
+            }
+        }
+        dec.ld = .Some(move ld_dec)
+        pos.bit_offset = end_bit
+        return res?
+    }
     let incoming_sd_bytes = if dec.options.preserve_spatial_side_data {
         validate_side_data(incoming_side_data, dec.options.limits)?
     } else {
@@ -1202,6 +1436,8 @@ priv fn decode_raw_block_at(
     let cces: Vec<CceElement> = []
     let saw_sbr = false
     let elements_seen: u64 = 0
+    let last_audio_elem: Option<(u8, u8)> = .None
+    let sbr_refs: Vec<(u8, u8, bool, u64)> = []
 
     loop {
         elements_seen += 1
@@ -1224,6 +1460,7 @@ priv fn decode_raw_block_at(
                     key: ElementKey { kind: ID_SCE, tag, sub_index: 0 }
                     stream: move stream
                 })
+                last_audio_elem = .Some((ID_SCE, tag))
             }
             1 => {
                 check_channel_budget(channels.len(), 2, dec.frame_len, dec.options.limits)?
@@ -1270,6 +1507,7 @@ priv fn decode_raw_block_at(
                     key: ElementKey { kind: ID_CPE, tag, sub_index: 1 }
                     stream: move right
                 })
+                last_audio_elem = .Some((ID_CPE, tag))
             }
             2 => {
                 if cces.len() >= 16 {
@@ -1327,32 +1565,77 @@ priv fn decode_raw_block_at(
                 }
             }
             6 => {
+                let prev_fills = fills.len()
                 parse_fill_element(data, mut pos, end_bit, dec.options.limits, mut fills, dse_list.len(), mut aux_bytes, mut saw_sbr)?
+                for fi in prev_fills..fills.len() {
+                    let is_sbr = fills[fi].kind == .SbrData || fills[fi].kind == .SbrDataCrc
+                    if is_sbr {
+                        if last_audio_elem is .Some(pair) {
+                            sbr_refs.push((pair.0, pair.1, fills[fi].kind == .SbrDataCrc, fi))
+                        }
+                    }
+                }
             }
             _ => fail .Malformed
         }
     }
     align_relative(mut pos, origin_bit, end_bit)?
 
-    if saw_sbr && !dec.options.allow_he_aac_core {
+    let mode = effective_sbr_mode(dec.options)
+    if saw_sbr && (mode is .Reject) {
         fail .Unsupported
     }
     if channels.is_empty() {
         fail .Malformed
     }
-    let total_frame_bytes = channels.len() * dec.frame_len * 4u64
+    let sbr_running = dec.sbr_active && !(mode is .CoreOnly)
+    let sbr_down = dec.sbr_downsampled
+    let sbr_sr = dec.sbr_rate_hz
+    let eff_out_sr = dec.out_sample_rate
+    let eff_out_len = dec.out_frame_len
+    if saw_sbr && !sbr_running && !(mode is .CoreOnly) && dec.config.sbr_present != 0 {
+        if sbr_refs.is_empty() {
+            fail .Malformed
+        }
+        if eff_sample_rate <= 24_000 {
+            if eff_sample_rate > dec.options.limits.max_sample_rate / 2u32 {
+                fail .LimitExceeded
+            }
+            sbr_sr = eff_sample_rate * 2u32
+            sbr_down = mode is .Downsampled
+        } else {
+            sbr_sr = eff_sample_rate
+            sbr_down = true
+        }
+        eff_out_sr = if sbr_down { eff_sample_rate } else { sbr_sr }
+        eff_out_len = if sbr_down { dec.frame_len } else { dec.frame_len * 2u64 }
+        if eff_out_sr > dec.options.limits.max_sample_rate {
+            fail .LimitExceeded
+        }
+        sbr_running = true
+    } else if !sbr_running {
+        eff_out_sr = eff_sample_rate
+        eff_out_len = dec.frame_len
+    }
+
+    let est_out_ch = if sbr_running && !sbr_down && channels.len() == 1 && (dec.has_explicit_ps || dec.ps_active) {
+        2u64
+    } else {
+        channels.len()
+    }
+    let total_frame_bytes = est_out_ch * eff_out_len * 4u64
     media.core.check_byte_limit(total_frame_bytes, dec.options.limits.max_frame_bytes)?
 
     // Compute gapless trim, checked timing, and cumulative output budget before mutating state.
     let skip: u64 = 0
     if dec.remaining_padding > 0 {
         let want = dec.remaining_padding.to_u64()
-        skip = if want < dec.frame_len { want } else { dec.frame_len }
+        skip = if want < eff_out_len { want } else { eff_out_len }
     }
-    let out_count = dec.frame_len - skip
+    let out_count = eff_out_len - skip
     let out_timing = timing
     if out_count > 0 && skip > 0 && out_timing.time_base.is_positive() {
-        let sr_tb = media.core.Rational { num: 1, den: eff_sample_rate.to_i64() }
+        let sr_tb = media.core.Rational { num: 1, den: eff_out_sr.to_i64() }
         let delta = media.core.rescale_ts(skip.to_i64(), sr_tb, out_timing.time_base, .NearHalfUp)?
         if out_timing.pts is .Some(p) {
             out_timing.pts = .Some(checked_add_i64(p, delta)?)
@@ -1361,19 +1644,12 @@ priv fn decode_raw_block_at(
             out_timing.duration = .Some(if d > delta { d - delta } else { 0 })
         }
     }
-    let next_out_bytes = out_bytes
-    if out_count > 0 {
-        let emitted_pcm = channels.len() * out_count * 4u64
-        next_out_bytes = checked_add_u64(next_out_bytes, emitted_pcm, dec.options.limits.max_output_bytes)?
-        next_out_bytes = checked_add_u64(next_out_bytes, incoming_sd_bytes, dec.options.limits.max_output_bytes)?
-    }
-
     // Dependent CCE coupling before TNS (cc_domain == 0).
     if !cces.is_empty() {
         apply_all_cce_spectral(cces, mut channels, false, dec.frame_len)
     }
 
-    // Per-channel TNS synthesis.
+    // Per-channel TNS synthesis (pure on local `channels`, before any decoder mutation).
     for i in 0..channels.len() {
         let is_short = channels[i].stream.ics.sequence is .EightShort
         let max_ord = if is_short { TNS_MAX_ORDER_SHORT } else { TNS_MAX_ORDER_LONG_LC }
@@ -1385,83 +1661,263 @@ priv fn decode_raw_block_at(
         apply_all_cce_spectral(cces, mut channels, true, dec.frame_len)
     }
 
-    // Commit staged frame metadata now that parsing, limits, timing, and TNS succeeded.
+    // Parse SBR extension payloads, pre-create any missing SBR elements for `channels`,
+    // validate implicit/explicit PS output budgets (`max_channels`, `max_frame_bytes`,
+    // cumulative `max_output_bytes`), and pre-allocate the 2nd PS QMF bank atomically
+    // before mutating `dec.*`, overlap-add states, or calling `process_frame`.
+    let sbr_had_data: Vec<bool> = []
+    let will_use_ps = false
+    let next_out_bytes = out_bytes
+    if sbr_running {
+        let prev_sbr_len = dec.sbr_elems.len()
+        let snaps: Vec<SbrParseSnapshot> = Vec.with_capacity(prev_sbr_len)
+        for i in 0..prev_sbr_len {
+            snaps.push(sbr_decoder_snapshot_parse(dec.sbr_elems[i].sbr))
+        }
+        let prep_res: Result<(bool, u64), media.core.Error> = try {
+            for r in sbr_refs {
+                let s_idx = find_or_create_sbr(
+                    mut dec.sbr_elems, r.0, r.1, eff_sample_rate, sbr_sr, sbr_down, dec.frame_len, dec.options.limits,
+                )?
+                if s_idx >= sbr_had_data.len() {
+                    sbr_had_data.reserve(s_idx + 1u64 - sbr_had_data.len())
+                    while sbr_had_data.len() <= s_idx {
+                        sbr_had_data.push(false)
+                    }
+                }
+                dec.sbr_elems[s_idx].sbr.parse_extension_data(fills[r.3].data, r.2)?
+                sbr_had_data[s_idx] = true
+            }
+            let ps_on = false
+            let ci: u64 = 0
+            while ci < channels.len() {
+                let key = channels[ci].key
+                if key.kind == ID_CPE && ci + 1u64 < channels.len()
+                    && channels[ci + 1u64].key.kind == ID_CPE
+                    && channels[ci + 1u64].key.tag == key.tag {
+                    let s_idx = find_or_create_sbr(
+                        mut dec.sbr_elems, ID_CPE, key.tag, eff_sample_rate, sbr_sr, sbr_down, dec.frame_len, dec.options.limits,
+                    )?
+                    let _ = sbr_prepare_process_buffers(mut dec.sbr_elems[s_idx].sbr)?
+                    ci += 2
+                } else if key.kind == ID_SCE {
+                    let s_idx = find_or_create_sbr(
+                        mut dec.sbr_elems, ID_SCE, key.tag, eff_sample_rate, sbr_sr, sbr_down, dec.frame_len, dec.options.limits,
+                    )?
+                    let elem_ps = !sbr_down && dec.sbr_elems[s_idx].sbr.has_ps()
+                    if elem_ps && channels.len() != 1 {
+                        fail .Malformed
+                    }
+                    if elem_ps {
+                        if dec.options.limits.max_channels < 2 {
+                            fail .LimitExceeded
+                        }
+                        ps_on = true
+                    } else {
+                        let _ = sbr_prepare_process_buffers(mut dec.sbr_elems[s_idx].sbr)?
+                    }
+                    ci += 1
+                } else {
+                    ci += 1
+                }
+            }
+            let real_out_ch = if ps_on { 2u64 } else { channels.len() }
+            media.core.check_byte_limit(real_out_ch * eff_out_len * 4u64, dec.options.limits.max_frame_bytes)?
+            let nb = out_bytes
+            if out_count > 0 {
+                nb = checked_add_u64(nb, real_out_ch * out_count * 4u64, dec.options.limits.max_output_bytes)?
+                nb = checked_add_u64(nb, incoming_sd_bytes, dec.options.limits.max_output_bytes)?
+            }
+            if ps_on {
+                let s_idx = find_or_create_sbr(
+                    mut dec.sbr_elems, ID_SCE, channels[0].key.tag, eff_sample_rate, sbr_sr, sbr_down, dec.frame_len, dec.options.limits,
+                )?
+                let _ = sbr_prepare_process_buffers(mut dec.sbr_elems[s_idx].sbr)?
+            }
+            (ps_on, nb)
+        }
+        match prep_res {
+            .Ok(pair) => {
+                will_use_ps = pair.0
+                next_out_bytes = pair.1
+            }
+            .Err(err) => {
+                let ri: u64 = 0
+                for snap in move snaps {
+                    sbr_decoder_restore_parse(mut dec.sbr_elems[ri].sbr, move snap)
+                    ri += 1
+                }
+                dec.sbr_elems.truncate(prev_sbr_len)
+                fail err
+            }
+        }
+    } else if out_count > 0 {
+        next_out_bytes = checked_add_u64(next_out_bytes, est_out_ch * out_count * 4u64, dec.options.limits.max_output_bytes)?
+        next_out_bytes = checked_add_u64(next_out_bytes, incoming_sd_bytes, dec.options.limits.max_output_bytes)?
+    }
+
+    let side_data: Vec<media.core.SideData> = if out_count > 0 && dec.options.preserve_spatial_side_data {
+        clone_side_data_checked(incoming_side_data, dec.options.limits)?
+    } else {
+        []
+    }
+
+    // Commit staged frame metadata now that parsing, TNS, SBR/PS, limits, and timing succeeded.
     if saw_sbr {
         dec.has_implicit_sbr = true
+    }
+    if sbr_running {
+        dec.sbr_active = true
+        dec.sbr_downsampled = sbr_down
+        dec.sbr_rate_hz = sbr_sr
+        dec.out_sample_rate = eff_out_sr
+        dec.out_frame_len = eff_out_len
+        if will_use_ps {
+            dec.ps_active = true
+        }
     }
     if move pending_pce is .Some(pce) {
         dec.config.sample_rate_index = eff_sr_index
         dec.config.sample_rate = eff_sample_rate
         dec.table_index = eff_table_index
         dec.config.program_config = .Some(move pce)
+        if !sbr_running {
+            dec.out_sample_rate = eff_sample_rate
+        }
     }
     dec.rng_state = local_rng
     dec.last_fills = move fills
     dec.last_dse = move dse_list
 
-    // IMDCT + windowing + overlap-add for each decoded channel.
+    // IMDCT + windowing + overlap-add for each decoded channel (and independently switched CCEs).
     let pcm: Vec<Vec<f64>> = Vec.with_capacity(channels.len())
-    for i in 0..channels.len() {
-        let st_idx = find_or_create_state(mut dec.states, channels[i].key, dec.frame_len)
-        let samples = filterbank_synthesize(
-            dec.filterbank,
-            channels[i].stream.spec,
-            channels[i].stream.ics.sequence,
-            channels[i].stream.ics.shape,
-            mut dec.states[st_idx].state,
-        )?
-        pcm.push(move samples)
-    }
-
-    // Independently switched CCE time-domain coupling.
-    for ci in 0..cces.len() {
-        let cce = cces[ci]
-        if !cce.ind_sw {
-            continue
-        }
-        let cce_key = ElementKey { kind: ID_CCE, tag: cce.tag, sub_index: 0 }
-        let st_idx = find_or_create_state(mut dec.cce_states, cce_key, dec.frame_len)
-        let cce_td = filterbank_synthesize(
-            dec.filterbank,
-            cce.stream.spec,
-            cce.stream.ics.sequence,
-            cce.stream.ics.shape,
-            mut dec.cce_states[st_idx].state,
-        )?
-        let list_idx: u64 = 0
-        for ti in 0..cce.targets.len() {
-            let tgt = cce.targets[ti]
-            let g_val = cce.gain_lists[list_idx].common_gain
-            if !tgt.is_cpe {
-                if find_channel_index(channels, ElementKey { kind: ID_SCE, tag: tgt.tag, sub_index: 0 }) is .Some(ch_i) {
-                    for k in 0..dec.frame_len { pcm[ch_i][k] += g_val * cce_td[k] }
+    let prev_fb = move dec.filterbank
+    dec.filterbank = .None
+    if move prev_fb is .Some(fb) {
+        let fb_res: Result<(), media.core.Error> = try {
+            for i in 0..channels.len() {
+                let st_idx = find_or_create_state(mut dec.states, channels[i].key, dec.frame_len)
+                let samples = filterbank_synthesize(
+                    fb,
+                    channels[i].stream.spec,
+                    channels[i].stream.ics.sequence,
+                    channels[i].stream.ics.shape,
+                    mut dec.states[st_idx].state,
+                )?
+                pcm.push(move samples)
+            }
+            for ci in 0..cces.len() {
+                let cce = cces[ci]
+                if !cce.ind_sw {
+                    continue
                 }
-                list_idx += 1
-            } else if !tgt.cc_l && !tgt.cc_r {
-                if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 0 }) is .Some(ch_i) {
-                    for k in 0..dec.frame_len { pcm[ch_i][k] += g_val * cce_td[k] }
-                }
-                if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 1 }) is .Some(ch_i) {
-                    for k in 0..dec.frame_len { pcm[ch_i][k] += g_val * cce_td[k] }
-                }
-                list_idx += 1
-            } else {
-                if tgt.cc_l {
-                    let gl = cce.gain_lists[list_idx].common_gain
-                    if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 0 }) is .Some(ch_i) {
-                        for k in 0..dec.frame_len { pcm[ch_i][k] += gl * cce_td[k] }
+                let cce_key = ElementKey { kind: ID_CCE, tag: cce.tag, sub_index: 0 }
+                let st_idx = find_or_create_state(mut dec.cce_states, cce_key, dec.frame_len)
+                let cce_td = filterbank_synthesize(
+                    fb,
+                    cce.stream.spec,
+                    cce.stream.ics.sequence,
+                    cce.stream.ics.shape,
+                    mut dec.cce_states[st_idx].state,
+                )?
+                let list_idx: u64 = 0
+                for ti in 0..cce.targets.len() {
+                    let tgt = cce.targets[ti]
+                    let g_val = cce.gain_lists[list_idx].common_gain
+                    if !tgt.is_cpe {
+                        if find_channel_index(channels, ElementKey { kind: ID_SCE, tag: tgt.tag, sub_index: 0 }) is .Some(ch_i) {
+                            for k in 0..dec.frame_len { pcm[ch_i][k] += g_val * cce_td[k] }
+                        }
+                        list_idx += 1
+                    } else if !tgt.cc_l && !tgt.cc_r {
+                        if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 0 }) is .Some(ch_i) {
+                            for k in 0..dec.frame_len { pcm[ch_i][k] += g_val * cce_td[k] }
+                        }
+                        if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 1 }) is .Some(ch_i) {
+                            for k in 0..dec.frame_len { pcm[ch_i][k] += g_val * cce_td[k] }
+                        }
+                        list_idx += 1
+                    } else {
+                        if tgt.cc_l {
+                            let gl = cce.gain_lists[list_idx].common_gain
+                            if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 0 }) is .Some(ch_i) {
+                                for k in 0..dec.frame_len { pcm[ch_i][k] += gl * cce_td[k] }
+                            }
+                            list_idx += 1
+                        }
+                        if tgt.cc_r {
+                            let gr = cce.gain_lists[list_idx].common_gain
+                            if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 1 }) is .Some(ch_i) {
+                                for k in 0..dec.frame_len { pcm[ch_i][k] += gr * cce_td[k] }
+                            }
+                            list_idx += 1
+                        }
                     }
-                    list_idx += 1
-                }
-                if tgt.cc_r {
-                    let gr = cce.gain_lists[list_idx].common_gain
-                    if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 1 }) is .Some(ch_i) {
-                        for k in 0..dec.frame_len { pcm[ch_i][k] += gr * cce_td[k] }
-                    }
-                    list_idx += 1
                 }
             }
         }
+        dec.filterbank = .Some(move fb)
+        fb_res?
+    } else {
+        fail .Malformed
+    }
+
+    // Apply SBR (and PS on mono SBR) if active; all elements and PS buffers are pre-validated above.
+    let ps_stereo_out = will_use_ps
+    let final_pcm: Vec<Vec<f64>> = []
+    if sbr_running {
+        let ci: u64 = 0
+        while ci < channels.len() {
+            let key = channels[ci].key
+            if key.kind == ID_CPE && ci + 1u64 < channels.len()
+                && channels[ci + 1u64].key.kind == ID_CPE
+                && channels[ci + 1u64].key.tag == key.tag {
+                let s_idx = find_or_create_sbr(
+                    mut dec.sbr_elems, ID_CPE, key.tag, eff_sample_rate, sbr_sr, sbr_down, dec.frame_len, dec.options.limits,
+                )?
+                let had = s_idx < sbr_had_data.len() && sbr_had_data[s_idx]
+                let inp: Vec<Vec<f64>> = []
+                for j in 0u64..2u64 {
+                    let copy = zeros_f64(dec.frame_len)
+                    for k in 0..dec.frame_len { copy[k] = pcm[ci + j][k] }
+                    inp.push(move copy)
+                }
+                let res = dec.sbr_elems[s_idx].sbr.process_frame(inp, had)?
+                for ch_v in move res { final_pcm.push(move ch_v) }
+                ci += 2
+            } else if key.kind == ID_SCE {
+                let s_idx = find_or_create_sbr(
+                    mut dec.sbr_elems, ID_SCE, key.tag, eff_sample_rate, sbr_sr, sbr_down, dec.frame_len, dec.options.limits,
+                )?
+                let had = s_idx < sbr_had_data.len() && sbr_had_data[s_idx]
+                let inp: Vec<Vec<f64>> = []
+                let copy = zeros_f64(dec.frame_len)
+                for k in 0..dec.frame_len { copy[k] = pcm[ci][k] }
+                inp.push(move copy)
+                let res = dec.sbr_elems[s_idx].sbr.process_frame(inp, had)?
+                for ch_v in move res { final_pcm.push(move ch_v) }
+                ci += 1
+            } else {
+                // LFE: 2x linear upsample when dual-rate, passthrough when single-rate/downsampled.
+                if eff_out_len == dec.frame_len * 2u64 {
+                    let up = zeros_f64(eff_out_len)
+                    for k in 0..dec.frame_len {
+                        let v = pcm[ci][k]
+                        let next = if k + 1u64 < dec.frame_len { pcm[ci][k + 1u64] } else { v }
+                        up[2u64 * k] = v
+                        up[2u64 * k + 1u64] = 0.5 * (v + next)
+                    }
+                    final_pcm.push(move up)
+                } else {
+                    let copy = zeros_f64(dec.frame_len)
+                    for k in 0..dec.frame_len { copy[k] = pcm[ci][k] }
+                    final_pcm.push(move copy)
+                }
+                ci += 1
+            }
+        }
+    } else {
+        final_pcm = move pcm
     }
 
     dec.remaining_padding -= skip.to_u32()
@@ -1470,24 +1926,26 @@ priv fn decode_raw_block_at(
         return .None
     }
 
-    let ordered = build_channel_order(dec.config.channel_config, dec.config.program_config, channels)
-    let planes: Vec<Vec<u8>> = Vec.with_capacity(ordered.0.len())
-    for i in 0..ordered.0.len() {
-        let ch_i = ordered.0[i]
-        planes.push(encode_f32_plane(pcm[ch_i], skip, out_count))
-    }
-
-    let side_data: Vec<media.core.SideData> = if dec.options.preserve_spatial_side_data {
-        clone_side_data_checked(incoming_side_data, dec.options.limits)?
+    let planes: Vec<Vec<u8>> = []
+    let layout: media.core.ChannelLayout = .Mono
+    if ps_stereo_out {
+        layout = .Stereo
+        planes.push(encode_f32_plane(final_pcm[0], skip, out_count))
+        planes.push(encode_f32_plane(final_pcm[1], skip, out_count))
     } else {
-        []
+        let ordered = build_channel_order(dec.config.channel_config, dec.config.program_config, channels)
+        layout = ordered.1
+        for i in 0..ordered.0.len() {
+            let ch_i = ordered.0[i]
+            planes.push(encode_f32_plane(final_pcm[ch_i], skip, out_count))
+        }
     }
 
     .Some(media.core.AudioFrame {
-        sample_rate: dec.config.sample_rate
+        sample_rate: eff_out_sr
         sample_count: out_count.to_u32()
         format: .F32p
-        layout: ordered.1
+        layout
         planes: move planes
         timing: out_timing
         side_data: move side_data
@@ -1564,12 +2022,12 @@ priv fn decode_adts_frame_budgeted(
     let decoded_samples: u64 = 0
     for blk in 0..header.raw_data_blocks.to_u64() {
         if blk > 0 {
-            block_timing = advance_timing(block_timing, dec.frame_len, dec.config.sample_rate)?
+            block_timing = advance_timing(block_timing, dec.out_frame_len, dec.out_sample_rate)?
         }
         if decode_raw_block_at(mut dec, data, mut pos, end_bit, block_timing, incoming_side_data, mut out_bytes)? is .Some(frame) {
             frames.push(move frame)
         }
-        decoded_samples += dec.frame_len
+        decoded_samples += dec.out_frame_len
         if !header.protection_absent && header.raw_data_blocks > 1 {
             // Skip per-block 16-bit `adts_raw_data_block_error_check()`.
             let _ = read_bits_bounded(data, mut pos, end_bit, 16)?
@@ -1616,7 +2074,7 @@ pub fn Decoder.decode_adts_packet(
             out.push(move f)
         }
         pending_step = res.2
-        pending_sr = dec.config.sample_rate
+        pending_sr = dec.out_sample_rate
         offset += res.1
     }
     out
@@ -1647,8 +2105,8 @@ priv fn decode_latm_payloads_into(
             if decode_raw_block_at(mut dec, item.payload, mut pos, item.payload.len() * 8u64, cur_timing, incoming_side_data, mut out_bytes)? is .Some(decoded) {
                 out.push(move decoded)
             }
-            pending_step = dec.frame_len
-            pending_sr = dec.config.sample_rate
+            pending_step = dec.out_frame_len
+            pending_sr = dec.out_sample_rate
         }
     }
 }

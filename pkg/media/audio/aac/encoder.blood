@@ -1,0 +1,1561 @@
+/// Clean-room AAC-LC (`AOT_LC = 2`, 1024-sample frame) encoder (ISO/IEC 14496-3 Subpart 4).
+///
+/// Supports 1..=6 (and 7.1 / 8) channels at standard MPEG-4 sampling rates (`8_000..=96_000` Hz),
+/// forward MDCT with sine/KBD window switching (`ONLY_LONG`, `LONG_START`, `EIGHT_SHORT`,
+/// `LONG_STOP`), optional per-band M/S stereo, Bark-scale psychoacoustic masking + ATH,
+/// outer/inner rate-distortion loop with bit reservoir, optimal Huffman codebook selection across
+/// codebooks `0..=11` (including CB11 ESC sequences and `section_data` run merging),
+/// `AudioSpecificConfig` generation, and ADTS wrapping.
+namespace media.audio.aac
+
+priv const ENC_FRAME_LEN: u64 = 1024
+priv const ENC_LONG_N: u64 = 2048
+priv const ENC_SHORT_HALF: u64 = 128
+priv const ENC_SHORT_N: u64 = 256
+priv const ENC_SHORT_PAD: u64 = 448
+priv const ENC_MAX_QUANT: i32 = 8191
+priv const ENC_MAX_BITS_PER_CH: u64 = 6144
+priv const ENC_QUANT_MAGIC: f64 = 0.4054
+/// Inverse of `IMDCT_PCM_SCALE = 1 / 65536` (`2.0 * 32768.0`), matching ISO/IEC 14496-3 scaling.
+priv const ENC_MDCT_PCM_SCALE: f64 = 65_536.0
+/// `8191^(4/3)` maximum unquantized scaled magnitude before exceeding `ENC_MAX_QUANT`.
+priv const ENC_MAX_QUANT_MAG: f64 = 165_140.0
+/// Total algorithmic delay (1024-sample lookahead + 1024-sample MDCT overlap-add).
+pub const ENCODER_INITIAL_PADDING: u32 = 2048
+
+/// Configuration options for opening an AAC-LC `Encoder`.
+@derive(Copy, Eq, Show)
+pub struct EncoderOptions {
+    pub sample_rate: u32 = 48_000
+    pub channels: u8 = 2
+    /// Target bitrate in bits per second (`0` selects `64_000 * channels`).
+    pub bitrate_bps: u32 = 128_000
+    /// Enables per-SFB Mid/Side stereo coding on channel pairs (`ID_CPE`).
+    pub use_ms_stereo: bool = true
+    /// Uses KBD (`alpha = 4`) windows on long frames instead of sine windows.
+    pub use_kbd_window: bool = true
+    /// Enables transient detection and `LONG_START` / `EIGHT_SHORT` / `LONG_STOP` switching.
+    pub use_window_switching: bool = true
+}
+
+/// Returns default `EncoderOptions` (48 kHz, stereo, 128 kbps).
+pub fn EncoderOptions.default() -> EncoderOptions { EncoderOptions {} }
+
+/// Maps a channel count (`1..=6` or `8`) to its ISO/IEC 14496-3 `channelConfiguration` (`1..=7`).
+pub fn channels_to_channel_config(channels: u8) -> u8 fails { media.core.Error } {
+    match channels {
+        1 => 1
+        2 => 2
+        3 => 3
+        4 => 4
+        5 => 5
+        6 => 6
+        8 => 7
+        _ => fail .InvalidArgument
+    }
+}
+
+/// Wraps a raw AAC-LC access unit (`raw_au`) in a 7-byte protection-absent ADTS header.
+pub fn wrap_adts_frame(raw_au: [u8], config: AudioSpecificConfig) -> Vec<u8> fails { media.core.Error } {
+    if raw_au.len() > 8184u64 {
+        fail .InvalidArgument
+    }
+    let header = AdtsHeader.from_asc(config, raw_au.len().to_u16(), 1, .None)?
+    let hdr_bytes = header.write()?
+    let out = std.bytes.Bytes.with_capacity(hdr_bytes.len() + raw_au.len())
+    out.push_bytes(hdr_bytes)
+    out.push_bytes(raw_au)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Reverse Huffman lookup table (`symbol -> (code, bit_len)`).
+priv struct EncBook {
+    priv codes: Vec<u32>
+    priv lens: Vec<u8>
+}
+
+priv struct EncCodebooks {
+    priv sf: EncBook
+    priv spec: Vec<EncBook>
+    priv pow43: Vec<f64>
+}
+
+priv fn build_enc_book_u8(counts: [u8], syms: [u8], num_syms: u64) -> EncBook fails { media.core.Error } {
+    let codes: Vec<u32> = Vec.with_capacity(num_syms)
+    let lens = zeros_u8(num_syms)
+    for _ in 0..num_syms { codes.push(0u32) }
+    let code: u32 = 0
+    let slot: u64 = 0
+    for i in 0..counts.len() {
+        let bit_len = (i + 1u64).to_u8()
+        let cnt = counts[i].to_u64()
+        for _ in 0..cnt {
+            if slot >= syms.len() { fail .Malformed }
+            let sym = syms[slot].to_u64()
+            if sym >= num_syms { fail .Malformed }
+            codes[sym] = code
+            lens[sym] = bit_len
+            code += 1u32
+            slot += 1u64
+        }
+        code = code << 1u32
+    }
+    EncBook { codes: move codes, lens: move lens }
+}
+
+priv fn build_enc_book_u16(counts: [u8], syms: [u16], num_syms: u64) -> EncBook fails { media.core.Error } {
+    let codes: Vec<u32> = Vec.with_capacity(num_syms)
+    let lens = zeros_u8(num_syms)
+    for _ in 0..num_syms { codes.push(0u32) }
+    let code: u32 = 0
+    let slot: u64 = 0
+    for i in 0..counts.len() {
+        let bit_len = (i + 1u64).to_u8()
+        let cnt = counts[i].to_u64()
+        for _ in 0..cnt {
+            if slot >= syms.len() { fail .Malformed }
+            let sym = syms[slot].to_u64()
+            if sym >= num_syms { fail .Malformed }
+            codes[sym] = code
+            lens[sym] = bit_len
+            code += 1u32
+            slot += 1u64
+        }
+        code = code << 1u32
+    }
+    EncBook { codes: move codes, lens: move lens }
+}
+
+priv fn build_enc_codebooks() -> EncCodebooks fails { media.core.Error } {
+    let sf = build_enc_book_u8(HCB_SF_COUNTS, HCB_SF_SYMS, 121)?
+    let spec: Vec<EncBook> = Vec.with_capacity(11)
+    spec.push(build_enc_book_u8(HCB_CB1_COUNTS, HCB_CB1_SYMS, 81)?)
+    spec.push(build_enc_book_u8(HCB_CB2_COUNTS, HCB_CB2_SYMS, 81)?)
+    spec.push(build_enc_book_u8(HCB_CB3_COUNTS, HCB_CB3_SYMS, 81)?)
+    spec.push(build_enc_book_u8(HCB_CB4_COUNTS, HCB_CB4_SYMS, 81)?)
+    spec.push(build_enc_book_u8(HCB_CB5_COUNTS, HCB_CB5_SYMS, 81)?)
+    spec.push(build_enc_book_u8(HCB_CB6_COUNTS, HCB_CB6_SYMS, 81)?)
+    spec.push(build_enc_book_u8(HCB_CB7_COUNTS, HCB_CB7_SYMS, 64)?)
+    spec.push(build_enc_book_u8(HCB_CB8_COUNTS, HCB_CB8_SYMS, 64)?)
+    spec.push(build_enc_book_u8(HCB_CB9_COUNTS, HCB_CB9_SYMS, 169)?)
+    spec.push(build_enc_book_u8(HCB_CB10_COUNTS, HCB_CB10_SYMS, 169)?)
+    spec.push(build_enc_book_u16(HCB_CB11_COUNTS, HCB_CB11_SYMS, 289)?)
+    let pow43: Vec<f64> = Vec.with_capacity(256)
+    for i in 0u64..256u64 {
+        let x = i.to_f64()
+        pow43.push(x * std.f64.cbrt(x))
+    }
+    EncCodebooks { sf: move sf, spec: move spec, pow43: move pow43 }
+}
+
+priv fn enc_escape_bits(mag: i32) -> u64 {
+    let width: u64 = 4
+    while (1i32 << (width + 1u64).to_i32()) <= mag {
+        width += 1
+    }
+    // (width - 4) ones + 1 zero + width suffix bits.
+    (width - 4u64) + 1u64 + width
+}
+
+priv fn enc_write_escape(mut w: media.bitstream.BitWriter, mag: i32) fails { media.core.Error } {
+    let width: u8 = 4
+    while (1i32 << (width + 1u8).to_i32()) <= mag {
+        width += 1
+    }
+    let ones = width - 4u8
+    if ones > 0 {
+        w.write_bits_be((1u64 << ones.to_u64()) - 1u64, ones)?
+    }
+    w.write_bits_be(0, 1)?
+    let rem = (mag - (1i32 << width.to_i32())).to_u64()
+    w.write_bits_be(rem, width)?
+}
+
+priv fn enc_quad_sym(cb_idx: u64, a: i32, b: i32, c: i32, d: i32) -> u64 {
+    if HCB_UNSIGNED[cb_idx] {
+        let m = HCB_LAV[cb_idx] + 1
+        let aa = if a < 0 { -a } else { a }
+        let bb = if b < 0 { -b } else { b }
+        let cc = if c < 0 { -c } else { c }
+        let dd = if d < 0 { -d } else { d }
+        (((aa * m + bb) * m + cc) * m + dd).to_u64()
+    } else {
+        let lav = HCB_LAV[cb_idx]
+        let m = 2 * lav + 1
+        ((((a + lav) * m + (b + lav)) * m + (c + lav)) * m + (d + lav)).to_u64()
+    }
+}
+
+priv fn enc_pair_sym(cb_idx: u64, a: i32, b: i32) -> u64 {
+    if HCB_UNSIGNED[cb_idx] {
+        let lav = HCB_LAV[cb_idx]
+        let m = lav + 1
+        let aa = std.num.min(if a < 0 { -a } else { a }, lav)
+        let bb = std.num.min(if b < 0 { -b } else { b }, lav)
+        (aa * m + bb).to_u64()
+    } else {
+        let lav = HCB_LAV[cb_idx]
+        let m = 2 * lav + 1
+        ((a + lav) * m + (b + lav)).to_u64()
+    }
+}
+
+priv fn enc_band_bits(
+    books: EncCodebooks,
+    cb: u8,
+    quant: [i32],
+    win_base: u64,
+    g_len: u64,
+    win_len: u64,
+    start: u64,
+    stop: u64,
+) -> u64 {
+    if cb == 0 { return 0 }
+    let cb_idx = cb.to_u64()
+    let is_uns = HCB_UNSIGNED[cb_idx]
+    let bits: u64 = 0
+    if cb < HCB_FIRST_PAIR {
+        for b in 0..g_len {
+            let row = (win_base + b) * win_len
+            let k = start
+            while k < stop {
+                let q0 = quant[row + k]
+                let q1 = quant[row + k + 1u64]
+                let q2 = quant[row + k + 2u64]
+                let q3 = quant[row + k + 3u64]
+                let sym = enc_quad_sym(cb_idx, q0, q1, q2, q3)
+                bits += books.spec[cb_idx - 1u64].lens[sym].to_u64()
+                if is_uns {
+                    if q0 != 0 { bits += 1 }
+                    if q1 != 0 { bits += 1 }
+                    if q2 != 0 { bits += 1 }
+                    if q3 != 0 { bits += 1 }
+                }
+                k += 4
+            }
+        }
+    } else {
+        for b in 0..g_len {
+            let row = (win_base + b) * win_len
+            let k = start
+            while k < stop {
+                let q0 = quant[row + k]
+                let q1 = quant[row + k + 1u64]
+                let sym = enc_pair_sym(cb_idx, q0, q1)
+                bits += books.spec[cb_idx - 1u64].lens[sym].to_u64()
+                if is_uns {
+                    if q0 != 0 { bits += 1 }
+                    if q1 != 0 { bits += 1 }
+                }
+                if cb == HCB_ESC {
+                    let a0 = if q0 < 0 { -q0 } else { q0 }
+                    let a1 = if q1 < 0 { -q1 } else { q1 }
+                    if a0 >= 16 { bits += enc_escape_bits(a0) }
+                    if a1 >= 16 { bits += enc_escape_bits(a1) }
+                }
+                k += 2
+            }
+        }
+    }
+    bits
+}
+
+priv fn enc_write_band(
+    books: EncCodebooks,
+    cb: u8,
+    quant: [i32],
+    win_base: u64,
+    g_len: u64,
+    win_len: u64,
+    start: u64,
+    stop: u64,
+    mut w: media.bitstream.BitWriter,
+) fails { media.core.Error } {
+    if cb == 0 { return () }
+    let cb_idx = cb.to_u64()
+    let is_uns = HCB_UNSIGNED[cb_idx]
+    if cb < HCB_FIRST_PAIR {
+        for b in 0..g_len {
+            let row = (win_base + b) * win_len
+            let k = start
+            while k < stop {
+                let q0 = quant[row + k]
+                let q1 = quant[row + k + 1u64]
+                let q2 = quant[row + k + 2u64]
+                let q3 = quant[row + k + 3u64]
+                let sym = enc_quad_sym(cb_idx, q0, q1, q2, q3)
+                let code = books.spec[cb_idx - 1u64].codes[sym].to_u64()
+                let len = books.spec[cb_idx - 1u64].lens[sym]
+                w.write_bits_be(code, len)?
+                if is_uns {
+                    if q0 != 0 { w.write_bits_be(if q0 < 0 { 1 } else { 0 }, 1)? }
+                    if q1 != 0 { w.write_bits_be(if q1 < 0 { 1 } else { 0 }, 1)? }
+                    if q2 != 0 { w.write_bits_be(if q2 < 0 { 1 } else { 0 }, 1)? }
+                    if q3 != 0 { w.write_bits_be(if q3 < 0 { 1 } else { 0 }, 1)? }
+                }
+                k += 4
+            }
+        }
+    } else {
+        for b in 0..g_len {
+            let row = (win_base + b) * win_len
+            let k = start
+            while k < stop {
+                let q0 = quant[row + k]
+                let q1 = quant[row + k + 1u64]
+                let sym = enc_pair_sym(cb_idx, q0, q1)
+                let code = books.spec[cb_idx - 1u64].codes[sym].to_u64()
+                let len = books.spec[cb_idx - 1u64].lens[sym]
+                w.write_bits_be(code, len)?
+                if is_uns {
+                    if q0 != 0 { w.write_bits_be(if q0 < 0 { 1 } else { 0 }, 1)? }
+                    if q1 != 0 { w.write_bits_be(if q1 < 0 { 1 } else { 0 }, 1)? }
+                }
+                if cb == HCB_ESC {
+                    let a0 = if q0 < 0 { -q0 } else { q0 }
+                    let a1 = if q1 < 0 { -q1 } else { q1 }
+                    if a0 >= 16 { enc_write_escape(mut w, a0)? }
+                    if a1 >= 16 { enc_write_escape(mut w, a1)? }
+                }
+                k += 2
+            }
+        }
+    }
+}
+
+priv fn enc_choose_cb(
+    books: EncCodebooks,
+    quant: [i32],
+    max_abs: i32,
+    win_base: u64,
+    g_len: u64,
+    win_len: u64,
+    start: u64,
+    stop: u64,
+) -> (u8, u64) {
+    if max_abs == 0 {
+        return (0u8, 0u64)
+    }
+    if max_abs > 12 {
+        return (HCB_ESC, enc_band_bits(books, HCB_ESC, quant, win_base, g_len, win_len, start, stop))
+    }
+    let first_cb: u8 = if max_abs <= 1 {
+        1
+    } else if max_abs <= 2 {
+        3
+    } else if max_abs <= 4 {
+        5
+    } else if max_abs <= 7 {
+        7
+    } else {
+        9
+    }
+    let best_cb = HCB_ESC
+    let best_bits = enc_band_bits(books, HCB_ESC, quant, win_base, g_len, win_len, start, stop)
+    let cb = first_cb
+    while cb < HCB_ESC {
+        let bits = enc_band_bits(books, cb, quant, win_base, g_len, win_len, start, stop)
+        if bits < best_bits {
+            best_bits = bits
+            best_cb = cb
+        }
+        cb += 1
+    }
+    (best_cb, best_bits)
+}
+
+priv fn enc_bark(freq_hz: f64) -> f64 {
+    let f = std.f64.max(freq_hz, 20.0)
+    13.0 * std.f64.atan(0.00076 * f) + 3.5 * std.f64.atan((f / 7500.0) * (f / 7500.0))
+}
+
+priv fn enc_ath_db(freq_hz: f64) -> f64 {
+    let fk = std.f64.clamp(freq_hz, 20.0, 22_000.0) / 1000.0
+    let d = fk - 3.3
+    let raw = 3.64 * std.f64.pow(fk, -0.8) - 6.5 * std.f64.exp(-0.6 * d * d) + 0.001 * fk * fk * fk * fk
+    std.f64.clamp(raw, -10.0, 96.0)
+}
+
+priv fn enc_quant_scalar(x: f64, inv_step34: f64) -> i32 {
+    let ax = std.f64.abs(x)
+    if ax == 0.0 { return 0 }
+    let mag34 = std.f64.sqrt(ax * std.f64.sqrt(ax)) * inv_step34
+    let q = std.f64.floor(mag34 + ENC_QUANT_MAGIC).to_i32_sat()
+    let clamped = std.num.min(q, ENC_MAX_QUANT)
+    if x < 0.0 { -clamped } else { clamped }
+}
+
+priv fn enc_pow43(books: EncCodebooks, q: i32) -> f64 {
+    let mag = if q < 0 { -q } else { q }
+    if mag < 256 {
+        books.pow43[mag.to_u64()]
+    } else {
+        let x = mag.to_f64()
+        x * std.f64.cbrt(x)
+    }
+}
+
+priv fn enc_sf_delta_bits(books: EncCodebooks, delta: i32) -> u64 {
+    let idx = std.num.clamp(delta + 60, 0, 120).to_u64()
+    books.sf.lens[idx].to_u64()
+}
+
+priv fn enc_write_sf_delta(books: EncCodebooks, delta: i32, mut w: media.bitstream.BitWriter) fails { media.core.Error } {
+    if delta < -60 || delta > 60 { fail .InvalidArgument }
+    let idx = (delta + 60).to_u64()
+    w.write_bits_be(books.sf.codes[idx].to_u64(), books.sf.lens[idx])?
+}
+
+/// Persistent per-channel sliding PCM window and transition state.
+priv struct EncChannelState {
+    /// 3072-sample buffer: `[0..1024]` prev, `[1024..2048]` cur, `[2048..3072]` next (lookahead).
+    priv pcm: Vec<f64>
+    priv prev_seq: WindowSequence = .OnlyLong
+    priv prev_shape: WindowShape = .Sine
+    priv cur_transient: bool = false
+    priv hp_prev: f64 = 0.0
+    priv avg_sub_nrg: f64 = 1.0e-5
+}
+
+priv fn enc_channel_state_new() -> EncChannelState {
+    EncChannelState { pcm: zeros_f64(ENC_FRAME_LEN * 3u64) }
+}
+
+priv fn enc_channel_state_clone(st: EncChannelState) -> EncChannelState {
+    let pcm: Vec<f64> = Vec.with_capacity(st.pcm.len())
+    for x in st.pcm { pcm.push(x) }
+    EncChannelState {
+        pcm: move pcm
+        prev_seq: st.prev_seq
+        prev_shape: st.prev_shape
+        cur_transient: st.cur_transient
+        hp_prev: st.hp_prev
+        avg_sub_nrg: st.avg_sub_nrg
+    }
+}
+
+priv fn enc_states_clone(states: [EncChannelState]) -> Vec<EncChannelState> {
+    let out: Vec<EncChannelState> = Vec.with_capacity(states.len())
+    for st in states { out.push(enc_channel_state_clone(st)) }
+    out
+}
+
+/// Transient detector on 8 high-pass-filtered 128-sample sub-blocks of `pcm[2048..3072]`.
+priv fn enc_detect_transient(mut st: EncChannelState, enabled: bool) -> bool {
+    if !enabled {
+        st.cur_transient = false
+        return false
+    }
+    let hp_prev = st.hp_prev
+    let sub_nrg: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let max_nrg = 0.0
+    for b in 0u64..8u64 {
+        let base = ENC_FRAME_LEN * 2u64 + b * ENC_SHORT_HALF
+        let acc = 0.0
+        for i in 0..ENC_SHORT_HALF {
+            let x = st.pcm[base + i]
+            // Second-order-like differencing ignores steady sinusoids while spiking on attacks.
+            let d = x - hp_prev
+            hp_prev = x
+            acc += d * d
+        }
+        sub_nrg[b] = acc
+        if acc > max_nrg { max_nrg = acc }
+    }
+    st.hp_prev = hp_prev
+    let min_nrg = sub_nrg[0]
+    for b in 1u64..8u64 {
+        if sub_nrg[b] < min_nrg { min_nrg = sub_nrg[b] }
+    }
+    let ref_nrg = std.f64.max(st.avg_sub_nrg, min_nrg * 2.0 + 1.0e-7)
+    let is_tr = max_nrg > 14.0 * ref_nrg && max_nrg > 1.0e-4
+    let mean_nrg = 0.0
+    for b in 0u64..8u64 { mean_nrg += sub_nrg[b] }
+    st.avg_sub_nrg = 0.7 * st.avg_sub_nrg + 0.3 * (mean_nrg / 8.0)
+    is_tr
+}
+
+priv fn enc_next_sequence(prev_seq: WindowSequence, cur_tr: bool, next_tr: bool) -> WindowSequence {
+    match prev_seq {
+        .OnlyLong | .LongStop => if next_tr { .LongStart } else { .OnlyLong }
+        .LongStart => .EightShort
+        .EightShort => if cur_tr || next_tr { .EightShort } else { .LongStop }
+    }
+}
+
+/// Forward-MDCT analysis for one channel given its transition `seq` and `cur_shape`.
+priv fn enc_analyze_mdct(
+    fb: Filterbank,
+    st: EncChannelState,
+    seq: WindowSequence,
+    cur_shape: WindowShape,
+) -> Vec<f64> fails { media.core.Error } {
+    let hl = ENC_FRAME_LEN
+    let hs = ENC_SHORT_HALF
+    let pad = ENC_SHORT_PAD
+    let prev_shape = st.prev_shape
+    match seq {
+        .OnlyLong => {
+            let wl = select_long_window(fb, prev_shape)
+            let wr = select_long_window(fb, cur_shape)
+            let buf = zeros_f64(ENC_LONG_N)
+            for i in 0..hl {
+                buf[i] = st.pcm[i] * wl[i] * ENC_MDCT_PCM_SCALE
+                buf[hl + i] = st.pcm[hl + i] * wr[hl + i] * ENC_MDCT_PCM_SCALE
+            }
+            fb.long_plan.forward(buf)?
+        }
+        .LongStart => {
+            let wl = select_long_window(fb, prev_shape)
+            let wr = select_short_window(fb, cur_shape)
+            let buf = zeros_f64(ENC_LONG_N)
+            for i in 0..hl {
+                buf[i] = st.pcm[i] * wl[i] * ENC_MDCT_PCM_SCALE
+            }
+            for i in hl..(hl + pad) {
+                buf[i] = st.pcm[i] * ENC_MDCT_PCM_SCALE
+            }
+            for i in 0..hs {
+                let idx = hl + pad + i
+                buf[idx] = st.pcm[idx] * wr[hs + i] * ENC_MDCT_PCM_SCALE
+            }
+            fb.long_plan.forward(buf)?
+        }
+        .LongStop => {
+            let wl = select_short_window(fb, prev_shape)
+            let wr = select_long_window(fb, cur_shape)
+            let buf = zeros_f64(ENC_LONG_N)
+            for i in 0..hs {
+                let idx = pad + i
+                buf[idx] = st.pcm[idx] * wl[i] * ENC_MDCT_PCM_SCALE
+            }
+            for i in (pad + hs)..hl {
+                buf[i] = st.pcm[i] * ENC_MDCT_PCM_SCALE
+            }
+            for i in hl..ENC_LONG_N {
+                buf[i] = st.pcm[i] * wr[i] * ENC_MDCT_PCM_SCALE
+            }
+            fb.long_plan.forward(buf)?
+        }
+        .EightShort => {
+            let w0l = select_short_window(fb, prev_shape)
+            let wc = select_short_window(fb, cur_shape)
+            let spec = zeros_f64(ENC_FRAME_LEN)
+            let win_buf = zeros_f64(ENC_SHORT_N)
+            for w in 0u64..8u64 {
+                let src_base = pad + w * hs
+                for i in 0..hs {
+                    let wl_v = if w == 0 { w0l[i] } else { wc[i] }
+                    win_buf[i] = st.pcm[src_base + i] * wl_v * ENC_MDCT_PCM_SCALE
+                    win_buf[hs + i] = st.pcm[src_base + hs + i] * wc[hs + i] * ENC_MDCT_PCM_SCALE
+                }
+                let s = fb.short_plan.forward(win_buf)?
+                let dst_base = w * hs
+                for k in 0..hs {
+                    spec[dst_base + k] = s[k]
+                }
+            }
+            spec
+        }
+    }
+}
+
+/// Computes an adaptive 7-bit short-window grouping mask from per-window energies.
+priv fn enc_short_grouping(spec: [f64]) -> (u8, u8, [u8; 8]) {
+    let nrg: [f64; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for w in 0u64..8u64 {
+        let base = w * ENC_SHORT_HALF
+        let acc = 0.0
+        for k in 0..ENC_SHORT_HALF {
+            let v = spec[base + k]
+            acc += v * v
+        }
+        nrg[w] = acc + 1.0e-6
+    }
+    let mask: u8 = 0
+    let n_grp: u8 = 1
+    let g_len: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u8..7u8 {
+        let a = nrg[i.to_u64()]
+        let b = nrg[(i + 1u8).to_u64()]
+        let ratio = if a > b { a / b } else { b / a }
+        if ratio < 4.0 {
+            mask = mask | (1u8 << (6u8 - i))
+            g_len[(n_grp - 1u8).to_u64()] += 1
+        } else {
+            n_grp += 1
+            g_len[(n_grp - 1u8).to_u64()] = 1
+        }
+    }
+    (mask, n_grp, g_len)
+}
+
+/// Per-channel prepared MDCT + psychoacoustic + quantization workspace.
+priv struct EncWork {
+    priv seq: WindowSequence
+    priv shape: WindowShape
+    priv grouping: u8
+    priv num_groups: u8
+    priv group_lengths: [u8; 8]
+    priv swb_offs: Vec<u16>
+    priv num_swb: u8
+    priv active_swb: u8
+    priv max_sfb: u8
+    priv global_gain: u8
+    priv spec: Vec<f64>
+    priv energy: Vec<f64>
+    priv thr: Vec<f64>
+    priv sf_min: Vec<i32>
+    priv sf_rel: Vec<i32>
+    priv sf: Vec<i32>
+    priv cb: Vec<u8>
+    priv quant: Vec<i32>
+}
+
+priv fn enc_compute_psy(
+    spec: [f64],
+    offs: [u16],
+    active_swb: u64,
+    num_groups: u64,
+    group_lengths: [u8; 8],
+    win_len: u64,
+    sample_rate: u32,
+) -> (Vec<f64>, Vec<f64>, Vec<i32>) {
+    let energy = zeros_f64(MAX_SFB_SLOTS)
+    let thr = zeros_f64(MAX_SFB_SLOTS)
+    let sf_min = zeros_i32(MAX_SFB_SLOTS)
+    let bin_hz = sample_rate.to_f64() / (2.0 * win_len.to_f64())
+    let barks = zeros_f64(active_swb)
+    let ath_e = zeros_f64(active_swb)
+    // Full-scale `32768^2` per bin roughly corresponds to 96 dB SPL.
+    for sfb in 0..active_swb {
+        let s = offs[sfb].to_f64()
+        let e = offs[sfb + 1u64].to_f64()
+        let fc = 0.5 * (s + e) * bin_hz
+        barks[sfb] = enc_bark(fc)
+        let width = e - s
+        let db = enc_ath_db(fc) - 96.0
+        ath_e[sfb] = width * (32_768.0 * 32_768.0) * std.f64.pow(10.0, db / 10.0)
+    }
+    let win_base: u64 = 0
+    for g in 0..num_groups {
+        let gl = group_lengths[g].to_u64()
+        for sfb in 0..active_swb {
+            let slot = g * MAX_SWB + sfb
+            let s = offs[sfb].to_u64()
+            let e = offs[sfb + 1u64].to_u64()
+            let acc = 0.0
+            let max_v = 0.0
+            for b in 0..gl {
+                let row = (win_base + b) * win_len
+                for k in s..e {
+                    let v = std.f64.abs(spec[row + k])
+                    acc += v * v
+                    if v > max_v { max_v = v }
+                }
+            }
+            energy[slot] = acc
+            if max_v > 0.0 {
+                let smin = std.f64.ceil(100.0 + 4.0 * std.f64.log2(max_v / ENC_MAX_QUANT_MAG)).to_i32_sat()
+                sf_min[slot] = std.num.clamp(smin, 0, 255)
+            } else {
+                sf_min[slot] = 0
+            }
+        }
+        // Bark-scale spreading masking threshold with conservative -24 dB SMR offset.
+        for sfb in 0..active_swb {
+            let slot = g * MAX_SWB + sfb
+            let bj = barks[sfb]
+            let spread = 0.0
+            for m in 0..active_swb {
+                let dz = bj - barks[m]
+                let att_db = if dz >= 0.0 { -10.0 * dz } else { 25.0 * dz }
+                if att_db > -60.0 {
+                    spread += energy[g * MAX_SWB + m] * std.f64.pow(10.0, att_db / 10.0)
+                }
+            }
+            let mask_e = spread * std.f64.pow(10.0, -2.4)
+            let floor_e = ath_e[sfb] * gl.to_f64()
+            thr[slot] = std.f64.max(mask_e, floor_e)
+        }
+        win_base += gl
+    }
+    (move energy, move thr, move sf_min)
+}
+
+/// Counts exact section_data + scale_factor_data + spectral_data bits for `work` given `sf_base`.
+priv fn enc_quantize_and_count(
+    books: EncCodebooks,
+    sf_base: i32,
+    mut work: EncWork,
+) -> u64 {
+    let is_short = work.seq is .EightShort
+    let win_len = if is_short { ENC_SHORT_HALF } else { ENC_FRAME_LEN }
+    let ng = work.num_groups.to_u64()
+    let act = work.active_swb.to_u64()
+
+    // Assign clamped scalefactors per slot (guaranteeing |delta| <= 60 across active bands).
+    let raw_sf = zeros_i32(MAX_SFB_SLOTS)
+    let has_any = zeros_u8(MAX_SFB_SLOTS)
+    let max_min_sf: i32 = 0
+    for g in 0..ng {
+        for sfb in 0..act {
+            let slot = g * MAX_SWB + sfb
+            if work.energy[slot] > 0.0 {
+                let v = std.num.clamp(sf_base + work.sf_rel[slot], work.sf_min[slot], 255)
+                raw_sf[slot] = v
+                has_any[slot] = 1
+                if work.sf_min[slot] > max_min_sf { max_min_sf = work.sf_min[slot] }
+            }
+        }
+    }
+    // Enforce adjacent active band |delta| <= 60 in forward & backward passes.
+    let prev: i32 = -1
+    for g in 0..ng {
+        for sfb in 0..act {
+            let slot = g * MAX_SWB + sfb
+            if has_any[slot] == 1 {
+                if prev >= 0 {
+                    let lo = std.num.max(work.sf_min[slot], prev - 60)
+                    let hi = std.num.min(255, prev + 60)
+                    if lo <= hi {
+                        raw_sf[slot] = std.num.clamp(raw_sf[slot], lo, hi)
+                    } else {
+                        raw_sf[slot] = work.sf_min[slot]
+                    }
+                }
+                prev = raw_sf[slot]
+            }
+        }
+    }
+    let next: i32 = -1
+    let gi = ng
+    while gi > 0 {
+        gi -= 1
+        let si = act
+        while si > 0 {
+            si -= 1
+            let slot = gi * MAX_SWB + si
+            if has_any[slot] == 1 {
+                if next >= 0 && raw_sf[slot] < next - 60 {
+                    raw_sf[slot] = next - 60
+                }
+                if next >= 0 && raw_sf[slot] > next + 60 {
+                    raw_sf[slot] = std.num.max(work.sf_min[slot], next + 60)
+                }
+                next = raw_sf[slot]
+            }
+        }
+    }
+
+    let max_sfb_used: u64 = 0
+    let spec_bits: u64 = 0
+    let win_base: u64 = 0
+    for g in 0..ng {
+        let gl = work.group_lengths[g].to_u64()
+        for sfb in 0..act {
+            let slot = g * MAX_SWB + sfb
+            let s = work.swb_offs[sfb].to_u64()
+            let e = work.swb_offs[sfb + 1u64].to_u64()
+            if has_any[slot] == 0 {
+                work.cb[slot] = 0
+                for b in 0..gl {
+                    let row = (win_base + b) * win_len
+                    for k in s..e { work.quant[row + k] = 0 }
+                }
+                continue
+            }
+            let sfv = raw_sf[slot]
+            work.sf[slot] = sfv
+            let inv_step34 = std.f64.exp2(-0.1875 * (sfv - 100).to_f64())
+            let max_abs: i32 = 0
+            for b in 0..gl {
+                let row = (win_base + b) * win_len
+                for k in s..e {
+                    let q = enc_quant_scalar(work.spec[row + k], inv_step34)
+                    work.quant[row + k] = q
+                    let aq = if q < 0 { -q } else { q }
+                    if aq > max_abs { max_abs = aq }
+                }
+            }
+            let chosen = enc_choose_cb(books, work.quant, max_abs, win_base, gl, win_len, s, e)
+            work.cb[slot] = chosen.0
+            spec_bits += chosen.1
+            if chosen.0 != 0 && sfb + 1u64 > max_sfb_used {
+                max_sfb_used = sfb + 1u64
+            }
+        }
+        win_base += gl
+    }
+    work.max_sfb = max_sfb_used.to_u8()
+
+    // Re-clamp active (cb != 0) scalefactors in case an intermediate band quantized to zero,
+    // raising lower neighbor if needed (never dropping below sf_min).
+    let active_slots: Vec<u64> = []
+    for g in 0..ng {
+        for sfb in 0..max_sfb_used {
+            let slot = g * MAX_SWB + sfb
+            if work.cb[slot] != 0 {
+                active_slots.push(slot)
+            }
+        }
+    }
+    let need_requant = false
+    if !active_slots.is_empty() {
+        for i in 1..active_slots.len() {
+            let p_slot = active_slots[i - 1u64]
+            let c_slot = active_slots[i]
+            if work.sf[c_slot] - work.sf[p_slot] > 60 {
+                let j = i
+                while j > 0 {
+                    j -= 1
+                    let a = active_slots[j]
+                    let b = active_slots[j + 1u64]
+                    if work.sf[b] - work.sf[a] > 60 {
+                        work.sf[a] = work.sf[b] - 60
+                        need_requant = true
+                    }
+                }
+            } else if work.sf[p_slot] - work.sf[c_slot] > 60 {
+                work.sf[c_slot] = work.sf[p_slot] - 60
+                need_requant = true
+            }
+        }
+    }
+    if need_requant {
+        // Re-quantize adjusted bands and recompute spectral bits.
+        spec_bits = 0
+        max_sfb_used = 0
+        let wb: u64 = 0
+        for g in 0..ng {
+            let gl = work.group_lengths[g].to_u64()
+            for sfb in 0..work.max_sfb.to_u64() {
+                let slot = g * MAX_SWB + sfb
+                if work.cb[slot] == 0 { continue }
+                let s = work.swb_offs[sfb].to_u64()
+                let e = work.swb_offs[sfb + 1u64].to_u64()
+                let inv_step34 = std.f64.exp2(-0.1875 * (work.sf[slot] - 100).to_f64())
+                let max_abs: i32 = 0
+                for b in 0..gl {
+                    let row = (wb + b) * win_len
+                    for k in s..e {
+                        let q = enc_quant_scalar(work.spec[row + k], inv_step34)
+                        work.quant[row + k] = q
+                        let aq = if q < 0 { -q } else { q }
+                        if aq > max_abs { max_abs = aq }
+                    }
+                }
+                let chosen = enc_choose_cb(books, work.quant, max_abs, wb, gl, win_len, s, e)
+                work.cb[slot] = chosen.0
+                spec_bits += chosen.1
+                if chosen.0 != 0 && sfb + 1u64 > max_sfb_used {
+                    max_sfb_used = sfb + 1u64
+                }
+            }
+            wb += gl
+        }
+        work.max_sfb = max_sfb_used.to_u8()
+    }
+
+    // Count global_gain + scalefactor delta bits (if a remaining delta > 60 due to zeroing, clamp safely).
+    let sf_bits: u64 = 0
+    let first_sf = true
+    let last_sf: i32 = 0
+    for g in 0..ng {
+        for sfb in 0..max_sfb_used {
+            let slot = g * MAX_SWB + sfb
+            if work.cb[slot] != 0 {
+                if first_sf {
+                    last_sf = work.sf[slot]
+                    work.global_gain = std.num.clamp(last_sf, 0, 255).to_u8()
+                    first_sf = false
+                }
+                let d = work.sf[slot] - last_sf
+                if d < -60 {
+                    work.sf[slot] = last_sf - 60
+                    d = -60
+                } else if d > 60 {
+                    work.sf[slot] = last_sf + 60
+                    d = 60
+                }
+                sf_bits += enc_sf_delta_bits(books, d)
+                last_sf = work.sf[slot]
+            }
+        }
+    }
+    if first_sf {
+        work.global_gain = 0
+    }
+    // Count section_data bits.
+    let len_bits: u64 = if is_short { 3 } else { 5 }
+    let esc_val: u64 = if is_short { 7 } else { 31 }
+    let sect_bits: u64 = 0
+    if max_sfb_used > 0 {
+        for g in 0..ng {
+            let k: u64 = 0
+            while k < max_sfb_used {
+                let cb0 = work.cb[g * MAX_SWB + k]
+                let run: u64 = 1
+                while k + run < max_sfb_used && work.cb[g * MAX_SWB + k + run] == cb0 {
+                    run += 1
+                }
+                sect_bits += 4u64 + ((run / esc_val) + 1u64) * len_bits
+                k += run
+            }
+        }
+    }
+    // ICS header + global_gain (8) + pulse/tns/gc (3).
+    let hdr_bits: u64 = 8u64 + 3u64
+    hdr_bits + sect_bits + sf_bits + spec_bits
+}
+
+priv fn enc_write_ics_info(work: EncWork, max_sfb: u8, mut w: media.bitstream.BitWriter) fails { media.core.Error } {
+    w.write_bits_be(0, 1)? // ics_reserved_bit
+    let seq_bits: u64 = match work.seq {
+        .OnlyLong => 0
+        .LongStart => 1
+        .EightShort => 2
+        .LongStop => 3
+    }
+    w.write_bits_be(seq_bits, 2)?
+    w.write_bits_be(if work.shape is .Kbd { 1 } else { 0 }, 1)?
+    if work.seq is .EightShort {
+        w.write_bits_be((max_sfb & 0x0Fu8).to_u64(), 4)?
+        w.write_bits_be((work.grouping & 0x7Fu8).to_u64(), 7)?
+    } else {
+        w.write_bits_be((max_sfb & 0x3Fu8).to_u64(), 6)?
+        w.write_bits_be(0, 1)? // predictor_data_present = 0
+    }
+}
+
+priv fn enc_write_ics(
+    books: EncCodebooks,
+    work: EncWork,
+    common_window: bool,
+    shared_max_sfb: u8,
+    mut w: media.bitstream.BitWriter,
+) fails { media.core.Error } {
+    let is_short = work.seq is .EightShort
+    let win_len = if is_short { ENC_SHORT_HALF } else { ENC_FRAME_LEN }
+    let ng = work.num_groups.to_u64()
+    let max_sfb = if common_window { shared_max_sfb } else { work.max_sfb }
+    let max_sfb_u = max_sfb.to_u64()
+
+    w.write_bits_be(work.global_gain.to_u64(), 8)?
+    if !common_window {
+        enc_write_ics_info(work, max_sfb, mut w)?
+    }
+    // section_data()
+    let len_bits: u8 = if is_short { 3 } else { 5 }
+    let esc_val: u64 = if is_short { 7 } else { 31 }
+    for g in 0..ng {
+        let k: u64 = 0
+        while k < max_sfb_u {
+            let cb0 = if k < work.max_sfb.to_u64() { work.cb[g * MAX_SWB + k] } else { 0u8 }
+            let run: u64 = 1
+            while k + run < max_sfb_u {
+                let cbn = if k + run < work.max_sfb.to_u64() { work.cb[g * MAX_SWB + k + run] } else { 0u8 }
+                if cbn != cb0 { break }
+                run += 1
+            }
+            w.write_bits_be(cb0.to_u64(), 4)?
+            let rem = run
+            while rem >= esc_val {
+                w.write_bits_be(esc_val, len_bits)?
+                rem -= esc_val
+            }
+            w.write_bits_be(rem, len_bits)?
+            k += run
+        }
+    }
+    // scale_factor_data()
+    let last_sf = work.global_gain.to_i32()
+    for g in 0..ng {
+        for sfb in 0..max_sfb_u {
+            let cb = if sfb < work.max_sfb.to_u64() { work.cb[g * MAX_SWB + sfb] } else { 0u8 }
+            if cb != 0 {
+                let sfv = work.sf[g * MAX_SWB + sfb]
+                enc_write_sf_delta(books, sfv - last_sf, mut w)?
+                last_sf = sfv
+            }
+        }
+    }
+    w.write_bits_be(0, 1)? // pulse_data_present = 0
+    w.write_bits_be(0, 1)? // tns_data_present = 0
+    w.write_bits_be(0, 1)? // gain_control_data_present = 0
+    // spectral_data()
+    let win_base: u64 = 0
+    for g in 0..ng {
+        let gl = work.group_lengths[g].to_u64()
+        for sfb in 0..max_sfb_u {
+            let cb = if sfb < work.max_sfb.to_u64() { work.cb[g * MAX_SWB + sfb] } else { 0u8 }
+            if cb != 0 {
+                let s = work.swb_offs[sfb].to_u64()
+                let e = work.swb_offs[sfb + 1u64].to_u64()
+                enc_write_band(books, cb, work.quant, win_base, gl, win_len, s, e, mut w)?
+            }
+        }
+        win_base += gl
+    }
+}
+
+priv fn enc_refine_sf_rel(books: EncCodebooks, mut work: EncWork) -> bool {
+    let is_short = work.seq is .EightShort
+    let win_len = if is_short { ENC_SHORT_HALF } else { ENC_FRAME_LEN }
+    let ng = work.num_groups.to_u64()
+    let act = work.active_swb.to_u64()
+    let changed = false
+    let win_base: u64 = 0
+    for g in 0..ng {
+        let gl = work.group_lengths[g].to_u64()
+        for sfb in 0..act {
+            let slot = g * MAX_SWB + sfb
+            if work.energy[slot] <= 0.0 || work.sf_rel[slot] <= -24 {
+                continue
+            }
+            let s = work.swb_offs[sfb].to_u64()
+            let e = work.swb_offs[sfb + 1u64].to_u64()
+            let step = std.f64.exp2(0.25 * (work.sf[slot] - 100).to_f64())
+            let dist = 0.0
+            for b in 0..gl {
+                let row = (win_base + b) * win_len
+                for k in s..e {
+                    let q = work.quant[row + k]
+                    let recon = if q == 0 {
+                        0.0
+                    } else if q < 0 {
+                        -enc_pow43(books, q) * step
+                    } else {
+                        enc_pow43(books, q) * step
+                    }
+                    let err = work.spec[row + k] - recon
+                    dist += err * err
+                }
+            }
+            if dist > work.thr[slot] {
+                work.sf_rel[slot] -= 2
+                changed = true
+            }
+        }
+        win_base += gl
+    }
+    changed
+}
+
+priv fn enc_prepare_work(
+    fb: Filterbank,
+    st: EncChannelState,
+    seq: WindowSequence,
+    shape: WindowShape,
+    table_index: u8,
+    sample_rate: u32,
+    cutoff_hz: f64,
+    is_lfe: bool,
+) -> EncWork fails { media.core.Error } {
+    let is_short = seq is .EightShort
+    let win_len = if is_short { ENC_SHORT_HALF } else { ENC_FRAME_LEN }
+    let offs = swb_offsets(table_index, is_short, false)
+    let num_swb = offs.len() - 1u64
+    let bin_hz = sample_rate.to_f64() / (2.0 * win_len.to_f64())
+    let max_bin = std.f64.ceil(cutoff_hz / bin_hz).to_u64()
+    let act: u64 = 0
+    while act < num_swb && offs[act].to_u64() < max_bin {
+        act += 1
+    }
+    if is_lfe {
+        let lfe_cap = std.num.min(12u64, num_swb)
+        if act > lfe_cap { act = lfe_cap }
+    }
+    let spec = enc_analyze_mdct(fb, st, seq, shape)?
+    let grouping: u8 = 0
+    let num_groups: u8 = 1
+    let group_lengths: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    if is_short {
+        let grp = enc_short_grouping(spec)
+        grouping = grp.0
+        num_groups = grp.1
+        group_lengths = grp.2
+    }
+    let psy = enc_compute_psy(spec, offs, act, num_groups.to_u64(), group_lengths, win_len, sample_rate)
+    EncWork {
+        seq
+        shape
+        grouping
+        num_groups
+        group_lengths
+        swb_offs: move offs
+        num_swb: num_swb.to_u8()
+        active_swb: act.to_u8()
+        max_sfb: 0
+        global_gain: 0
+        spec: move spec
+        energy: move psy.0
+        thr: move psy.1
+        sf_min: move psy.2
+        sf_rel: zeros_i32(MAX_SFB_SLOTS)
+        sf: zeros_i32(MAX_SFB_SLOTS)
+        cb: zeros_u8(MAX_SFB_SLOTS)
+        quant: zeros_i32(ENC_FRAME_LEN)
+    }
+}
+
+priv fn enc_fit_channel(books: EncCodebooks, budget_bits: u64, mut work: EncWork) -> u64 {
+    let ng = work.num_groups.to_u64()
+    let act = work.active_swb.to_u64()
+    // Estimate starting sf_base from global peak magnitude so binary search bounds stay tight.
+    let lo: i32 = 0
+    for g in 0..ng {
+        for sfb in 0..act {
+            let sm = work.sf_min[g * MAX_SWB + sfb]
+            if sm > lo { lo = sm }
+        }
+    }
+    let best_bits = enc_quantize_and_count(books, 255, mut work)
+    let best_base: i32 = 255
+    let best_rel = zeros_i32(MAX_SFB_SLOTS)
+    for _pass in 0u64..4u64 {
+        let b_lo = lo
+        let b_hi: i32 = 255
+        let found_base: i32 = 255
+        let found_bits = enc_quantize_and_count(books, 255, mut work)
+        while b_lo <= b_hi {
+            let mid = (b_lo + b_hi) / 2
+            let bits = enc_quantize_and_count(books, mid, mut work)
+            if bits <= budget_bits {
+                found_base = mid
+                found_bits = bits
+                b_hi = mid - 1
+            } else {
+                b_lo = mid + 1
+            }
+        }
+        best_base = found_base
+        best_bits = found_bits
+        for i in 0..MAX_SFB_SLOTS { best_rel[i] = work.sf_rel[i] }
+        let _ = enc_quantize_and_count(books, found_base, mut work)
+        // Stop early if already at maximum quality or no band exceeds masking threshold.
+        if found_base <= lo + 2 {
+            break
+        }
+        if !enc_refine_sf_rel(books, mut work) {
+            break
+        }
+        // Keep sf_rel centered around 0 so lo/hi bounds stay well-calibrated.
+        let min_r: i32 = 0
+        for g in 0..ng {
+            for sfb in 0..act {
+                let r = work.sf_rel[g * MAX_SWB + sfb]
+                if r < min_r { min_r = r }
+            }
+        }
+        if min_r < -30 {
+            let shift = -30 - min_r
+            for g in 0..ng {
+                for sfb in 0..act {
+                    work.sf_rel[g * MAX_SWB + sfb] += shift
+                }
+            }
+        }
+    }
+    work.sf_rel = move best_rel
+    let _ = enc_quantize_and_count(books, best_base, mut work)
+    best_bits
+}
+
+/// Stateful AAC-LC (`AOT_LC = 2`) audio encoder.
+pub struct Encoder {
+    priv options: EncoderOptions
+    priv config: AudioSpecificConfig
+    priv table_index: u8
+    priv cutoff_hz: f64
+    priv avg_frame_bits: u64
+    priv max_reservoir_bits: u64
+    priv reservoir_bits: u64
+    priv books: EncCodebooks
+    priv filterbank: Filterbank
+    priv states: Vec<EncChannelState>
+    priv limits: media.core.Limits
+}
+
+/// Creates a new AAC-LC `Encoder` after validating `options` against `limits`.
+pub fn Encoder.new(options: EncoderOptions, limits: media.core.Limits) -> Encoder fails { media.core.Error } {
+    if options.sample_rate < 8_000 || options.sample_rate > 96_000 {
+        fail .InvalidArgument
+    }
+    let sr_idx = sample_rate_to_index(options.sample_rate)
+    if sr_idx > 11 {
+        fail .InvalidArgument
+    }
+    if options.sample_rate > limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    let cc = channels_to_channel_config(options.channels)?
+    let n_ch = options.channels.to_u64()
+    if options.channels.to_u16() > limits.max_channels {
+        fail .LimitExceeded
+    }
+    media.core.check_byte_limit(n_ch * ENC_FRAME_LEN * 4u64, limits.max_frame_bytes)?
+
+    let table_index = rate_to_table_index(options.sample_rate)?
+    let raw_bps: u64 = if options.bitrate_bps == 0 {
+        64_000u64 * n_ch
+    } else {
+        options.bitrate_bps.to_u64()
+    }
+    let max_frame_bits = n_ch * ENC_MAX_BITS_PER_CH
+    let min_frame_bits = n_ch * 64u64
+    let avg_bits = (raw_bps * ENC_FRAME_LEN) / options.sample_rate.to_u64()
+    let avg_frame_bits = std.num.clamp(avg_bits, min_frame_bits, max_frame_bits)
+    let max_res = if max_frame_bits > avg_frame_bits { max_frame_bits - avg_frame_bits } else { 0u64 }
+    let bps_per_ch = raw_bps / n_ch
+    let nyq = options.sample_rate.to_f64() * 0.45
+    let cutoff_hz = if bps_per_ch < 32_000 {
+        std.f64.min(nyq, 10_000.0)
+    } else if bps_per_ch < 48_000 {
+        std.f64.min(nyq, 13_500.0)
+    } else if bps_per_ch < 64_000 {
+        std.f64.min(nyq, 16_000.0)
+    } else {
+        std.f64.min(nyq, 20_000.0)
+    }
+
+    let config = AudioSpecificConfig.new(options.sample_rate, cc)
+    let books = build_enc_codebooks()?
+    let filterbank = filterbank_new(false, limits)?
+    let states: Vec<EncChannelState> = Vec.with_capacity(n_ch)
+    for _ in 0..n_ch { states.push(enc_channel_state_new()) }
+
+    Encoder {
+        options
+        config: move config
+        table_index
+        cutoff_hz
+        avg_frame_bits
+        max_reservoir_bits: max_res
+        reservoir_bits: max_res / 2u64
+        books: move books
+        filterbank: move filterbank
+        states: move states
+        limits: media.core.Limits { ..limits }
+    }
+}
+
+/// Returns a copy of the encoder's `AudioSpecificConfig`.
+pub fn Encoder.config(enc: Encoder) -> AudioSpecificConfig {
+    enc.config.clone_config()
+}
+
+/// Serializes the encoder's 2-byte `AudioSpecificConfig`.
+pub fn Encoder.asc_bytes(enc: Encoder) -> Vec<u8> fails { media.core.Error } {
+    enc.config.write()?
+}
+
+/// Returns the total initial encoder+decoder sample delay (`2048` samples).
+pub fn Encoder.initial_padding(_enc: Encoder) -> u32 {
+    ENCODER_INITIAL_PADDING
+}
+
+/// Returns the configured channel count.
+pub fn Encoder.channels(enc: Encoder) -> u8 { enc.options.channels }
+
+/// Returns the configured sample rate in Hz.
+pub fn Encoder.sample_rate(enc: Encoder) -> u32 { enc.options.sample_rate }
+
+/// Returns the element mapping in SMPTE/WAV channel indices (`(kind, tag, ch0, ch1)`).
+priv fn enc_element_map(channels: u8) -> Vec<(u8, u8, u64, u64)> {
+    match channels {
+        1 => [(ID_SCE, 0u8, 0u64, 0u64)]
+        2 => [(ID_CPE, 0u8, 0u64, 1u64)]
+        3 => [(ID_SCE, 0u8, 2u64, 2u64), (ID_CPE, 0u8, 0u64, 1u64)]
+        4 => [(ID_SCE, 0u8, 2u64, 2u64), (ID_CPE, 0u8, 0u64, 1u64), (ID_SCE, 1u8, 3u64, 3u64)]
+        5 => [(ID_SCE, 0u8, 2u64, 2u64), (ID_CPE, 0u8, 0u64, 1u64), (ID_CPE, 1u8, 3u64, 4u64)]
+        6 => [(ID_SCE, 0u8, 2u64, 2u64), (ID_CPE, 0u8, 0u64, 1u64), (ID_CPE, 1u8, 4u64, 5u64), (ID_LFE, 0u8, 3u64, 3u64)]
+        _ => [
+            (ID_SCE, 0u8, 2u64, 2u64),
+            (ID_CPE, 0u8, 0u64, 1u64),
+            (ID_CPE, 1u8, 6u64, 7u64),
+            (ID_CPE, 2u8, 4u64, 5u64),
+            (ID_LFE, 0u8, 3u64, 3u64),
+        ]
+    }
+}
+
+/// Encodes one 1024-sample planar `f64` PCM frame atomically, requiring
+/// `out.len() <= max_packet_bytes` and `out.len() + extra_out_bytes <= max_output_bytes`
+/// before committing `enc.states` and `enc.reservoir_bits`.
+priv fn enc_encode_frame_budgeted(
+    mut enc: Encoder,
+    pcm: Vec<Vec<f64>>,
+    extra_out_bytes: u64,
+) -> Vec<u8> fails { media.core.Error } {
+    let n_ch = enc.options.channels.to_u64()
+    if pcm.len() != n_ch { fail .InvalidArgument }
+    for c in 0..n_ch {
+        if pcm[c].len() != ENC_FRAME_LEN { fail .InvalidArgument }
+        for i in 0..ENC_FRAME_LEN {
+            if !std.f64.is_finite(pcm[c][i]) {
+                fail .InvalidArgument
+            }
+        }
+    }
+
+    // Shift lookahead buffers and run transient detection on a staged copy of channel states.
+    let staged = enc_states_clone(enc.states)
+    let next_tr: Vec<bool> = Vec.with_capacity(n_ch)
+    let any_tr = false
+    for c in 0..n_ch {
+        for i in 0..(ENC_FRAME_LEN * 2u64) {
+            staged[c].pcm[i] = staged[c].pcm[i + ENC_FRAME_LEN]
+        }
+        for i in 0..ENC_FRAME_LEN {
+            // Clamp huge finite values so squared energies and MDCT scaling never overflow to Inf.
+            staged[c].pcm[ENC_FRAME_LEN * 2u64 + i] = std.f64.clamp(pcm[c][i], -1.0e6, 1.0e6)
+        }
+        let tr = enc_detect_transient(mut staged[c], enc.options.use_window_switching)
+        if tr { any_tr = true }
+        next_tr.push(tr)
+    }
+
+    let elems = enc_element_map(enc.options.channels)
+    let hard_max = std.num.min(n_ch * ENC_MAX_BITS_PER_CH, enc.avg_frame_bits + enc.reservoir_bits)
+    let adts_cap = 8184u64 * 8u64
+    let frame_cap = std.num.min(hard_max, adts_cap)
+    let target_bits = if any_tr {
+        std.num.min(frame_cap, enc.avg_frame_bits + enc.reservoir_bits / 2u64)
+    } else if enc.reservoir_bits < enc.max_reservoir_bits / 4u64 {
+        std.num.max(n_ch * 64u64, enc.avg_frame_bits - enc.avg_frame_bits / 8u64)
+    } else {
+        std.num.min(frame_cap, enc.avg_frame_bits)
+    }
+
+    // Allocate bit budget across elements (LFE gets 1/4 weight, each regular channel gets 1 weight).
+    let total_weight: u64 = 0
+    for el in elems {
+        total_weight += if el.0 == ID_LFE { 1u64 } else if el.0 == ID_CPE { 8u64 } else { 4u64 }
+    }
+    let overhead = 16u64 + elems.len() * 120u64
+    let payload_budget = if target_bits > overhead { target_bits - overhead } else { n_ch * 32u64 }
+
+    let w = media.bitstream.BitWriter.new()
+    for el in elems {
+        let kind = el.0
+        let tag = el.1
+        let c0 = el.2
+        let c1 = el.3
+        if kind == ID_SCE || kind == ID_LFE {
+            let seq = enc_next_sequence(staged[c0].prev_seq, staged[c0].cur_transient, next_tr[c0])
+            let shape: WindowShape = if enc.options.use_kbd_window && !(seq is .EightShort) { .Kbd } else { .Sine }
+            let work = enc_prepare_work(
+                enc.filterbank, staged[c0], seq, shape,
+                enc.table_index, enc.options.sample_rate, enc.cutoff_hz, kind == ID_LFE,
+            )?
+            let weight: u64 = if kind == ID_LFE { 1u64 } else { 4u64 }
+            let budget = (payload_budget * weight) / total_weight
+            let _ = enc_fit_channel(enc.books, budget, mut work)
+            w.write_bits_be(kind.to_u64(), 3)?
+            w.write_bits_be(tag.to_u64(), 4)?
+            enc_write_ics(enc.books, work, false, work.max_sfb, mut w)?
+            staged[c0].prev_seq = seq
+            staged[c0].prev_shape = shape
+            staged[c0].cur_transient = next_tr[c0]
+        } else {
+            // Channel pair element: share transient decision so `common_window == true` for M/S.
+            let pair_tr = next_tr[c0] || next_tr[c1]
+            let seq = enc_next_sequence(staged[c0].prev_seq, staged[c0].cur_transient || staged[c1].cur_transient, pair_tr)
+            let shape: WindowShape = if enc.options.use_kbd_window && !(seq is .EightShort) { .Kbd } else { .Sine }
+            let wl = enc_prepare_work(
+                enc.filterbank, staged[c0], seq, shape,
+                enc.table_index, enc.options.sample_rate, enc.cutoff_hz, false,
+            )?
+            let wr = enc_prepare_work(
+                enc.filterbank, staged[c1], seq, shape,
+                enc.table_index, enc.options.sample_rate, enc.cutoff_hz, false,
+            )?
+            let is_short = seq is .EightShort
+            let common_win = !is_short || (wl.grouping == wr.grouping)
+            let ms_mask_present: u8 = 0
+            let ms_used = zeros_u8(MAX_SFB_SLOTS)
+            if common_win && enc.options.use_ms_stereo {
+                let win_len = if is_short { ENC_SHORT_HALF } else { ENC_FRAME_LEN }
+                let ng = wl.num_groups.to_u64()
+                let act = wl.active_swb.to_u64()
+                let all_on = true
+                let any_on = false
+                let wb: u64 = 0
+                for g in 0..ng {
+                    let gl = wl.group_lengths[g].to_u64()
+                    for sfb in 0..act {
+                        let slot = g * MAX_SWB + sfb
+                        let s = wl.swb_offs[sfb].to_u64()
+                        let e = wl.swb_offs[sfb + 1u64].to_u64()
+                        let em = 0.0; let es = 0.0; let el_e = 0.0; let er_e = 0.0
+                        let max_m = 0.0; let max_s = 0.0
+                        for b in 0..gl {
+                            let row = (wb + b) * win_len
+                            for k in s..e {
+                                let lv = wl.spec[row + k]
+                                let rv = wr.spec[row + k]
+                                let mv = 0.5 * (lv + rv)
+                                let sv = 0.5 * (lv - rv)
+                                el_e += lv * lv; er_e += rv * rv
+                                em += mv * mv; es += sv * sv
+                                if std.f64.abs(mv) > max_m { max_m = std.f64.abs(mv) }
+                                if std.f64.abs(sv) > max_s { max_s = std.f64.abs(sv) }
+                            }
+                        }
+                        if (el_e + er_e) > 0.0 && (std.f64.sqrt(em) + std.f64.sqrt(es)) < 0.95 * (std.f64.sqrt(el_e) + std.f64.sqrt(er_e)) {
+                            ms_used[slot] = 1
+                            any_on = true
+                            for b in 0..gl {
+                                let row = (wb + b) * win_len
+                                for k in s..e {
+                                    let lv = wl.spec[row + k]
+                                    let rv = wr.spec[row + k]
+                                    wl.spec[row + k] = 0.5 * (lv + rv)
+                                    wr.spec[row + k] = 0.5 * (lv - rv)
+                                }
+                            }
+                            wl.energy[slot] = em
+                            wr.energy[slot] = es
+                            let min_thr = std.f64.min(wl.thr[slot], wr.thr[slot]) * 0.5
+                            wl.thr[slot] = min_thr
+                            wr.thr[slot] = min_thr
+                            wl.sf_min[slot] = if max_m > 0.0 {
+                                std.num.clamp(std.f64.ceil(100.0 + 4.0 * std.f64.log2(max_m / ENC_MAX_QUANT_MAG)).to_i32_sat(), 0, 255)
+                            } else { 0 }
+                            wr.sf_min[slot] = if max_s > 0.0 {
+                                std.num.clamp(std.f64.ceil(100.0 + 4.0 * std.f64.log2(max_s / ENC_MAX_QUANT_MAG)).to_i32_sat(), 0, 255)
+                            } else { 0 }
+                        } else {
+                            all_on = false
+                        }
+                    }
+                    wb += gl
+                }
+                if any_on {
+                    ms_mask_present = if all_on { 2u8 } else { 1u8 }
+                }
+            }
+            let pair_budget = (payload_budget * 8u64) / total_weight
+            let mask_overhead: u64 = if common_win && ms_mask_present == 1 {
+                wl.num_groups.to_u64() * wl.active_swb.to_u64()
+            } else { 0u64 }
+            let eff_pair = if pair_budget > mask_overhead + 64u64 { pair_budget - mask_overhead } else { 64u64 }
+            let sum_l = 1.0e-6; let sum_r = 1.0e-6
+            for i in 0..MAX_SFB_SLOTS {
+                sum_l += std.f64.sqrt(wl.energy[i])
+                sum_r += std.f64.sqrt(wr.energy[i])
+            }
+            let denom = sum_l + sum_r
+            let raw_ratio = if denom > 0.0 && std.f64.is_finite(sum_l) && std.f64.is_finite(denom) {
+                sum_l / denom
+            } else {
+                0.5
+            }
+            let ratio = if std.f64.is_finite(raw_ratio) { std.f64.clamp(raw_ratio, 0.0, 1.0) } else { 0.5 }
+            let bl = std.num.clamp((eff_pair.to_f64() * ratio).to_u64(), 32u64, eff_pair - 32u64)
+            let br = eff_pair - bl
+            let used_l = enc_fit_channel(enc.books, bl, mut wl)
+            let spare = if bl > used_l { bl - used_l } else { 0u64 }
+            let _ = enc_fit_channel(enc.books, br + spare, mut wr)
+
+            let shared_max = if wl.max_sfb > wr.max_sfb { wl.max_sfb } else { wr.max_sfb }
+            w.write_bits_be(ID_CPE.to_u64(), 3)?
+            w.write_bits_be(tag.to_u64(), 4)?
+            w.write_bits_be(if common_win { 1 } else { 0 }, 1)?
+            if common_win {
+                enc_write_ics_info(wl, shared_max, mut w)?
+                w.write_bits_be(ms_mask_present.to_u64(), 2)?
+                if ms_mask_present == 1 {
+                    for g in 0..wl.num_groups.to_u64() {
+                        for sfb in 0..shared_max.to_u64() {
+                            w.write_bits_be(ms_used[g * MAX_SWB + sfb].to_u64(), 1)?
+                        }
+                    }
+                }
+            }
+            enc_write_ics(enc.books, wl, common_win, shared_max, mut w)?
+            enc_write_ics(enc.books, wr, common_win, shared_max, mut w)?
+            staged[c0].prev_seq = seq
+            staged[c1].prev_seq = seq
+            staged[c0].prev_shape = shape
+            staged[c1].prev_shape = shape
+            staged[c0].cur_transient = pair_tr
+            staged[c1].cur_transient = pair_tr
+        }
+    }
+    w.write_bits_be(ID_END.to_u64(), 3)?
+    let out = media.bitstream.BitWriter.into_bytes(move w)
+    media.core.check_byte_limit(out.len(), enc.limits.max_packet_bytes)?
+    let _ = checked_add_u64(out.len(), extra_out_bytes, enc.limits.max_output_bytes)?
+    let written_bits = out.len() * 8u64
+    let avail = enc.reservoir_bits + enc.avg_frame_bits
+    enc.states = move staged
+    enc.reservoir_bits = if avail > written_bits {
+        std.num.min(avail - written_bits, enc.max_reservoir_bits)
+    } else {
+        0u64
+    }
+    out
+}
+
+/// Encodes one 1024-sample planar `f64` PCM frame (normalized `[-1.0, 1.0]`, SMPTE channel order)
+/// into a raw byte-aligned AAC-LC `raw_data_block()` access unit. Rejects non-finite samples and
+/// leaves encoder state unchanged on any error.
+pub fn Encoder.encode_frame(mut enc: Encoder, pcm: Vec<Vec<f64>>) -> Vec<u8> fails { media.core.Error } {
+    enc_encode_frame_budgeted(mut enc, pcm, 0u64)?
+}
+
+/// Flushes the 2-frame lookahead/overlap delay with trailing silence, returning 2 raw access units.
+/// Restores encoder state atomically if either frame exceeds `max_packet_bytes`/`max_output_bytes`.
+pub fn Encoder.flush(mut enc: Encoder) -> Vec<Vec<u8>> fails { media.core.Error } {
+    let n_ch = enc.options.channels.to_u64()
+    let saved_states = enc_states_clone(enc.states)
+    let saved_res = enc.reservoir_bits
+    let res: Result<Vec<Vec<u8>>, media.core.Error> = try {
+        let out: Vec<Vec<u8>> = Vec.with_capacity(2)
+        let total_bytes: u64 = 0
+        for _ in 0u64..2u64 {
+            let silent: Vec<Vec<f64>> = Vec.with_capacity(n_ch)
+            for _ in 0..n_ch { silent.push(zeros_f64(ENC_FRAME_LEN)) }
+            let au = enc_encode_frame_budgeted(mut enc, silent, total_bytes)?
+            total_bytes += au.len()
+            out.push(move au)
+        }
+        out
+    }
+    match move res {
+        .Ok(v) => v
+        .Err(err) => {
+            enc.states = move saved_states
+            enc.reservoir_bits = saved_res
+            fail err
+        }
+    }
+}
+
+/// Encodes one 1024-sample `media.core.AudioFrame` (`F32p` or `F64p`) into a raw AAC-LC `Packet`,
+/// preserving incoming `SideData` and `timing`. Leaves encoder state unchanged on any error.
+pub fn Encoder.encode_audio_frame(
+    mut enc: Encoder,
+    frame: media.core.AudioFrame,
+) -> media.core.Packet fails { media.core.Error } {
+    if frame.sample_count.to_u64() != ENC_FRAME_LEN || frame.sample_rate != enc.options.sample_rate {
+        fail .InvalidArgument
+    }
+    let n_ch = enc.options.channels.to_u64()
+    if frame.planes.len() != n_ch {
+        fail .InvalidArgument
+    }
+    let sd_bytes = validate_side_data(frame.side_data, enc.limits)?
+    let sd = clone_side_data_checked(frame.side_data, enc.limits)?
+    let planar = media.resample.frame_to_planar(frame, .Little, enc.limits)?
+    let data = enc_encode_frame_budgeted(mut enc, planar, sd_bytes)?
+    media.core.Packet {
+        stream_index: 0
+        data: move data
+        timing: frame.timing
+        keyframe: true
+        side_data: move sd
+    }
+}
