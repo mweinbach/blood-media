@@ -1,0 +1,1097 @@
+/// HDMV Presentation Graphic Stream (PGS / Blu-ray `.sup` and `S_HDMV/PGS`) decoder
+/// and minimal `.sup` serializer.
+///
+/// Clean-room implementation supporting standalone 90 kHz `.sup` framing (`PG` + PTS + DTS
+/// + segment type + length) as well as raw packetized Matroska/M2TS segments (`PCS`, `WDS`,
+/// `PDS`, single- and multi-segment `ODS` with RLE decoding, and `END`), composition-object
+/// cropping, palette-only updates, and BT.601/BT.709 limited-range YCrCbA -> RGBA conversion.
+namespace media.subtitle
+
+priv const PGS_SEG_PDS: u8 = 0x14u8
+priv const PGS_SEG_ODS: u8 = 0x15u8
+priv const PGS_SEG_PCS: u8 = 0x16u8
+priv const PGS_SEG_WDS: u8 = 0x17u8
+priv const PGS_SEG_END: u8 = 0x80u8
+priv const PGS_MAX_SEG_PAYLOAD: u64 = 65_535
+priv const PGS_MAX_CACHED_OBJECTS: u64 = 2_048
+
+/// PGS functional segment type code.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PgsSegmentType {
+    /// Palette Definition Segment (`0x14`).
+    Pds
+    /// Object Definition Segment (`0x15`).
+    Ods
+    /// Presentation Composition Segment (`0x16`).
+    Pcs
+    /// Window Definition Segment (`0x17`).
+    Wds
+    /// End of Display Set Segment (`0x80`).
+    End
+}
+
+/// PGS composition state signaled by a `PCS` segment.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PgsCompositionState {
+    /// Incremental update (`0x00`).
+    Normal
+    /// Display refresh / seek entry point (`0x40`).
+    Acquisition
+    /// New epoch clearing cached palettes, windows, and objects (`0x80`).
+    EpochStart
+}
+
+/// YCrCb-to-RGB matrix selection for PGS palette conversion.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PgsColorMatrix {
+    /// Uses BT.601 when `video_width <= 720 && video_height <= 576`, else BT.709.
+    Auto
+    /// Forces ITU-R BT.601 limited-range coefficients.
+    Bt601
+    /// Forces ITU-R BT.709 limited-range coefficients.
+    Bt709
+}
+
+/// Composition object reference carried inside a `PCS` segment.
+@derive(Copy, Eq, Show)
+pub struct PgsCompositionObject {
+    pub object_id: u16 = 0
+    pub window_id: u8 = 0
+    pub forced: bool = false
+    pub cropped: bool = false
+    pub x: u16 = 0
+    pub y: u16 = 0
+    pub crop_x: u16 = 0
+    pub crop_y: u16 = 0
+    pub crop_width: u16 = 0
+    pub crop_height: u16 = 0
+}
+
+/// Window rectangle declared by a `WDS` segment.
+@derive(Copy, Eq, Show)
+pub struct PgsWindow {
+    pub id: u8 = 0
+    pub x: u16 = 0
+    pub y: u16 = 0
+    pub width: u16 = 0
+    pub height: u16 = 0
+}
+
+priv struct PgsPalette {
+    priv id: u8
+    priv version: u8
+    /// Raw `[Y, Cr, Cb, A]` entries, `256 * 4 = 1024` bytes.
+    priv ycrcba: Vec<u8>
+}
+
+priv struct PgsObject {
+    priv id: u16
+    priv version: u8
+    priv width: u32
+    priv height: u32
+    priv expected_rle_len: u64
+    priv complete: bool
+    priv rle: Vec<u8>
+    priv indices: Vec<u8>
+}
+
+/// Stateful HDMV PGS decoder supporting both standalone `.sup` streams and raw `S_HDMV/PGS` segments.
+pub struct PgsDecoder {
+    priv color_matrix: PgsColorMatrix = .Auto
+    priv has_pcs: bool = false
+    priv video_width: u32 = 0
+    priv video_height: u32 = 0
+    priv frame_rate_code: u8 = 0
+    priv composition_number: u16 = 0
+    priv composition_state: PgsCompositionState = .Normal
+    priv palette_update_only: bool = false
+    priv palette_id: u8 = 0
+    priv comp_objects: Vec<PgsCompositionObject> = []
+    priv windows: Vec<PgsWindow> = []
+    priv palettes: Vec<PgsPalette> = []
+    priv objects: Vec<PgsObject> = []
+    priv cached_object_bytes: u64 = 0
+}
+
+/// Creates a new `PgsDecoder` using automatic SD/HD (`BT.601`/`BT.709`) matrix selection.
+pub fn PgsDecoder.new() -> PgsDecoder {
+    PgsDecoder {}
+}
+
+/// Creates a new `PgsDecoder` with an explicit palette color matrix.
+pub fn PgsDecoder.with_color_matrix(color_matrix: PgsColorMatrix) -> PgsDecoder {
+    PgsDecoder { color_matrix }
+}
+
+/// Resets all epoch state (palettes, windows, objects, and pending composition).
+pub fn PgsDecoder.reset(mut decoder: PgsDecoder) {
+    decoder.has_pcs = false
+    decoder.comp_objects.clear()
+    decoder.windows.clear()
+    decoder.palettes.clear()
+    decoder.objects.clear()
+    decoder.cached_object_bytes = 0
+}
+
+/// Returns the active canvas dimensions from the most recent `PCS` segment.
+pub fn PgsDecoder.video_size(decoder: PgsDecoder) -> (u32, u32) {
+    (decoder.video_width, decoder.video_height)
+}
+
+/// Returns the currently defined `WDS` windows.
+pub fn PgsDecoder.windows_view(decoder: PgsDecoder) -> [PgsWindow] {
+    decoder.windows.view_of()
+}
+
+/// Returns the last `PCS` composition number and state.
+pub fn PgsDecoder.composition_info(decoder: PgsDecoder) -> (u16, PgsCompositionState, bool) {
+    (decoder.composition_number, decoder.composition_state, decoder.palette_update_only)
+}
+
+/// Parses and decodes a standalone Blu-ray `.sup` stream (`PG` + 4B PTS + 4B DTS + 1B type + 2B len).
+///
+/// Timestamps are converted from the 90 kHz `.sup` clock to microseconds (rounded half-up).
+/// When a later display set arrives at `pts >= prev.start_us`, the previous cue's `end_us`
+/// and `end_ms` are populated automatically while keeping any empty clear-display cue in output.
+pub fn PgsDecoder.push_sup(
+    mut decoder: PgsDecoder,
+    data: [u8],
+    limits: media.core.Limits,
+) -> Vec<BitmapCue> fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let max_cues = cue_limit(limits)
+    let cues: Vec<BitmapCue> = []
+    let total_output_bytes: u64 = 0
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        if n - pos < 13 {
+            fail .Truncated
+        }
+        if data[pos] != 'P' || data[pos + 1] != 'G' {
+            fail .Malformed
+        }
+        let pts_90k = std.bytes.load_u32_be(data, pos + 2)
+        // DTS at pos + 6 is validated as present; presentation uses PTS.
+        let seg_type = data[pos + 10]
+        let seg_len = std.bytes.load_u16_be(data, pos + 11).to_u64()
+        pos += 13
+        if n - pos < seg_len {
+            fail .Truncated
+        }
+        let pts_us = pgs_90k_to_us(pts_90k)?
+        let payload = data[pos..(pos + seg_len)]
+        pos += seg_len
+        if pgs_push_segment_budgeted(mut decoder, seg_type, payload, pts_us, limits, mut total_output_bytes)? is .Some(cue) {
+            if cues.len() >= max_cues {
+                fail .LimitExceeded
+            }
+            if !cues.is_empty() {
+                let prev = cues.len() - 1
+                if cues[prev].end_us is .None && cue.start_us >= cues[prev].start_us {
+                    cues[prev].end_us = .Some(cue.start_us)
+                    cues[prev].end_ms = .Some(cue.start_us / US_PER_MS)
+                }
+            }
+            cues.push(move cue)
+        }
+    }
+    cues
+}
+
+/// Decodes one or more raw packetized PGS segments (`[seg_type: u8, seg_len: u16 BE, payload]`)
+/// without the `.sup` `PG` + PTS/DTS wrapper (as carried in Matroska `S_HDMV/PGS` or M2TS PES).
+pub fn PgsDecoder.push_segment_packet(
+    mut decoder: PgsDecoder,
+    data: [u8],
+    pts_us: i64,
+    limits: media.core.Limits,
+) -> Vec<BitmapCue> fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let max_cues = cue_limit(limits)
+    let cues: Vec<BitmapCue> = []
+    let total_output_bytes: u64 = 0
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        if n - pos < 3 {
+            fail .Truncated
+        }
+        let seg_type = data[pos]
+        let seg_len = std.bytes.load_u16_be(data, pos + 1).to_u64()
+        pos += 3
+        if n - pos < seg_len {
+            fail .Truncated
+        }
+        let payload = data[pos..(pos + seg_len)]
+        pos += seg_len
+        if pgs_push_segment_budgeted(mut decoder, seg_type, payload, pts_us, limits, mut total_output_bytes)? is .Some(cue) {
+            if cues.len() >= max_cues {
+                fail .LimitExceeded
+            }
+            cues.push(move cue)
+        }
+    }
+    cues
+}
+
+/// Feeds a single decoded PGS segment body to `decoder`, returning `.Some(BitmapCue)` on `END`.
+pub fn PgsDecoder.push_segment(
+    mut decoder: PgsDecoder,
+    seg_type: u8,
+    payload: [u8],
+    pts_us: i64,
+    limits: media.core.Limits,
+) -> Option<BitmapCue> fails { media.core.Error } {
+    let total_output_bytes: u64 = 0
+    pgs_push_segment_budgeted(mut decoder, seg_type, payload, pts_us, limits, mut total_output_bytes)?
+}
+
+priv fn pgs_push_segment_budgeted(
+    mut decoder: PgsDecoder,
+    seg_type: u8,
+    payload: [u8],
+    pts_us: i64,
+    limits: media.core.Limits,
+    mut total_output_bytes: u64,
+) -> Option<BitmapCue> fails { media.core.Error } {
+    media.core.check_byte_limit(payload.len(), limits.max_packet_bytes)?
+    if seg_type == PGS_SEG_PCS {
+        pgs_parse_pcs(mut decoder, payload, limits)?
+        .None
+    } else if seg_type == PGS_SEG_WDS {
+        pgs_parse_wds(mut decoder, payload)?
+        .None
+    } else if seg_type == PGS_SEG_PDS {
+        pgs_parse_pds(mut decoder, payload, limits)?
+        .None
+    } else if seg_type == PGS_SEG_ODS {
+        pgs_parse_ods(mut decoder, payload, limits)?
+        .None
+    } else if seg_type == PGS_SEG_END {
+        pgs_commit_end(mut decoder, pts_us, limits, mut total_output_bytes)?
+    } else {
+        fail .Malformed
+    }
+}
+
+/// Serializes `cues` into a standalone 90 kHz Blu-ray `.sup` byte stream for round-trip testing.
+///
+/// Each cue may contain up to 256 unique RGBA colors across its rectangles (returns
+/// `Error.Unsupported` if more than 256 colors are used in a single cue). Large RLE objects are
+/// automatically split across multiple first/middle/last `ODS` segments.
+pub fn pgs_write_sup(cues: [BitmapCue]) -> Vec<u8> fails { media.core.Error } {
+    let out = std.bytes.Bytes.new()
+    let comp_num: u16 = 0
+    for i in 0..cues.len() {
+        let cue = cues[i]
+        if cue.start_us < 0 {
+            fail .InvalidArgument
+        }
+        if cue.rects.len() > 255 {
+            fail .LimitExceeded
+        }
+        let cw: u32 = if cue.canvas_width > 0 { cue.canvas_width } else { 1_920 }
+        let ch: u32 = if cue.canvas_height > 0 { cue.canvas_height } else { 1_080 }
+        if cw > 65_535 || ch > 65_535 {
+            fail .InvalidArgument
+        }
+        let pts_90k = pgs_us_to_90k(cue.start_us)?
+        let palette: Vec<Rgba> = []
+        let indexed_rects: Vec<Vec<u8>> = Vec.with_capacity(cue.rects.len())
+        for rect in cue.rects {
+            if rect.x < 0 || rect.y < 0 || rect.x > 65_535 || rect.y > 65_535 {
+                fail .InvalidArgument
+            }
+            if rect.width == 0 || rect.height == 0 || rect.width > 65_535 || rect.height > 65_535 {
+                fail .InvalidArgument
+            }
+            let expected = burn_rect_byte_len(rect.width, rect.height)?
+            if rect.rgba.len() != expected {
+                fail .InvalidArgument
+            }
+            let pixels = rect.width.to_u64() * rect.height.to_u64()
+            let idxs: Vec<u8> = Vec.with_capacity(pixels)
+            let rgba = rect.rgba.view_of()
+            for p in 0..pixels {
+                let off = p * 4
+                let color = Rgba { r: rgba[off], g: rgba[off + 1], b: rgba[off + 2], a: rgba[off + 3] }
+                let idx = pgs_intern_color(mut palette, color)?
+                idxs.push(idx)
+            }
+            indexed_rects.push(move idxs)
+        }
+        // PCS
+        let pcs = std.bytes.Bytes.new()
+        pcs.push_u16_be(cw.to_u16())
+        pcs.push_u16_be(ch.to_u16())
+        pcs.push_byte(0x10u8)
+        pcs.push_u16_be(comp_num)
+        comp_num = if comp_num == 65_535 { 0 } else { comp_num + 1 }
+        pcs.push_byte(if cue.rects.is_empty() { 0x00u8 } else { 0x80u8 })
+        pcs.push_byte(0x00u8)
+        pcs.push_byte(0x00u8)
+        pcs.push_byte(cue.rects.len().to_u8())
+        for r_idx in 0..cue.rects.len() {
+            let rect = cue.rects[r_idx]
+            pcs.push_u16_be(r_idx.to_u16())
+            pcs.push_byte(r_idx.to_u8())
+            pcs.push_byte(if rect.forced || cue.forced { 0x40u8 } else { 0x00u8 })
+            pcs.push_u16_be(rect.x.to_u16())
+            pcs.push_u16_be(rect.y.to_u16())
+        }
+        pgs_push_sup_segment(mut out, pts_90k, PGS_SEG_PCS, pcs.view_of())?
+
+        if !cue.rects.is_empty() {
+            // WDS
+            let wds = std.bytes.Bytes.new()
+            wds.push_byte(cue.rects.len().to_u8())
+            for r_idx in 0..cue.rects.len() {
+                let rect = cue.rects[r_idx]
+                wds.push_byte(r_idx.to_u8())
+                wds.push_u16_be(rect.x.to_u16())
+                wds.push_u16_be(rect.y.to_u16())
+                wds.push_u16_be(rect.width.to_u16())
+                wds.push_u16_be(rect.height.to_u16())
+            }
+            pgs_push_sup_segment(mut out, pts_90k, PGS_SEG_WDS, wds.view_of())?
+
+            // PDS
+            let coeffs = pgs_select_coeffs(.Auto, cw, ch)
+            let pds = std.bytes.Bytes.with_capacity(2 + palette.len() * 5)
+            pds.push_byte(0x00u8)
+            pds.push_byte(0x00u8)
+            for pi in 0..palette.len() {
+                let c = palette[pi]
+                let ycc = media.color.ycbcr_from_rgb(
+                    media.color.Vec3 {
+                        x: c.r.to_f64() / 255.0
+                        y: c.g.to_f64() / 255.0
+                        z: c.b.to_f64() / 255.0
+                    },
+                    coeffs,
+                )
+                let y_u8 = media.color.quantize_luma(ycc.x, 8, .Limited)?.to_u8()
+                let cb_u8 = media.color.quantize_chroma(ycc.y, 8, .Limited)?.to_u8()
+                let cr_u8 = media.color.quantize_chroma(ycc.z, 8, .Limited)?.to_u8()
+                pds.push_byte(pi.to_u8())
+                pds.push_byte(y_u8)
+                pds.push_byte(cr_u8)
+                pds.push_byte(cb_u8)
+                pds.push_byte(c.a)
+            }
+            pgs_push_sup_segment(mut out, pts_90k, PGS_SEG_PDS, pds.view_of())?
+
+            // ODS (with multi-segment splitting when needed)
+            for r_idx in 0..cue.rects.len() {
+                let rect = cue.rects[r_idx]
+                let rle = pgs_encode_rle(indexed_rects[r_idx].view_of(), rect.width, rect.height)
+                pgs_write_ods_segments(mut out, pts_90k, r_idx.to_u16(), rect.width.to_u16(), rect.height.to_u16(), rle.view_of())?
+            }
+        }
+        // END
+        let empty: [u8; 0] = []
+        pgs_push_sup_segment(mut out, pts_90k, PGS_SEG_END, empty)?
+
+        // Optional clear display set if end_us precedes the next cue.
+        if !cue.rects.is_empty() {
+            if cue.end_us is .Some(end_us) {
+                if end_us < cue.start_us {
+                    fail .InvalidArgument
+                }
+                let emit_clear = if i + 1 < cues.len() {
+                    end_us < cues[i + 1].start_us
+                } else {
+                    true
+                }
+                if emit_clear {
+                    let end_90k = pgs_us_to_90k(end_us)?
+                    let clr = std.bytes.Bytes.with_capacity(11)
+                    clr.push_u16_be(cw.to_u16())
+                    clr.push_u16_be(ch.to_u16())
+                    clr.push_byte(0x10u8)
+                    clr.push_u16_be(comp_num)
+                    comp_num = if comp_num == 65_535 { 0 } else { comp_num + 1 }
+                    clr.push_byte(0x00u8)
+                    clr.push_byte(0x00u8)
+                    clr.push_byte(0x00u8)
+                    clr.push_byte(0x00u8)
+                    pgs_push_sup_segment(mut out, end_90k, PGS_SEG_PCS, clr.view_of())?
+                    pgs_push_sup_segment(mut out, end_90k, PGS_SEG_END, empty)?
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pgs_90k_to_us(pts_90k: u32) -> i64 fails { media.core.Error } {
+    media.core.rescale_ts(
+        pts_90k.to_i64(),
+        media.core.Rational { num: 1, den: 90_000 },
+        media.core.Rational { num: 1, den: 1_000_000 },
+        .NearHalfUp,
+    )?
+}
+
+priv fn pgs_us_to_90k(us: i64) -> u32 fails { media.core.Error } {
+    let v = media.core.rescale_ts(
+        us,
+        media.core.Rational { num: 1, den: 1_000_000 },
+        media.core.Rational { num: 1, den: 90_000 },
+        .NearHalfUp,
+    )?
+    if v < 0 || v > 4_294_967_295i64 {
+        fail .LimitExceeded
+    }
+    v.to_u32()
+}
+
+priv fn pgs_select_coeffs(matrix: PgsColorMatrix, width: u32, height: u32) -> media.color.LumaCoeffs {
+    match matrix {
+        .Bt601 => media.color.LUMA_BT601
+        .Bt709 => media.color.LUMA_BT709
+        .Auto => {
+            if width <= 720 && height <= 576 && (width > 0 || height > 0) {
+                media.color.LUMA_BT601
+            } else {
+                media.color.LUMA_BT709
+            }
+        }
+    }
+}
+
+priv fn pgs_parse_pcs(
+    mut decoder: PgsDecoder,
+    payload: [u8],
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if payload.len() < 11 {
+        fail .Truncated
+    }
+    let vw = std.bytes.load_u16_be(payload, 0).to_u32()
+    let vh = std.bytes.load_u16_be(payload, 2).to_u32()
+    if vw > 0 || vh > 0 {
+        let _ = limits.check_dimensions(vw, vh)?
+    }
+    let fps_code = payload[4]
+    let comp_num = std.bytes.load_u16_be(payload, 5)
+    let state_byte = payload[7]
+    let state: PgsCompositionState = if state_byte == 0x00u8 {
+        .Normal
+    } else if state_byte == 0x40u8 {
+        .Acquisition
+    } else if state_byte == 0x80u8 {
+        .EpochStart
+    } else {
+        fail .Malformed
+    }
+    let pal_update_byte = payload[8]
+    if pal_update_byte != 0x00u8 && pal_update_byte != 0x80u8 {
+        fail .Malformed
+    }
+    let pal_id = payload[9]
+    let num_objs = payload[10].to_u64()
+    if num_objs > limits.max_streams.to_u64() && limits.max_streams < 255 {
+        fail .LimitExceeded
+    }
+    let objs: Vec<PgsCompositionObject> = Vec.with_capacity(num_objs)
+    let pos: u64 = 11
+    for _ in 0..num_objs {
+        if payload.len() - pos < 8 {
+            fail .Truncated
+        }
+        let object_id = std.bytes.load_u16_be(payload, pos)
+        let window_id = payload[pos + 2]
+        let flags = payload[pos + 3]
+        let cropped = (flags & 0x80u8) != 0
+        let forced = (flags & 0x40u8) != 0
+        let x = std.bytes.load_u16_be(payload, pos + 4)
+        let y = std.bytes.load_u16_be(payload, pos + 6)
+        pos += 8
+        let crop_x: u16 = 0
+        let crop_y: u16 = 0
+        let crop_width: u16 = 0
+        let crop_height: u16 = 0
+        if cropped {
+            if payload.len() - pos < 8 {
+                fail .Truncated
+            }
+            crop_x = std.bytes.load_u16_be(payload, pos)
+            crop_y = std.bytes.load_u16_be(payload, pos + 2)
+            crop_width = std.bytes.load_u16_be(payload, pos + 4)
+            crop_height = std.bytes.load_u16_be(payload, pos + 6)
+            pos += 8
+        }
+        objs.push(PgsCompositionObject {
+            object_id
+            window_id
+            forced
+            cropped
+            x
+            y
+            crop_x
+            crop_y
+            crop_width
+            crop_height
+        })
+    }
+    if state is .EpochStart {
+        decoder.windows.clear()
+        decoder.palettes.clear()
+        decoder.objects.clear()
+        decoder.cached_object_bytes = 0
+    }
+    decoder.has_pcs = true
+    decoder.video_width = vw
+    decoder.video_height = vh
+    decoder.frame_rate_code = fps_code
+    decoder.composition_number = comp_num
+    decoder.composition_state = state
+    decoder.palette_update_only = pal_update_byte == 0x80u8
+    decoder.palette_id = pal_id
+    decoder.comp_objects = move objs
+}
+
+priv fn pgs_parse_wds(mut decoder: PgsDecoder, payload: [u8]) fails { media.core.Error } {
+    if payload.is_empty() {
+        fail .Truncated
+    }
+    let count = payload[0].to_u64()
+    if payload.len() - 1 < count * 9 {
+        fail .Truncated
+    }
+    let pos: u64 = 1
+    for _ in 0..count {
+        let win = PgsWindow {
+            id: payload[pos]
+            x: std.bytes.load_u16_be(payload, pos + 1)
+            y: std.bytes.load_u16_be(payload, pos + 3)
+            width: std.bytes.load_u16_be(payload, pos + 5)
+            height: std.bytes.load_u16_be(payload, pos + 7)
+        }
+        pos += 9
+        let found: Option<u64> = .None
+        for i in 0..decoder.windows.len() {
+            if decoder.windows[i].id == win.id {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(idx) {
+            decoder.windows[idx] = win
+        } else {
+            decoder.windows.push(win)
+        }
+    }
+}
+
+priv fn pgs_parse_pds(
+    mut decoder: PgsDecoder,
+    payload: [u8],
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if payload.len() < 2 {
+        fail .Truncated
+    }
+    if (payload.len() - 2) % 5 != 0 {
+        fail .Malformed
+    }
+    let pal_id = payload[0]
+    let version = payload[1]
+    let slot: Option<u64> = .None
+    for i in 0..decoder.palettes.len() {
+        if decoder.palettes[i].id == pal_id {
+            slot = .Some(i)
+            break
+        }
+    }
+    let idx: u64 = match slot {
+        .Some(i) => {
+            decoder.palettes[i].version = version
+            i
+        }
+        .None => {
+            let need = (decoder.palettes.len() + 1) * 1_024
+            media.core.check_byte_limit(need, limits.max_output_bytes)?
+            media.core.check_byte_limit(need, limits.max_frame_bytes)?
+            let fresh = std.bytes.Bytes.zeroed(1_024)
+            let buf = std.bytes.Bytes.into_vec(move fresh)
+            // Initialize unused entries to transparent BT.601/709 black (Y=16, Cr=128, Cb=128, A=0).
+            for e in 0..256u64 {
+                buf[e * 4] = 16u8
+                buf[e * 4 + 1] = 128u8
+                buf[e * 4 + 2] = 128u8
+                buf[e * 4 + 3] = 0u8
+            }
+            decoder.palettes.push(PgsPalette { id: pal_id, version, ycrcba: move buf })
+            decoder.palettes.len() - 1
+        }
+    }
+    let pos: u64 = 2
+    while pos < payload.len() {
+        let entry = payload[pos].to_u64() * 4
+        decoder.palettes[idx].ycrcba[entry] = payload[pos + 1]
+        decoder.palettes[idx].ycrcba[entry + 1] = payload[pos + 2]
+        decoder.palettes[idx].ycrcba[entry + 2] = payload[pos + 3]
+        decoder.palettes[idx].ycrcba[entry + 3] = payload[pos + 4]
+        pos += 5
+    }
+}
+
+priv fn pgs_find_object(objects: [PgsObject], object_id: u16) -> Option<u64> {
+    for i in 0..objects.len() {
+        if objects[i].id == object_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pgs_object_memory(obj: PgsObject) -> u64 {
+    obj.rle.len() + obj.indices.len()
+}
+
+priv fn pgs_parse_ods(
+    mut decoder: PgsDecoder,
+    payload: [u8],
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if payload.len() < 4 {
+        fail .Truncated
+    }
+    let object_id = std.bytes.load_u16_be(payload, 0)
+    let version = payload[2]
+    let seq_flag = payload[3]
+    let is_first = (seq_flag & 0x80u8) != 0
+    let is_last = (seq_flag & 0x40u8) != 0
+
+    let slot_idx: u64 = if is_first {
+        if payload.len() < 11 {
+            fail .Truncated
+        }
+        let data_len = std.bytes.load_u24_be(payload, 4).to_u64()
+        if data_len < 4 {
+            fail .Malformed
+        }
+        let expected_rle = data_len - 4
+        media.core.check_byte_limit(expected_rle, limits.max_packet_bytes)?
+        media.core.check_byte_limit(expected_rle, limits.max_output_bytes)?
+        let width = std.bytes.load_u16_be(payload, 7).to_u32()
+        let height = std.bytes.load_u16_be(payload, 9).to_u32()
+        let pixels = limits.check_dimensions(width, height)?
+        let rgba_bytes = burn_checked_mul_u64(pixels, 4)?
+        media.core.check_byte_limit(rgba_bytes, limits.max_frame_bytes)?
+        media.core.check_byte_limit(rgba_bytes, limits.max_output_bytes)?
+
+        let chunk = payload[11..payload.len()]
+        if chunk.len() > expected_rle {
+            fail .Malformed
+        }
+        let existing = pgs_find_object(decoder.objects.view_of(), object_id)
+        let old_bytes: u64 = match existing {
+            .Some(i) => pgs_object_memory(decoder.objects[i])
+            .None => {
+                if decoder.objects.len() >= PGS_MAX_CACHED_OBJECTS {
+                    fail .LimitExceeded
+                }
+                0
+            }
+        }
+        let base_cached = decoder.cached_object_bytes - old_bytes
+        let cache_limit = if limits.max_frame_bytes < limits.max_output_bytes { limits.max_frame_bytes } else { limits.max_output_bytes }
+        let projected = if is_last {
+            pixels
+        } else {
+            // Account for accumulated RLE buffer (not blindly preallocating untrusted expected_rle).
+            chunk.len()
+        }
+        if projected > cache_limit || base_cached > cache_limit - projected {
+            fail .LimitExceeded
+        }
+        let rle_vec: Vec<u8> = Vec.with_capacity(chunk.len())
+        for b in chunk {
+            rle_vec.push(b)
+        }
+        let obj = PgsObject {
+            id: object_id
+            version
+            width
+            height
+            expected_rle_len: expected_rle
+            complete: false
+            rle: move rle_vec
+            indices: []
+        }
+        match existing {
+            .Some(i) => {
+                decoder.objects[i] = move obj
+                decoder.cached_object_bytes = base_cached + chunk.len()
+                i
+            }
+            .None => {
+                decoder.objects.push(move obj)
+                decoder.cached_object_bytes = base_cached + chunk.len()
+                decoder.objects.len() - 1
+            }
+        }
+    } else {
+        let .Some(i) = pgs_find_object(decoder.objects.view_of(), object_id) else {
+            fail .Malformed
+        }
+        if decoder.objects[i].complete || decoder.objects[i].version != version {
+            fail .Malformed
+        }
+        let chunk = payload[4..payload.len()]
+        let cur_len = decoder.objects[i].rle.len()
+        if chunk.len() > decoder.objects[i].expected_rle_len - cur_len {
+            fail .Malformed
+        }
+        let cache_limit = if limits.max_frame_bytes < limits.max_output_bytes { limits.max_frame_bytes } else { limits.max_output_bytes }
+        if chunk.len() > cache_limit || decoder.cached_object_bytes > cache_limit - chunk.len() {
+            fail .LimitExceeded
+        }
+        for b in chunk {
+            decoder.objects[i].rle.push(b)
+        }
+        decoder.cached_object_bytes += chunk.len()
+        i
+    }
+
+    if is_last {
+        if decoder.objects[slot_idx].rle.len() != decoder.objects[slot_idx].expected_rle_len {
+            fail .Truncated
+        }
+        let obj_w = decoder.objects[slot_idx].width
+        let obj_h = decoder.objects[slot_idx].height
+        let pixels = obj_w.to_u64() * obj_h.to_u64()
+        let old_mem = pgs_object_memory(decoder.objects[slot_idx])
+        let base_cached = decoder.cached_object_bytes - old_mem
+        let cache_limit = if limits.max_frame_bytes < limits.max_output_bytes { limits.max_frame_bytes } else { limits.max_output_bytes }
+        if pixels > cache_limit || base_cached > cache_limit - pixels {
+            fail .LimitExceeded
+        }
+        let decoded = pgs_decode_rle(decoder.objects[slot_idx].rle.view_of(), obj_w, obj_h)?
+        decoder.objects[slot_idx].rle.clear()
+        decoder.objects[slot_idx].indices = move decoded
+        decoder.objects[slot_idx].complete = true
+        decoder.cached_object_bytes = base_cached + pixels
+    }
+}
+
+priv fn pgs_decode_rle(rle: [u8], width: u32, height: u32) -> Vec<u8> fails { media.core.Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h
+    let buf = std.bytes.Bytes.zeroed(total)
+    let out = std.bytes.Bytes.into_vec(move buf)
+    let pos: u64 = 0
+    let n = rle.len()
+    let x: u64 = 0
+    let y: u64 = 0
+    while pos < n {
+        let b = rle[pos]
+        pos += 1
+        if b != 0 {
+            if y >= h || x >= w {
+                fail .Malformed
+            }
+            out[y * w + x] = b
+            x += 1
+            continue
+        }
+        if pos >= n {
+            fail .Truncated
+        }
+        let b2 = rle[pos]
+        pos += 1
+        if b2 == 0 {
+            // End of line: allow a trailing EOL right after the last row (when y == h - 1).
+            if y >= h {
+                if pos < n {
+                    fail .Malformed
+                }
+                break
+            }
+            y += 1
+            x = 0
+            continue
+        }
+        let tag = b2 & 0xC0u8
+        let count: u64 = 0
+        let color: u8 = 0
+        if tag == 0x00u8 {
+            count = (b2 & 0x3Fu8).to_u64()
+            color = 0u8
+        } else if tag == 0x40u8 {
+            if pos >= n {
+                fail .Truncated
+            }
+            let b3 = rle[pos]
+            pos += 1
+            count = ((b2 & 0x3Fu8).to_u64() << 8) | b3.to_u64()
+            color = 0u8
+        } else if tag == 0x80u8 {
+            if pos >= n {
+                fail .Truncated
+            }
+            color = rle[pos]
+            pos += 1
+            count = (b2 & 0x3Fu8).to_u64()
+        } else {
+            if n - pos < 2 {
+                fail .Truncated
+            }
+            let b3 = rle[pos]
+            color = rle[pos + 1]
+            pos += 2
+            count = ((b2 & 0x3Fu8).to_u64() << 8) | b3.to_u64()
+        }
+        if count == 0 {
+            continue
+        }
+        if y >= h || count > w - x {
+            fail .Malformed
+        }
+        let row_off = y * w + x
+        if color != 0 {
+            for k in 0..count {
+                out[row_off + k] = color
+            }
+        }
+        x += count
+    }
+    out
+}
+
+priv fn pgs_build_rgba_palette(
+    palettes: [PgsPalette],
+    palette_id: u8,
+    coeffs: media.color.LumaCoeffs,
+) -> Vec<u8> fails { media.core.Error } {
+    let raw = std.bytes.Bytes.zeroed(1_024)
+    let rgba = std.bytes.Bytes.into_vec(move raw)
+    let found: Option<u64> = .None
+    for i in 0..palettes.len() {
+        if palettes[i].id == palette_id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(pidx) = found else { return rgba }
+    let src = palettes[pidx].ycrcba.view_of()
+    for e in 0..256u64 {
+        let off = e * 4
+        let y_f = media.color.dequantize_luma(src[off].to_u16(), 8, .Limited)?
+        let cr_f = media.color.dequantize_chroma(src[off + 1].to_u16(), 8, .Limited)?
+        let cb_f = media.color.dequantize_chroma(src[off + 2].to_u16(), 8, .Limited)?
+        let rgb = media.color.ycbcr_to_rgb(media.color.Vec3 { x: y_f, y: cb_f, z: cr_f }, coeffs)
+        rgba[off] = std.f64.round(burn_clamp01(rgb.x) * 255.0).to_u8()
+        rgba[off + 1] = std.f64.round(burn_clamp01(rgb.y) * 255.0).to_u8()
+        rgba[off + 2] = std.f64.round(burn_clamp01(rgb.z) * 255.0).to_u8()
+        rgba[off + 3] = src[off + 3]
+    }
+    rgba
+}
+
+priv fn pgs_commit_end(
+    mut decoder: PgsDecoder,
+    pts_us: i64,
+    limits: media.core.Limits,
+    mut total_output_bytes: u64,
+) -> Option<BitmapCue> fails { media.core.Error } {
+    if !decoder.has_pcs {
+        return .None
+    }
+    decoder.has_pcs = false
+    let rects: Vec<BitmapRect> = []
+    let any_forced = false
+    if !decoder.comp_objects.is_empty() {
+        let coeffs = pgs_select_coeffs(decoder.color_matrix, decoder.video_width, decoder.video_height)
+        let pal_rgba = pgs_build_rgba_palette(decoder.palettes.view_of(), decoder.palette_id, coeffs)?
+        let cue_bytes: u64 = 0
+        for comp in decoder.comp_objects {
+            let .Some(oidx) = pgs_find_object(decoder.objects.view_of(), comp.object_id) else {
+                continue
+            }
+            if !decoder.objects[oidx].complete {
+                continue
+            }
+            let src_w = decoder.objects[oidx].width.to_u64()
+            let src_h = decoder.objects[oidx].height.to_u64()
+            let cx: u64 = 0
+            let cy: u64 = 0
+            let out_w = src_w
+            let out_h = src_h
+            if comp.cropped {
+                cx = comp.crop_x.to_u64()
+                cy = comp.crop_y.to_u64()
+                out_w = comp.crop_width.to_u64()
+                out_h = comp.crop_height.to_u64()
+                if cx > src_w || cy > src_h || out_w > src_w - cx || out_h > src_h - cy {
+                    fail .Malformed
+                }
+            }
+            if out_w == 0 || out_h == 0 {
+                continue
+            }
+            let byte_len = burn_checked_mul_u64(burn_checked_mul_u64(out_w, out_h)?, 4)?
+            if byte_len > limits.max_frame_bytes || cue_bytes > limits.max_frame_bytes - byte_len {
+                fail .LimitExceeded
+            }
+            if byte_len > limits.max_output_bytes || total_output_bytes > limits.max_output_bytes - byte_len {
+                fail .LimitExceeded
+            }
+            cue_bytes += byte_len
+            total_output_bytes += byte_len
+            let out_bytes: Vec<u8> = Vec.with_capacity(byte_len)
+            let idxs = decoder.objects[oidx].indices.view_of()
+            let pal = pal_rgba.view_of()
+            for row in 0..out_h {
+                let src_row = (cy + row) * src_w + cx
+                for col in 0..out_w {
+                    let c_idx = idxs[src_row + col].to_u64() * 4
+                    out_bytes.push(pal[c_idx])
+                    out_bytes.push(pal[c_idx + 1])
+                    out_bytes.push(pal[c_idx + 2])
+                    out_bytes.push(pal[c_idx + 3])
+                }
+            }
+            if comp.forced {
+                any_forced = true
+            }
+            rects.push(BitmapRect {
+                x: comp.x.to_i32()
+                y: comp.y.to_i32()
+                width: out_w.to_u32()
+                height: out_h.to_u32()
+                forced: comp.forced
+                rgba: move out_bytes
+            })
+        }
+    }
+    .Some(BitmapCue.from_us(pts_us, .None, decoder.video_width, decoder.video_height, any_forced, move rects))
+}
+
+priv fn pgs_intern_color(mut palette: Vec<Rgba>, color: Rgba) -> u8 fails { media.core.Error } {
+    for i in 0..palette.len() {
+        if palette[i] == color {
+            return i.to_u8()
+        }
+    }
+    if palette.len() >= 256 {
+        fail .Unsupported
+    }
+    let idx = palette.len().to_u8()
+    palette.push(color)
+    idx
+}
+
+priv fn pgs_encode_rle(indices: [u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let out = std.bytes.Bytes.new()
+    for y in 0..h {
+        let row = y * w
+        let x: u64 = 0
+        while x < w {
+            let c = indices[row + x]
+            let run: u64 = 1
+            while x + run < w && run < 16_383 && indices[row + x + run] == c {
+                run += 1
+            }
+            if c == 0 {
+                if run <= 63 {
+                    out.push_byte(0x00u8)
+                    out.push_byte(run.to_u8())
+                } else {
+                    out.push_byte(0x00u8)
+                    out.push_byte((0x40u64 | (run >> 8)).to_u8())
+                    out.push_byte((run & 0xFF).to_u8())
+                }
+            } else if run <= 2 {
+                for _ in 0..run {
+                    out.push_byte(c)
+                }
+            } else if run <= 63 {
+                out.push_byte(0x00u8)
+                out.push_byte((0x80u64 | run).to_u8())
+                out.push_byte(c)
+            } else {
+                out.push_byte(0x00u8)
+                out.push_byte((0xC0u64 | (run >> 8)).to_u8())
+                out.push_byte((run & 0xFF).to_u8())
+                out.push_byte(c)
+            }
+            x += run
+        }
+        out.push_byte(0x00u8)
+        out.push_byte(0x00u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pgs_write_ods_segments(
+    mut out: std.bytes.Bytes,
+    pts_90k: u32,
+    object_id: u16,
+    width: u16,
+    height: u16,
+    rle: [u8],
+) fails { media.core.Error } {
+    let data_len = 4 + rle.len()
+    if data_len > 0xFF_FFFF {
+        fail .LimitExceeded
+    }
+    let first_cap = PGS_MAX_SEG_PAYLOAD - 11
+    let cont_cap = PGS_MAX_SEG_PAYLOAD - 4
+    let first_take = if rle.len() <= first_cap { rle.len() } else { first_cap }
+    let first_is_last = first_take == rle.len()
+    let seg = std.bytes.Bytes.with_capacity(11 + first_take)
+    seg.push_u16_be(object_id)
+    seg.push_byte(0x00u8)
+    seg.push_byte(if first_is_last { 0xC0u8 } else { 0x80u8 })
+    seg.push_u24_be(data_len.to_u32())
+    seg.push_u16_be(width)
+    seg.push_u16_be(height)
+    seg.push_bytes(rle[0..first_take])
+    pgs_push_sup_segment(mut out, pts_90k, PGS_SEG_ODS, seg.view_of())?
+
+    let offset = first_take
+    while offset < rle.len() {
+        let rem = rle.len() - offset
+        let take = if rem <= cont_cap { rem } else { cont_cap }
+        let is_last = offset + take == rle.len()
+        let cseg = std.bytes.Bytes.with_capacity(4 + take)
+        cseg.push_u16_be(object_id)
+        cseg.push_byte(0x00u8)
+        cseg.push_byte(if is_last { 0x40u8 } else { 0x00u8 })
+        cseg.push_bytes(rle[offset..(offset + take)])
+        pgs_push_sup_segment(mut out, pts_90k, PGS_SEG_ODS, cseg.view_of())?
+        offset += take
+    }
+}
+
+priv fn pgs_push_sup_segment(
+    mut out: std.bytes.Bytes,
+    pts_90k: u32,
+    seg_type: u8,
+    payload: [u8],
+) fails { media.core.Error } {
+    if payload.len() > PGS_MAX_SEG_PAYLOAD {
+        fail .LimitExceeded
+    }
+    out.push_byte('P')
+    out.push_byte('G')
+    out.push_u32_be(pts_90k)
+    out.push_u32_be(0u32)
+    out.push_byte(seg_type)
+    out.push_u16_be(payload.len().to_u16())
+    out.push_bytes(payload)
+}
