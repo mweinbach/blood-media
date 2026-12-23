@@ -1,0 +1,1128 @@
+/// `image2` image-sequence container (`caps: []`, zero `unsafe`).
+///
+/// Because `media.container` is strictly `caps: []` (no filesystem access), `ImageSeqDemuxer`
+/// and `ImageSeqMuxer` operate on:
+/// - printf-style filename patterns (`"frame_%04d.png"`, `"img_%d.jpg"`, `"100%%_%03d.webp"`),
+/// - explicit in-memory frame lists (`ImageSeqDemuxer.from_frames` / `ImageSeqMuxer.into_frames`),
+/// - the framed multi-image `BMIS` v1 wire format (for lossless `MemoryDemuxer`/`MemoryMuxer`
+///   round-trip with any codec), and
+/// - concatenated raw PNG, JPEG, and WebP buffers (`image2pipe`-style boundary framing).
+///
+/// Filesystem globbing and per-file I/O live in `apps/blood-media` (Wave 3b).
+namespace media.container
+
+/// 8-byte magic header for the framed `image2` in-memory buffer (`"BMIS\x01\x00\x00\x00"`).
+pub const IMGSEQ_MAGIC: [u8; 8] = [0x42, 0x4D, 0x49, 0x53, 0x01, 0x00, 0x00, 0x00]
+
+/// Maximum decimal padding width permitted in a `%[0]Nd` placeholder.
+pub const IMGSEQ_MAX_WIDTH: u32 = 20
+
+/// Default frame rate (`25 / 1`), matching standard `image2` convention.
+pub const IMGSEQ_DEFAULT_FPS: media.core.Rational = media.core.Rational { num: 25, den: 1 }
+
+/// Metadata tag key carrying the filename pattern on `Info.tags`.
+pub const IMGSEQ_TAG_PATTERN: str = "image2.pattern"
+
+/// Metadata tag key carrying the decimal starting frame index on `Info.tags`.
+pub const IMGSEQ_TAG_START_NUMBER: str = "image2.start_number"
+
+priv const ISEQ_HEADER_FIXED_LEN: u64 = 38 // 8 magic + 4*5 u32 + 8 u64 + 2 pattern_len
+priv const ISEQ_FRAME_HEADER_FIXED_LEN: u64 = 15 // 2 name_len + 8 pts + 4 data_len + 1 flags
+priv const ISEQ_MUX_INIT: u8 = 0
+priv const ISEQ_MUX_STARTED: u8 = 1
+priv const ISEQ_MUX_FINISHED: u8 = 2
+
+/// Parsed `image2` filename pattern (`prefix + %[0][width]d + suffix`, `%%` unescaped).
+@derive(Eq, Show)
+pub struct ImageSeqPattern {
+    pub prefix: str
+    pub suffix: str
+    pub width: u32
+    pub zero_pad: bool
+}
+
+/// One framed image entry inside an `image2` sequence.
+@derive(Eq, Show)
+pub struct ImageSeqFrame {
+    pub index: u64
+    pub name: str
+    pub data: Vec<u8>
+}
+
+/// Formats `index` according to `pattern`.
+pub fn ImageSeqPattern.format(pattern: ImageSeqPattern, index: u64) -> str {
+    let digits = std.text.show(index)
+    let out = pattern.prefix.clone()
+    let min_w = pattern.width.to_u64()
+    if digits.len() < min_w {
+        let pad_ch = if pattern.zero_pad { "0" } else { " " }
+        for _ in 0..(min_w - digits.len()) {
+            out = "${out}${pad_ch}"
+        }
+    }
+    "${out}${digits}${pattern.suffix}"
+}
+
+/// Parses a `printf`-style `image2` filename pattern (e.g. `"frame_%04d.png"`).
+///
+/// Accepts `%%` as a literal `'%'` and exactly one `%[0][width]d` placeholder with
+/// `width <= IMGSEQ_MAX_WIDTH`. Rejects missing/duplicate/unsupported specifiers with
+/// `.Malformed` (or `.LimitExceeded` if `width > IMGSEQ_MAX_WIDTH`).
+pub fn imgseq_parse_pattern(pattern: str) -> ImageSeqPattern fails { media.core.Error } {
+    let bytes = std.bytes.of_str(pattern)
+    if bytes.is_empty() {
+        fail .Malformed
+    }
+    let prefix = std.bytes.Bytes.new()
+    let suffix = std.bytes.Bytes.new()
+    let seen_placeholder = false
+    let width: u32 = 0
+    let zero_pad = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b != '%' {
+            if seen_placeholder { suffix.push_byte(b) } else { prefix.push_byte(b) }
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= bytes.len() {
+            fail .Malformed
+        }
+        if bytes[i] == '%' {
+            if seen_placeholder { suffix.push_byte('%') } else { prefix.push_byte('%') }
+            i += 1
+            continue
+        }
+        if seen_placeholder {
+            fail .Malformed
+        }
+        if bytes[i] == '0' {
+            zero_pad = true
+            i += 1
+        }
+        let w: u64 = 0
+        let has_digits = false
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+            has_digits = true
+            w = rawc_checked_mul_u64(w, 10)?
+            w = rawc_checked_add_u64(w, (bytes[i] - '0').to_u64())?
+            if w > IMGSEQ_MAX_WIDTH.to_u64() {
+                fail .LimitExceeded
+            }
+            i += 1
+        }
+        if i >= bytes.len() || (bytes[i] != 'd' && bytes[i] != 'u') {
+            fail .Malformed
+        }
+        if has_digits && w == 0 {
+            fail .Malformed
+        }
+        width = w.to_u32()
+        seen_placeholder = true
+        i += 1
+    }
+    if !seen_placeholder {
+        fail .Malformed
+    }
+    let pref_s = try { prefix.to_str()? } catch { std.Malformed { .. } => fail .Malformed }
+    let suff_s = try { suffix.to_str()? } catch { std.Malformed { .. } => fail .Malformed }
+    ImageSeqPattern {
+        prefix: move pref_s
+        suffix: move suff_s
+        width
+        zero_pad
+    }
+}
+
+/// Parses `pattern` and formats `index` (e.g. `imgseq_format_pattern("frame_%04d.png", 1)` -> `"frame_0001.png"`).
+pub fn imgseq_format_pattern(pattern: str, index: u64) -> str fails { media.core.Error } {
+    let parsed = imgseq_parse_pattern(pattern)?
+    parsed.format(index)
+}
+
+/// Matches `filename` against `pattern` and returns its parsed decimal frame index, if any.
+pub fn imgseq_match_filename(pattern: ImageSeqPattern, filename: str) -> Option<u64> {
+    if !filename.starts_with(pattern.prefix) || !filename.ends_with(pattern.suffix) {
+        return .None
+    }
+    let min_len = pattern.prefix.len() + pattern.suffix.len()
+    if filename.len() <= min_len {
+        return .None
+    }
+    let mid_bytes = std.bytes.of_str(filename)
+    let start = pattern.prefix.len()
+    let end = filename.len() - pattern.suffix.len()
+    let field_len = end - start
+    let min_w = pattern.width.to_u64()
+    if min_w > 0 && field_len < min_w {
+        return .None
+    }
+    let p = start
+    if !pattern.zero_pad && min_w > 0 {
+        while p < end && mid_bytes[p] == ' ' {
+            p += 1
+        }
+    }
+    if p >= end {
+        return .None
+    }
+    let acc: u64 = 0
+    while p < end {
+        let b = mid_bytes[p]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        acc = acc * 10 + d
+        p += 1
+    }
+    .Some(acc)
+}
+
+/// Infers a still-image `CodecId` from a filename or pattern extension (ASCII case-insensitive).
+pub fn imgseq_codec_from_extension(path: str) -> media.core.CodecId {
+    let bytes = std.bytes.of_str(path)
+    let dot: Option<u64> = .None
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '.' {
+            dot = .Some(i)
+        } else if b == '/' || b == '\\' {
+            dot = .None
+        }
+    }
+    let .Some(d) = dot else { return .Unknown }
+    let from = d + 1
+    let to = bytes.len()
+    if from >= to { return .Unknown }
+    if std.bytes.eq_ignore_ascii_case(bytes, from, to, "png") { .Png }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "apng") { .Apng }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "jpg") || std.bytes.eq_ignore_ascii_case(bytes, from, to, "jpeg") { .Jpeg }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "webp") { .Webp }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "gif") { .Gif }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "bmp") { .Bmp }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "tif") || std.bytes.eq_ignore_ascii_case(bytes, from, to, "tiff") { .Tiff }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "tga") { .Tga }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "pnm")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "ppm")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "pgm")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "pbm")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "pam")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "pfm") { .Pnm }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "qoi") { .Qoi }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "jxl") { .JpegXl }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "j2k")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "j2c")
+        || std.bytes.eq_ignore_ascii_case(bytes, from, to, "jp2") { .Jpeg2000 }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "exr") { .OpenExr }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "dpx") { .Dpx }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "hdr") { .RadianceHdr }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "ico") { .Ico }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "avif") { .Av1 }
+    else if std.bytes.eq_ignore_ascii_case(bytes, from, to, "heic") || std.bytes.eq_ignore_ascii_case(bytes, from, to, "heif") { .Hevc }
+    else { .Unknown }
+}
+
+priv struct IseqSpan {
+    pub name: str
+    pub pts: i64
+    pub record_pos: u64
+    pub data_offset: u64
+    pub data_len: u32
+    pub keyframe: bool
+}
+
+/// Pure, in-memory `image2` sequence demuxer (`caps: []`).
+pub struct ImageSeqDemuxer {
+    priv pattern: str
+    priv start_number: u64
+    priv meta_info: Info
+    priv data: Vec<u8>
+    priv spans: Vec<IseqSpan>
+    priv seek_idx: SeekTable
+    priv cursor: u64 = 0
+    priv limits: media.core.Limits
+}
+
+/// Returns the configured filename pattern (empty when opened from raw concatenated images).
+pub fn ImageSeqDemuxer.pattern(d: ImageSeqDemuxer) -> view str { d.pattern }
+
+/// Returns the starting frame index.
+pub fn ImageSeqDemuxer.start_number(d: ImageSeqDemuxer) -> u64 { d.start_number }
+
+/// Returns the number of indexed image frames.
+pub fn ImageSeqDemuxer.frame_count(d: ImageSeqDemuxer) -> u64 { d.spans.len() }
+
+/// Returns the filename associated with frame `index` (if in range).
+pub fn ImageSeqDemuxer.frame_name(d: ImageSeqDemuxer, index: u64) -> Option<view str> {
+    if index < d.spans.len() { .Some(d.spans[index].name) } else { .None }
+}
+
+/// Opens an `ImageSeqDemuxer` directly from an in-memory pattern and list of raw image payloads.
+pub fn ImageSeqDemuxer.from_frames(
+    pattern: str,
+    start_number: u64,
+    frame_rate: media.core.Rational,
+    frames: [Vec<u8>],
+    options: DemuxOptions,
+) -> ImageSeqDemuxer fails { media.core.Error } {
+    let parsed = imgseq_parse_pattern(pattern)?
+    let fps = if frame_rate.is_positive() { frame_rate } else { IMGSEQ_DEFAULT_FPS }
+    if frames.len() > options.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let total: u64 = 0
+    let name_total: u64 = 0
+    let base_name_len = rawc_checked_add_u64(parsed.prefix.len(), parsed.suffix.len())?
+    let min_w = parsed.width.to_u64()
+    for i in 0..frames.len() {
+        media.core.check_byte_limit(frames[i].len(), options.limits.max_packet_bytes)?
+        total = rawc_checked_add_u64(total, frames[i].len())?
+        let num = rawc_checked_add_u64(start_number, i)?
+        let dlen = iseq_decimal_len(num)
+        let field = if dlen < min_w { min_w } else { dlen }
+        let nlen = rawc_checked_add_u64(base_name_len, field)?
+        name_total = rawc_checked_add_limit(name_total, nlen, options.limits.max_side_data_bytes)?
+    }
+    media.core.check_byte_limit(total, options.limits.max_output_bytes)?
+    let buf = Vec.with_capacity_u8(total)
+    let spans: Vec<IseqSpan> = Vec.with_capacity(frames.len())
+    let seek_idx = rawc_seek_table(options.limits)
+    let codec = imgseq_codec_from_extension(pattern)
+    for i in 0..frames.len() {
+        if i == 0 && codec == .Unknown {
+            codec = iseq_probe_codec(frames[0])
+        }
+        let off = buf.len()
+        let flen = frames[i].len()
+        if flen > std.u32.MAX.to_u64() { fail .LimitExceeded }
+        buf.push_bytes(frames[i])
+        let num = rawc_checked_add_u64(start_number, i)?
+        let pts = i.to_i64()
+        spans.push(IseqSpan {
+            name: parsed.format(num)
+            pts
+            record_pos: i
+            data_offset: off
+            data_len: flen.to_u32()
+            keyframe: true
+        })
+        if options.build_index && seek_idx.len() < seek_idx.max_entries() {
+            seek_idx.push(SeekEntry {
+                stream_index: 0
+                pts
+                dts: pts
+                pos: i
+                size: flen.to_u32()
+                is_keyframe: true
+            })?
+        }
+    }
+    let info = iseq_build_info(pattern, start_number, fps, codec, 0, 0, spans.len(), options.read_tags)?
+    ImageSeqDemuxer {
+        pattern: pattern.clone()
+        start_number
+        meta_info: move info
+        data: move buf
+        spans: move spans
+        seek_idx: move seek_idx
+        cursor: 0
+        limits: options.limits.clone()
+    }
+}
+
+impl MemoryDemuxer for ImageSeqDemuxer {
+    fn from_bytes(data: [u8], options: DemuxOptions) -> ImageSeqDemuxer fails { media.core.Error } {
+        if data.len() < 8 {
+            fail .Truncated
+        }
+        media.core.check_byte_limit(data.len(), options.limits.max_output_bytes)?
+        if rawc_match_at(data, 0, IMGSEQ_MAGIC) {
+            return iseq_parse_framed(data, options)?
+        }
+        if rawc_match_at(data, 0, [0x42, 0x4D, 0x49, 0x53]) {
+            // Known `BMIS` magic with unsupported version/reserved bytes.
+            fail .Unsupported
+        }
+        // Concatenated raw image buffers (`image2pipe`-style): PNG, JPEG, or WebP.
+        if rawc_match_at(data, 0, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+            return iseq_parse_concat_png(data, options)?
+        }
+        if data.len() >= 12 && rawc_match_at(data, 0, b"RIFF") && rawc_match_at(data, 8, b"WEBP") {
+            return iseq_parse_concat_webp(data, options)?
+        }
+        if data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+            return iseq_parse_concat_jpeg(data, options)?
+        }
+        fail .Malformed
+    }
+}
+
+impl Demuxer for ImageSeqDemuxer {
+    fn info(d: ImageSeqDemuxer) -> view Info {
+        d.meta_info
+    }
+
+    fn read_packet(mut d: ImageSeqDemuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+        if d.cursor >= d.spans.len() {
+            return .None
+        }
+        let sp = d.spans[d.cursor]
+        d.cursor += 1
+        let flen = sp.data_len.to_u64()
+        media.core.check_byte_limit(flen, d.limits.max_packet_bytes)?
+        if sp.data_offset > d.data.len() || flen > d.data.len() - sp.data_offset {
+            fail .Truncated
+        }
+        let payload = Vec.with_capacity_u8(flen)
+        if flen > 0 {
+            payload.push_bytes(d.data[sp.data_offset..(sp.data_offset + flen)])
+        }
+        .Some(media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp {
+                pts: .Some(sp.pts)
+                dts: .Some(sp.pts)
+                duration: .Some(1)
+                time_base: d.meta_info.streams[0].time_base
+            }
+            pos: .Some(sp.record_pos)
+            keyframe: sp.keyframe
+            corrupt: false
+            discard: false
+            data: move payload
+            side_data: []
+        })
+    }
+
+    fn seek(mut d: ImageSeqDemuxer, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error } {
+        rawc_validate_single_stream_seek(stream_index, timestamp, flags)?
+        if d.spans.is_empty() {
+            fail .NotFound
+        }
+        let tb = d.meta_info.streams[0].time_base
+        if flags.byte_offset {
+            let target_pos = timestamp.to_u64()
+            if d.seek_idx.find_by_pos(.Some(0), target_pos, flags) is .Some(e) {
+                d.cursor = iseq_find_span_by_pos(d.spans, e.pos)?
+                return
+            }
+            if iseq_scan_span_by_pos(d.spans, target_pos, flags) is .Some(idx) {
+                d.cursor = idx
+                return
+            }
+            fail .NotFound
+        }
+        let target_pts: i64 = match stream_index {
+            .Some(_) => timestamp
+            .None => {
+                if !tb.is_positive() { fail .InvalidArgument }
+                if flags.exact {
+                    let lo = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, .Down)?
+                    let hi = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, .Up)?
+                    if lo != hi { fail .NotFound }
+                    lo
+                } else {
+                    rawc_seek_target_pts(stream_index, timestamp, tb, flags)?
+                }
+            }
+        }
+        if d.seek_idx.find_by_pts(0, target_pts, flags)? is .Some(e) {
+            d.cursor = iseq_find_span_by_pos(d.spans, e.pos)?
+            return
+        }
+        if iseq_scan_span_by_pts(d.spans, target_pts, flags) is .Some(idx) {
+            d.cursor = idx
+            return
+        }
+        fail .NotFound
+    }
+}
+
+/// Pure, in-memory `image2` sequence muxer (`caps: []`).
+///
+/// Accumulates both a framed `BMIS` v1 byte stream (returned by `as_bytes` / `into_bytes` for
+/// `ImageSeqDemuxer.from_bytes`) and named `ImageSeqFrame` entries (returned by `frames` /
+/// `into_frames` for filesystem writing in `apps/blood-media`).
+pub struct ImageSeqMuxer {
+    priv options: MuxOptions
+    priv state: u8 = ISEQ_MUX_INIT
+    priv pattern_str: str = ""
+    priv parsed_pattern: Option<ImageSeqPattern> = .None
+    priv start_number: u64 = 1
+    priv stream_tb: media.core.Rational = IMGSEQ_DEFAULT_FPS
+    priv out_buf: std.bytes.Bytes
+    priv count_offset: u64 = 0
+    priv frame_count: u64 = 0
+    priv collected: Vec<ImageSeqFrame>
+}
+
+/// Creates a new `ImageSeqMuxer` with `MuxOptions.default()`.
+pub fn ImageSeqMuxer.new() -> ImageSeqMuxer {
+    ImageSeqMuxer {
+        options: MuxOptions.default()
+        out_buf: std.bytes.Bytes.new()
+        collected: []
+    }
+}
+
+/// Configures the filename pattern and starting frame index before `write_header`.
+pub fn ImageSeqMuxer.with_pattern(
+    move m: ImageSeqMuxer,
+    pattern: str,
+    start_number: u64,
+) -> ImageSeqMuxer fails { media.core.Error } {
+    if m.state != ISEQ_MUX_INIT {
+        fail .InvalidArgument
+    }
+    let parsed = imgseq_parse_pattern(pattern)?
+    m.pattern_str = pattern.clone()
+    m.parsed_pattern = .Some(move parsed)
+    m.start_number = start_number
+    m
+}
+
+/// Borrows the named `ImageSeqFrame` entries written so far.
+pub fn ImageSeqMuxer.frames(m: ImageSeqMuxer) -> [ImageSeqFrame] { m.collected }
+
+/// Consumes `m` and returns the named `ImageSeqFrame` entries.
+pub fn ImageSeqMuxer.into_frames(move m: ImageSeqMuxer) -> Vec<ImageSeqFrame> { m.collected }
+
+impl MemoryMuxer for ImageSeqMuxer {
+    fn from_options(options: MuxOptions) -> ImageSeqMuxer fails { media.core.Error } {
+        ImageSeqMuxer {
+            options: options.clone()
+            out_buf: std.bytes.Bytes.new()
+            collected: []
+        }
+    }
+
+    fn as_bytes(m: ImageSeqMuxer) -> [u8] { m.out_buf.view_of() }
+
+    fn into_bytes(move m: ImageSeqMuxer) -> Vec<u8> { std.bytes.Bytes.into_vec(move m.out_buf) }
+}
+
+impl Muxer for ImageSeqMuxer {
+    fn write_header(mut m: ImageSeqMuxer, info: Info) fails { media.core.Error } {
+        if m.state != ISEQ_MUX_INIT {
+            fail .InvalidArgument
+        }
+        validate_info(info, m.options.limits)?
+        if info.streams.len() != 1 {
+            fail .InvalidArgument
+        }
+        let s = info.streams[0]
+        if !(s.kind is .Video | .Image) {
+            fail .InvalidArgument
+        }
+        rawc_check_strict_side_data(m.options, info, s)?
+
+        let next_pat_str = m.pattern_str.clone()
+        let next_parsed: Option<ImageSeqPattern> = m.parsed_pattern.clone()
+        let next_start = m.start_number
+        if next_parsed is .None {
+            let pat = match info.find_tag(IMGSEQ_TAG_PATTERN) {
+                .Some(p) => p.to_owned()
+                .None => iseq_default_pattern_for_codec(s.codec)
+            }
+            let parsed = imgseq_parse_pattern(pat)?
+            if info.find_tag(IMGSEQ_TAG_START_NUMBER) is .Some(sn) {
+                next_start = rawc_parse_ascii_u64(std.bytes.of_str(sn))?
+            }
+            next_pat_str = move pat
+            next_parsed = .Some(move parsed)
+        }
+        let pat_bytes = std.bytes.of_str(next_pat_str)
+        if pat_bytes.len() > std.u16.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+        let vp = match s.params {
+            .Video(existing) => existing
+            _ => media.core.VideoParams {}
+        }
+        let fps = if vp.frame_rate.is_positive() {
+            vp.frame_rate
+        } else if s.time_base.is_positive() {
+            s.time_base.invert()?
+        } else {
+            IMGSEQ_DEFAULT_FPS
+        }
+        if fps.num > std.u32.MAX.to_i64() || fps.den > std.u32.MAX.to_i64() {
+            fail .InvalidArgument
+        }
+        let next_tb = fps.invert()?
+
+        let hdr_len = ISEQ_HEADER_FIXED_LEN + pat_bytes.len() + 4
+        rawc_check_out_space(m.out_buf, hdr_len, m.options.limits.max_output_bytes)?
+        m.out_buf.push_bytes(IMGSEQ_MAGIC)
+        m.out_buf.push_u32_be(fps.num.to_u32())
+        m.out_buf.push_u32_be(fps.den.to_u32())
+        m.out_buf.push_u32_be(iseq_codec_to_tag(s.codec))
+        m.out_buf.push_u32_be(vp.width)
+        m.out_buf.push_u32_be(vp.height)
+        m.out_buf.push_u64_be(next_start)
+        m.out_buf.push_u16_be(pat_bytes.len().to_u16())
+        m.out_buf.push_bytes(pat_bytes)
+        m.count_offset = m.out_buf.len()
+        m.out_buf.push_u32_be(0) // Patched in `write_trailer`.
+        m.pattern_str = move next_pat_str
+        m.parsed_pattern = move next_parsed
+        m.start_number = next_start
+        m.stream_tb = next_tb
+        m.state = ISEQ_MUX_STARTED
+    }
+
+    fn write_packet(mut m: ImageSeqMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if m.state != ISEQ_MUX_STARTED {
+            fail .InvalidArgument
+        }
+        validate_packet(packet, 1, m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        if m.frame_count >= m.options.limits.max_index_entries || m.frame_count >= std.u32.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+        let .Some(pat) = m.parsed_pattern else { fail .InvalidArgument }
+        let idx = rawc_checked_add_u64(m.start_number, m.frame_count)?
+        let name = pat.format(idx)
+        let name_bytes = std.bytes.of_str(name)
+        if name_bytes.len() > std.u16.MAX.to_u64() || packet.data.len() > std.u32.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+        let pts: i64 = match packet.timing.pts {
+            .Some(p) => {
+                if packet.timing.time_base.is_positive() {
+                    media.core.rescale_ts(p, packet.timing.time_base, m.stream_tb, .NearHalfUp)?
+                } else {
+                    p
+                }
+            }
+            .None => m.frame_count.to_i64()
+        }
+        let rec_len = ISEQ_FRAME_HEADER_FIXED_LEN + name_bytes.len() + packet.data.len()
+        rawc_check_out_space(m.out_buf, rec_len, m.options.limits.max_output_bytes)?
+        m.out_buf.push_u16_be(name_bytes.len().to_u16())
+        m.out_buf.push_bytes(name_bytes)
+        m.out_buf.push_u64_be(iseq_i64_to_u64_bits(pts))
+        m.out_buf.push_u32_be(packet.data.len().to_u32())
+        m.out_buf.push_byte(if packet.keyframe { 1 } else { 0 })
+        m.out_buf.push_bytes(packet.data)
+        m.collected.push(ImageSeqFrame {
+            index: idx
+            name: move name
+            data: packet.data.clone()
+        })
+        m.frame_count += 1
+    }
+
+    fn flush(mut m: ImageSeqMuxer) fails { media.core.Error } {
+        if m.state == ISEQ_MUX_INIT {
+            fail .InvalidArgument
+        }
+    }
+
+    fn write_trailer(mut m: ImageSeqMuxer) fails { media.core.Error } {
+        if m.state != ISEQ_MUX_STARTED {
+            fail .InvalidArgument
+        }
+        m.out_buf.put_u32_be(m.count_offset, m.frame_count.to_u32())
+        m.state = ISEQ_MUX_FINISHED
+    }
+}
+
+// --- Internal image2 helpers ---
+
+priv fn iseq_codec_to_tag(codec: media.core.CodecId) -> u32 {
+    match codec {
+        .Png => 1
+        .Apng => 2
+        .Jpeg => 3
+        .Webp => 4
+        .Gif => 5
+        .Bmp => 6
+        .Tiff => 7
+        .Tga => 8
+        .Pnm => 9
+        .Qoi => 10
+        .JpegXl => 11
+        .Jpeg2000 => 12
+        .OpenExr => 13
+        .Dpx => 14
+        .RadianceHdr => 15
+        .Ico => 16
+        .Av1 => 17
+        .Hevc => 18
+        _ => 0
+    }
+}
+
+priv fn iseq_tag_to_codec(tag: u32) -> media.core.CodecId {
+    match tag {
+        1 => .Png
+        2 => .Apng
+        3 => .Jpeg
+        4 => .Webp
+        5 => .Gif
+        6 => .Bmp
+        7 => .Tiff
+        8 => .Tga
+        9 => .Pnm
+        10 => .Qoi
+        11 => .JpegXl
+        12 => .Jpeg2000
+        13 => .OpenExr
+        14 => .Dpx
+        15 => .RadianceHdr
+        16 => .Ico
+        17 => .Av1
+        18 => .Hevc
+        _ => .Unknown
+    }
+}
+
+priv fn iseq_default_pattern_for_codec(codec: media.core.CodecId) -> str {
+    match codec {
+        .Png | .Apng => "frame_%04d.png"
+        .Jpeg => "frame_%04d.jpg"
+        .Webp => "frame_%04d.webp"
+        .Gif => "frame_%04d.gif"
+        .Bmp => "frame_%04d.bmp"
+        .Tiff => "frame_%04d.tiff"
+        .Tga => "frame_%04d.tga"
+        .Pnm => "frame_%04d.ppm"
+        .Qoi => "frame_%04d.qoi"
+        .JpegXl => "frame_%04d.jxl"
+        .Jpeg2000 => "frame_%04d.j2k"
+        .OpenExr => "frame_%04d.exr"
+        .Dpx => "frame_%04d.dpx"
+        .RadianceHdr => "frame_%04d.hdr"
+        .Ico => "frame_%04d.ico"
+        .Av1 => "frame_%04d.avif"
+        .Hevc => "frame_%04d.heic"
+        _ => "frame_%04d.img"
+    }
+}
+
+priv fn iseq_probe_codec(bytes: [u8]) -> media.core.CodecId {
+    let pr = probe_bytes(bytes)
+    match pr.container {
+        .Png => .Png
+        .Jpeg => .Jpeg
+        .Webp => .Webp
+        .Gif => .Gif
+        .Bmp => .Bmp
+        .Tiff => .Tiff
+        .Qoi => .Qoi
+        .JpegXl => .JpegXl
+        .Jpeg2000 | .Jp2 => .Jpeg2000
+        .OpenExr => .OpenExr
+        .Dpx => .Dpx
+        .RadianceHdr => .RadianceHdr
+        .Avif => .Av1
+        .Heif => .Hevc
+        _ => .Unknown
+    }
+}
+
+priv fn iseq_build_info(
+    pattern: str,
+    start_number: u64,
+    fps: media.core.Rational,
+    codec: media.core.CodecId,
+    width: u32,
+    height: u32,
+    count: u64,
+    read_tags: bool,
+) -> Info fails { media.core.Error } {
+    let tb = fps.invert()?
+    let sb = StreamBuilder.new(0, .Video, codec)
+        .with_time_base(tb)
+        .with_default(true)
+        .with_video(media.core.VideoParams { width, height, frame_rate: fps })
+    if count > 0 {
+        sb = sb.with_duration(count.to_i64())
+    }
+    let info = Info.new(.ImageSequence, "image2", "application/octet-stream")
+    info.seekable = true
+    info.duration_us = if count > 0 { rawc_rescale_duration_us(count, tb) } else { .None }
+    info.streams.push(sb.finish())
+    if read_tags && !pattern.is_empty() {
+        upsert_tag(mut info.tags, IMGSEQ_TAG_PATTERN, pattern)
+        upsert_tag(mut info.tags, IMGSEQ_TAG_START_NUMBER, std.text.show(start_number))
+    }
+    info
+}
+
+priv fn iseq_parse_framed(data: [u8], options: DemuxOptions) -> ImageSeqDemuxer fails { media.core.Error } {
+    if data.len() < ISEQ_HEADER_FIXED_LEN + 4 {
+        fail .Truncated
+    }
+    let fps_num = std.bytes.load_u32_be(data, 8)
+    let fps_den = std.bytes.load_u32_be(data, 12)
+    if fps_num == 0 || fps_den == 0 {
+        fail .Malformed
+    }
+    let fps = media.core.Rational { num: fps_num.to_i64(), den: fps_den.to_i64() }
+    let codec_tag = std.bytes.load_u32_be(data, 16)
+    let width = std.bytes.load_u32_be(data, 20)
+    let height = std.bytes.load_u32_be(data, 24)
+    if width > 0 || height > 0 {
+        let _ = options.limits.check_dimensions(width, height)?
+    }
+    let start_number = std.bytes.load_u64_be(data, 28)
+    let pat_len = std.bytes.load_u16_be(data, 36).to_u64()
+    if pat_len + 4 > data.len() - ISEQ_HEADER_FIXED_LEN {
+        fail .Truncated
+    }
+    media.core.check_byte_limit(pat_len, options.limits.max_side_data_bytes)?
+    let pattern = try {
+        std.text.from_utf8_slice(data[ISEQ_HEADER_FIXED_LEN..(ISEQ_HEADER_FIXED_LEN + pat_len)])?
+    } catch {
+        std.Malformed { .. } => fail .Malformed
+    }
+    if !pattern.is_empty() {
+        let _ = imgseq_parse_pattern(pattern)?
+    }
+    let pos = ISEQ_HEADER_FIXED_LEN + pat_len
+    let count = std.bytes.load_u32_be(data, pos).to_u64()
+    pos += 4
+    if count > options.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    if count > (data.len() - pos) / ISEQ_FRAME_HEADER_FIXED_LEN {
+        fail .Truncated
+    }
+    let spans: Vec<IseqSpan> = Vec.with_capacity(count)
+    let seek_idx = rawc_seek_table(options.limits)
+    let name_bytes_used = pat_len
+    let codec = iseq_tag_to_codec(codec_tag)
+    if codec == .Unknown && !pattern.is_empty() {
+        codec = imgseq_codec_from_extension(pattern)
+    }
+    for i in 0..count {
+        let rec_pos = pos
+        if data.len() - pos < 2 { fail .Truncated }
+        let nlen = std.bytes.load_u16_be(data, pos).to_u64()
+        pos += 2
+        if nlen + 13 > data.len() - pos { fail .Truncated }
+        name_bytes_used = rawc_checked_add_limit(name_bytes_used, nlen, options.limits.max_side_data_bytes)?
+        let name = try {
+            std.text.from_utf8_slice(data[pos..(pos + nlen)])?
+        } catch {
+            std.Malformed { .. } => fail .Malformed
+        }
+        pos += nlen
+        let pts = std.bytes.load_i64_be(data, pos)
+        let dlen = std.bytes.load_u32_be(data, pos + 8).to_u64()
+        let fl = data[pos + 12]
+        pos += 13
+        media.core.check_byte_limit(dlen, options.limits.max_packet_bytes)?
+        if dlen > data.len() - pos { fail .Truncated }
+        if i == 0 && codec == .Unknown {
+            codec = iseq_probe_codec(data[pos..(pos + dlen)])
+        }
+        let kf = (fl & 1) != 0
+        spans.push(IseqSpan {
+            name: move name
+            pts
+            record_pos: rec_pos
+            data_offset: pos
+            data_len: dlen.to_u32()
+            keyframe: kf
+        })
+        if options.build_index && seek_idx.len() < seek_idx.max_entries() {
+            seek_idx.push(SeekEntry {
+                stream_index: 0
+                pts
+                dts: pts
+                pos: rec_pos
+                size: dlen.to_u32()
+                is_keyframe: kf
+            })?
+        }
+        pos += dlen
+    }
+    if pos != data.len() {
+        fail .Malformed
+    }
+    seek_idx.sort()
+    let owned = Vec.with_capacity_u8(data.len())
+    owned.push_bytes(data)
+    let info = iseq_build_info(pattern, start_number, fps, codec, width, height, spans.len(), options.read_tags)?
+    ImageSeqDemuxer {
+        pattern: move pattern
+        start_number
+        meta_info: move info
+        data: move owned
+        spans: move spans
+        seek_idx: move seek_idx
+        cursor: 0
+        limits: options.limits.clone()
+    }
+}
+
+priv fn iseq_parse_concat_png(data: [u8], options: DemuxOptions) -> ImageSeqDemuxer fails { media.core.Error } {
+    let spans: Vec<IseqSpan> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        if spans.len() >= options.limits.max_index_entries { fail .LimitExceeded }
+        if data.len() - pos < 8 || !rawc_match_at(data, pos, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+            fail .Malformed
+        }
+        let start = pos
+        pos += 8
+        let saw_iend = false
+        let chunks: u64 = 0
+        while pos < data.len() {
+            chunks += 1
+            if chunks > options.limits.max_index_entries { fail .LimitExceeded }
+            if data.len() - pos < 12 { fail .Truncated }
+            let clen = std.bytes.load_u32_be(data, pos).to_u64()
+            let ctype = std.bytes.load_u32_be(data, pos + 4)
+            let total = rawc_checked_add_u64(12, clen)?
+            if total > data.len() - pos { fail .Truncated }
+            pos += total
+            if ctype == 0x4945_4E44 { // "IEND"
+                saw_iend = true
+                break
+            }
+        }
+        if !saw_iend { fail .Truncated }
+        let flen = pos - start
+        media.core.check_byte_limit(flen, options.limits.max_packet_bytes)?
+        if flen > std.u32.MAX.to_u64() { fail .LimitExceeded }
+        spans.push(IseqSpan {
+            name: ""
+            pts: spans.len().to_i64()
+            record_pos: start
+            data_offset: start
+            data_len: flen.to_u32()
+            keyframe: true
+        })
+    }
+    iseq_finish_concat(data, move spans, .Png, options)?
+}
+
+priv fn iseq_parse_concat_webp(data: [u8], options: DemuxOptions) -> ImageSeqDemuxer fails { media.core.Error } {
+    let spans: Vec<IseqSpan> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        if spans.len() >= options.limits.max_index_entries { fail .LimitExceeded }
+        if data.len() - pos < 12 { fail .Truncated }
+        if !rawc_match_at(data, pos, b"RIFF") || !rawc_match_at(data, pos + 8, b"WEBP") {
+            fail .Malformed
+        }
+        let riff_sz = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        let padded = if (riff_sz & 1) != 0 { riff_sz + 1 } else { riff_sz }
+        let total = rawc_checked_add_u64(8, padded)?
+        if riff_sz < 4 { fail .Malformed }
+        if total > data.len() - pos { fail .Truncated }
+        media.core.check_byte_limit(total, options.limits.max_packet_bytes)?
+        if total > std.u32.MAX.to_u64() { fail .LimitExceeded }
+        spans.push(IseqSpan {
+            name: ""
+            pts: spans.len().to_i64()
+            record_pos: pos
+            data_offset: pos
+            data_len: total.to_u32()
+            keyframe: true
+        })
+        pos += total
+    }
+    iseq_finish_concat(data, move spans, .Webp, options)?
+}
+
+priv fn iseq_parse_concat_jpeg(data: [u8], options: DemuxOptions) -> ImageSeqDemuxer fails { media.core.Error } {
+    let spans: Vec<IseqSpan> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        if spans.len() >= options.limits.max_index_entries { fail .LimitExceeded }
+        if data.len() - pos < 2 { fail .Truncated }
+        if data[pos] != 0xFF || data[pos + 1] != 0xD8 { fail .Malformed }
+        let start = pos
+        pos += 2
+        let saw_eoi = false
+        let in_scan = false
+        while pos < data.len() {
+            if in_scan {
+                if data[pos] != 0xFF {
+                    pos += 1
+                    continue
+                }
+                while pos < data.len() && data[pos] == 0xFF {
+                    pos += 1
+                }
+                if pos >= data.len() { fail .Truncated }
+                let m = data[pos]
+                pos += 1
+                if m == 0x00 || (m >= 0xD0 && m <= 0xD7) {
+                    continue
+                }
+                in_scan = false
+                if m == 0xD9 {
+                    saw_eoi = true
+                    break
+                }
+                if m == 0x01 || m == 0xD8 { continue }
+                if data.len() - pos < 2 { fail .Truncated }
+                let seg = std.bytes.load_u16_be(data, pos).to_u64()
+                if seg < 2 { fail .Malformed }
+                if seg > data.len() - pos { fail .Truncated }
+                pos += seg
+                if m == 0xDA { in_scan = true }
+            } else {
+                if data[pos] != 0xFF { fail .Malformed }
+                while pos < data.len() && data[pos] == 0xFF {
+                    pos += 1
+                }
+                if pos >= data.len() { fail .Truncated }
+                let m = data[pos]
+                pos += 1
+                if m == 0xD9 {
+                    saw_eoi = true
+                    break
+                }
+                if m == 0x01 || m == 0xD8 || (m >= 0xD0 && m <= 0xD7) {
+                    continue
+                }
+                if data.len() - pos < 2 { fail .Truncated }
+                let seg = std.bytes.load_u16_be(data, pos).to_u64()
+                if seg < 2 { fail .Malformed }
+                if seg > data.len() - pos { fail .Truncated }
+                pos += seg
+                if m == 0xDA { in_scan = true }
+            }
+        }
+        if !saw_eoi { fail .Truncated }
+        let flen = pos - start
+        media.core.check_byte_limit(flen, options.limits.max_packet_bytes)?
+        if flen > std.u32.MAX.to_u64() { fail .LimitExceeded }
+        spans.push(IseqSpan {
+            name: ""
+            pts: spans.len().to_i64()
+            record_pos: start
+            data_offset: start
+            data_len: flen.to_u32()
+            keyframe: true
+        })
+    }
+    iseq_finish_concat(data, move spans, .Jpeg, options)?
+}
+
+priv fn iseq_finish_concat(
+    data: [u8],
+    move spans: Vec<IseqSpan>,
+    codec: media.core.CodecId,
+    options: DemuxOptions,
+) -> ImageSeqDemuxer fails { media.core.Error } {
+    let seek_idx = rawc_seek_table(options.limits)
+    if options.build_index {
+        for i in 0..spans.len() {
+            if seek_idx.len() >= seek_idx.max_entries() { break }
+            let sp = spans[i]
+            seek_idx.push(SeekEntry {
+                stream_index: 0
+                pts: sp.pts
+                dts: sp.pts
+                pos: sp.record_pos
+                size: sp.data_len
+                is_keyframe: true
+            })?
+        }
+    }
+    let owned = Vec.with_capacity_u8(data.len())
+    owned.push_bytes(data)
+    let info = iseq_build_info("", 0, IMGSEQ_DEFAULT_FPS, codec, 0, 0, spans.len(), false)?
+    ImageSeqDemuxer {
+        pattern: ""
+        start_number: 0
+        meta_info: move info
+        data: move owned
+        spans: move spans
+        seek_idx: move seek_idx
+        cursor: 0
+        limits: options.limits.clone()
+    }
+}
+
+priv fn iseq_find_span_by_pos(spans: [IseqSpan], record_pos: u64) -> u64 fails { media.core.Error } {
+    let lo: u64 = 0
+    let hi = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spans[mid].record_pos < record_pos {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < spans.len() && spans[lo].record_pos == record_pos {
+        lo
+    } else {
+        fail .NotFound
+    }
+}
+
+priv fn iseq_decimal_len(v: u64) -> u64 {
+    let n: u64 = 1
+    let x = v
+    while x >= 10 {
+        x /= 10
+        n += 1
+    }
+    n
+}
+
+priv fn iseq_scan_span_by_pos(spans: [IseqSpan], target_pos: u64, flags: SeekFlags) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        if !flags.any_frame && !sp.keyframe { continue }
+        if flags.exact {
+            if sp.record_pos == target_pos { return .Some(i) }
+        } else if flags.backward {
+            if sp.record_pos <= target_pos { best = .Some(i) } else { break }
+        } else {
+            if sp.record_pos >= target_pos { return .Some(i) }
+        }
+    }
+    best
+}
+
+priv fn iseq_scan_span_by_pts(spans: [IseqSpan], target_pts: i64, flags: SeekFlags) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_pts: i64 = 0
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        if !flags.any_frame && !sp.keyframe { continue }
+        if flags.exact {
+            if sp.pts == target_pts { return .Some(i) }
+        } else if flags.backward {
+            if sp.pts <= target_pts && (best is .None || sp.pts > best_pts) {
+                best = .Some(i)
+                best_pts = sp.pts
+            }
+        } else {
+            if sp.pts >= target_pts && (best is .None || sp.pts < best_pts) {
+                best = .Some(i)
+                best_pts = sp.pts
+            }
+        }
+    }
+    best
+}
+
+priv fn iseq_i64_to_u64_bits(v: i64) -> u64 {
+    if v >= 0 {
+        v.to_u64()
+    } else {
+        let mag = (-(v + 1)).to_u64()
+        std.u64.MAX - mag
+    }
+}
