@@ -1,0 +1,1584 @@
+/// Stateful pure-Blood VP8 encoder (RFC 6386).
+///
+/// Supports 8-bit 4:2:0 (`Yuv420p`) at arbitrary dimensions (`1..=16383`, non-multiple-of-16
+/// edge-replicated internally), keyframes (intra 16x16 `DC`/`V`/`H`/`TM` and optional 4x4
+/// `B_PRED`), inter P-frames (`LAST`/`GOLDEN`/`ALTREF` with `ZEROMV`/`NEARESTMV`/`NEARMV`/
+/// `NEWMV`, integer + optional half-pel motion search, and skip-coeff coding), 1/2/4/8 token
+/// partitions, normal and simple in-loop deblocking, constant-QP + deltas and optional average
+/// bitrate control, zero-drift closed-loop reconstruction via the `media.video` RFC 6386
+/// inverse path, `SideData` preservation, strict pre-allocation `Limits`, and atomic error
+/// rollback.
+namespace media.video
+
+priv const VP8E_MAX_DIM: u32 = 16_383
+priv const VP8E_MAX_FIRST_PART: u64 = 0x0007_FFFF
+priv const VP8E_MAX_TOKEN_PART: u64 = 0x00FF_FFFF
+priv const VP8E_MAX_BITRATE_BPS: u64 = 10_000_000_000
+priv const VP8E_MB_INFO_BYTES: u64 = 96
+
+/// Configuration options for opening a [`Vp8Encoder`].
+@derive(Show)
+pub struct Vp8EncodeOptions {
+    pub width: u32
+    pub height: u32
+    pub pixel_format: media.core.PixelFormat = .Yuv420p
+    pub frame_rate: media.core.Rational = media.core.Rational { num: 30, den: 1 }
+    pub color: media.core.ColorDescriptor = media.core.ColorDescriptor {}
+    /// Base quantizer index (`0..=127`).
+    pub base_q: u8 = 40
+    /// Quantizer deltas (`-15..=15`, RFC 6386 §9.6).
+    pub y1_dc_delta_q: i8 = 0
+    pub y2_dc_delta_q: i8 = 0
+    pub y2_ac_delta_q: i8 = 0
+    pub uv_dc_delta_q: i8 = 0
+    pub uv_ac_delta_q: i8 = 0
+    /// Optional target average bitrate in bits/second (`1..=10_000_000_000`).
+    pub bitrate_bps: Option<u64> = .None
+    /// Keyframe interval in frames (`>= 1`; `1` emits all-keyframe streams).
+    pub gop_size: u32 = 120
+    /// Refresh `GOLDEN` every `N` inter frames (`0` disables periodic refresh).
+    pub golden_interval: u32 = 0
+    /// Update `ALTREF` every `N` inter frames (`0` disables periodic update).
+    pub altref_interval: u32 = 0
+    /// Loop filter type (`false` = normal, `true` = simple, RFC 6386 §9.4).
+    pub loop_filter_simple: bool = false
+    /// Loop filter strength (`0..=63`; `0` disables loop filtering).
+    pub loop_filter_level: u8 = 16
+    /// Loop filter sharpness (`0..=7`).
+    pub loop_filter_sharpness: u8 = 0
+    /// `log2(num_token_partitions)` (`0..=3` -> `1, 2, 4, 8`).
+    pub token_partitions_log2: u8 = 0
+    /// Full-pel motion estimation search radius (`0..=32`).
+    pub search_range: u8 = 12
+    /// Enables 1/2-pel refinement around the winning full-pel MV when supported by `version`.
+    pub enable_subpel_me: bool = true
+    /// Enables 4x4 intra (`B_PRED`) evaluation on keyframes.
+    pub enable_b_pred: bool = false
+    /// Optional VP8 bitstream version (`0..=3`); defaults to `0` (normal LF) or `1` (simple LF).
+    pub version: Option<u8> = .None
+    pub stream_index: u32 = 0
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+@derive(Copy, Eq)
+priv struct Vp8eInterChoice {
+    priv ref_frame: u8
+    priv mref: u8
+    priv mv: Vp8Mv
+    priv cost: u64
+    priv near_cnt: [u64; 4]
+    priv best_mv: Vp8Mv
+}
+
+@derive(Copy, Eq, Show)
+priv struct Vp8eRefUpdate {
+    priv refresh_last: bool
+    priv refresh_gf: bool
+    priv refresh_arf: bool
+    priv copy_gf: u8
+    priv copy_arf: u8
+}
+
+/// Stateful pure-Blood VP8 encoder (zero reordering delay; `caps: []`).
+pub struct Vp8Encoder {
+    priv options: Vp8EncodeOptions
+    priv version: u8
+    priv init_q: u8
+    priv mb_cols: u64
+    priv mb_rows: u64
+    priv y_stride: u64
+    priv y_height: u64
+    priv uv_stride: u64
+    priv uv_height: u64
+    priv padded_bytes: u64
+    priv scratch_bytes: u64
+    priv ref_pool: Vec<Vp8RefPlane>
+    priv ref_map: [u8; 3]
+    priv src_y: Vec<u8>
+    priv src_u: Vec<u8>
+    priv src_v: Vec<u8>
+    priv cur_y: Vec<u8>
+    priv cur_u: Vec<u8>
+    priv cur_v: Vec<u8>
+    priv pred_tmp: Vec<u8>
+    priv above_mbs: Vec<Vp8MbInfo>
+    priv cur_mbs: Vec<Vp8MbInfo>
+    priv prev_mbs_lf: Vec<Vp8MbInfo>
+    priv above_ctx: Vec<u8>
+    priv coeff_probs: Vec<u8>
+    priv frames_encoded: u64 = 0
+    priv inter_count: u64 = 0
+    priv emitted_bytes: u64 = 0
+    priv total_side_data_items: u64 = 0
+    priv total_side_data_bytes: u64 = 0
+    priv rc_q: i32 = 40
+    priv rc_bits_actual: u64 = 0
+    priv rc_bits_target: u64 = 0
+    priv flushed: bool = false
+}
+
+priv fn vp8e_clone_options(o: Vp8EncodeOptions) -> Vp8EncodeOptions {
+    Vp8EncodeOptions {
+        width: o.width
+        height: o.height
+        pixel_format: o.pixel_format
+        frame_rate: o.frame_rate
+        color: o.color
+        base_q: o.base_q
+        y1_dc_delta_q: o.y1_dc_delta_q
+        y2_dc_delta_q: o.y2_dc_delta_q
+        y2_ac_delta_q: o.y2_ac_delta_q
+        uv_dc_delta_q: o.uv_dc_delta_q
+        uv_ac_delta_q: o.uv_ac_delta_q
+        bitrate_bps: o.bitrate_bps
+        gop_size: o.gop_size
+        golden_interval: o.golden_interval
+        altref_interval: o.altref_interval
+        loop_filter_simple: o.loop_filter_simple
+        loop_filter_level: o.loop_filter_level
+        loop_filter_sharpness: o.loop_filter_sharpness
+        token_partitions_log2: o.token_partitions_log2
+        search_range: o.search_range
+        enable_subpel_me: o.enable_subpel_me
+        enable_b_pred: o.enable_b_pred
+        version: o.version
+        stream_index: o.stream_index
+        limits: vp8_clone_limits(o.limits)
+    }
+}
+
+priv fn vp8e_checked_add(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn vp8e_checked_mul(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a != 0u64 && b > std.u64.MAX / a {
+        fail .LimitExceeded
+    }
+    a * b
+}
+
+priv fn vp8e_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn vp8e_delta_ok(d: i8) -> bool {
+    d >= -15i8 && d <= 15i8
+}
+
+priv fn vp8e_estimate_bitrate_q(width: u32, height: u32, fps: media.core.Rational, bps: u64) -> u8 {
+    let px = width.to_f64() * height.to_f64()
+    let rate = fps.num.to_f64() / fps.den.to_f64()
+    let bpp = bps.to_f64() / (px * rate)
+    let q: i32 = if bpp >= 2.0 {
+        8
+    } else if bpp >= 1.0 {
+        20
+    } else if bpp >= 0.5 {
+        36
+    } else if bpp >= 0.2 {
+        56
+    } else if bpp >= 0.08 {
+        80
+    } else if bpp >= 0.03 {
+        104
+    } else {
+        120
+    }
+    q.to_u8()
+}
+
+priv fn vp8e_copy_mb_info(src: Vp8MbInfo) -> Vp8MbInfo {
+    Vp8MbInfo {
+        ref_frame: src.ref_frame
+        y_mode: src.y_mode
+        uv_mode: src.uv_mode
+        segment_id: src.segment_id
+        skip_coeff: src.skip_coeff
+        has_nz: src.has_nz
+        mv: src.mv
+        b_modes: src.b_modes
+        split_mvs: src.split_mvs
+    }
+}
+
+priv fn vp8e_live_ref_bytes(pool: [Vp8RefPlane]) -> u64 {
+    let total: u64 = 0
+    for i in 0u64..pool.len() {
+        if pool[i].valid {
+            total += pool[i].y.len() + pool[i].u.len() + pool[i].v.len()
+        }
+    }
+    total
+}
+
+/// Validates `options` and constructs a new [`Vp8Encoder`].
+pub fn Vp8Encoder.new(options: Vp8EncodeOptions) -> Vp8Encoder fails { media.core.Error } {
+    if options.width == 0u32 || options.height == 0u32 {
+        fail .InvalidArgument
+    }
+    if options.width > VP8E_MAX_DIM || options.height > VP8E_MAX_DIM {
+        if options.width > options.limits.max_width || options.height > options.limits.max_height {
+            fail .LimitExceeded
+        }
+        fail .InvalidArgument
+    }
+    let _ = options.limits.check_dimensions(options.width, options.height)?
+    if options.pixel_format != .Yuv420p {
+        fail .Unsupported
+    }
+    if options.color.space is .Rgb {
+        fail .Unsupported
+    }
+    if options.color.range is .Full {
+        // RFC 6386 §9.2 defines only limited-range YUV (BT.601) color space 0.
+        fail .Unsupported
+    }
+    if options.frame_rate.num <= 0 || options.frame_rate.den <= 0 {
+        fail .InvalidArgument
+    }
+    if options.frame_rate.num > 1_000_000_000 || options.frame_rate.den > 1_000_000_000 {
+        fail .InvalidArgument
+    }
+    if options.base_q > 127u8 {
+        fail .InvalidArgument
+    }
+    if !vp8e_delta_ok(options.y1_dc_delta_q)
+        || !vp8e_delta_ok(options.y2_dc_delta_q)
+        || !vp8e_delta_ok(options.y2_ac_delta_q)
+        || !vp8e_delta_ok(options.uv_dc_delta_q)
+        || !vp8e_delta_ok(options.uv_ac_delta_q) {
+        fail .InvalidArgument
+    }
+    if options.bitrate_bps is .Some(bps) {
+        if bps == 0u64 || bps > VP8E_MAX_BITRATE_BPS {
+            fail .InvalidArgument
+        }
+    }
+    if options.gop_size == 0u32 {
+        fail .InvalidArgument
+    }
+    if options.loop_filter_level > 63u8 || options.loop_filter_sharpness > 7u8 {
+        fail .InvalidArgument
+    }
+    if options.token_partitions_log2 > 3u8 || options.search_range > 32u8 {
+        fail .InvalidArgument
+    }
+    let version = match options.version {
+        .Some(v) => {
+            if v > 3u8 {
+                fail .InvalidArgument
+            }
+            v
+        }
+        .None => if options.loop_filter_simple { 1u8 } else { 0u8 }
+    }
+
+    let mb_cols = (options.width.to_u64() + 15u64) / 16u64
+    let mb_rows = (options.height.to_u64() + 15u64) / 16u64
+    let y_stride = vp8e_checked_mul(mb_cols, 16u64)?
+    let y_height = vp8e_checked_mul(mb_rows, 16u64)?
+    let uv_stride = vp8e_checked_mul(mb_cols, 8u64)?
+    let uv_height = vp8e_checked_mul(mb_rows, 8u64)?
+    let y_bytes = vp8e_checked_mul(y_stride, y_height)?
+    let uv_bytes = vp8e_checked_mul(uv_stride, uv_height)?
+    let padded_bytes = vp8e_checked_add(y_bytes, vp8e_checked_mul(uv_bytes, 2u64)?)?
+    media.core.check_byte_limit(padded_bytes, options.limits.max_frame_bytes)?
+
+    let mb_rows_scratch = vp8e_checked_mul(vp8e_checked_mul(mb_cols + 1u64, 3u64)?, VP8E_MB_INFO_BYTES)?
+    let ctx_bytes = vp8e_checked_mul(mb_cols, 9u64)?
+    let planes_scratch = vp8e_checked_mul(padded_bytes, 2u64)?
+    let scratch_bytes = vp8e_checked_add(
+        vp8e_checked_add(planes_scratch, mb_rows_scratch)?,
+        vp8e_checked_add(ctx_bytes, 256u64 + 1056u64)?,
+    )?
+    media.core.check_byte_limit(scratch_bytes, options.limits.max_frame_bytes)?
+    media.core.check_byte_limit(scratch_bytes, options.limits.max_output_bytes)?
+
+    let init_q = match options.bitrate_bps {
+        .Some(bps) => vp8e_estimate_bitrate_q(options.width, options.height, options.frame_rate, bps)
+        .None => options.base_q
+    }
+    let cp: Vec<u8> = Vec.with_capacity_u8(1056u64)
+    cp.push_bytes(VP8_DEFAULT_COEFF_PROBS)
+
+    Vp8Encoder {
+        options: vp8e_clone_options(options)
+        version
+        init_q
+        mb_cols
+        mb_rows
+        y_stride
+        y_height
+        uv_stride
+        uv_height
+        padded_bytes
+        scratch_bytes
+        ref_pool: vp8_make_empty_refs()
+        ref_map: [255u8; 3]
+        src_y: Vec.zeroed_u8(y_bytes)
+        src_u: Vec.zeroed_u8(uv_bytes)
+        src_v: Vec.zeroed_u8(uv_bytes)
+        cur_y: Vec.zeroed_u8(y_bytes)
+        cur_u: Vec.zeroed_u8(uv_bytes)
+        cur_v: Vec.zeroed_u8(uv_bytes)
+        pred_tmp: Vec.zeroed_u8(256u64)
+        above_mbs: Vec.filled(mb_cols + 1u64, Vp8MbInfo {})
+        cur_mbs: Vec.filled(mb_cols + 1u64, Vp8MbInfo {})
+        prev_mbs_lf: Vec.filled(mb_cols, Vp8MbInfo {})
+        above_ctx: Vec.zeroed_u8(ctx_bytes)
+        coeff_probs: move cp
+        rc_q: init_q.to_i32()
+    }
+}
+
+/// Resets references, frame counters, and rate-control state while keeping validated options.
+pub fn Vp8Encoder.reset(mut encoder: Vp8Encoder) {
+    encoder.ref_pool = vp8_make_empty_refs()
+    encoder.ref_map = [255u8; 3]
+    encoder.frames_encoded = 0
+    encoder.inter_count = 0
+    encoder.emitted_bytes = 0
+    encoder.total_side_data_items = 0
+    encoder.total_side_data_bytes = 0
+    encoder.rc_q = encoder.init_q.to_i32()
+    encoder.rc_bits_actual = 0
+    encoder.rc_bits_target = 0
+    encoder.flushed = false
+}
+
+/// Returns the number of frames encoded so far (next emitted frame's zero-based index).
+pub fn Vp8Encoder.frame_index(encoder: Vp8Encoder) -> u64 {
+    encoder.frames_encoded
+}
+
+/// Flushes delayed packets (zero-delay encoder; returns `[]` and marks the encoder flushed).
+pub fn Vp8Encoder.flush(mut encoder: Vp8Encoder) -> Vec<media.core.Packet> {
+    encoder.flushed = true
+    []
+}
+
+priv fn vp8e_validate_and_load_frame(
+    enc_w: u32,
+    enc_h: u32,
+    y_stride: u64,
+    y_height: u64,
+    uv_stride: u64,
+    uv_height: u64,
+    limits: media.core.Limits,
+    frame: media.core.VideoFrame,
+    mut src_y: Vec<u8>,
+    mut src_u: Vec<u8>,
+    mut src_v: Vec<u8>,
+) fails { media.core.Error } {
+    if frame.width != enc_w || frame.height != enc_h || frame.format != .Yuv420p {
+        fail .InvalidArgument
+    }
+    if frame.interlaced {
+        fail .Unsupported
+    }
+    if frame.planes.len() != 3u64 || frame.strides.len() != 3u64 {
+        fail .InvalidArgument
+    }
+    let w = enc_w.to_u64()
+    let h = enc_h.to_u64()
+    let cw = (w + 1u64) / 2u64
+    let ch = (h + 1u64) / 2u64
+    let dims_w: [u64; 3] = [w, cw, cw]
+    let dims_h: [u64; 3] = [h, ch, ch]
+    let total_in: u64 = 0
+    for p in 0u64..3u64 {
+        let pw = dims_w[p]
+        let ph = dims_h[p]
+        let stride = frame.strides[p]
+        if stride < pw {
+            fail .InvalidArgument
+        }
+        let need = vp8e_checked_add(vp8e_checked_mul(ph - 1u64, stride)?, pw)?
+        if frame.planes[p].is_empty() || frame.planes[p].len() < need {
+            fail .InvalidArgument
+        }
+        total_in = vp8e_checked_add(total_in, need)?
+        media.core.check_byte_limit(total_in, limits.max_frame_bytes)?
+    }
+    vp8e_copy_pad_plane(frame.planes[0], frame.strides[0], w, h, mut src_y, y_stride, y_height)
+    vp8e_copy_pad_plane(frame.planes[1], frame.strides[1], cw, ch, mut src_u, uv_stride, uv_height)
+    vp8e_copy_pad_plane(frame.planes[2], frame.strides[2], cw, ch, mut src_v, uv_stride, uv_height)
+}
+
+priv fn vp8e_copy_pad_plane(
+    src: [u8],
+    src_stride: u64,
+    w: u64,
+    h: u64,
+    mut dst: Vec<u8>,
+    dst_stride: u64,
+    dst_h: u64,
+) {
+    for r in 0u64..h {
+        let sr = r * src_stride
+        let dr = r * dst_stride
+        for c in 0u64..w {
+            dst[dr + c] = src[sr + c]
+        }
+        let edge = src[sr + w - 1u64]
+        for c in w..dst_stride {
+            dst[dr + c] = edge
+        }
+    }
+    let last_dr = (h - 1u64) * dst_stride
+    for r in h..dst_h {
+        let dr = r * dst_stride
+        for c in 0u64..dst_stride {
+            dst[dr + c] = dst[last_dr + c]
+        }
+    }
+}
+
+priv fn vp8e_pick_intra_nxn(
+    src: [u8],
+    mut rec: Vec<u8>,
+    stride: u64,
+    x0: u64,
+    y0: u64,
+    size: u64,
+) -> (u8, u64) {
+    let best_mode: u8 = 0u8
+    let best_sad: u64 = std.u64.MAX
+    for m in 0u64..4u64 {
+        vp8_predict_intra_nxn(mut rec, stride, x0, y0, size, m.to_u8())
+        let sad = vp8e_sad_nxn(src, rec, stride, x0, y0, size)
+        if sad < best_sad {
+            best_sad = sad
+            best_mode = m.to_u8()
+        }
+    }
+    vp8_predict_intra_nxn(mut rec, stride, x0, y0, size, best_mode)
+    (best_mode, best_sad)
+}
+
+priv fn vp8e_search_inter(
+    enc_ref_pool: [Vp8RefPlane],
+    enc_ref_map: [u8; 3],
+    src_y: [u8],
+    y_stride: u64,
+    y_height: u64,
+    mb_cols: u64,
+    mb_rows: u64,
+    row: u64,
+    col: u64,
+    above: Vp8MbInfo,
+    left: Vp8MbInfo,
+    above_left: Vp8MbInfo,
+    search_range: i32,
+    allow_subpel: bool,
+    bicubic: bool,
+    lambda: u64,
+    mut pred_tmp: Vec<u8>,
+) -> Vp8eInterChoice {
+    let sign_bias: [bool; 4] = [false; 4]
+    let raw_left = -((col.to_i32() + 1i32) << 7)
+    let raw_right = (mb_cols.to_i32() - col.to_i32()) << 7
+    let raw_top = -((row.to_i32() + 1i32) << 7)
+    let raw_bottom = (mb_rows.to_i32() - row.to_i32()) << 7
+    let to_left = if raw_left < -32_768i32 { -32_768i32 } else { raw_left }
+    let to_right = if raw_right > 32_767i32 { 32_767i32 } else { raw_right }
+    let to_top = if raw_top < -32_768i32 { -32_768i32 } else { raw_top }
+    let to_bottom = if raw_bottom > 32_767i32 { 32_767i32 } else { raw_bottom }
+    let x0 = col * 16u64
+    let y0 = row * 16u64
+    let best = Vp8eInterChoice {
+        ref_frame: VP8_REF_LAST
+        mref: 0u8
+        mv: Vp8Mv {}
+        cost: std.u64.MAX
+        near_cnt: [0u64; 4]
+        best_mv: Vp8Mv {}
+    }
+    let seen_pool: [bool; 3] = [false; 3]
+    for r_i in 0u64..3u64 {
+        let pool_idx = enc_ref_map[r_i]
+        if pool_idx >= 3u8 || seen_pool[pool_idx.to_u64()] || !enc_ref_pool[pool_idx.to_u64()].valid {
+            continue
+        }
+        seen_pool[pool_idx.to_u64()] = true
+        let rf = (r_i + 1u64).to_u8()
+        let ry = enc_ref_pool[pool_idx.to_u64()].y.view_of()
+        let near_mvs: [Vp8Mv; 4] = [Vp8Mv {}; 4]
+        let cnt: [u64; 4] = [0u64; 4]
+        vp8_find_near_mvs(rf, above, left, above_left, sign_bias, mut near_mvs, mut cnt)
+        let pred_best = vp8_clamp_mv(near_mvs[0], to_left, to_right, to_top, to_bottom)
+        let ref_penalty: u64 = if rf == VP8_REF_LAST { 0u64 } else { lambda * 2u64 }
+
+        // Evaluate ZEROMV (0), NEARESTMV (1), NEARMV (2)
+        let cands: [Vp8Mv; 3] = [
+            Vp8Mv {},
+            vp8_clamp_mv(near_mvs[1], to_left, to_right, to_top, to_bottom),
+            vp8_clamp_mv(near_mvs[2], to_left, to_right, to_top, to_bottom),
+        ]
+        let mode_pen: [u64; 3] = [lambda, lambda * 2u64, lambda * 3u64]
+        for ci in 0u64..3u64 {
+            let cmv = cands[ci]
+            let sad = vp8e_eval_mv_sad(src_y, ry, y_stride, y_height, x0, y0, cmv.x.to_i32(), cmv.y.to_i32(), bicubic, mut pred_tmp)
+            let cost = sad + ref_penalty + mode_pen[ci]
+            if cost < best.cost {
+                best = Vp8eInterChoice {
+                    ref_frame: rf
+                    mref: ci.to_u8()
+                    mv: cmv
+                    cost
+                    near_cnt: cnt
+                    best_mv: pred_best
+                }
+            }
+        }
+
+        // Full-pel local search around `0,0` and `pred_best` (clamped so |delta/2| <= 1023)
+        if search_range > 0 {
+            let best_fx = 0i32
+            let best_fy = 0i32
+            let best_fcost = std.u64.MAX
+            let centers_x: [i32; 2] = [0i32, pred_best.x.to_i32() >> 3]
+            let centers_y: [i32; 2] = [0i32, pred_best.y.to_i32() >> 3]
+            for c_i in 0u64..2u64 {
+                if c_i == 1u64 && centers_x[1] == 0 && centers_y[1] == 0 {
+                    continue
+                }
+                let cx = centers_x[c_i]
+                let cy = centers_y[c_i]
+                let step: i32 = if search_range >= 8 { 4 } else if search_range >= 4 { 2 } else { 1 }
+                let lo_x = cx - search_range
+                let hi_x = cx + search_range
+                let lo_y = cy - search_range
+                let hi_y = cy + search_range
+                let sy = lo_y
+                while sy <= hi_y {
+                    let sx = lo_x
+                    while sx <= hi_x {
+                        let mx = sx * 8
+                        let my = sy * 8
+                        let dx = mx - pred_best.x.to_i32()
+                        let dy = my - pred_best.y.to_i32()
+                        if mx >= to_left && mx <= to_right && my >= to_top && my <= to_bottom
+                            && vp8_abs_i32(dx) <= 2046 && vp8_abs_i32(dy) <= 2046 {
+                            let sad = vp8e_sad_16x16_ref(src_y, ry, y_stride, y_height, x0, y0, sx, sy)
+                            let cost = sad + ref_penalty + lambda * (4u64 + vp8e_mv_cost(dx, dy))
+                            if cost < best_fcost {
+                                best_fcost = cost
+                                best_fx = sx
+                                best_fy = sy
+                            }
+                        }
+                        sx += step
+                    }
+                    sy += step
+                }
+                // Refine around winning coarse point down to step 1
+                let ref_step = step >> 1
+                while ref_step >= 1 {
+                    let rx0 = best_fx
+                    let ry0 = best_fy
+                    let oy = -ref_step
+                    while oy <= ref_step {
+                        let ox = -ref_step
+                        while ox <= ref_step {
+                            let sx = rx0 + ox
+                            let sy = ry0 + oy
+                            let mx = sx * 8
+                            let my = sy * 8
+                            let dx = mx - pred_best.x.to_i32()
+                            let dy = my - pred_best.y.to_i32()
+                            if mx >= to_left && mx <= to_right && my >= to_top && my <= to_bottom
+                                && vp8_abs_i32(dx) <= 2046 && vp8_abs_i32(dy) <= 2046 {
+                                let sad = vp8e_sad_16x16_ref(src_y, ry, y_stride, y_height, x0, y0, sx, sy)
+                                let cost = sad + ref_penalty + lambda * (4u64 + vp8e_mv_cost(dx, dy))
+                                if cost < best_fcost {
+                                    best_fcost = cost
+                                    best_fx = sx
+                                    best_fy = sy
+                                }
+                            }
+                            ox += ref_step
+                        }
+                        oy += ref_step
+                    }
+                    ref_step >>= 1
+                }
+            }
+            if best_fcost < best.cost {
+                let bmv = Vp8Mv { x: (best_fx * 8).to_i16(), y: (best_fy * 8).to_i16() }
+                if !vp8_mv_is_zero(bmv) {
+                    best = Vp8eInterChoice {
+                        ref_frame: rf
+                        mref: 3u8
+                        mv: bmv
+                        cost: best_fcost
+                        near_cnt: cnt
+                        best_mv: pred_best
+                    }
+                }
+            }
+            // Optional half-pel refinement (`±4` in 1/8-pel units)
+            if allow_subpel && best_fcost < std.u64.MAX {
+                let bx8 = best_fx * 8
+                let by8 = best_fy * 8
+                let offs: [i32; 3] = [-4, 0, 4]
+                for oy_i in 0u64..3u64 {
+                    for ox_i in 0u64..3u64 {
+                        let ox = offs[ox_i]
+                        let oy = offs[oy_i]
+                        if ox == 0 && oy == 0 {
+                            continue
+                        }
+                        let mx = bx8 + ox
+                        let my = by8 + oy
+                        let dx = mx - pred_best.x.to_i32()
+                        let dy = my - pred_best.y.to_i32()
+                        if mx >= to_left && mx <= to_right && my >= to_top && my <= to_bottom
+                            && vp8_abs_i32(dx) <= 2046 && vp8_abs_i32(dy) <= 2046 {
+                            let sad = vp8e_eval_mv_sad(src_y, ry, y_stride, y_height, x0, y0, mx, my, bicubic, mut pred_tmp)
+                            let cost = sad + ref_penalty + lambda * (4u64 + vp8e_mv_cost(dx, dy))
+                            if cost < best.cost {
+                                best = Vp8eInterChoice {
+                                    ref_frame: rf
+                                    mref: 3u8
+                                    mv: Vp8Mv { x: mx.to_i16(), y: my.to_i16() }
+                                    cost
+                                    near_cnt: cnt
+                                    best_mv: pred_best
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn vp8e_eval_mv_sad(
+    src_y: [u8],
+    ref_y: [u8],
+    y_stride: u64,
+    y_height: u64,
+    x0: u64,
+    y0: u64,
+    mvx: i32,
+    mvy: i32,
+    bicubic: bool,
+    mut pred_tmp: Vec<u8>,
+) -> u64 {
+    if (mvx & 7) == 0 && (mvy & 7) == 0 {
+        return vp8e_sad_16x16_ref(src_y, ref_y, y_stride, y_height, x0, y0, mvx >> 3, mvy >> 3)
+    }
+    let sum: u64 = 0
+    for b in 0u64..16u64 {
+        let bx = (b & 3u64) * 4u64
+        let by = (b >> 2) * 4u64
+        // `vp8_mc_4x4` takes `dst` at `(x0, y0)` directly; interpolate with temporary 4x4 patch at (0, 0).
+        let adj_x = x0.to_i32() * 8 + bx.to_i32() * 8 + mvx
+        let adj_y = y0.to_i32() * 8 + by.to_i32() * 8 + mvy
+        vp8e_mc_4x4_at(mut pred_tmp, 16u64, bx, by, ref_y, y_stride, y_stride, y_height, adj_x, adj_y, bicubic)
+    }
+    for r in 0u64..16u64 {
+        let sr = (y0 + r) * y_stride + x0
+        let pr = r * 16u64
+        for c in 0u64..16u64 {
+            let d = src_y[sr + c].to_i32() - pred_tmp[pr + c].to_i32()
+            sum += (if d < 0 { -d } else { d }).to_u64()
+        }
+    }
+    sum
+}
+
+/// Evaluates `vp8_mc_4x4` at arbitrary source 1/8-pel coordinates `(src_x8, src_y8)` into `dst[dx0, dy0]`.
+priv fn vp8e_mc_4x4_at(
+    mut dst: Vec<u8>,
+    dst_stride: u64,
+    dx0: u64,
+    dy0: u64,
+    src: [u8],
+    src_stride: u64,
+    plane_w: u64,
+    plane_h: u64,
+    src_x8: i32,
+    src_y8: i32,
+    bicubic: bool,
+) {
+    let ix = src_x8 >> 3
+    let iy = src_y8 >> 3
+    let fx = (src_x8 & 7i32).to_u64()
+    let fy = (src_y8 & 7i32).to_u64()
+    let si = src_stride.to_i32()
+    let wi = plane_w.to_i32()
+    let hi = plane_h.to_i32()
+    if fy == 0u64 {
+        let fb = fx * 6u64
+        for r in 0u64..4u64 {
+            let sy = iy + r.to_i32()
+            let row = (dy0 + r) * dst_stride + dx0
+            for c in 0u64..4u64 {
+                let sx = ix + c.to_i32()
+                let s: i32 = 64
+                for t in 0u64..6u64 {
+                    let f = if bicubic { VP8_SIXTAP_FILTERS[fb + t] } else { VP8_BILINEAR_FILTERS[fb + t] }
+                    s += vp8_sample_clamped(src, si, wi, hi, sx - 2 + t.to_i32(), sy) * f
+                }
+                dst[row + c] = vp8_clamp_u8(s >> 7)
+            }
+        }
+        return
+    }
+    let tmp: [i32; 36] = [0i32; 36]
+    let hfb = fx * 6u64
+    for r in 0u64..9u64 {
+        let sy = iy - 2 + r.to_i32()
+        for c in 0u64..4u64 {
+            let sx = ix + c.to_i32()
+            if fx == 0u64 {
+                tmp[r * 4u64 + c] = vp8_sample_clamped(src, si, wi, hi, sx, sy)
+            } else {
+                let s: i32 = 64
+                for t in 0u64..6u64 {
+                    let f = if bicubic { VP8_SIXTAP_FILTERS[hfb + t] } else { VP8_BILINEAR_FILTERS[hfb + t] }
+                    s += vp8_sample_clamped(src, si, wi, hi, sx - 2 + t.to_i32(), sy) * f
+                }
+                tmp[r * 4u64 + c] = vp8_clamp_i32(s >> 7, 0, 255)
+            }
+        }
+    }
+    let vfb = fy * 6u64
+    for r in 0u64..4u64 {
+        let row = (dy0 + r) * dst_stride + dx0
+        for c in 0u64..4u64 {
+            let s: i32 = 64
+            for t in 0u64..6u64 {
+                let f = if bicubic { VP8_SIXTAP_FILTERS[vfb + t] } else { VP8_BILINEAR_FILTERS[vfb + t] }
+                s += tmp[(r + t) * 4u64 + c] * f
+            }
+            dst[row + c] = vp8_clamp_u8(s >> 7)
+        }
+    }
+}
+
+priv fn vp8e_plan_ref_update(is_kf: bool, inter_count: u64, opts: Vp8EncodeOptions) -> Vp8eRefUpdate {
+    if is_kf {
+        return Vp8eRefUpdate { refresh_last: true, refresh_gf: true, refresh_arf: true, copy_gf: 0u8, copy_arf: 0u8 }
+    }
+    let next_inter = inter_count + 1u64
+    let refresh_gf = opts.golden_interval > 0u32 && (next_inter % opts.golden_interval.to_u64()) == 0u64
+    let do_arf = opts.altref_interval > 0u32 && (next_inter % opts.altref_interval.to_u64()) == 0u64
+    let copy_arf: u8 = if do_arf {
+        if opts.golden_interval == 0u32 { 1u8 } else { 2u8 }
+    } else {
+        0u8
+    }
+    let copy_gf: u8 = 0u8
+    Vp8eRefUpdate {
+        refresh_last: true
+        refresh_gf
+        refresh_arf: false
+        copy_gf
+        copy_arf
+    }
+}
+
+priv fn vp8e_part_floor(len: u64) -> u64 {
+    if len < 2u64 { 2u64 } else { len }
+}
+
+priv fn vp8e_tighten_part_cap(
+    pkt_budget: u64,
+    hdr_bytes: u64,
+    other_reserved: u64,
+    cur_len: u64,
+    hard_cap: u64,
+) -> u64 fails { media.core.Error } {
+    let used_other = vp8e_checked_add(hdr_bytes, other_reserved)?
+    if used_other >= pkt_budget {
+        fail .LimitExceeded
+    }
+    let avail = vp8e_min_u64(hard_cap, pkt_budget - used_other)
+    if avail < 2u64 || cur_len > avail {
+        fail .LimitExceeded
+    }
+    avail
+}
+
+/// Encodes one `VideoFrame` into a single VP8 `Packet`.
+/// Atomic on error: any validation or `Limits` failure leaves `encoder` state unchanged.
+pub fn Vp8Encoder.encode_frame(
+    mut encoder: Vp8Encoder,
+    frame: media.core.VideoFrame,
+) -> media.core.Packet fails { media.core.Error } {
+    if encoder.flushed {
+        fail .InvalidArgument
+    }
+    let limits = encoder.options.limits
+    if encoder.frames_encoded >= limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let new_sd_items = vp8e_checked_add(encoder.total_side_data_items, frame.side_data.len())?
+    if new_sd_items > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let frame_sd_bytes = vp8_side_data_bytes(frame.side_data, limits)?
+    let new_sd_bytes = vp8e_checked_add(encoder.total_side_data_bytes, frame_sd_bytes)?
+    if new_sd_bytes > limits.max_side_data_bytes {
+        fail .LimitExceeded
+    }
+
+    vp8e_validate_and_load_frame(
+        encoder.options.width,
+        encoder.options.height,
+        encoder.y_stride,
+        encoder.y_height,
+        encoder.uv_stride,
+        encoder.uv_height,
+        limits,
+        frame,
+        mut encoder.src_y,
+        mut encoder.src_u,
+        mut encoder.src_v,
+    )?
+
+    let is_kf = encoder.frames_encoded == 0u64
+        || (encoder.frames_encoded % encoder.options.gop_size.to_u64()) == 0u64
+        || encoder.ref_map[0] >= 3u8
+    let uncomp_len: u64 = if is_kf { 10u64 } else { 3u64 }
+    let log2_parts = encoder.options.token_partitions_log2.to_u64()
+    let num_parts = 1u64 << log2_parts
+    let part_tbl_len = (num_parts - 1u64) * 3u64
+    let min_pkt_len = uncomp_len + part_tbl_len + 2u64 * (1u64 + num_parts)
+
+    // Pre-flight peak memory + cumulative output budget against `limits.max_output_bytes`.
+    let live_refs = vp8e_live_ref_bytes(encoder.ref_pool)
+    let staged_ref = if encoder.options.gop_size == 1u32 { 0u64 } else { encoder.padded_bytes }
+    let fixed_mem = vp8e_checked_add(
+        vp8e_checked_add(encoder.scratch_bytes, live_refs)?,
+        vp8e_checked_add(staged_ref, vp8e_checked_add(encoder.emitted_bytes, frame_sd_bytes)?)?,
+    )?
+    if fixed_mem > limits.max_output_bytes {
+        fail .LimitExceeded
+    }
+    let rem_out = limits.max_output_bytes - fixed_mem
+    let pkt_budget = vp8e_min_u64(limits.max_packet_bytes, rem_out)
+    if pkt_budget < min_pkt_len {
+        fail .LimitExceeded
+    }
+    let hdr_fixed = uncomp_len + part_tbl_len
+    let init_avail = pkt_budget - hdr_fixed - 2u64 * num_parts
+    let part0_cap = vp8e_min_u64(VP8E_MAX_FIRST_PART, init_avail)
+    let bw = vp8e_bool_new(part0_cap)?
+    let tok_writers: Vec<Vp8eBoolWriter> = Vec.with_capacity(num_parts)
+    for pi in 0u64..num_parts {
+        let hard_cap = if pi + 1u64 < num_parts { VP8E_MAX_TOKEN_PART } else { pkt_budget }
+        tok_writers.push(vp8e_bool_new(vp8e_min_u64(hard_cap, init_avail))?)
+    }
+
+    let q_index: i32 = match encoder.options.bitrate_bps {
+        .Some(_) => vp8_clamp_i32(encoder.rc_q, 0, 127)
+        .None => encoder.init_q.to_i32()
+    }
+    let y1_dc_dq = encoder.options.y1_dc_delta_q.to_i32()
+    let y2_dc_dq = encoder.options.y2_dc_delta_q.to_i32()
+    let y2_ac_dq = encoder.options.y2_ac_delta_q.to_i32()
+    let uv_dc_dq = encoder.options.uv_dc_delta_q.to_i32()
+    let uv_ac_dq = encoder.options.uv_ac_delta_q.to_i32()
+    let seg = Vp8SegState {}
+    let lf = Vp8LfState {
+        use_simple: encoder.options.loop_filter_simple
+        level: encoder.options.loop_filter_level.to_i32()
+        sharpness: encoder.options.loop_filter_sharpness.to_i32()
+        delta_enabled: false
+    }
+    let dequant = vp8_build_dequant(seg, q_index, y1_dc_dq, y2_dc_dq, y2_ac_dq, uv_dc_dq, uv_ac_dq)
+    let dq = dequant[0]
+    let ref_upd = vp8e_plan_ref_update(is_kf, encoder.inter_count, encoder.options)
+
+    // Write compressed frame header (RFC 6386 §9.2–9.10)
+    if is_kf {
+        vp8e_write_bit(mut bw, false)? // color_space = 0 (YUV / BT.601)
+        vp8e_write_bit(mut bw, false)? // clamping_type = 0
+    }
+    vp8e_write_bit(mut bw, false)? // segmentation_enabled = 0
+    vp8e_write_bit(mut bw, lf.use_simple)?
+    vp8e_write_uint(mut bw, lf.level.to_u32(), 6u8)?
+    vp8e_write_uint(mut bw, lf.sharpness.to_u32(), 3u8)?
+    vp8e_write_bit(mut bw, false)? // loop_filter_adj_enable = 0
+    vp8e_write_uint(mut bw, log2_parts.to_u32(), 2u8)?
+    vp8e_write_uint(mut bw, q_index.to_u32(), 7u8)?
+    vp8e_write_maybe_sint(mut bw, y1_dc_dq, 4u8)?
+    vp8e_write_maybe_sint(mut bw, y2_dc_dq, 4u8)?
+    vp8e_write_maybe_sint(mut bw, y2_ac_dq, 4u8)?
+    vp8e_write_maybe_sint(mut bw, uv_dc_dq, 4u8)?
+    vp8e_write_maybe_sint(mut bw, uv_ac_dq, 4u8)?
+    if !is_kf {
+        vp8e_write_bit(mut bw, ref_upd.refresh_gf)?
+        vp8e_write_bit(mut bw, ref_upd.refresh_arf)?
+        if !ref_upd.refresh_gf {
+            vp8e_write_uint(mut bw, ref_upd.copy_gf.to_u32(), 2u8)?
+        }
+        if !ref_upd.refresh_arf {
+            vp8e_write_uint(mut bw, ref_upd.copy_arf.to_u32(), 2u8)?
+        }
+        vp8e_write_bit(mut bw, false)? // sign_bias GOLDEN = 0
+        vp8e_write_bit(mut bw, false)? // sign_bias ALTREF = 0
+    }
+    vp8e_write_bit(mut bw, false)? // refresh_entropy_probs = 0 (always default probs)
+    if !is_kf {
+        vp8e_write_bit(mut bw, ref_upd.refresh_last)?
+    }
+    for i in 0u64..1056u64 {
+        vp8e_write_bool(mut bw, false, VP8_COEFF_UPDATE_PROBS[i])?
+    }
+    let coeff_skip_prob: u8 = if is_kf { 224u8 } else { 128u8 }
+    vp8e_write_bit(mut bw, true)? // mb_no_skip_coeff = 1
+    vp8e_write_uint(mut bw, coeff_skip_prob.to_u32(), 8u8)?
+    let prob_inter: u8 = 64u8
+    let has_other_ref = !is_kf && (encoder.ref_map[1] != encoder.ref_map[0] || encoder.ref_map[2] != encoder.ref_map[0])
+    let prob_last: u8 = if has_other_ref { 200u8 } else { 250u8 }
+    let prob_gf: u8 = if !is_kf && encoder.ref_map[2] != encoder.ref_map[1] { 128u8 } else { 250u8 }
+    if !is_kf {
+        vp8e_write_uint(mut bw, prob_inter.to_u32(), 8u8)?
+        vp8e_write_uint(mut bw, prob_last.to_u32(), 8u8)?
+        vp8e_write_uint(mut bw, prob_gf.to_u32(), 8u8)?
+        vp8e_write_bit(mut bw, false)? // y_mode_update = 0
+        vp8e_write_bit(mut bw, false)? // uv_mode_update = 0
+        for i in 0u64..38u64 {
+            vp8e_write_bool(mut bw, false, VP8_MV_UPDATE_PROBS[i])?
+        }
+    }
+
+    // Reset per-frame scratch
+    let mb_cols = encoder.mb_cols
+    let mb_rows = encoder.mb_rows
+    let y_stride = encoder.y_stride
+    let y_height = encoder.y_height
+    let uv_stride = encoder.uv_stride
+    for i in 0u64..(mb_cols + 1u64) {
+        encoder.above_mbs[i] = Vp8MbInfo {}
+        encoder.cur_mbs[i] = Vp8MbInfo {}
+    }
+    for elem in mut encoder.above_ctx {
+        elem = 0u8
+    }
+    let left_ctx: [u8; 9] = [0u8; 9]
+    let bicubic = encoder.version == 0u8
+    let full_pixel = encoder.version == 3u8
+    let allow_subpel = encoder.options.enable_subpel_me && !full_pixel
+    let do_lf = lf.level > 0i32
+    let lambda = (1i32 + (dq.y1_ac >> 2)).to_u64()
+    let search_range = encoder.options.search_range.to_i32()
+    let enable_b_pred = encoder.options.enable_b_pred
+
+    for row in 0u64..mb_rows {
+        encoder.cur_mbs[0] = Vp8MbInfo {}
+        left_ctx = [0u8; 9]
+        let part_idx = row & (num_parts - 1u64)
+        for col in 0u64..mb_cols {
+            let mb_x = col * 16u64
+            let mb_y = row * 16u64
+            let uv_x = col * 8u64
+            let uv_y = row * 8u64
+            let left = encoder.cur_mbs[col]
+            let above = encoder.above_mbs[col + 1u64]
+            let above_left = encoder.above_mbs[col]
+            let mb = Vp8MbInfo {}
+
+            // Choose prediction mode (intra vs inter)
+            let use_inter = false
+            let inter_pick = Vp8eInterChoice {
+                ref_frame: VP8_REF_LAST
+                mref: 0u8
+                mv: Vp8Mv {}
+                cost: std.u64.MAX
+                near_cnt: [0u64; 4]
+                best_mv: Vp8Mv {}
+            }
+            if !is_kf {
+                inter_pick = vp8e_search_inter(
+                    encoder.ref_pool,
+                    encoder.ref_map,
+                    encoder.src_y,
+                    y_stride,
+                    y_height,
+                    mb_cols,
+                    mb_rows,
+                    row,
+                    col,
+                    above,
+                    left,
+                    above_left,
+                    search_range,
+                    allow_subpel,
+                    bicubic,
+                    lambda,
+                    mut encoder.pred_tmp,
+                )
+            }
+            let intra_pick = vp8e_pick_intra_nxn(encoder.src_y, mut encoder.cur_y, y_stride, mb_x, mb_y, 16u64)
+            let intra_cost = intra_pick.1 + (if is_kf { 0u64 } else { lambda * 12u64 })
+            if !is_kf && inter_pick.cost <= intra_cost {
+                use_inter = true
+                mb.ref_frame = inter_pick.ref_frame
+                mb.y_mode = match inter_pick.mref {
+                    0u8 => VP8_ZEROMV
+                    1u8 => VP8_NEARESTMV
+                    2u8 => VP8_NEARMV
+                    _ => VP8_NEWMV
+                }
+                mb.uv_mode = mb.y_mode
+                mb.mv = inter_pick.mv
+                mb.b_modes = [0u8; 16]
+            } else {
+                mb.ref_frame = VP8_REF_INTRA
+                mb.y_mode = intra_pick.0
+                mb.b_modes = [vp8_ymode_to_bmode(mb.y_mode); 16]
+                mb.mv = Vp8Mv {}
+            }
+
+            let y2_q: [i32; 16] = [0i32; 16]
+            let y1_q: [[i32; 16]; 16] = [[0i32; 16]; 16]
+            let u_q: [[i32; 16]; 4] = [[0i32; 16]; 4]
+            let v_q: [[i32; 16]; 4] = [[0i32; 16]; 4]
+            let mb_has_nz = false
+            let has_y2 = true
+
+            if use_inter {
+                let pu = encoder.ref_map[(mb.ref_frame - 1u8).to_u64()].to_u64()
+                let ry = encoder.ref_pool[pu].y.view_of()
+                let ru = encoder.ref_pool[pu].u.view_of()
+                let rv = encoder.ref_pool[pu].v.view_of()
+                let cmv = vp8_calc_chroma_mv(mb.mv, full_pixel)
+                for b in 0u64..16u64 {
+                    let bx = (b & 3u64) * 4u64
+                    let by = (b >> 2) * 4u64
+                    vp8_mc_4x4(mut encoder.cur_y, ry, y_stride, y_stride, y_height, mb_x + bx, mb_y + by, mb.mv.x.to_i32(), mb.mv.y.to_i32(), bicubic)
+                }
+                for b in 0u64..4u64 {
+                    let bx = (b & 1u64) * 4u64
+                    let by = (b >> 1) * 4u64
+                    vp8_mc_4x4(mut encoder.cur_u, ru, uv_stride, uv_stride, encoder.uv_height, uv_x + bx, uv_y + by, cmv.0, cmv.1, bicubic)
+                    vp8_mc_4x4(mut encoder.cur_v, rv, uv_stride, uv_stride, encoder.uv_height, uv_x + bx, uv_y + by, cmv.0, cmv.1, bicubic)
+                }
+                mb_has_nz = vp8e_encode_y16_and_uv_residual(
+                    encoder.src_y, encoder.src_u, encoder.src_v,
+                    mut encoder.cur_y, mut encoder.cur_u, mut encoder.cur_v,
+                    y_stride, uv_stride, mb_x, mb_y, uv_x, uv_y, dq,
+                    mut y2_q, mut y1_q, mut u_q, mut v_q,
+                )
+            } else {
+                // Optional B_PRED (4x4 intra) on keyframes for high-residual macroblocks
+                let try_bpred = is_kf && enable_b_pred && intra_pick.1 > 512u64 + lambda * 40u64
+                if try_bpred {
+                    mb.y_mode = VP8_B_PRED
+                    has_y2 = false
+                    let mb_ar: [u8; 4] = [127u8; 4]
+                    if row > 0u64 {
+                        let arow = (mb_y - 1u64) * y_stride
+                        if col + 1u64 < mb_cols {
+                            for k in 0u64..4u64 { mb_ar[k] = encoder.cur_y[arow + mb_x + 16u64 + k] }
+                        } else {
+                            let ep = encoder.cur_y[arow + mb_x + 15u64]
+                            mb_ar = [ep; 4]
+                        }
+                    }
+                    for b in 0u64..16u64 {
+                        let bx = b & 3u64
+                        let by = b >> 2
+                        let x0 = mb_x + bx * 4u64
+                        let y0 = mb_y + by * 4u64
+                        let bm_best: u8 = 0u8
+                        let bsad_best: u64 = std.u64.MAX
+                        for m in 0u64..10u64 {
+                            vp8_predict_intra_4x4(mut encoder.cur_y, y_stride, mb_x, mb_y, bx, by, mb_ar, m.to_u8())
+                            let s = vp8e_sad_nxn(encoder.src_y, encoder.cur_y, y_stride, x0, y0, 4u64)
+                            if s < bsad_best {
+                                bsad_best = s
+                                bm_best = m.to_u8()
+                            }
+                        }
+                        mb.b_modes[b] = bm_best
+                        vp8_predict_intra_4x4(mut encoder.cur_y, y_stride, mb_x, mb_y, bx, by, mb_ar, bm_best)
+                        let cf: [i32; 16] = [0i32; 16]
+                        let qc: [i32; 16] = [0i32; 16]
+                        let dqc: [i32; 16] = [0i32; 16]
+                        vp8e_fdct4x4(encoder.src_y, encoder.cur_y, y_stride, x0, y0, mut cf)
+                        let nz = vp8e_quantize_block(cf, 0u64, dq.y1_dc, dq.y1_ac, mut qc, mut dqc)
+                        y1_q[b] = qc
+                        if nz {
+                            mb_has_nz = true
+                            vp8_idct4x4_add(mut encoder.cur_y, y_stride, x0, y0, dqc, false)
+                        }
+                    }
+                    mb.uv_mode = vp8e_pick_uv_mode(encoder.src_u, encoder.src_v, mut encoder.cur_u, mut encoder.cur_v, uv_stride, uv_x, uv_y)
+                    let uv_nz = vp8e_encode_uv_residual(
+                        encoder.src_u, encoder.src_v, mut encoder.cur_u, mut encoder.cur_v,
+                        uv_stride, uv_x, uv_y, dq, mut u_q, mut v_q,
+                    )
+                    if uv_nz { mb_has_nz = true }
+                } else {
+                    mb.uv_mode = vp8e_pick_uv_mode(encoder.src_u, encoder.src_v, mut encoder.cur_u, mut encoder.cur_v, uv_stride, uv_x, uv_y)
+                    // `cur_y` already holds the winning `mb.y_mode` prediction from `vp8e_pick_intra_nxn`.
+                    mb_has_nz = vp8e_encode_y16_and_uv_residual(
+                        encoder.src_y, encoder.src_u, encoder.src_v,
+                        mut encoder.cur_y, mut encoder.cur_u, mut encoder.cur_v,
+                        y_stride, uv_stride, mb_x, mb_y, uv_x, uv_y, dq,
+                        mut y2_q, mut y1_q, mut u_q, mut v_q,
+                    )
+                }
+            }
+
+            let skip = !mb_has_nz
+            mb.skip_coeff = skip
+            mb.has_nz = mb_has_nz
+
+            // Tighten partition 0 cap against remaining shared `pkt_budget` before writing MB header
+            let tok_res: u64 = 0
+            for pi in 0u64..num_parts {
+                tok_res = vp8e_checked_add(tok_res, vp8e_part_floor(tok_writers[pi].out.len()))?
+            }
+            bw.max_bytes = vp8e_tighten_part_cap(pkt_budget, hdr_fixed, tok_res, bw.out.len(), VP8E_MAX_FIRST_PART)?
+            vp8e_write_bool(mut bw, skip, coeff_skip_prob)?
+            if is_kf {
+                vp8e_write_kf_ymode(mut bw, mb.y_mode)?
+                if mb.y_mode == VP8_B_PRED {
+                    for b in 0u64..16u64 {
+                        let a_mode = if b < 4u64 { above.b_modes[b + 12u64] } else { mb.b_modes[b - 4u64] }
+                        let l_mode = if (b & 3u64) == 0u64 { left.b_modes[b + 3u64] } else { mb.b_modes[b - 1u64] }
+                        let pbase = (a_mode.to_u64() * 10u64 + l_mode.to_u64()) * 9u64
+                        vp8e_write_bmode(mut bw, mb.b_modes[b], VP8_KF_BMODE_PROBS, pbase)?
+                    }
+                }
+                vp8e_write_uvmode(mut bw, mb.uv_mode, VP8_KF_UVMODE_PROBS[0], VP8_KF_UVMODE_PROBS[1], VP8_KF_UVMODE_PROBS[2])?
+            } else if use_inter {
+                vp8e_write_bool(mut bw, true, prob_inter)?
+                if mb.ref_frame == VP8_REF_LAST {
+                    vp8e_write_bool(mut bw, false, prob_last)?
+                } else {
+                    vp8e_write_bool(mut bw, true, prob_last)?
+                    vp8e_write_bool(mut bw, mb.ref_frame == VP8_REF_ALTREF, prob_gf)?
+                }
+                let cnt = inter_pick.near_cnt
+                let p0 = VP8_MODE_CONTEXTS[cnt[0] * 4u64]
+                let p1 = VP8_MODE_CONTEXTS[cnt[1] * 4u64 + 1u64]
+                let p2 = VP8_MODE_CONTEXTS[cnt[2] * 4u64 + 2u64]
+                let p3 = VP8_MODE_CONTEXTS[cnt[3] * 4u64 + 3u64]
+                vp8e_write_mv_ref(mut bw, inter_pick.mref, p0, p1, p2, p3)?
+                if inter_pick.mref == 3u8 {
+                    let dy = mb.mv.y.to_i32() - inter_pick.best_mv.y.to_i32()
+                    let dx = mb.mv.x.to_i32() - inter_pick.best_mv.x.to_i32()
+                    vp8e_write_mv_component(mut bw, dy, VP8_DEFAULT_MV_PROBS, 0u64)?
+                    vp8e_write_mv_component(mut bw, dx, VP8_DEFAULT_MV_PROBS, 19u64)?
+                }
+            } else {
+                vp8e_write_bool(mut bw, false, prob_inter)?
+                vp8e_write_ymode(mut bw, mb.y_mode, VP8_DEFAULT_YMODE_PROBS)?
+                vp8e_write_uvmode(mut bw, mb.uv_mode, VP8_DEFAULT_UVMODE_PROBS[0], VP8_DEFAULT_UVMODE_PROBS[1], VP8_DEFAULT_UVMODE_PROBS[2])?
+            }
+
+            // Write MB tokens to `tok_writers[part_idx]` and update entropy contexts
+            let actx_base = col * 9u64
+            if skip {
+                for k in 0u64..8u64 {
+                    left_ctx[k] = 0u8
+                    encoder.above_ctx[actx_base + k] = 0u8
+                }
+                if has_y2 {
+                    left_ctx[8] = 0u8
+                    encoder.above_ctx[actx_base + 8u64] = 0u8
+                }
+            } else {
+                let other_tok: u64 = vp8e_part_floor(bw.out.len())
+                for pi in 0u64..num_parts {
+                    if pi != part_idx {
+                        other_tok = vp8e_checked_add(other_tok, vp8e_part_floor(tok_writers[pi].out.len()))?
+                    }
+                }
+                let hard_cap = if part_idx + 1u64 < num_parts { VP8E_MAX_TOKEN_PART } else { pkt_budget }
+                tok_writers[part_idx].max_bytes = vp8e_tighten_part_cap(pkt_budget, hdr_fixed, other_tok, tok_writers[part_idx].out.len(), hard_cap)?
+                if has_y2 {
+                    let c0 = left_ctx[8].to_u64() + encoder.above_ctx[actx_base + 8u64].to_u64()
+                    let nz = vp8e_write_block_tokens(mut tok_writers[part_idx], encoder.coeff_probs, 1u64, 0u64, c0, y2_q)?
+                    let cv: u8 = if nz { 1u8 } else { 0u8 }
+                    left_ctx[8] = cv
+                    encoder.above_ctx[actx_base + 8u64] = cv
+                }
+                let y_type: u64 = if has_y2 { 0u64 } else { 3u64 }
+                let y_first: u64 = if has_y2 { 1u64 } else { 0u64 }
+                for b in 0u64..16u64 {
+                    let br_i = b >> 2
+                    let bc_i = b & 3u64
+                    let c0 = left_ctx[br_i].to_u64() + encoder.above_ctx[actx_base + bc_i].to_u64()
+                    let nz = vp8e_write_block_tokens(mut tok_writers[part_idx], encoder.coeff_probs, y_type, y_first, c0, y1_q[b])?
+                    let cv: u8 = if nz { 1u8 } else { 0u8 }
+                    left_ctx[br_i] = cv
+                    encoder.above_ctx[actx_base + bc_i] = cv
+                }
+                for b in 0u64..4u64 {
+                    let br_i = b >> 1
+                    let bc_i = b & 1u64
+                    let c0 = left_ctx[4u64 + br_i].to_u64() + encoder.above_ctx[actx_base + 4u64 + bc_i].to_u64()
+                    let nz = vp8e_write_block_tokens(mut tok_writers[part_idx], encoder.coeff_probs, 2u64, 0u64, c0, u_q[b])?
+                    let cv: u8 = if nz { 1u8 } else { 0u8 }
+                    left_ctx[4u64 + br_i] = cv
+                    encoder.above_ctx[actx_base + 4u64 + bc_i] = cv
+                }
+                for b in 0u64..4u64 {
+                    let br_i = b >> 1
+                    let bc_i = b & 1u64
+                    let c0 = left_ctx[6u64 + br_i].to_u64() + encoder.above_ctx[actx_base + 6u64 + bc_i].to_u64()
+                    let nz = vp8e_write_block_tokens(mut tok_writers[part_idx], encoder.coeff_probs, 2u64, 0u64, c0, v_q[b])?
+                    let cv: u8 = if nz { 1u8 } else { 0u8 }
+                    left_ctx[6u64 + br_i] = cv
+                    encoder.above_ctx[actx_base + 6u64 + bc_i] = cv
+                }
+            }
+
+            encoder.cur_mbs[col + 1u64] = move mb
+        }
+
+        // Apply loop filter to `row - 1` (delayed by 1 row so intra prediction reads unfiltered pixels)
+        if do_lf && row > 0u64 && staged_ref > 0u64 {
+            vp8_loopfilter_row(lf, seg, is_kf, encoder.prev_mbs_lf, row - 1u64, mb_cols, mut encoder.cur_y, mut encoder.cur_u, mut encoder.cur_v, y_stride, uv_stride)
+        }
+        encoder.above_mbs[0] = Vp8MbInfo {}
+        for col in 0u64..mb_cols {
+            let sm = encoder.cur_mbs[col + 1u64]
+            encoder.prev_mbs_lf[col] = vp8e_copy_mb_info(sm)
+            encoder.above_mbs[col + 1u64] = vp8e_copy_mb_info(sm)
+        }
+    }
+
+    if do_lf && mb_rows > 0u64 && staged_ref > 0u64 {
+        vp8_loopfilter_row(lf, seg, is_kf, encoder.prev_mbs_lf, mb_rows - 1u64, mb_cols, mut encoder.cur_y, mut encoder.cur_u, mut encoder.cur_v, y_stride, uv_stride)
+    }
+
+    // Finalize partition 0 and token partitions, tightening each writer against remaining `pkt_budget`
+    let rem_tok_res: u64 = 0
+    for pi in 0u64..num_parts {
+        rem_tok_res = vp8e_checked_add(rem_tok_res, vp8e_part_floor(tok_writers[pi].out.len()))?
+    }
+    bw.max_bytes = vp8e_tighten_part_cap(pkt_budget, hdr_fixed, rem_tok_res, bw.out.len(), VP8E_MAX_FIRST_PART)?
+    let part0 = vp8e_bool_finish(move bw)?
+    if part0.len() > VP8E_MAX_FIRST_PART {
+        fail .LimitExceeded
+    }
+    let total_pkt_len = vp8e_checked_add(hdr_fixed, part0.len())?
+    let tok_parts: Vec<Vec<u8>> = Vec.with_capacity(num_parts)
+    for _ in 0u64..num_parts {
+        tok_parts.push([])
+    }
+    let tw_list = move tok_writers
+    let idx = num_parts
+    while idx > 0u64 {
+        idx -= 1u64
+        let tw = tw_list.pop() catch { NotFound { .. } => fail .Malformed }
+        let other_rem: u64 = 0
+        for pi in 0u64..idx {
+            other_rem = vp8e_checked_add(other_rem, vp8e_part_floor(tw_list[pi].out.len()))?
+        }
+        let hard_cap = if idx + 1u64 < num_parts { VP8E_MAX_TOKEN_PART } else { pkt_budget }
+        tw.max_bytes = vp8e_tighten_part_cap(pkt_budget, total_pkt_len, other_rem, tw.out.len(), hard_cap)?
+        let bytes = vp8e_bool_finish(move tw)?
+        if idx + 1u64 < num_parts && bytes.len() > VP8E_MAX_TOKEN_PART {
+            fail .LimitExceeded
+        }
+        total_pkt_len = vp8e_checked_add(total_pkt_len, bytes.len())?
+        if total_pkt_len > pkt_budget {
+            fail .LimitExceeded
+        }
+        tok_parts[idx] = move bytes
+    }
+
+    // Assemble packet bytes
+    let out = std.bytes.Bytes.with_capacity(total_pkt_len)
+    let tag: u32 = (if is_kf { 0u32 } else { 1u32 })
+        | (encoder.version.to_u32() << 1)
+        | (1u32 << 4) // show_frame = 1
+        | (part0.len().to_u32() << 5)
+    out.push_u24_le(tag)
+    if is_kf {
+        out.push_byte(0x9Du8)
+        out.push_byte(0x01u8)
+        out.push_byte(0x2Au8)
+        out.push_u16_le(encoder.options.width.to_u16())
+        out.push_u16_le(encoder.options.height.to_u16())
+    }
+    out.push_bytes(part0)
+    for i in 0u64..(num_parts - 1u64) {
+        out.push_u24_le(tok_parts[i].len().to_u32())
+    }
+    for i in 0u64..num_parts {
+        out.push_bytes(tok_parts[i])
+    }
+    let pkt_data = std.bytes.Bytes.into_vec(move out)
+    let pkt_sd = vp8_clone_side_data(frame.side_data)
+
+    // Stage reference copy before infallible commit (keeps `encoder.ref_pool` untouched on any prior failure)
+    let staged_y: Vec<u8> = []
+    let staged_u: Vec<u8> = []
+    let staged_v: Vec<u8> = []
+    if staged_ref > 0u64 {
+        staged_y = Vec.with_capacity_u8(encoder.cur_y.len())
+        staged_y.push_bytes(encoder.cur_y)
+        staged_u = Vec.with_capacity_u8(encoder.cur_u.len())
+        staged_u.push_bytes(encoder.cur_u)
+        staged_v = Vec.with_capacity_u8(encoder.cur_v.len())
+        staged_v.push_bytes(encoder.cur_v)
+    }
+
+    // Infallible commit
+    if staged_ref > 0u64 {
+        let next_map: [u8; 3] = if is_kf { [255u8; 3] } else { encoder.ref_map }
+        if ref_upd.copy_arf == 1u8 {
+            next_map[2] = next_map[0]
+        } else if ref_upd.copy_arf == 2u8 {
+            next_map[2] = next_map[1]
+        }
+        if ref_upd.copy_gf == 1u8 {
+            next_map[1] = next_map[0]
+        } else if ref_upd.copy_gf == 2u8 {
+            next_map[1] = next_map[2]
+        }
+        if ref_upd.refresh_gf { next_map[1] = 254u8 }
+        if ref_upd.refresh_arf { next_map[2] = 254u8 }
+        if ref_upd.refresh_last { next_map[0] = 254u8 }
+        let surviving: [bool; 3] = [false; 3]
+        for s in 0u64..3u64 {
+            if next_map[s] < 3u8 { surviving[next_map[s].to_u64()] = true }
+        }
+        let new_idx: u8 = for p in 0u64..3u64 {
+            if !surviving[p] { break p.to_u8() }
+        } else {
+            0u8
+        }
+        encoder.ref_pool[new_idx.to_u64()] = Vp8RefPlane {
+            valid: true
+            y: move staged_y
+            u: move staged_u
+            v: move staged_v
+        }
+        surviving[new_idx.to_u64()] = true
+        for s in 0u64..3u64 {
+            if next_map[s] == 254u8 { next_map[s] = new_idx }
+        }
+        for p in 0u64..3u64 {
+            if !surviving[p] { encoder.ref_pool[p] = Vp8RefPlane {} }
+        }
+        encoder.ref_map = next_map
+    }
+    encoder.frames_encoded += 1u64
+    if is_kf {
+        encoder.inter_count = 0u64
+    } else {
+        encoder.inter_count += 1u64
+    }
+    encoder.emitted_bytes += pkt_data.len() + frame_sd_bytes
+    encoder.total_side_data_items = new_sd_items
+    encoder.total_side_data_bytes = new_sd_bytes
+
+    if encoder.options.bitrate_bps is .Some(bps) {
+        let fr_num = encoder.options.frame_rate.num.to_u64()
+        let fr_den = encoder.options.frame_rate.den.to_u64()
+        let raw_tb: u64 = if bps > std.u64.MAX / fr_den {
+            let q = bps / fr_num
+            if q > std.u64.MAX / fr_den { std.u64.MAX } else { q * fr_den }
+        } else {
+            (bps * fr_den) / fr_num
+        }
+        let target_bits: u64 = if raw_tb == 0u64 { 1u64 } else { raw_tb }
+        let add_bits: u64 = if pkt_data.len() > std.u64.MAX / 8u64 { std.u64.MAX } else { pkt_data.len() * 8u64 }
+        encoder.rc_bits_actual = if encoder.rc_bits_actual > std.u64.MAX - add_bits { std.u64.MAX } else { encoder.rc_bits_actual + add_bits }
+        encoder.rc_bits_target = if encoder.rc_bits_target > std.u64.MAX - target_bits { std.u64.MAX } else { encoder.rc_bits_target + target_bits }
+        if encoder.rc_bits_actual > encoder.rc_bits_target {
+            let diff = encoder.rc_bits_actual - encoder.rc_bits_target
+            let over = if diff > std.u64.MAX / 8u64 { 12u64 } else { (diff * 8u64) / target_bits }
+            let step: i32 = if over < 1u64 { 1 } else if over > 12u64 { 12 } else { over.to_i32() }
+            encoder.rc_q = vp8_clamp_i32(encoder.rc_q + step, 0, 127)
+        } else if encoder.rc_bits_actual < encoder.rc_bits_target {
+            let diff = encoder.rc_bits_target - encoder.rc_bits_actual
+            let under = if diff > std.u64.MAX / 8u64 { 12u64 } else { (diff * 8u64) / target_bits }
+            let step: i32 = if under < 1u64 { 1 } else if under > 12u64 { 12 } else { under.to_i32() }
+            encoder.rc_q = vp8_clamp_i32(encoder.rc_q - step, 0, 127)
+        }
+    }
+
+    media.core.Packet {
+        stream_index: encoder.options.stream_index
+        timing: media.core.Timestamp {
+            pts: frame.timing.pts
+            dts: frame.timing.pts
+            duration: frame.timing.duration
+            time_base: frame.timing.time_base
+        }
+        keyframe: is_kf
+        data: move pkt_data
+        side_data: move pkt_sd
+    }
+}
+
+priv fn vp8e_pick_uv_mode(
+    src_u: [u8],
+    src_v: [u8],
+    mut rec_u: Vec<u8>,
+    mut rec_v: Vec<u8>,
+    uv_stride: u64,
+    uv_x: u64,
+    uv_y: u64,
+) -> u8 {
+    let best_mode: u8 = 0u8
+    let best_sad: u64 = std.u64.MAX
+    for m in 0u64..4u64 {
+        vp8_predict_intra_nxn(mut rec_u, uv_stride, uv_x, uv_y, 8u64, m.to_u8())
+        vp8_predict_intra_nxn(mut rec_v, uv_stride, uv_x, uv_y, 8u64, m.to_u8())
+        let sad = vp8e_sad_nxn(src_u, rec_u, uv_stride, uv_x, uv_y, 8u64)
+            + vp8e_sad_nxn(src_v, rec_v, uv_stride, uv_x, uv_y, 8u64)
+        if sad < best_sad {
+            best_sad = sad
+            best_mode = m.to_u8()
+        }
+    }
+    vp8_predict_intra_nxn(mut rec_u, uv_stride, uv_x, uv_y, 8u64, best_mode)
+    vp8_predict_intra_nxn(mut rec_v, uv_stride, uv_x, uv_y, 8u64, best_mode)
+    best_mode
+}
+
+priv fn vp8e_encode_uv_residual(
+    src_u: [u8],
+    src_v: [u8],
+    mut rec_u: Vec<u8>,
+    mut rec_v: Vec<u8>,
+    uv_stride: u64,
+    uv_x: u64,
+    uv_y: u64,
+    dq: Vp8Dequant,
+    mut u_q: [[i32; 16]; 4],
+    mut v_q: [[i32; 16]; 4],
+) -> bool {
+    let has_nz = false
+    for b in 0u64..4u64 {
+        let bx = (b & 1u64) * 4u64
+        let by = (b >> 1) * 4u64
+        let cf: [i32; 16] = [0i32; 16]
+        let qc: [i32; 16] = [0i32; 16]
+        let dqc: [i32; 16] = [0i32; 16]
+        vp8e_fdct4x4(src_u, rec_u, uv_stride, uv_x + bx, uv_y + by, mut cf)
+        let nz_u = vp8e_quantize_block(cf, 0u64, dq.uv_dc, dq.uv_ac, mut qc, mut dqc)
+        u_q[b] = qc
+        if nz_u {
+            has_nz = true
+            vp8_idct4x4_add(mut rec_u, uv_stride, uv_x + bx, uv_y + by, dqc, false)
+        }
+        vp8e_fdct4x4(src_v, rec_v, uv_stride, uv_x + bx, uv_y + by, mut cf)
+        let nz_v = vp8e_quantize_block(cf, 0u64, dq.uv_dc, dq.uv_ac, mut qc, mut dqc)
+        v_q[b] = qc
+        if nz_v {
+            has_nz = true
+            vp8_idct4x4_add(mut rec_v, uv_stride, uv_x + bx, uv_y + by, dqc, false)
+        }
+    }
+    has_nz
+}
+
+priv fn vp8e_encode_y16_and_uv_residual(
+    src_y: [u8],
+    src_u: [u8],
+    src_v: [u8],
+    mut rec_y: Vec<u8>,
+    mut rec_u: Vec<u8>,
+    mut rec_v: Vec<u8>,
+    y_stride: u64,
+    uv_stride: u64,
+    mb_x: u64,
+    mb_y: u64,
+    uv_x: u64,
+    uv_y: u64,
+    dq: Vp8Dequant,
+    mut y2_q: [i32; 16],
+    mut y1_q: [[i32; 16]; 16],
+    mut u_q: [[i32; 16]; 4],
+    mut v_q: [[i32; 16]; 4],
+) -> bool {
+    let has_nz = false
+    let dcs: [i32; 16] = [0i32; 16]
+    let y1_dq: [[i32; 16]; 16] = [[0i32; 16]; 16]
+    let y1_ac_nz: [bool; 16] = [false; 16]
+    for b in 0u64..16u64 {
+        let bx = (b & 3u64) * 4u64
+        let by = (b >> 2) * 4u64
+        let cf: [i32; 16] = [0i32; 16]
+        let qc: [i32; 16] = [0i32; 16]
+        let dqc: [i32; 16] = [0i32; 16]
+        vp8e_fdct4x4(src_y, rec_y, y_stride, mb_x + bx, mb_y + by, mut cf)
+        dcs[b] = cf[0]
+        let nz = vp8e_quantize_block(cf, 1u64, dq.y1_dc, dq.y1_ac, mut qc, mut dqc)
+        y1_q[b] = qc
+        y1_dq[b] = dqc
+        y1_ac_nz[b] = nz
+        if nz { has_nz = true }
+    }
+    let y2_cf: [i32; 16] = [0i32; 16]
+    let y2_dq: [i32; 16] = [0i32; 16]
+    let y2_out: [i32; 16] = [0i32; 16]
+    vp8e_fwalsh4x4(dcs, mut y2_cf)
+    let y2_nz = vp8e_quantize_block(y2_cf, 0u64, dq.y2_dc, dq.y2_ac, mut y2_q, mut y2_dq)
+    if y2_nz {
+        has_nz = true
+        vp8_inv_walsh4x4(y2_dq, mut y2_out)
+    }
+    for b in 0u64..16u64 {
+        let bx = (b & 3u64) * 4u64
+        let by = (b >> 2) * 4u64
+        y1_dq[b][0] = y2_out[b]
+        if y1_ac_nz[b] || y2_out[b] != 0 {
+            vp8_idct4x4_add(mut rec_y, y_stride, mb_x + bx, mb_y + by, y1_dq[b], !y1_ac_nz[b])
+        }
+    }
+    if vp8e_encode_uv_residual(src_u, src_v, mut rec_u, mut rec_v, uv_stride, uv_x, uv_y, dq, mut u_q, mut v_q) {
+        has_nz = true
+    }
+    has_nz
+}
+
+/// Encodes one `VideoFrame`, returning a 1-element `Vec<Packet>` on success.
+pub fn Vp8Encoder.encode(
+    mut encoder: Vp8Encoder,
+    frame: media.core.VideoFrame,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    let pkt = encoder.encode_frame(frame)?
+    let out: Vec<media.core.Packet> = Vec.with_capacity(1u64)
+    out.push(move pkt)
+    out
+}
+
+/// Encodes a single standalone VP8 keyframe `VideoFrame` using `options`.
+pub fn vp8_encode_frame(
+    frame: media.core.VideoFrame,
+    options: Vp8EncodeOptions,
+) -> media.core.Packet fails { media.core.Error } {
+    let enc = Vp8Encoder.new(options)?
+    enc.encode_frame(frame)?
+}
+
+/// Encodes a sequence of `VideoFrame`s into VP8 `Packet`s using `options`.
+pub fn vp8_encode_all(
+    frames: [media.core.VideoFrame],
+    options: Vp8EncodeOptions,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if frames.len() > options.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let enc = Vp8Encoder.new(options)?
+    let out: Vec<media.core.Packet> = Vec.with_capacity(frames.len())
+    for i in 0u64..frames.len() {
+        out.push(enc.encode_frame(frames[i])?)
+    }
+    let _ = enc.flush()
+    out
+}

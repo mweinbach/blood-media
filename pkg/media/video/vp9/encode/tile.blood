@@ -1,0 +1,923 @@
+/// VP9 superblock partitioning, intra/inter mode & MV selection, token encoding, and
+/// closed-loop tile reconstruction reusing `media.video`'s VP9 inverse/prediction helpers.
+namespace media.video
+
+priv const VP9E_MAX_BLK_TOKENS: u64 = 12_288 // 3 * 64 * 64
+priv const VP9E_MAX_BLK_TBLOCKS: u64 = 768 // 3 * 16 * 16
+
+/// Reusable per-frame scratch buffers owned by [`Vp9Encoder`].
+priv struct Vp9eWork {
+    priv src_y: Vec<u16>
+    priv src_u: Vec<u16>
+    priv src_v: Vec<u16>
+    priv blk_tokens: Vec<i32>
+    priv blk_nz: Vec<u8>
+    priv tb_tokens: Vec<i32>
+    priv fwd_work: Vec<i64>
+}
+
+@derive(Copy, Eq)
+priv struct Vp9eInterChoice {
+    priv ref_frame: i8
+    priv inter_mode: u8 // 0=NEAREST, 1=NEAR, 2=ZERO, 3=NEW
+    priv mode_ctx: u8
+    priv mv: Vp9Mv
+    priv best_mv: Vp9Mv
+    priv cost: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct Vp9eSearchOpts {
+    priv search_range: i32
+    priv allow_subpel: bool
+    priv lambda: u64
+}
+
+priv fn vp9e_sad_u16_plane(
+    a: [u16],
+    b: [u16],
+    stride: u64,
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+) -> u64 {
+    let sum: u64 = 0
+    for r in 0u64..h {
+        let row = (y0 + r) * stride + x0
+        for c in 0u64..w {
+            let d = a[row + c].to_i32() - b[row + c].to_i32()
+            sum += (if d < 0 { -d } else { d }).to_u64()
+        }
+    }
+    sum
+}
+
+priv fn vp9e_sad_u16_ref(
+    src: [u16],
+    src_stride: u64,
+    ref_p: [u16],
+    ref_w: u64,
+    ref_h: u64,
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+    dx: i32,
+    dy: i32,
+) -> u64 {
+    let wi = ref_w.to_i32()
+    let hi = ref_h.to_i32()
+    let rx0 = x0.to_i32() + dx
+    let ry0 = y0.to_i32() + dy
+    let sum: u64 = 0
+    if rx0 >= 0 && ry0 >= 0 && rx0 + w.to_i32() <= wi && ry0 + h.to_i32() <= hi {
+        let ru = ry0.to_u64() * ref_w + rx0.to_u64()
+        for r in 0u64..h {
+            let sr = (y0 + r) * src_stride + x0
+            let rr = ru + r * ref_w
+            for c in 0u64..w {
+                let d = src[sr + c].to_i32() - ref_p[rr + c].to_i32()
+                sum += (if d < 0 { -d } else { d }).to_u64()
+            }
+        }
+        return sum
+    }
+    for r in 0u64..h {
+        let sr = (y0 + r) * src_stride + x0
+        let sy = vp9_clip3_i32(ry0 + r.to_i32(), 0, hi - 1).to_u64() * ref_w
+        for c in 0u64..w {
+            let sx = vp9_clip3_i32(rx0 + c.to_i32(), 0, wi - 1).to_u64()
+            let d = src[sr + c].to_i32() - ref_p[sy + sx].to_i32()
+            sum += (if d < 0 { -d } else { d }).to_u64()
+        }
+    }
+    sum
+}
+
+priv fn vp9e_block_range_u16(src: [u16], stride: u64, x0: u64, y0: u64, w: u64, h: u64) -> u32 {
+    let lo = src[y0 * stride + x0]
+    let hi = lo
+    for r in 0u64..h {
+        let row = (y0 + r) * stride + x0
+        for c in 0u64..w {
+            let v = src[row + c]
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    hi.to_u32() - lo.to_u32()
+}
+
+priv fn vp9e_mv_bits(dr: i32, dc: i32) -> u64 {
+    vp9e_mv_comp_bits(vp9_abs_i32(dr).to_u64()) + vp9e_mv_comp_bits(vp9_abs_i32(dc).to_u64())
+}
+
+priv fn vp9e_mv_comp_bits(mag: u64) -> u64 {
+    if mag == 0u64 {
+        1u64
+    } else if mag <= 16u64 {
+        5u64
+    } else if mag <= 64u64 {
+        9u64
+    } else if mag <= 256u64 {
+        12u64
+    } else {
+        16u64
+    }
+}
+
+priv fn vp9e_pick_intra_luma(
+    mut ctx: Vp9TileCtx,
+    src_y: [u16],
+    base_x: u64,
+    base_y: u64,
+    sz_px: u64,
+    avail_l: bool,
+    avail_u: bool,
+    probe_tx: u8,
+) -> (u8, u64) {
+    let max_x = ctx.mi_cols * 8u64 - 1u64
+    let max_y = ctx.mi_rows * 8u64 - 1u64
+    let best_mode: u8 = VP9_DC_PRED
+    let best_sad: u64 = std.u64.MAX
+    let p_sz = 4u64 << probe_tx.to_u64()
+    for m in 0u64..10u64 {
+        let mode = m.to_u8()
+        if p_sz == sz_px {
+            vp9_predict_intra(mut ctx.cur_y, ctx.y_stride, max_x, max_y, base_x, base_y, avail_l, avail_u, false, probe_tx, mode, ctx.bd)
+            let sad = vp9e_sad_u16_plane(src_y, ctx.cur_y, ctx.y_stride, base_x, base_y, sz_px, sz_px)
+            if sad < best_sad {
+                best_sad = sad
+                best_mode = mode
+            }
+        } else {
+            // 64x64 luma: evaluate top-left 32x32 + scaled approximate SAD across 4 quadrants
+            vp9_predict_intra(mut ctx.cur_y, ctx.y_stride, max_x, max_y, base_x, base_y, avail_l, avail_u, false, VP9_TX_32X32, mode, ctx.bd)
+            let sad = vp9e_sad_u16_plane(src_y, ctx.cur_y, ctx.y_stride, base_x, base_y, 32u64, 32u64) * 4u64
+            if sad < best_sad {
+                best_sad = sad
+                best_mode = mode
+            }
+        }
+    }
+    (best_mode, best_sad)
+}
+
+priv fn vp9e_pick_intra_chroma(
+    mut ctx: Vp9TileCtx,
+    src_u: [u16],
+    src_v: [u16],
+    base_x: u64,
+    base_y: u64,
+    avail_l: bool,
+    avail_u: bool,
+    uv_tx: u8,
+) -> u8 {
+    let max_x = ((ctx.mi_cols * 8u64) >> ctx.sub_x) - 1u64
+    let max_y = ((ctx.mi_rows * 8u64) >> ctx.sub_y) - 1u64
+    let sz = 4u64 << uv_tx.to_u64()
+    let best_mode: u8 = VP9_DC_PRED
+    let best_sad: u64 = std.u64.MAX
+    // Evaluate all 10 modes on the top-left chroma transform block
+    for m in 0u64..10u64 {
+        let mode = m.to_u8()
+        vp9_predict_intra(mut ctx.cur_u, ctx.c_stride, max_x, max_y, base_x, base_y, avail_l, avail_u, false, uv_tx, mode, ctx.bd)
+        vp9_predict_intra(mut ctx.cur_v, ctx.c_stride, max_x, max_y, base_x, base_y, avail_l, avail_u, false, uv_tx, mode, ctx.bd)
+        let sad = vp9e_sad_u16_plane(src_u, ctx.cur_u, ctx.c_stride, base_x, base_y, sz, sz)
+            + vp9e_sad_u16_plane(src_v, ctx.cur_v, ctx.c_stride, base_x, base_y, sz, sz)
+        if sad < best_sad {
+            best_sad = sad
+            best_mode = mode
+        }
+    }
+    best_mode
+}
+
+priv fn vp9e_eval_inter_sad(
+    mut ctx: Vp9TileCtx,
+    refs: [Vp9RefFrame],
+    src_y: [u16],
+    mi_row: u64,
+    mi_col: u64,
+    subsize: u8,
+    rf: i8,
+    slot: u64,
+    mv: Vp9Mv,
+) -> u64 {
+    let base_x = mi_col * 8u64
+    let base_y = mi_row * 8u64
+    let bw = vp9_num_8x8_w(subsize) * 8u64
+    let bh = vp9_num_8x8_h(subsize) * 8u64
+    if (mv.row & 7) == 0 && (mv.col & 7) == 0 {
+        let rw = refs[slot].width.to_u64()
+        let rh = refs[slot].height.to_u64()
+        return vp9e_sad_u16_ref(src_y, ctx.y_stride, refs[slot].y.view_of(), rw, rh, base_x, base_y, bw, bh, mv.col >> 3, mv.row >> 3)
+    }
+    let bmvs: [Vp9Mv; 4] = [mv; 4]
+    let z: [Vp9Mv; 4] = [Vp9Mv {}; 4]
+    vp9_predict_inter(mut ctx, refs, 0u64, mi_row, mi_col, subsize, base_x, base_y, bw, bh, 0u64, rf, VP9_NONE, ctx.interp_filter_hdr, bmvs, z)
+    vp9e_sad_u16_plane(src_y, ctx.cur_y, ctx.y_stride, base_x, base_y, bw, bh)
+}
+
+priv fn vp9e_mv_in_bounds(
+    mi_row: u64,
+    mi_col: u64,
+    mi_rows: u64,
+    mi_cols: u64,
+    subsize: u8,
+    mv: Vp9Mv,
+    best: Vp9Mv,
+) -> bool {
+    let cr = vp9_clamp_mv_row(mi_row, mi_rows, subsize, mv.row, 128i32)
+    let cc = vp9_clamp_mv_col(mi_col, mi_cols, subsize, mv.col, 128i32)
+    if cr != mv.row || cc != mv.col {
+        return false
+    }
+    let dr = vp9_abs_i32(mv.row - best.row)
+    let dc = vp9_abs_i32(mv.col - best.col)
+    dr <= 16_382 && dc <= 16_382
+}
+
+priv fn vp9e_search_inter(
+    mut ctx: Vp9TileCtx,
+    refs: [Vp9RefFrame],
+    src_y: [u16],
+    prev_ref0: [i8],
+    prev_ref1: [i8],
+    prev_mvs0: [Vp9Mv],
+    prev_mvs1: [Vp9Mv],
+    mi_row: u64,
+    mi_col: u64,
+    subsize: u8,
+    sopts: Vp9eSearchOpts,
+) -> Vp9eInterChoice {
+    let best = Vp9eInterChoice {
+        ref_frame: VP9_LAST_FRAME
+        inter_mode: 2u8
+        mode_ctx: 0u8
+        mv: Vp9Mv {}
+        best_mv: Vp9Mv {}
+        cost: std.u64.MAX
+    }
+    let base_x = mi_col * 8u64
+    let base_y = mi_row * 8u64
+    let bw = vp9_num_8x8_w(subsize) * 8u64
+    let bh = vp9_num_8x8_h(subsize) * 8u64
+    let seen: [bool; 8] = [false; 8]
+    for ri in 0u64..3u64 {
+        let slot = ctx.ref_frame_idx[ri]
+        if slot >= 8u8 || seen[slot.to_u64()] || !refs[slot.to_u64()].valid {
+            continue
+        }
+        seen[slot.to_u64()] = true
+        let rf = (VP9_LAST_FRAME.to_i32() + ri.to_i32()).to_i8()
+        vp9_find_mv_refs(mut ctx, mi_row, mi_col, subsize, rf, -1i32, prev_ref0, prev_ref1, prev_mvs0, prev_mvs1)
+        vp9_find_best_ref_mvs(mut ctx, mi_row, mi_col, subsize, 0u64)
+        let mctx = ctx.mode_ctx[rf.to_u64()]
+        let nearest = ctx.nearest_mv[0]
+        let near = ctx.near_mv[0]
+        let pred_best = ctx.best_mv[0]
+        let ref_pen: u64 = if rf == VP9_LAST_FRAME { 0u64 } else { sopts.lambda * 2u64 }
+
+        // Evaluate ZEROMV (2), NEARESTMV (0), NEARMV (1)
+        let cands: [Vp9Mv; 3] = [Vp9Mv {}, nearest, near]
+        let ims: [u8; 3] = [2u8, 0u8, 1u8]
+        let pens: [u64; 3] = [sopts.lambda, sopts.lambda * 2u64, sopts.lambda * 3u64]
+        for ci in 0u64..3u64 {
+            let cmv = cands[ci]
+            let sad = vp9e_eval_inter_sad(mut ctx, refs, src_y, mi_row, mi_col, subsize, rf, slot.to_u64(), cmv)
+            let cost = sad + ref_pen + pens[ci]
+            if cost < best.cost {
+                best = Vp9eInterChoice {
+                    ref_frame: rf
+                    inter_mode: ims[ci]
+                    mode_ctx: mctx
+                    mv: cmv
+                    best_mv: pred_best
+                    cost
+                }
+            }
+        }
+
+        if sopts.search_range > 0 {
+            let rw = refs[slot.to_u64()].width.to_u64()
+            let rh = refs[slot.to_u64()].height.to_u64()
+            let ref_y = refs[slot.to_u64()].y.view_of()
+            let sr = sopts.search_range
+            let best_fx = 0i32
+            let best_fy = 0i32
+            let best_fcost = std.u64.MAX
+            let cx_list: [i32; 2] = [0i32, pred_best.col >> 3]
+            let cy_list: [i32; 2] = [0i32, pred_best.row >> 3]
+            for c_i in 0u64..2u64 {
+                if c_i == 1u64 && cx_list[1] == 0 && cy_list[1] == 0 {
+                    continue
+                }
+                let cx = cx_list[c_i]
+                let cy = cy_list[c_i]
+                let step: i32 = if sr >= 8 { 4 } else if sr >= 4 { 2 } else { 1 }
+                let sy = cy - sr
+                while sy <= cy + sr {
+                    let sx = cx - sr
+                    while sx <= cx + sr {
+                        let cand = Vp9Mv { row: sy * 8, col: sx * 8 }
+                        if vp9e_mv_in_bounds(mi_row, mi_col, ctx.mi_rows, ctx.mi_cols, subsize, cand, pred_best) {
+                            let sad = vp9e_sad_u16_ref(src_y, ctx.y_stride, ref_y, rw, rh, base_x, base_y, bw, bh, sx, sy)
+                            let cost = sad + ref_pen + sopts.lambda * (4u64 + vp9e_mv_bits(cand.row - pred_best.row, cand.col - pred_best.col))
+                            if cost < best_fcost {
+                                best_fcost = cost
+                                best_fx = sx
+                                best_fy = sy
+                            }
+                        }
+                        sx += step
+                    }
+                    sy += step
+                }
+                let rstep = step >> 1
+                while rstep >= 1 {
+                    let rx0 = best_fx
+                    let ry0 = best_fy
+                    let oy = -rstep
+                    while oy <= rstep {
+                        let ox = -rstep
+                        while ox <= rstep {
+                            let sx = rx0 + ox
+                            let sy = ry0 + oy
+                            let cand = Vp9Mv { row: sy * 8, col: sx * 8 }
+                            if vp9e_mv_in_bounds(mi_row, mi_col, ctx.mi_rows, ctx.mi_cols, subsize, cand, pred_best) {
+                                let sad = vp9e_sad_u16_ref(src_y, ctx.y_stride, ref_y, rw, rh, base_x, base_y, bw, bh, sx, sy)
+                                let cost = sad + ref_pen + sopts.lambda * (4u64 + vp9e_mv_bits(cand.row - pred_best.row, cand.col - pred_best.col))
+                                if cost < best_fcost {
+                                    best_fcost = cost
+                                    best_fx = sx
+                                    best_fy = sy
+                                }
+                            }
+                            ox += rstep
+                        }
+                        oy += rstep
+                    }
+                    rstep >>= 1
+                }
+            }
+            if best_fcost < best.cost {
+                let bmv = Vp9Mv { row: best_fy * 8, col: best_fx * 8 }
+                let im: u8 = if bmv.row == 0 && bmv.col == 0 {
+                    2u8
+                } else if vp9_mv_eq(bmv, nearest) {
+                    0u8
+                } else if vp9_mv_eq(bmv, near) {
+                    1u8
+                } else {
+                    3u8
+                }
+                best = Vp9eInterChoice {
+                    ref_frame: rf
+                    inter_mode: im
+                    mode_ctx: mctx
+                    mv: bmv
+                    best_mv: pred_best
+                    cost: best_fcost
+                }
+            }
+            // Half-pel refinement (`±4` in 1/8-pel units; even so valid with `allow_hp = false`)
+            if sopts.allow_subpel && best_fcost < std.u64.MAX {
+                let bx8 = best_fx * 8
+                let by8 = best_fy * 8
+                let offs: [i32; 3] = [-4, 0, 4]
+                for oy_i in 0u64..3u64 {
+                    for ox_i in 0u64..3u64 {
+                        let ox = offs[ox_i]
+                        let oy = offs[oy_i]
+                        if ox == 0 && oy == 0 { continue }
+                        let cand = Vp9Mv { row: by8 + oy, col: bx8 + ox }
+                        if vp9e_mv_in_bounds(mi_row, mi_col, ctx.mi_rows, ctx.mi_cols, subsize, cand, pred_best) {
+                            let sad = vp9e_eval_inter_sad(mut ctx, refs, src_y, mi_row, mi_col, subsize, rf, slot.to_u64(), cand)
+                            let cost = sad + ref_pen + sopts.lambda * (4u64 + vp9e_mv_bits(cand.row - pred_best.row, cand.col - pred_best.col))
+                            if cost < best.cost {
+                                let im: u8 = if vp9_mv_eq(cand, nearest) {
+                                    0u8
+                                } else if vp9_mv_eq(cand, near) {
+                                    1u8
+                                } else {
+                                    3u8
+                                }
+                                best = Vp9eInterChoice {
+                                    ref_frame: rf
+                                    inter_mode: im
+                                    mode_ctx: mctx
+                                    mv: cand
+                                    best_mv: pred_best
+                                    cost
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn vp9e_tctx_at(
+    ctx: Vp9TileCtx,
+    plane: u64,
+    start_x: u64,
+    start_y: u64,
+    tx_sz: u8,
+    tx_type: u8,
+    c: u64,
+    pos: u64,
+) -> u64 {
+    if c == 0u64 {
+        let sx = if plane > 0u64 { ctx.sub_x } else { 0u64 }
+        let sy = if plane > 0u64 { ctx.sub_y } else { 0u64 }
+        let max_x4 = (2u64 * ctx.mi_cols) >> sx
+        let max_y4 = (2u64 * ctx.mi_rows) >> sy
+        let x4 = start_x >> 2
+        let y4 = start_y >> 2
+        let sb_y4_base = (ctx.sb_row_base << 1) >> sy
+        let numpts = 1u64 << tx_sz.to_u64()
+        let anz_stride = ctx.sb64_cols * 16u64
+        let ab: u8 = 0
+        let lf: u8 = 0
+        for i in 0u64..numpts {
+            if x4 + i < max_x4 {
+                ab = ab | ctx.above_nz[plane * anz_stride + x4 + i]
+            }
+            if y4 + i < max_y4 {
+                lf = lf | ctx.left_nz[plane * 16u64 + (y4 + i - sb_y4_base)]
+            }
+        }
+        return ab.to_u64() + lf.to_u64()
+    }
+    let n = 4u64 << tx_sz.to_u64()
+    let r = pos >> (tx_sz.to_u64() + 2u64)
+    let col = pos & (n - 1u64)
+    let e0: u64 = 0
+    let e1: u64 = 0
+    if r > 0u64 && col > 0u64 {
+        let a = (r - 1u64) * n + col
+        let a2 = r * n + col - 1u64
+        if tx_type == VP9_DCT_ADST {
+            e0 = ctx.token_cache[a].to_u64()
+            e1 = e0
+        } else if tx_type == VP9_ADST_DCT {
+            e0 = ctx.token_cache[a2].to_u64()
+            e1 = e0
+        } else {
+            e0 = ctx.token_cache[a].to_u64()
+            e1 = ctx.token_cache[a2].to_u64()
+        }
+    } else if r > 0u64 {
+        e0 = ctx.token_cache[(r - 1u64) * n + col].to_u64()
+        e1 = e0
+    } else {
+        e0 = ctx.token_cache[r * n + col - 1u64].to_u64()
+        e1 = e0
+    }
+    (1u64 + e0 + e1) >> 1
+}
+
+/// Encodes one transform block's quantized coefficients `blk_tokens[tok_off..tok_off+seg_eob]`.
+priv fn vp9e_encode_tokens(
+    mut w: Vp9eBoolWriter,
+    mut ctx: Vp9TileCtx,
+    plane: u64,
+    start_x: u64,
+    start_y: u64,
+    tx_sz: u8,
+    tx_type: u8,
+    is_inter: bool,
+    blk_tokens: [i32],
+    tok_off: u64,
+    has_nz: bool,
+) -> bool fails { media.core.Error } {
+    let seg_eob = 16u64 << (tx_sz.to_u64() * 2u64)
+    let p_type: u64 = if plane > 0u64 { 1u64 } else { 0u64 }
+    let ref_type: u64 = if is_inter { 1u64 } else { 0u64 }
+    let base_hdr = (tx_sz.to_u64() * 2u64 + p_type) * 2u64 + ref_type
+    let eob: u64 = 0
+    if has_nz {
+        for c in 0u64..seg_eob {
+            let pos = vp9_scan_at(tx_sz, tx_type, c)
+            if blk_tokens[tok_off + pos] != 0 {
+                eob = c + 1u64
+            }
+        }
+    }
+    let check_eob = true
+    for c in 0u64..eob {
+        let pos = vp9_scan_at(tx_sz, tx_type, c)
+        let band = if tx_sz == VP9_TX_4X4 { VP9_COEFBAND_4[c].to_u64() } else { VP9_COEFBAND_8PLUS[c].to_u64() }
+        let tctx = vp9e_tctx_at(ctx, plane, start_x, start_y, tx_sz, tx_type, c, pos)
+        let pbase = ((base_hdr * 6u64 + band) * 6u64 + tctx) * 3u64
+        if check_eob {
+            vp9e_write_bool(mut w, true, ctx.probs.coef[pbase])?
+        }
+        let v = blk_tokens[tok_off + pos]
+        if v == 0 {
+            vp9e_write_token_tree(mut w, ctx.probs.coef, pbase, 0u8)?
+            ctx.token_cache[pos] = VP9_ENERGY_CLASS[0]
+            check_eob = false
+        } else {
+            let neg = v < 0
+            let mag = if neg { -v } else { v }
+            let tok = vp9e_mag_to_token(mag)
+            vp9e_write_token_tree(mut w, ctx.probs.coef, pbase, tok)?
+            ctx.token_cache[pos] = VP9_ENERGY_CLASS[tok.to_u64()]
+            vp9e_write_coef_extra(mut w, tok, mag, ctx.bd)?
+            vp9e_write_bool(mut w, neg, 128u8)?
+            check_eob = true
+        }
+    }
+    if eob < seg_eob {
+        let pos = vp9_scan_at(tx_sz, tx_type, eob)
+        let band = if tx_sz == VP9_TX_4X4 { VP9_COEFBAND_4[eob].to_u64() } else { VP9_COEFBAND_8PLUS[eob].to_u64() }
+        let tctx = vp9e_tctx_at(ctx, plane, start_x, start_y, tx_sz, tx_type, eob, pos)
+        let pbase = ((base_hdr * 6u64 + band) * 6u64 + tctx) * 3u64
+        vp9e_write_bool(mut w, false, ctx.probs.coef[pbase])?
+    }
+    eob > 0u64
+}
+
+priv fn vp9e_encode_block(
+    mut w: Vp9eBoolWriter,
+    mut ctx: Vp9TileCtx,
+    mut work: Vp9eWork,
+    refs: [Vp9RefFrame],
+    prev_ref0: [i8],
+    prev_ref1: [i8],
+    prev_mvs0: [Vp9Mv],
+    prev_mvs1: [Vp9Mv],
+    r: u64,
+    c: u64,
+    subsize: u8,
+    sopts: Vp9eSearchOpts,
+) fails { media.core.Error } {
+    let avail_u = r > 0u64
+    let avail_l = c > ctx.mi_col_start
+    let bw = vp9_num_8x8_w(subsize)
+    let bh = vp9_num_8x8_h(subsize)
+    let max_tx = VP9_MAX_TXSIZE[subsize.to_u64()]
+    let mode_mx = VP9_TX_MODE_MAX[ctx.tx_mode.to_u64()]
+    let tx_size = if max_tx < mode_mx { max_tx } else { mode_mx }
+
+    let is_inter = false
+    let rf0: i8 = VP9_INTRA_FRAME
+    let y_mode: u8 = VP9_DC_PRED
+    let uv_mode: u8 = VP9_DC_PRED
+    let bmvs0: [Vp9Mv; 4] = [Vp9Mv {}; 4]
+    let bmvs1: [Vp9Mv; 4] = [Vp9Mv {}; 4]
+    let inter_pick = Vp9eInterChoice {
+        ref_frame: VP9_LAST_FRAME
+        inter_mode: 2u8
+        mode_ctx: 0u8
+        mv: Vp9Mv {}
+        best_mv: Vp9Mv {}
+        cost: std.u64.MAX
+    }
+
+    let probe_tx = max_tx
+    let intra_pick = vp9e_pick_intra_luma(mut ctx, work.src_y, c * 8u64, r * 8u64, bw * 8u64, avail_l, avail_u, probe_tx)
+    if !ctx.frame_is_intra {
+        inter_pick = vp9e_search_inter(mut ctx, refs, work.src_y, prev_ref0, prev_ref1, prev_mvs0, prev_mvs1, r, c, subsize, sopts)
+        let intra_cost = intra_pick.1 + sopts.lambda * 10u64
+        if inter_pick.cost <= intra_cost {
+            is_inter = true
+            rf0 = inter_pick.ref_frame
+            y_mode = VP9_NEARESTMV + inter_pick.inter_mode
+            bmvs0 = [inter_pick.mv; 4]
+        }
+    }
+    if !is_inter {
+        y_mode = intra_pick.0
+        let uv_tx = vp9_get_uv_tx_size(subsize, tx_size, ctx.sub_x, ctx.sub_y)
+        uv_mode = vp9e_pick_intra_chroma(mut ctx, work.src_u, work.src_v, (c * 8u64) >> ctx.sub_x, (r * 8u64) >> ctx.sub_y, avail_l, avail_u, uv_tx)
+    }
+
+    // Pass 1: predict, forward-transform, quantize, buffer tokens, and reconstruct in-place
+    let bd_row = ((ctx.bd - 8u8) >> 1).to_u64() * 256u64
+    let y_dc_q = VP9_DC_QLOOKUP[bd_row + vp9_clip3_i32(ctx.base_q + ctx.dq_y_dc, 0, 255).to_u64()].to_i64()
+    let y_ac_q = VP9_AC_QLOOKUP[bd_row + vp9_clip3_i32(ctx.base_q, 0, 255).to_u64()].to_i64()
+    let uv_dc_q = VP9_DC_QLOOKUP[bd_row + vp9_clip3_i32(ctx.base_q + ctx.dq_uv_dc, 0, 255).to_u64()].to_i64()
+    let uv_ac_q = VP9_AC_QLOOKUP[bd_row + vp9_clip3_i32(ctx.base_q + ctx.dq_uv_ac, 0, 255).to_u64()].to_i64()
+    let sub_modes: [u8; 4] = [y_mode; 4]
+    let eob_total: u32 = 0
+    let tok_off: u64 = 0
+    let tb_idx: u64 = 0
+
+    for plane in 0u64..3u64 {
+        let sx = if plane > 0u64 { ctx.sub_x } else { 0u64 }
+        let sy = if plane > 0u64 { ctx.sub_y } else { 0u64 }
+        let tx_sz = if plane > 0u64 { vp9_get_uv_tx_size(subsize, tx_size, ctx.sub_x, ctx.sub_y) } else { tx_size }
+        let step = 1u64 << tx_sz.to_u64()
+        let plane_sz = vp9_get_plane_bsize(subsize, sx, sy)
+        let n4w = VP9_NUM_4X4_W[plane_sz.to_u64()].to_u64()
+        let n4h = VP9_NUM_4X4_H[plane_sz.to_u64()].to_u64()
+        let base_x = (c * 8u64) >> sx
+        let base_y = (r * 8u64) >> sy
+        if is_inter {
+            vp9_predict_inter(mut ctx, refs, plane, r, c, subsize, base_x, base_y, n4w * 4u64, n4h * 4u64, 0u64, rf0, VP9_NONE, ctx.interp_filter_hdr, bmvs0, bmvs1)
+        }
+        let max_x = (ctx.mi_cols * 8u64) >> sx
+        let max_y = (ctx.mi_rows * 8u64) >> sy
+        let dc_q = if plane == 0u64 { y_dc_q } else { uv_dc_q }
+        let ac_q = if plane == 0u64 { y_ac_q } else { uv_ac_q }
+        let area = 16u64 << (tx_sz.to_u64() * 2u64)
+        let yy: u64 = 0
+        while yy < n4h {
+            let xx: u64 = 0
+            while xx < n4w {
+                let start_x = base_x + 4u64 * xx
+                let start_y = base_y + 4u64 * yy
+                if start_x < max_x && start_y < max_y {
+                    if !is_inter {
+                        let imode = if plane > 0u64 { uv_mode } else { y_mode }
+                        let hl = avail_l || xx > 0u64
+                        let ha = avail_u || yy > 0u64
+                        let nr = xx + step < n4w
+                        if plane == 0u64 {
+                            vp9_predict_intra(mut ctx.cur_y, ctx.y_stride, max_x - 1u64, max_y - 1u64, start_x, start_y, hl, ha, nr, tx_sz, imode, ctx.bd)
+                        } else if plane == 1u64 {
+                            vp9_predict_intra(mut ctx.cur_u, ctx.c_stride, max_x - 1u64, max_y - 1u64, start_x, start_y, hl, ha, nr, tx_sz, imode, ctx.bd)
+                        } else {
+                            vp9_predict_intra(mut ctx.cur_v, ctx.c_stride, max_x - 1u64, max_y - 1u64, start_x, start_y, hl, ha, nr, tx_sz, imode, ctx.bd)
+                        }
+                    }
+                    let tx_type = vp9_get_tx_type(plane, tx_sz, ctx.lossless, is_inter, subsize, y_mode, sub_modes, 0u64)
+                    let nz = if plane == 0u64 {
+                        vp9e_fwd_tx_quant(work.src_y, ctx.cur_y, ctx.y_stride, start_x, start_y, tx_sz, tx_type, ctx.lossless, ctx.bd, dc_q, ac_q, mut work.fwd_work, mut work.tb_tokens)
+                    } else if plane == 1u64 {
+                        vp9e_fwd_tx_quant(work.src_u, ctx.cur_u, ctx.c_stride, start_x, start_y, tx_sz, tx_type, ctx.lossless, ctx.bd, dc_q, ac_q, mut work.fwd_work, mut work.tb_tokens)
+                    } else {
+                        vp9e_fwd_tx_quant(work.src_v, ctx.cur_v, ctx.c_stride, start_x, start_y, tx_sz, tx_type, ctx.lossless, ctx.bd, dc_q, ac_q, mut work.fwd_work, mut work.tb_tokens)
+                    }
+                    if nz {
+                        eob_total += 1u32
+                        work.blk_nz[tb_idx] = 1u8
+                        for k in 0u64..area {
+                            work.blk_tokens[tok_off + k] = work.tb_tokens[k]
+                        }
+                        if plane == 0u64 {
+                            vp9_reconstruct(mut ctx.cur_y, ctx.y_stride, start_x, start_y, tx_sz, tx_type, ctx.lossless, ctx.bd, dc_q, ac_q, work.tb_tokens, mut ctx.tx_work)
+                        } else if plane == 1u64 {
+                            vp9_reconstruct(mut ctx.cur_u, ctx.c_stride, start_x, start_y, tx_sz, tx_type, ctx.lossless, ctx.bd, dc_q, ac_q, work.tb_tokens, mut ctx.tx_work)
+                        } else {
+                            vp9_reconstruct(mut ctx.cur_v, ctx.c_stride, start_x, start_y, tx_sz, tx_type, ctx.lossless, ctx.bd, dc_q, ac_q, work.tb_tokens, mut ctx.tx_work)
+                        }
+                    } else {
+                        work.blk_nz[tb_idx] = 0u8
+                    }
+                    tok_off += area
+                    tb_idx += 1u64
+                }
+                xx += step
+            }
+            yy += step
+        }
+    }
+
+    let skip = eob_total == 0u32
+
+    // Pass 2: emit mode info into `w`
+    let sctx: u64 = (if avail_u && ctx.skips[(r - 1u64) * ctx.mi_cols + c] != 0u8 { 1u64 } else { 0u64 })
+        + (if avail_l && ctx.skips[r * ctx.mi_cols + c - 1u64] != 0u8 { 1u64 } else { 0u64 })
+    if ctx.frame_is_intra {
+        vp9e_write_bool(mut w, skip, ctx.probs.skip[sctx])?
+        let am = if avail_u { ctx.sub_modes[((r - 1u64) * ctx.mi_cols + c) * 4u64 + 2u64] } else { VP9_DC_PRED }
+        let lm = if avail_l { ctx.sub_modes[(r * ctx.mi_cols + c - 1u64) * 4u64 + 1u64] } else { VP9_DC_PRED }
+        vp9e_write_intra_mode(mut w, VP9_KF_Y_MODE_PROBS, (am.to_u64() * 10u64 + lm.to_u64()) * 9u64, y_mode)?
+        vp9e_write_intra_mode(mut w, VP9_KF_UV_MODE_PROBS, y_mode.to_u64() * 9u64, uv_mode)?
+    } else {
+        let l_rf0 = if avail_l { ctx.ref0[r * ctx.mi_cols + c - 1u64] } else { VP9_INTRA_FRAME }
+        let a_rf0 = if avail_u { ctx.ref0[(r - 1u64) * ctx.mi_cols + c] } else { VP9_INTRA_FRAME }
+        let l_rf1 = if avail_l { ctx.ref1[r * ctx.mi_cols + c - 1u64] } else { VP9_NONE }
+        let a_rf1 = if avail_u { ctx.ref1[(r - 1u64) * ctx.mi_cols + c] } else { VP9_NONE }
+        let l_intra = l_rf0 <= VP9_INTRA_FRAME
+        let a_intra = a_rf0 <= VP9_INTRA_FRAME
+        let l_single = l_rf1 <= VP9_NONE
+        let a_single = a_rf1 <= VP9_NONE
+        vp9e_write_bool(mut w, skip, ctx.probs.skip[sctx])?
+        let ictx: u64 = if avail_u && avail_l {
+            if l_intra && a_intra { 3u64 } else if l_intra || a_intra { 1u64 } else { 0u64 }
+        } else if avail_u {
+            if a_intra { 2u64 } else { 0u64 }
+        } else if avail_l {
+            if l_intra { 2u64 } else { 0u64 }
+        } else {
+            0u64
+        }
+        vp9e_write_bool(mut w, is_inter, ctx.probs.is_inter[ictx])?
+        if is_inter {
+            let p1ctx = vp9_single_ref_p1_ctx(avail_u, avail_l, a_intra, l_intra, a_single, l_single, a_rf0, a_rf1, l_rf0, l_rf1)
+            if rf0 == VP9_LAST_FRAME {
+                vp9e_write_bool(mut w, false, ctx.probs.single_ref[p1ctx * 2u64])?
+            } else {
+                vp9e_write_bool(mut w, true, ctx.probs.single_ref[p1ctx * 2u64])?
+                let p2ctx = vp9_single_ref_p2_ctx(avail_u, avail_l, a_intra, l_intra, a_single, l_single, a_rf0, a_rf1, l_rf0, l_rf1)
+                vp9e_write_bool(mut w, rf0 == VP9_ALTREF_FRAME, ctx.probs.single_ref[p2ctx * 2u64 + 1u64])?
+            }
+            vp9e_write_inter_mode(mut w, ctx.probs.inter_mode, inter_pick.mode_ctx.to_u64() * 3u64, inter_pick.inter_mode)?
+            if inter_pick.inter_mode == 3u8 {
+                vp9e_write_mv(mut w, ctx.probs, inter_pick.mv, inter_pick.best_mv, ctx.allow_hp)?
+            }
+        } else {
+            let gctx = VP9_SIZE_GROUP[subsize.to_u64()].to_u64()
+            vp9e_write_intra_mode(mut w, ctx.probs.y_mode, gctx * 9u64, y_mode)?
+            vp9e_write_intra_mode(mut w, ctx.probs.uv_mode, y_mode.to_u64() * 9u64, uv_mode)?
+        }
+    }
+
+    // Pass 3: emit tokens and update `above_nz` / `left_nz` identically to `vp9_decode_block`
+    let anz_stride = ctx.sb64_cols * 16u64
+    let emit_off: u64 = 0
+    let emit_tb: u64 = 0
+    for plane in 0u64..3u64 {
+        let sx = if plane > 0u64 { ctx.sub_x } else { 0u64 }
+        let sy = if plane > 0u64 { ctx.sub_y } else { 0u64 }
+        let tx_sz = if plane > 0u64 { vp9_get_uv_tx_size(subsize, tx_size, ctx.sub_x, ctx.sub_y) } else { tx_size }
+        let step = 1u64 << tx_sz.to_u64()
+        let plane_sz = vp9_get_plane_bsize(subsize, sx, sy)
+        let n4w = VP9_NUM_4X4_W[plane_sz.to_u64()].to_u64()
+        let n4h = VP9_NUM_4X4_H[plane_sz.to_u64()].to_u64()
+        let base_x = (c * 8u64) >> sx
+        let base_y = (r * 8u64) >> sy
+        let max_x = (ctx.mi_cols * 8u64) >> sx
+        let max_y = (ctx.mi_rows * 8u64) >> sy
+        let max_x4 = (ctx.mi_cols * 2u64) >> sx
+        let max_y4 = (ctx.mi_rows * 2u64) >> sy
+        let sb_y4_base = (ctx.sb_row_base << 1) >> sy
+        let area = 16u64 << (tx_sz.to_u64() * 2u64)
+        let yy: u64 = 0
+        while yy < n4h {
+            let xx: u64 = 0
+            while xx < n4w {
+                let start_x = base_x + 4u64 * xx
+                let start_y = base_y + 4u64 * yy
+                let nz = false
+                if start_x < max_x && start_y < max_y {
+                    if !skip {
+                        let tx_type = vp9_get_tx_type(plane, tx_sz, ctx.lossless, is_inter, subsize, y_mode, sub_modes, 0u64)
+                        nz = vp9e_encode_tokens(mut w, mut ctx, plane, start_x, start_y, tx_sz, tx_type, is_inter, work.blk_tokens, emit_off, work.blk_nz[emit_tb] != 0u8)?
+                    }
+                    emit_off += area
+                    emit_tb += 1u64
+                }
+                let nzv: u8 = if nz { 1u8 } else { 0u8 }
+                let x4 = start_x >> 2
+                let y4 = start_y >> 2
+                for i in 0u64..step {
+                    if x4 + i < max_x4 { ctx.above_nz[plane * anz_stride + x4 + i] = nzv }
+                    if y4 + i < max_y4 { ctx.left_nz[plane * 16u64 + (y4 + i - sb_y4_base)] = nzv }
+                }
+                xx += step
+            }
+            yy += step
+        }
+    }
+
+    // Populate MI grid (identical to `vp9_decode_block`)
+    let skip_u8: u8 = if skip { 1u8 } else { 0u8 }
+    for yy in 0u64..bh {
+        if r + yy >= ctx.mi_rows { break }
+        for xx in 0u64..bw {
+            if c + xx >= ctx.mi_cols { break }
+            let midx = (r + yy) * ctx.mi_cols + (c + xx)
+            ctx.skips[midx] = skip_u8
+            ctx.tx_sizes[midx] = tx_size
+            ctx.mi_sizes[midx] = subsize
+            ctx.y_modes[midx] = y_mode
+            ctx.seg_ids[midx] = 0u8
+            ctx.ref0[midx] = rf0
+            ctx.ref1[midx] = VP9_NONE
+            if is_inter {
+                ctx.interp_filters[midx] = ctx.interp_filter_hdr
+                ctx.mvs0[midx] = bmvs0[3]
+                ctx.mvs1[midx] = bmvs1[3]
+                for b in 0u64..4u64 {
+                    ctx.sub_mvs0[midx * 4u64 + b] = bmvs0[b]
+                    ctx.sub_mvs1[midx * 4u64 + b] = bmvs1[b]
+                }
+            } else {
+                for b in 0u64..4u64 {
+                    ctx.sub_modes[midx * 4u64 + b] = y_mode
+                }
+            }
+        }
+    }
+}
+
+priv fn vp9e_choose_square_split(
+    ctx: Vp9TileCtx,
+    work: Vp9eWork,
+    refs: [Vp9RefFrame],
+    r: u64,
+    c: u64,
+    bsize: u8,
+) -> bool {
+    if bsize == VP9_BLK_8X8 {
+        return false
+    }
+    let sz_px = vp9_num_8x8_w(bsize) * 8u64
+    let x0 = c * 8u64
+    let y0 = r * 8u64
+    let rng = vp9e_block_range_u16(work.src_y, ctx.y_stride, x0, y0, sz_px, sz_px)
+    let bd_shift = (ctx.bd - 8u8).to_u32()
+    if rng == 0u32 {
+        return false // completely flat block -> keep large partition (32x32 / 64x64)
+    }
+    if !ctx.frame_is_intra && !ctx.lossless {
+        let slot = ctx.ref_frame_idx[0]
+        if slot < 8u8 && refs[slot.to_u64()].valid {
+            let sad = vp9e_sad_u16_ref(work.src_y, ctx.y_stride, refs[slot.to_u64()].y.view_of(), refs[slot.to_u64()].width.to_u64(), refs[slot.to_u64()].height.to_u64(), x0, y0, sz_px, sz_px, 0, 0)
+            let thresh = (2u64 << bd_shift.to_u64()) * sz_px * sz_px
+            if sad <= thresh {
+                return false
+            }
+        }
+    }
+    if bsize == VP9_BLK_16X16 {
+        // Split 16x16 into 8x8 only on high-contrast lossy blocks
+        !ctx.lossless && rng > (96u32 << bd_shift)
+    } else {
+        true
+    }
+}
+
+/// Recursively partitions and encodes a superblock starting at `(r, c)` with `bsize`.
+priv fn vp9e_encode_partition(
+    mut w: Vp9eBoolWriter,
+    mut ctx: Vp9TileCtx,
+    mut work: Vp9eWork,
+    refs: [Vp9RefFrame],
+    prev_ref0: [i8],
+    prev_ref1: [i8],
+    prev_mvs0: [Vp9Mv],
+    prev_mvs1: [Vp9Mv],
+    r: u64,
+    c: u64,
+    bsize: u8,
+    sopts: Vp9eSearchOpts,
+) fails { media.core.Error } {
+    if r >= ctx.mi_rows || c >= ctx.mi_cols {
+        return
+    }
+    let num8x8 = vp9_num_8x8_w(bsize)
+    let half = num8x8 >> 1
+    let has_rows = r + half < ctx.mi_rows
+    let has_cols = c + half < ctx.mi_cols
+    let bsl = VP9_MI_W_LOG2[bsize.to_u64()].to_u64()
+    let boffset = 3u64 - bsl
+    let above: u8 = 0
+    let left: u8 = 0
+    for i in 0u64..num8x8 {
+        above = above | ctx.above_part[c + i]
+        left = left | ctx.left_part[(r & 7u64) + i]
+    }
+    let mask = 1u8 << boffset.to_u8()
+    let a_bit: u64 = if (above & mask) != 0u8 { 1u64 } else { 0u64 }
+    let l_bit: u64 = if (left & mask) != 0u8 { 1u64 } else { 0u64 }
+    let pbase = (bsl * 4u64 + l_bit * 2u64 + a_bit) * 3u64
+
+    let partition: u8 = if has_rows && has_cols {
+        let p = if vp9e_choose_square_split(ctx, work, refs, r, c, bsize) { VP9_PART_SPLIT } else { VP9_PART_NONE }
+        if ctx.frame_is_intra {
+            vp9e_write_part(mut w, VP9_KF_PART_PROBS, pbase, p)?
+        } else {
+            vp9e_write_part(mut w, ctx.probs.partition, pbase, p)?
+        }
+        p
+    } else if has_cols {
+        let prob = if ctx.frame_is_intra { VP9_KF_PART_PROBS[pbase + 1u64] } else { ctx.probs.partition[pbase + 1u64] }
+        vp9e_write_bool(mut w, true, prob)?
+        VP9_PART_SPLIT
+    } else if has_rows {
+        let prob = if ctx.frame_is_intra { VP9_KF_PART_PROBS[pbase + 2u64] } else { ctx.probs.partition[pbase + 2u64] }
+        vp9e_write_bool(mut w, true, prob)?
+        VP9_PART_SPLIT
+    } else {
+        VP9_PART_SPLIT
+    }
+
+    let subsize = VP9_SUBSIZE[partition.to_u64() * 13u64 + bsize.to_u64()]
+    if partition == VP9_PART_NONE {
+        vp9e_encode_block(mut w, mut ctx, mut work, refs, prev_ref0, prev_ref1, prev_mvs0, prev_mvs1, r, c, subsize, sopts)?
+    } else {
+        vp9e_encode_partition(mut w, mut ctx, mut work, refs, prev_ref0, prev_ref1, prev_mvs0, prev_mvs1, r, c, subsize, sopts)?
+        vp9e_encode_partition(mut w, mut ctx, mut work, refs, prev_ref0, prev_ref1, prev_mvs0, prev_mvs1, r, c + half, subsize, sopts)?
+        vp9e_encode_partition(mut w, mut ctx, mut work, refs, prev_ref0, prev_ref1, prev_mvs0, prev_mvs1, r + half, c, subsize, sopts)?
+        vp9e_encode_partition(mut w, mut ctx, mut work, refs, prev_ref0, prev_ref1, prev_mvs0, prev_mvs1, r + half, c + half, subsize, sopts)?
+    }
+    if bsize == VP9_BLK_8X8 || partition != VP9_PART_SPLIT {
+        let av = 15u8 >> VP9_B_W_LOG2[subsize.to_u64()]
+        let lv = 15u8 >> VP9_B_H_LOG2[subsize.to_u64()]
+        for i in 0u64..num8x8 {
+            ctx.above_part[c + i] = av
+            ctx.left_part[(r & 7u64) + i] = lv
+        }
+    }
+}
