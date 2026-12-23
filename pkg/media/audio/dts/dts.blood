@@ -1,10 +1,660 @@
-/// DTS / DCA, DTS-ES, DTS 96/24, DTS-HD HRA, DTS-HD MA (XLL), DTS Express, and DTS:X.
-/// Planned modules: `core/`, `exss/`, `xll/`, `xxch/`, `x96/`, `lbr/`, `uhd/`.
-/// See `docs/AUDIO_AND_SPATIAL.md` for clean-room spec vs proprietary/NDA boundaries.
+/// Pure-Blood DTS / DCA core decoder, core extensions (`XCH`, `XXCH`, `X96`), `ExSS` framing
+/// parser, lossless enhancement side-data preservation (`XLL`, `XBR`, `LBR`, `XLL_X`/DTS:X MDA),
+/// and `dca_core` core-extraction BSF helper (ETSI TS 102 114 V1.5.1).
+///
+/// Implemented clean-room from the public ETSI TS 102 114 specification with zero `unsafe`,
+/// zero C FFI, and `caps: []`. Because the public ETSI PDF omits the two large Annex D.10 VQ
+/// codebooks (4096x4 ADPCM prediction and 1024x32 high-frequency subband tables), callers may
+/// supply them via [`CoreConfig.vq_codebooks`]; frames that activate ADPCM or HF VQ without
+/// installed tables fail honestly with `Error.Unsupported`. `XLL`, `XBR`, `LBR`, and `DTS:X`
+/// decoding are deferred to Waves 4–5 and their raw payloads are preserved losslessly as `SideData`.
 namespace media.audio.dts
 
-pub const SUPPORT: media.core.SupportLevel = .Planned
+/// Honest package maturity: DCA core + XCH/XXCH/X96 decoding and ExSS parsing/passthrough.
+pub const SUPPORT: media.core.SupportLevel = .Read
 
-pub fn decode_packet(_packet: media.core.Packet, _config: media.audio.DecodeConfig) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
-    fail .Unsupported
+/// Configuration options for [`CoreDecoder`].
+pub struct CoreConfig {
+    /// Safety bounds applied to all bitstreams and allocations.
+    pub limits: media.core.Limits = media.core.Limits {}
+    /// Apply embedded per-subframe dynamic range control (`DYNF` / `RANGE`) when present.
+    pub apply_drc: bool = false
+    /// Preserve packet side data and attach raw `ExSS`/`XLL`/`XBR`/`LBR`/`XLL_X`/`AUX` payloads.
+    pub preserve_side_data: bool = true
+    /// Decode `XCH`, `XXCH`, and `X96` extensions when present (`false` = core only).
+    pub decode_extensions: bool = true
+    /// Optional caller-supplied Annex D.10.1/D.10.2 VQ codebooks.
+    pub vq_codebooks: VqCodebooks = VqCodebooks.empty()
+}
+
+/// Builds a [`CoreConfig`] from the shared `media.audio.DecodeConfig`.
+pub fn CoreConfig.from_audio_config(config: media.audio.DecodeConfig) -> CoreConfig {
+    CoreConfig {
+        limits: copy_limits(config.limits)
+        apply_drc: config.apply_drc
+        preserve_side_data: config.preserve_spatial_side_data
+        decode_extensions: true
+        vq_codebooks: VqCodebooks.empty()
+    }
+}
+
+/// Stateful DTS Coherent Acoustics decoder emitting planar IEEE-754 `F32p` frames.
+///
+/// Maintains QMF synthesis filterbank delay lines, LFE interpolation history, and `hflag`
+/// cross-frame ADPCM predictor history across consecutive packets.
+pub struct CoreDecoder {
+    priv config: CoreConfig
+    priv cos32: CosMod32
+    priv cos64: CosMod64
+    priv qmf32: Vec<Qmf32State>
+    priv qmf64: Vec<Qmf64State>
+    priv ext_qmf32: Vec<Qmf32State>
+    priv lfe: LfeState
+    priv lfe2x: Lfe2xState
+    priv adpcm_core: AdpcmHistory
+    priv adpcm_x96: AdpcmHistory
+    priv x96_noise_state: u32
+    priv last_header: Option<CoreHeader>
+    priv last_exss: Option<ExssHeader>
+    priv last_xch: Option<XchHeader>
+    priv last_xxch: Option<XxchHeader>
+    priv last_x96: Option<X96Header>
+}
+
+/// Creates a new [`CoreDecoder`] using the given [`CoreConfig`].
+pub fn CoreDecoder.new(config: CoreConfig) -> CoreDecoder {
+    let qmf32 = Vec.with_capacity<Qmf32State>(6)
+    let qmf64 = Vec.with_capacity<Qmf64State>(6)
+    for _ in 0..6u64 {
+        qmf32.push(Qmf32State.new())
+        qmf64.push(Qmf64State.new())
+    }
+    CoreDecoder {
+        config: CoreConfig {
+            limits: copy_limits(config.limits)
+            apply_drc: config.apply_drc
+            preserve_side_data: config.preserve_side_data
+            decode_extensions: config.decode_extensions
+            vq_codebooks: clone_vq_codebooks(config.vq_codebooks)
+        }
+        cos32: CosMod32.new()
+        cos64: CosMod64.new()
+        qmf32: move qmf32
+        qmf64: move qmf64
+        ext_qmf32: []
+        lfe: LfeState.new()
+        lfe2x: Lfe2xState.new()
+        adpcm_core: adpcm_new(16, 32)
+        adpcm_x96: adpcm_new(8, 64)
+        x96_noise_state: 1
+        last_header: .None
+        last_exss: .None
+        last_xch: .None
+        last_xxch: .None
+        last_x96: .None
+    }
+}
+
+/// Creates a new [`CoreDecoder`] from the shared `media.audio.DecodeConfig`.
+pub fn CoreDecoder.from_audio_config(config: media.audio.DecodeConfig) -> CoreDecoder {
+    CoreDecoder.new(CoreConfig.from_audio_config(config))
+}
+
+/// Resets all filterbank, LFE, and ADPCM predictor history (e.g. after a seek).
+pub fn CoreDecoder.reset(mut dec: CoreDecoder) {
+    for i in 0..dec.qmf32.len() {
+        let s = swap_qmf32(mut dec.qmf32, i, Qmf32State.new())
+        s.reset()
+        let _ = swap_qmf32(mut dec.qmf32, i, move s)
+    }
+    for i in 0..dec.qmf64.len() {
+        let s = swap_qmf64(mut dec.qmf64, i, Qmf64State.new())
+        s.reset()
+        let _ = swap_qmf64(mut dec.qmf64, i, move s)
+    }
+    for i in 0..dec.ext_qmf32.len() {
+        let s = swap_qmf32(mut dec.ext_qmf32, i, Qmf32State.new())
+        s.reset()
+        let _ = swap_qmf32(mut dec.ext_qmf32, i, move s)
+    }
+    dec.lfe.reset()
+    dec.lfe2x.reset()
+    adpcm_reset(mut dec.adpcm_core)
+    adpcm_reset(mut dec.adpcm_x96)
+    dec.x96_noise_state = 1
+}
+
+/// Returns the most recently parsed core frame header, if any.
+pub fn CoreDecoder.last_header(dec: CoreDecoder) -> Option<view CoreHeader> {
+    if dec.last_header is .Some(h) { .Some(h) } else { .None }
+}
+
+/// Returns the most recently parsed ExSS header, if any.
+pub fn CoreDecoder.last_exss(dec: CoreDecoder) -> Option<view ExssHeader> {
+    if dec.last_exss is .Some(h) { .Some(h) } else { .None }
+}
+
+/// Returns the most recently parsed XCH header, if any.
+pub fn CoreDecoder.last_xch(dec: CoreDecoder) -> Option<view XchHeader> {
+    if dec.last_xch is .Some(h) { .Some(h) } else { .None }
+}
+
+/// Returns the most recently parsed XXCH header, if any.
+pub fn CoreDecoder.last_xxch(dec: CoreDecoder) -> Option<view XxchHeader> {
+    if dec.last_xxch is .Some(h) { .Some(h) } else { .None }
+}
+
+/// Returns the most recently parsed X96 header, if any.
+pub fn CoreDecoder.last_x96(dec: CoreDecoder) -> Option<view X96Header> {
+    if dec.last_x96 is .Some(h) { .Some(h) } else { .None }
+}
+
+/// Decodes a single DTS access unit (core frame in 16-BE/16-LE/14-BE/14-LE packing, plus
+/// optional trailing `ExSS`) and returns the decoded `F32p` `AudioFrame`.
+///
+/// Decoder state (filterbanks, LFE/ADPCM histories, X96 PRNG, and `last_*` headers) is
+/// updated atomically only when decoding and frame packing succeed.
+pub fn CoreDecoder.decode_frame(
+    mut dec: CoreDecoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    incoming_side_data: [media.core.SideData],
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let limits = copy_limits(dec.config.limits)
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    if data.len() < 4 {
+        fail .Truncated
+    }
+    let .Some(packing) = detect_packing(data) else {
+        fail .Malformed
+    }
+    let used_side_bytes: u64 = 0
+    if packing is .Exss {
+        // ExSS-only packet (e.g. DTS Express LBR or coreless DTS-HD MA): check for embedded core.
+        let exss = parse_exss_header(data, 0, limits)?
+        let embedded = find_embedded_exss_core(exss, 0)
+        if embedded is .Some(sl) {
+            if sl.offset > data.len() || data.len() - sl.offset < sl.size {
+                fail .Truncated
+            }
+            let side_data = clone_incoming_side_data(
+                incoming_side_data, dec.config.preserve_side_data, mut used_side_bytes, limits,
+            )?
+            if dec.config.preserve_side_data {
+                append_exss_side_data_budgeted(data, 0, exss, mut side_data, mut used_side_bytes, limits)?
+            }
+            let core_slice = data[sl.offset..(sl.offset + sl.size)]
+            return dec.decode_core_16be(
+                core_slice, data, .Some((0, move exss)), timing, move side_data, mut used_side_bytes, limits,
+            )?
+        }
+        fail .Unsupported
+    }
+    // Unpack 18-byte prefix to read FSIZE before decoding full core frame.
+    let prefix = normalize_to_16be(data, packing, 18, limits)?
+    let ppos = media.bitstream.BitPos.new()
+    let phdr = parse_core_header(prefix, mut ppos, limits)?
+    let core_len = phdr.frame_bytes()
+    let wire_core_len = packed_byte_size(core_len, packing)?
+    if wire_core_len > data.len() {
+        fail .Truncated
+    }
+    let core_be = normalize_to_16be(data, packing, core_len, limits)?
+    let side_data = clone_incoming_side_data(
+        incoming_side_data, dec.config.preserve_side_data, mut used_side_bytes, limits,
+    )?
+    // Check for trailing ExSS substream after core frame (16-bit BE or padded 4-byte boundary).
+    let exss_info: Option<(u64, ExssHeader)> = .None
+    let tail_off = find_trailing_exss(data, wire_core_len)
+    if tail_off is .Some(eoff) {
+        let exss = parse_exss_header(data, eoff, limits)?
+        if dec.config.preserve_side_data {
+            let exss_end = eoff + exss.exss_size.to_u64()
+            if exss_end <= data.len() {
+                append_exss_side_data_budgeted(data, eoff, exss, mut side_data, mut used_side_bytes, limits)?
+            }
+        }
+        exss_info = .Some((eoff, move exss))
+    }
+    dec.decode_core_16be(core_be, data, move exss_info, timing, move side_data, mut used_side_bytes, limits)?
+}
+
+/// Decodes one `media.core.Packet` containing a single DTS access unit (core frame plus optional
+/// trailing `ExSS`), returning a 1-element `AudioFrame` vector.
+pub fn CoreDecoder.decode_packet(
+    mut dec: CoreDecoder,
+    packet: media.core.Packet,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    let limits = copy_limits(dec.config.limits)
+    media.core.check_byte_limit(packet.data.len(), limits.max_packet_bytes)?
+    if packet.data.is_empty() {
+        fail .Truncated
+    }
+    let frames: Vec<media.core.AudioFrame> = []
+    let frame = dec.decode_frame(packet.data, packet.timing, packet.side_data)?
+    frames.push(move frame)
+    frames
+}
+
+/// Stateless single-packet DTS decoding entry point preserving the `media.audio` contract.
+/// For continuous multi-frame playback with persistent QMF/LFE/ADPCM state, use [`CoreDecoder`].
+pub fn decode_packet(
+    packet: media.core.Packet,
+    config: media.audio.DecodeConfig,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    let dec = CoreDecoder.from_audio_config(config)
+    dec.decode_packet(packet)?
+}
+
+priv fn find_embedded_exss_core(exss: ExssHeader, exss_offset: u64) -> Option<ExssSlice> {
+    let cur = exss_offset + exss.header_size.to_u64()
+    for i in 0..exss.assets.len() {
+        let a = exss.assets[i]
+        if a.exss_core_size > 0 {
+            return .Some(ExssSlice { offset: cur, size: a.exss_core_size.to_u64() })
+        }
+        cur += a.asset_size.to_u64()
+    }
+    .None
+}
+
+priv fn find_trailing_exss(data: [u8], wire_core_len: u64) -> Option<u64> {
+    if wire_core_len + 12 > data.len() {
+        return .None
+    }
+    // Check immediately at wire_core_len or up to 3 padding bytes later (DWORD alignment).
+    for pad in 0..4u64 {
+        let off = wire_core_len + pad
+        if off + 4 <= data.len() && std.bytes.load_u32_be(data, off) == SYNC_EXSS {
+            return .Some(off)
+        }
+    }
+    .None
+}
+
+priv fn clone_incoming_side_data(
+    incoming: [media.core.SideData],
+    preserve: bool,
+    mut used_bytes: u64,
+    limits: media.core.Limits,
+) -> Vec<media.core.SideData> fails { media.core.Error } {
+    let out: Vec<media.core.SideData> = []
+    if !preserve {
+        return out
+    }
+    if incoming.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    for i in 0..incoming.len() {
+        charge_side_data_bytes(mut used_bytes, incoming[i].tag.len(), incoming[i].data.len(), limits.max_side_data_bytes)?
+        let buf = std.bytes.Bytes.with_capacity(incoming[i].data.len())
+        for k in 0..incoming[i].data.len() {
+            buf.push_byte(incoming[i].data[k])
+        }
+        out.push(media.core.SideData {
+            kind: incoming[i].kind
+            tag: incoming[i].tag.clone()
+            data: std.bytes.Bytes.into_vec(move buf)
+        })
+    }
+    out
+}
+
+priv fn CoreDecoder.decode_core_16be(
+    mut dec: CoreDecoder,
+    core_be: [u8],
+    full_packet: [u8],
+    move exss_info: Option<(u64, ExssHeader)>,
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+    mut used_side_bytes: u64,
+    limits: media.core.Limits,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let pos = media.bitstream.BitPos.new()
+    let header = parse_core_header(core_be, mut pos, limits)?
+    let coding = parse_coding_header(core_be, mut pos, header.cpf, limits)?
+    let nch = coding.prim_channels.to_u64()
+    let total_blocks = header.pcm_blocks().to_u64()
+    let has_lfe = header.has_lfe()
+    let core_total_ch = nch + (if has_lfe { 1 } else { 0 })
+    if core_total_ch > limits.max_channels.to_u64() {
+        fail .LimitExceeded
+    }
+    if core_total_ch * total_blocks * 128 > limits.max_frame_bytes {
+        fail .LimitExceeded
+    }
+
+    // Stage all persistent state so any failure leaves `dec` untouched.
+    let staged_adpcm_core = if header.hflag {
+        adpcm_clone(dec.adpcm_core)
+    } else {
+        adpcm_new(if nch > 16 { nch } else { 16 }, 32)
+    }
+    let staged_adpcm_x96 = if header.hflag {
+        adpcm_clone(dec.adpcm_x96)
+    } else {
+        adpcm_new(if nch > 8 { nch } else { 8 }, 64)
+    }
+    let staged_lfe = dec.lfe
+    let staged_lfe2x = dec.lfe2x
+    let staged_noise = dec.x96_noise_state
+
+    // Store full-frame core subband samples [ch][sb * total_blocks + t] so X96 can combine 0..32 + 32..64.
+    let core_sb = Vec.with_capacity<Vec<f64>>(nch)
+    let activities = Vec.with_capacity<u8>(nch)
+    for ch in 0..nch {
+        let buf = Vec.with_capacity<f64>(32 * total_blocks)
+        for _ in 0..(32 * total_blocks) { buf.push(0.0) }
+        core_sb.push(move buf)
+        activities.push(coding.channels[ch].subband_activity)
+    }
+    let lfe_decimated: Vec<f64> = []
+    let ssc_list = Vec.with_capacity<u8>(coding.subframes.to_u64())
+    let psc_list = Vec.with_capacity<u8>(coding.subframes.to_u64())
+    let drc_gains: Vec<(u64, u64, f64)> = []
+    let empty_src: Vec<Vec<f64>> = []
+    let block_off: u64 = 0
+    for _sf in 0..coding.subframes.to_u64() {
+        let side = parse_subframe_side_info(
+            core_be, mut pos, coding.channels, true, 0, 0, header.dynf, header.cpf, activities,
+        )?
+        let ssc = side.ssc
+        let psc = side.psc
+        let dynrange = side.dynrange
+        ssc_list.push(ssc)
+        psc_list.push(psc)
+        let sf_blocks = ssc.to_u64() * 8 + psc.to_u64()
+        if block_off + sf_blocks > total_blocks {
+            fail .Malformed
+        }
+        let sf_sb = Vec.with_capacity<Vec<f64>>(nch)
+        for _ in 0..nch {
+            let b = Vec.with_capacity<f64>(32 * sf_blocks)
+            for _ in 0..(32 * sf_blocks) { b.push(0.0) }
+            sf_sb.push(move b)
+        }
+        decode_subframe_audio(
+            core_be, mut pos, coding.channels, side, header.is_lossless_quant(),
+            header.aspf, header.lff, dec.config.vq_codebooks, mut staged_adpcm_core, 0,
+            empty_src, activities, mut sf_sb, sf_blocks, mut lfe_decimated,
+        )?
+        apply_sumdiff_subbands(header, mut sf_sb, sf_blocks, 32, sf_blocks)
+        for ch in 0..nch {
+            for sb in 0..32u64 {
+                let src_base = sb * sf_blocks
+                let dst_base = sb * total_blocks + block_off
+                for t in 0..sf_blocks {
+                    core_sb[ch][dst_base + t] = sf_sb[ch][src_base + t]
+                }
+            }
+        }
+        if dec.config.apply_drc {
+            if dynrange is .Some(dc) {
+                drc_gains.push((block_off, sf_blocks, drc_linear_gain(dc)))
+            }
+        }
+        block_off += sf_blocks
+    }
+    if block_off != total_blocks {
+        fail .Malformed
+    }
+    // §5.6 Optional information (TIMES, AUXCT/AUXD, OCRC)
+    if header.timef {
+        let _times = read_u32_bits(core_be, mut pos, 32)?
+    }
+    if header.auxf {
+        let aux_ct = read_u8_bits(core_be, mut pos, 6)?.to_u64()
+        pos.align_byte()
+        if aux_ct > 0 {
+            let aux_off = pos.bit_offset / 8
+            if aux_off > core_be.len() || core_be.len() - aux_off < aux_ct {
+                fail .Truncated
+            }
+            if dec.config.preserve_side_data {
+                push_side_data_slice(
+                    mut side_data, mut used_side_bytes, .Opaque, SIDE_DATA_AUX, core_be, aux_off, aux_ct, limits,
+                )?
+            }
+            pos.bit_offset += aux_ct * 8
+        }
+    }
+    if header.cpf && header.dynf {
+        let _ocrc = read_u16_bits(core_be, mut pos, 16)?
+    }
+    let after_core_byte = (pos.bit_offset + 7) / 8
+
+    // Check for X96 (in-core or ExSS), XCH (in-core), and XXCH (in-core or ExSS).
+    let parsed_exss: Option<ExssHeader> = .None
+    let parsed_x96: Option<X96Header> = .None
+    let parsed_xch: Option<XchHeader> = .None
+    let parsed_xxch: Option<XxchHeader> = .None
+    let x96_sb: Option<Vec<Vec<f64>>> = .None
+    let x96_sbs: u8 = 32
+    let x96_active = false
+
+    let exss_xxch_slice: Option<ExssSlice> = .None
+    let exss_x96_slice: Option<ExssSlice> = .None
+    if exss_info is .Some(ei) {
+        exss_xxch_slice = find_exss_xxch_slice(ei.1, ei.0)
+        exss_x96_slice = find_exss_x96_slice(ei.1, ei.0)
+        parsed_exss = .Some(move ei.1)
+    }
+
+    if dec.config.decode_extensions {
+        // 1. X96 (prefer ExSS X96 if present, else in-core X96)
+        if exss_x96_slice is .Some(sl) {
+            if sl.offset > full_packet.len() || full_packet.len() - sl.offset < sl.size {
+                fail .Truncated
+            }
+            let x96_slice = full_packet[sl.offset..(sl.offset + sl.size)]
+            let xh = parse_x96_header(x96_slice, 0, true, coding.prim_channels, limits)?
+            if xh.revno >= 1 && xh.revno <= 8 && xh.channel_set_channels[0] == coding.prim_channels {
+                if header.sample_rate > limits.max_sample_rate / 2 {
+                    fail .LimitExceeded
+                }
+                if core_total_ch * total_blocks * 256 > limits.max_frame_bytes {
+                    fail .LimitExceeded
+                }
+                let (sb96, sbs96) = decode_x96_subbands(
+                    x96_slice, 0, xh, header, ssc_list, psc_list,
+                    total_blocks, dec.config.vq_codebooks, mut staged_adpcm_x96, mut staged_noise,
+                )?
+                x96_sb = .Some(move sb96)
+                x96_sbs = sbs96
+                x96_active = true
+                parsed_x96 = .Some(move xh)
+            }
+        } else if header.ext_audio && header.ext_audio_id == 2 {
+            if find_in_core_extension(core_be, after_core_byte, 2) is .Some(xoff) {
+                let x96_slice = core_be[xoff..core_be.len()]
+                let xh = parse_x96_header(x96_slice, 0, false, coding.prim_channels, limits)?
+                if xh.revno >= 1 && xh.revno <= 8 {
+                    if header.sample_rate > limits.max_sample_rate / 2 {
+                        fail .LimitExceeded
+                    }
+                    if core_total_ch * total_blocks * 256 > limits.max_frame_bytes {
+                        fail .LimitExceeded
+                    }
+                    let (sb96, sbs96) = decode_x96_subbands(
+                        x96_slice, 0, xh, header, ssc_list, psc_list,
+                        total_blocks, dec.config.vq_codebooks, mut staged_adpcm_x96, mut staged_noise,
+                    )?
+                    x96_sb = .Some(move sb96)
+                    x96_sbs = sbs96
+                    x96_active = true
+                    parsed_x96 = .Some(move xh)
+                }
+            }
+        }
+    }
+
+    // Synthesize core primary channels using staged QMF states.
+    let out_rate: u32 = if x96_active { header.sample_rate * 2 } else { header.sample_rate }
+    let samples_per_block: u64 = if x96_active { 64 } else { 32 }
+    let out_samples = total_blocks * samples_per_block
+    let primary_pcm = Vec.with_capacity<Vec<f64>>(nch)
+    let staged_qmf32: Option<Vec<Qmf32State>> = .None
+    let staged_qmf64: Option<Vec<Qmf64State>> = .None
+    if x96_active {
+        let .Some(sb96_all) = move x96_sb else { fail .Malformed }
+        let q64 = clone_qmf64_vec(dec.qmf64, nch)
+        for ch in 0..nch {
+            let pcm = Vec.with_capacity<f64>(out_samples)
+            for _ in 0..out_samples { pcm.push(0.0) }
+            let qstate = swap_qmf64(mut q64, ch, Qmf64State.new())
+            let vec64: [f64; 64] = [0.0; 64]
+            for t in 0..total_blocks {
+                for b in 0..32u64 {
+                    vec64[b] = core_sb[ch][b * total_blocks + t]
+                }
+                for b in 32..64u64 {
+                    vec64[b] = if b >= x96_sbs.to_u64() { sb96_all[ch][b * total_blocks + t] } else { 0.0 }
+                }
+                qstate.step(dec.cos64, vec64, 64, mut pcm, t * 64)
+            }
+            let _ = swap_qmf64(mut q64, ch, move qstate)
+            primary_pcm.push(move pcm)
+        }
+        staged_qmf64 = .Some(move q64)
+    } else {
+        let q32 = clone_qmf32_vec(dec.qmf32, nch)
+        for ch in 0..nch {
+            let pcm = Vec.with_capacity<f64>(out_samples)
+            for _ in 0..out_samples { pcm.push(0.0) }
+            let eff_subs = effective_subbands(coding.channels[ch], activities)
+            let qstate = swap_qmf32(mut q32, ch, Qmf32State.new())
+            let vec32: [f64; 32] = [0.0; 32]
+            for t in 0..total_blocks {
+                for b in 0..eff_subs {
+                    vec32[b] = core_sb[ch][b * total_blocks + t]
+                }
+                qstate.step(dec.cos32, vec32, eff_subs, header.filts, mut pcm, t * 32)
+            }
+            let _ = swap_qmf32(mut q32, ch, move qstate)
+            primary_pcm.push(move pcm)
+        }
+        staged_qmf32 = .Some(move q32)
+    }
+    // Synthesize LFE if present (plus 2x Table 6-11 FIR when X96 active).
+    let lfe_vec: Vec<f64> = []
+    if has_lfe {
+        let base_lfe = Vec.with_capacity<f64>(total_blocks * 32)
+        staged_lfe.interpolate(lfe_decimated, header.lff == 1, mut base_lfe)
+        if x96_active {
+            let hi_lfe = Vec.with_capacity<f64>(out_samples)
+            staged_lfe2x.upsample(base_lfe, mut hi_lfe)
+            lfe_vec = move hi_lfe
+        } else {
+            lfe_vec = move base_lfe
+        }
+    }
+    // Decode channel extensions (XXCH or XCH) when running at core sample rate.
+    let ext_channels: Vec<(u8, Vec<f64>)> = []
+    let override_core_mask: Option<u32> = .None
+    let staged_ext_qmf32: Option<Vec<Qmf32State>> = .None
+    if dec.config.decode_extensions && !x96_active {
+        if exss_xxch_slice is .Some(sl) {
+            if sl.offset > full_packet.len() || full_packet.len() - sl.offset < sl.size {
+                fail .Truncated
+            }
+            let xx_slice = full_packet[sl.offset..(sl.offset + sl.size)]
+            let xxh = parse_xxch_header(xx_slice, 0, limits)?
+            let eq = clone_qmf32_vec(dec.ext_qmf32, 0)
+            let dec_ext = decode_xxch_block(
+                xx_slice, 0, xxh, header, ssc_list, psc_list,
+                dec.config.vq_codebooks, mut staged_adpcm_core, dec.cos32,
+                mut eq, mut primary_pcm, mut lfe_vec, limits,
+            )?
+            staged_ext_qmf32 = .Some(move eq)
+            ext_channels = move dec_ext.channels
+            override_core_mask = dec_ext.override_core_mask
+            parsed_xxch = .Some(move xxh)
+        } else if header.ext_audio && header.ext_audio_id == 6 {
+            if find_in_core_extension(core_be, after_core_byte, 6) is .Some(xoff) {
+                let xx_slice = core_be[xoff..core_be.len()]
+                let xxh = parse_xxch_header(xx_slice, 0, limits)?
+                let eq = clone_qmf32_vec(dec.ext_qmf32, 0)
+                let dec_ext = decode_xxch_block(
+                    xx_slice, 0, xxh, header, ssc_list, psc_list,
+                    dec.config.vq_codebooks, mut staged_adpcm_core, dec.cos32,
+                    mut eq, mut primary_pcm, mut lfe_vec, limits,
+                )?
+                staged_ext_qmf32 = .Some(move eq)
+                ext_channels = move dec_ext.channels
+                override_core_mask = dec_ext.override_core_mask
+                parsed_xxch = .Some(move xxh)
+            }
+        } else if header.ext_audio && header.ext_audio_id == 0 {
+            if find_in_core_extension(core_be, after_core_byte, 0) is .Some(xoff) {
+                let xch_slice = core_be[xoff..core_be.len()]
+                let xh = parse_xch_header(xch_slice, 0, header.cpf, limits)?
+                let new_total_ch = core_total_ch + xh.channels_count.to_u64()
+                if new_total_ch > limits.max_channels.to_u64() {
+                    fail .LimitExceeded
+                }
+                if total_blocks > 0 && new_total_ch * 128 > limits.max_frame_bytes / total_blocks {
+                    fail .LimitExceeded
+                }
+                let eq = clone_qmf32_vec(dec.ext_qmf32, xh.channels_count.to_u64())
+                let xpos = media.bitstream.BitPos { bit_offset: xh.data_bit_offset }
+                let x_pcm = decode_ext_channel_set_pcm(
+                    xch_slice, mut xpos, xh.channels, ssc_list, psc_list, header,
+                    dec.config.vq_codebooks, mut staged_adpcm_core, 8, dec.cos32,
+                    mut eq, 0,
+                )?
+                staged_ext_qmf32 = .Some(move eq)
+                let x_mut = move x_pcm
+                for c in 0..x_mut.len() {
+                    let ch_vec = swap_vec_f64(mut x_mut, c, [])
+                    if c == 0 && header.is_es_matrix {
+                        undo_xch_es_downmix(header.amode, mut primary_pcm, ch_vec, out_samples)
+                    }
+                    // XCH channel 0 is Cs (Table 6-22 bit 6).
+                    ext_channels.push(((6 + c).to_u8(), move ch_vec))
+                }
+                parsed_xch = .Some(move xh)
+            }
+        }
+    }
+    // Apply per-subframe DRC gain if requested.
+    if dec.config.apply_drc && !drc_gains.is_empty() {
+        for g_idx in 0..drc_gains.len() {
+            let entry = drc_gains[g_idx]
+            let s0 = entry.0 * samples_per_block
+            let s1 = (entry.0 + entry.1) * samples_per_block
+            let g = entry.2
+            for ch in 0..primary_pcm.len() {
+                for s in s0..s1 { primary_pcm[ch][s] = primary_pcm[ch][s] * g }
+            }
+            for ch in 0..ext_channels.len() {
+                for s in s0..s1 { ext_channels[ch].1[s] = ext_channels[ch].1[s] * g }
+            }
+            if has_lfe {
+                for s in s0..s1 {
+                    if s < lfe_vec.len() { lfe_vec[s] = lfe_vec[s] * g }
+                }
+            }
+        }
+    }
+    let lfe_pcm: Option<Vec<f64>> = if has_lfe { .Some(move lfe_vec) } else { .None }
+    let (layout, ordered) = reorder_channels_smpte(
+        header.amode, move primary_pcm, move lfe_pcm, move ext_channels, override_core_mask,
+    )
+    let frame = pack_f32p_frame(ordered, out_samples, out_rate, layout, timing, move side_data, limits)?
+
+    // Commit staged state and metadata headers only after all fallible steps succeeded.
+    if move staged_qmf32 is .Some(q32) { dec.qmf32 = move q32 }
+    if move staged_qmf64 is .Some(q64) { dec.qmf64 = move q64 }
+    if move staged_ext_qmf32 is .Some(eq) { dec.ext_qmf32 = move eq }
+    dec.lfe = staged_lfe
+    dec.lfe2x = staged_lfe2x
+    dec.adpcm_core = move staged_adpcm_core
+    dec.adpcm_x96 = move staged_adpcm_x96
+    dec.x96_noise_state = staged_noise
+    dec.last_header = .Some(header)
+    dec.last_exss = move parsed_exss
+    dec.last_xch = move parsed_xch
+    dec.last_xxch = move parsed_xxch
+    dec.last_x96 = move parsed_x96
+    frame
 }

@@ -1,0 +1,682 @@
+/// DTS core subframe/subsubframe side-information parsing and sample reconstruction
+/// (ETSI TS 102 114 §5.4–5.5, Annex C.2.1–C.2.3).
+namespace media.audio.dts
+
+/// Expected flat length of the ETSI TS 102 114 clause D.10.1 ADPCM VQ codebook (`4096 * 4`).
+pub const ADPCM_VQ_LEN: u64 = 16_384
+
+/// Expected flat length of the ETSI TS 102 114 clause D.10.2 high-frequency VQ codebook (`1024 * 32`).
+pub const HF_VQ_LEN: u64 = 32_768
+
+/// Optional caller-supplied ETSI TS 102 114 clause D.10 vector-quantization codebooks.
+///
+/// The public ETSI TS 102 114 PDF explicitly omits these two large tables ("Due to its extensive
+/// size, this table is not included here"). To keep `blood-media` strictly clean-room with zero
+/// copyleft table copying, neither table is bundled inline. When a frame activates ADPCM
+/// (`prediction_mode == 1`) or high-frequency VQ (`vq_start_subband < subband_activity`, or X96
+/// `ABITS96 == 1`) without the corresponding codebook populated here, decoding honestly fails
+/// with `Error.Unsupported` rather than emitting silent or corrupted PCM.
+pub struct VqCodebooks {
+    /// 4096 vectors of 4 signed Q13 ADPCM coefficients (`value = entry / 8192.0`), or empty.
+    priv adpcm_q13: Vec<i16>
+    /// 1024 vectors of 32 signed Q4 high-frequency subband samples (`value = entry / 16.0`), or empty.
+    priv hf_q4: Vec<i8>
+}
+
+/// Creates an empty `VqCodebooks` (no D.10.1 or D.10.2 tables installed).
+pub fn VqCodebooks.empty() -> VqCodebooks {
+    VqCodebooks { adpcm_q13: [], hf_q4: [] }
+}
+
+/// Validates and wraps caller-supplied D.10.1 (`adpcm_q13`) and D.10.2 (`hf_q4`) codebooks.
+/// Each table must be either empty or exact length (`ADPCM_VQ_LEN` / `HF_VQ_LEN`).
+pub fn VqCodebooks.from_raw(
+    move adpcm_q13: Vec<i16>,
+    move hf_q4: Vec<i8>,
+) -> VqCodebooks fails { media.core.Error } {
+    if !adpcm_q13.is_empty() && adpcm_q13.len() != ADPCM_VQ_LEN {
+        fail .InvalidArgument
+    }
+    if !hf_q4.is_empty() && hf_q4.len() != HF_VQ_LEN {
+        fail .InvalidArgument
+    }
+    VqCodebooks { adpcm_q13: move adpcm_q13, hf_q4: move hf_q4 }
+}
+
+/// Returns a read-only view of the installed D.10.1 Q13 ADPCM table (empty or 16,384 entries).
+pub fn VqCodebooks.adpcm_q13(vq: VqCodebooks) -> [i16] {
+    vq.adpcm_q13
+}
+
+/// Returns a read-only view of the installed D.10.2 Q4 high-frequency VQ table (empty or 32,768 entries).
+pub fn VqCodebooks.hf_q4(vq: VqCodebooks) -> [i8] {
+    vq.hf_q4
+}
+
+/// True when the 4096x4 ADPCM prediction codebook is installed.
+pub fn VqCodebooks.has_adpcm(vq: VqCodebooks) -> bool {
+    vq.adpcm_q13.len() == ADPCM_VQ_LEN
+}
+
+/// True when the 1024x32 high-frequency subband codebook is installed.
+pub fn VqCodebooks.has_hf_vq(vq: VqCodebooks) -> bool {
+    vq.hf_q4.len() == HF_VQ_LEN
+}
+
+/// Deep-copies `VqCodebooks` (non-`Copy`).
+priv fn clone_vq_codebooks(vq: VqCodebooks) -> VqCodebooks {
+    let a = Vec.with_capacity<i16>(vq.adpcm_q13.len())
+    for i in 0..vq.adpcm_q13.len() { a.push(vq.adpcm_q13[i]) }
+    let h = Vec.with_capacity<i8>(vq.hf_q4.len())
+    for i in 0..vq.hf_q4.len() { h.push(vq.hf_q4[i]) }
+    VqCodebooks { adpcm_q13: move a, hf_q4: move h }
+}
+
+/// Persistent 4-tap ADPCM reconstruction history per `(channel, subband)`.
+/// Stored flat as `hist[((ch * max_bands) + sb) * 4 + k]` with `k = 3` most recent.
+priv struct AdpcmHistory {
+    priv max_channels: u64
+    priv max_bands: u64
+    priv hist: Vec<f64>
+}
+
+priv fn adpcm_new(max_channels: u64, max_bands: u64) -> AdpcmHistory {
+    let total = max_channels * max_bands * 4
+    let hist = Vec.with_capacity<f64>(total)
+    for _ in 0..total { hist.push(0.0) }
+    AdpcmHistory { max_channels, max_bands, hist: move hist }
+}
+
+priv fn adpcm_reset(mut h: AdpcmHistory) {
+    for elem in mut h.hist { elem = 0.0 }
+}
+
+priv fn adpcm_clone(h: AdpcmHistory) -> AdpcmHistory {
+    let hist = Vec.with_capacity<f64>(h.hist.len())
+    for i in 0..h.hist.len() { hist.push(h.hist[i]) }
+    AdpcmHistory { max_channels: h.max_channels, max_bands: h.max_bands, hist: move hist }
+}
+
+priv fn adpcm_ensure(mut h: AdpcmHistory, channels: u64, bands: u64) {
+    if channels <= h.max_channels && bands <= h.max_bands {
+        return
+    }
+    let new_ch = if channels > h.max_channels { channels } else { h.max_channels }
+    let new_sb = if bands > h.max_bands { bands } else { h.max_bands }
+    let total = new_ch * new_sb * 4
+    let next = Vec.with_capacity<f64>(total)
+    for _ in 0..total { next.push(0.0) }
+    for ch in 0..h.max_channels {
+        for sb in 0..h.max_bands {
+            let old_base = (ch * h.max_bands + sb) * 4
+            let new_base = (ch * new_sb + sb) * 4
+            for k in 0..4u64 {
+                next[new_base + k] = h.hist[old_base + k]
+            }
+        }
+    }
+    h.max_channels = new_ch
+    h.max_bands = new_sb
+    h.hist = move next
+}
+
+/// Applies 4-tap inverse ADPCM (Annex C.2.2) in place on `buf[base..base+count]` and updates history.
+/// If `use_prediction` is false, only refreshes history with the trailing 4 samples.
+priv fn adpcm_apply_band(
+    mut h: AdpcmHistory,
+    ch: u64,
+    sb: u64,
+    mut buf: Vec<f64>,
+    base: u64,
+    count: u64,
+    use_prediction: bool,
+    pvq_idx: u16,
+    vq: VqCodebooks,
+) fails { media.core.Error } {
+    if count == 0 {
+        return
+    }
+    let hb = (ch * h.max_bands + sb) * 4
+    if !use_prediction {
+        for m in 0..count {
+            h.hist[hb] = h.hist[hb + 1]
+            h.hist[hb + 1] = h.hist[hb + 2]
+            h.hist[hb + 2] = h.hist[hb + 3]
+            h.hist[hb + 3] = buf[base + m]
+        }
+        return
+    }
+    if !vq.has_adpcm() {
+        fail .Unsupported
+    }
+    let cb = pvq_idx.to_u64() * 4
+    let c0 = vq.adpcm_q13[cb].to_f64() / 8192.0
+    let c1 = vq.adpcm_q13[cb + 1].to_f64() / 8192.0
+    let c2 = vq.adpcm_q13[cb + 2].to_f64() / 8192.0
+    let c3 = vq.adpcm_q13[cb + 3].to_f64() / 8192.0
+    let h0 = h.hist[hb]
+    let h1 = h.hist[hb + 1]
+    let h2 = h.hist[hb + 2]
+    let h3 = h.hist[hb + 3]
+    for m in 0..count {
+        let pred = c0 * h3 + c1 * h2 + c2 * h1 + c3 * h0
+        let y = buf[base + m] + pred
+        buf[base + m] = y
+        h0 = h1
+        h1 = h2
+        h2 = h3
+        h3 = y
+    }
+    h.hist[hb] = h0
+    h.hist[hb + 1] = h1
+    h.hist[hb + 2] = h2
+    h.hist[hb + 3] = h3
+}
+
+/// Decodes a 4-element unsigned block code into 4 signed quantization indices (Annex C.2.1).
+pub fn decode_block_code(code: u32, levels: u32) -> [i32; 4] fails { media.core.Error } {
+    if levels == 0 || (levels & 1) == 0 {
+        fail .InvalidArgument
+    }
+    let half = ((levels - 1) / 2).to_i32()
+    let rem = code
+    let out: [i32; 4] = [0; 4]
+    for i in 0..4u64 {
+        out[i] = (rem % levels).to_i32() - half
+        rem = rem / levels
+    }
+    if rem != 0 {
+        fail .Malformed
+    }
+    out
+}
+
+/// Per-subframe side information unpacked for a channel set (Core, XCH, or XXCH).
+priv struct SubframeSideInfo {
+    priv ssc: u8
+    priv psc: u8
+    /// `pmode[ch * 32 + sb]`
+    priv pmode: Vec<u8>
+    /// `pvq[ch * 32 + sb]`
+    priv pvq: Vec<u16>
+    /// `abits[ch * 32 + sb]`
+    priv abits: Vec<u8>
+    /// `tmode[ch * 32 + sb]`
+    priv tmode: Vec<u8>
+    /// `scales[(ch * 32 + sb) * 2 + part]`
+    priv scales: Vec<u32>
+    /// `joint_scales[ch * 32 + sb]`
+    priv joint_scales: Vec<f64>
+    priv dynrange: Option<u8>
+    priv sicrc: Option<u16>
+}
+
+/// Reads one scale-factor index using selector `shuff` (`0..=6`, Table 5-24).
+priv fn read_scale_symbol(
+    shuff: u8,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+) -> i32 fails { media.core.Error } {
+    if shuff < 5 {
+        huff_decode(huff_book_scale(shuff), data, mut pos)?
+    } else if shuff == 5 {
+        read_u8_bits(data, mut pos, 6)?.to_i32()
+    } else if shuff == 6 {
+        read_u8_bits(data, mut pos, 7)?.to_i32()
+    } else {
+        fail .Malformed
+    }
+}
+
+/// Resolves a signed scale-factor index against `RMS_SCALE_7` (`is_7bit`) or `RMS_SCALE_6`.
+priv fn lookup_rms_scale(index: i32, is_7bit: bool) -> u32 fails { media.core.Error } {
+    if index < 0 {
+        fail .Malformed
+    }
+    let idx = index.to_u64()
+    if is_7bit {
+        if idx >= RMS_SCALE_7.len() {
+            fail .Malformed
+        }
+        RMS_SCALE_7[idx]
+    } else {
+        if idx >= RMS_SCALE_6.len() {
+            fail .Malformed
+        }
+        RMS_SCALE_6[idx]
+    }
+}
+
+/// Unpacks side information for one subframe of a channel set (Core §5.4.1, XCH §6.3.3.1, XXCH §6.4.3.1).
+/// When `is_core == true`, reads `SSC` (2) and `PSC` (3) and optional `DYNF` (8).
+/// Otherwise reuses `core_ssc` and `core_psc`.
+priv fn parse_subframe_side_info(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    channels: [ChannelCoding],
+    is_core: bool,
+    core_ssc: u8,
+    core_psc: u8,
+    dynf: bool,
+    cpf: bool,
+    source_activities: [u8],
+) -> SubframeSideInfo fails { media.core.Error } {
+    let nch = channels.len()
+    let (ssc, psc): (u8, u8) = if is_core {
+        let s = read_u8_bits(data, mut pos, 2)? + 1
+        let p = read_u8_bits(data, mut pos, 3)?
+        (s, p)
+    } else {
+        (core_ssc, core_psc)
+    }
+    let cells = nch * 32
+    let pmode = Vec.with_capacity<u8>(cells)
+    let pvq = Vec.with_capacity<u16>(cells)
+    let abits = Vec.with_capacity<u8>(cells)
+    let tmode = Vec.with_capacity<u8>(cells)
+    let scales = Vec.with_capacity<u32>(cells * 2)
+    let joint_scales = Vec.with_capacity<f64>(cells)
+    for _ in 0..cells {
+        pmode.push(0)
+        pvq.push(0)
+        abits.push(0)
+        tmode.push(0)
+        scales.push(0)
+        scales.push(0)
+        joint_scales.push(0.0)
+    }
+    // PMODE
+    for ch in 0..nch {
+        let nsubs = channels[ch].subband_activity.to_u64()
+        let base = ch * 32
+        for n in 0..nsubs {
+            pmode[base + n] = read_u8_bits(data, mut pos, 1)?
+        }
+    }
+    // PVQ
+    for ch in 0..nch {
+        let nsubs = channels[ch].subband_activity.to_u64()
+        let base = ch * 32
+        for n in 0..nsubs {
+            if pmode[base + n] != 0 {
+                pvq[base + n] = read_u16_bits(data, mut pos, 12)?
+            }
+        }
+    }
+    // ABITS
+    for ch in 0..nch {
+        let nvq = channels[ch].vq_start_subband.to_u64()
+        let bh = channels[ch].bitalloc_huffman
+        let base = ch * 32
+        for n in 0..nvq {
+            let v: i32 = if bh < 5 {
+                // Table A12..E12 encodes ABITS 1..=12 directly.
+                huff_decode(huff_book_bitalloc(bh), data, mut pos)?
+            } else if bh == 5 {
+                read_u8_bits(data, mut pos, 4)?.to_i32()
+            } else if bh == 6 {
+                read_u8_bits(data, mut pos, 5)?.to_i32()
+            } else {
+                fail .Malformed
+            }
+            if v < 0 || v > 26 {
+                fail .Malformed
+            }
+            abits[base + n] = v.to_u8()
+        }
+    }
+    // TMODE (only when nSSC > 1)
+    if ssc > 1 {
+        for ch in 0..nch {
+            let nvq = channels[ch].vq_start_subband.to_u64()
+            let th = channels[ch].transient_huffman
+            let base = ch * 32
+            for n in 0..nvq {
+                if abits[base + n] > 0 {
+                    let tm = huff_decode(huff_book_tmode(th), data, mut pos)?
+                    if tm < 0 || tm > 3 {
+                        fail .Malformed
+                    }
+                    tmode[base + n] = tm.to_u8()
+                }
+            }
+        }
+    }
+    // SCALES
+    for ch in 0..nch {
+        let nvq = channels[ch].vq_start_subband.to_u64()
+        let nsubs = channels[ch].subband_activity.to_u64()
+        let sh = channels[ch].scale_factor_huffman
+        let is_7bit = sh == 6
+        let acc: i32 = 0
+        let base = ch * 32
+        for n in 0..nvq {
+            if abits[base + n] > 0 {
+                let sym = read_scale_symbol(sh, data, mut pos)?
+                acc = if sh < 5 { acc + sym } else { sym }
+                scales[(base + n) * 2] = lookup_rms_scale(acc, is_7bit)?
+                if tmode[base + n] > 0 {
+                    let sym2 = read_scale_symbol(sh, data, mut pos)?
+                    acc = if sh < 5 { acc + sym2 } else { sym2 }
+                    scales[(base + n) * 2 + 1] = lookup_rms_scale(acc, is_7bit)?
+                }
+            }
+        }
+        for n in nvq..nsubs {
+            let sym = read_scale_symbol(sh, data, mut pos)?
+            acc = if sh < 5 { acc + sym } else { sym }
+            scales[(base + n) * 2] = lookup_rms_scale(acc, is_7bit)?
+        }
+    }
+    // JOIN_SHUFF
+    let jshuff = Vec.with_capacity<u8>(nch)
+    for ch in 0..nch {
+        if channels[ch].joint_intensity > 0 {
+            let js = read_u8_bits(data, mut pos, 3)?
+            if js == 7 {
+                fail .Malformed
+            }
+            jshuff.push(js)
+        } else {
+            jshuff.push(0)
+        }
+    }
+    // JOIN_SCALES (non-differential, biased by +64 into clause D.3 table 0..=128)
+    for ch in 0..nch {
+        let jx = channels[ch].joint_intensity
+        if jx > 0 {
+            let src = (jx - 1).to_u64()
+            if src >= source_activities.len() {
+                fail .Malformed
+            }
+            let src_subs = source_activities[src].to_u64()
+            let cur_subs = channels[ch].subband_activity.to_u64()
+            let js = jshuff[ch]
+            let base = ch * 32
+            if cur_subs < src_subs {
+                for n in cur_subs..src_subs {
+                    let sym = read_scale_symbol(js, data, mut pos)?
+                    let idx = sym + 64
+                    if idx < 0 || idx.to_u64() >= JOINT_SCALE.len() {
+                        fail .Malformed
+                    }
+                    joint_scales[base + n] = JOINT_SCALE[idx.to_u64()]
+                }
+            }
+        }
+    }
+    let dynrange: Option<u8> = if is_core && dynf {
+        .Some(read_u8_bits(data, mut pos, 8)?)
+    } else {
+        .None
+    }
+    let sicrc: Option<u16> = if cpf {
+        .Some(read_u16_bits(data, mut pos, 16)?)
+    } else {
+        .None
+    }
+    SubframeSideInfo {
+        ssc
+        psc
+        pmode: move pmode
+        pvq: move pvq
+        abits: move abits
+        tmode: move tmode
+        scales: move scales
+        joint_scales: move joint_scales
+        dynrange
+        sicrc
+    }
+}
+
+/// Decodes `count` (`1..=8`) quantized integer indices for one subband using `abits` and `sel`.
+priv fn read_quant_samples(
+    abits: u8,
+    sel: u8,
+    count: u64,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    mut out: [i32; 8],
+) fails { media.core.Error } {
+    if abits == 0 {
+        for m in 0..count { out[m] = 0 }
+        return
+    }
+    if abits <= 10 {
+        let num_huff = QUANT_HUFF_COUNT[(abits - 1).to_u64()]
+        if sel < num_huff {
+            let book = huff_book_quant(abits, sel)
+            for m in 0..count {
+                out[m] = huff_decode(book, data, mut pos)?
+            }
+            return
+        }
+        if abits <= 7 {
+            let levels = BLOCK_CODE_LEVELS[(abits - 1).to_u64()]
+            let bits = BLOCK_CODE_BITS[(abits - 1).to_u64()]
+            let nblocks = (count + 3) / 4
+            let dst: u64 = 0
+            for _ in 0..nblocks {
+                let code = read_u32_bits(data, mut pos, bits)?
+                let quad = decode_block_code(code, levels)?
+                for k in 0..4u64 {
+                    if dst < count {
+                        out[dst] = quad[k]
+                        dst += 1
+                    }
+                }
+            }
+            return
+        }
+    }
+    // Linear two's-complement PCM (NFE): ABITS 8..=26 -> (ABITS - 3) bits (5..=23 bits; spec max 24).
+    let bw = abits - 3
+    for m in 0..count {
+        out[m] = read_i32_signed(data, mut pos, bw)?
+    }
+}
+
+/// Decodes one subframe's audio data arrays (HF VQ, optional LFE, subsubframes + partial subsubframe,
+/// inverse ADPCM, and joint intensity reconstruction) into `subbands[ch][sb * stride + t]`
+/// (for `t` in `0..subframe_blocks`, where `subframe_blocks = ssc * 8 + psc`).
+///
+/// Returns `(dynrange, effective_activities)` and appends decimated scaled LFE samples to `lfe_out`.
+priv fn decode_subframe_audio(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    channels: [ChannelCoding],
+    side: SubframeSideInfo,
+    is_lossless_quant: bool,
+    aspf: bool,
+    lff: u8,
+    vq: VqCodebooks,
+    mut adpcm: AdpcmHistory,
+    adpcm_ch_offset: u64,
+    source_subbands: [Vec<f64>],
+    source_activities: [u8],
+    mut subbands: Vec<Vec<f64>>,
+    stride: u64,
+    mut lfe_decimated: Vec<f64>,
+) fails { media.core.Error } {
+    let nch = channels.len()
+    let ssc = side.ssc.to_u64()
+    let psc = side.psc.to_u64()
+    let total_t = ssc * 8 + psc
+    // 1. High-frequency VQ subbands (10-bit index per subband, 32 samples in D.10.2).
+    for ch in 0..nch {
+        let nvq = channels[ch].vq_start_subband.to_u64()
+        let nsubs = channels[ch].subband_activity.to_u64()
+        let base = ch * 32
+        for n in nvq..nsubs {
+            let vq_idx = read_u16_bits(data, mut pos, 10)?.to_u64()
+            if !vq.has_hf_vq() {
+                fail .Unsupported
+            }
+            let scale = side.scales[(base + n) * 2].to_f64() / 16.0
+            let vbase = vq_idx * 32
+            let sbase = n * stride
+            let lim = if total_t < 32 { total_t } else { 32 }
+            for m in 0..lim {
+                subbands[ch][sbase + m] = vq.hf_q4[vbase + m].to_f64() * scale
+            }
+        }
+    }
+    // 2. LFE decimated samples (core only; lff == 0 for XCH/XXCH).
+    if lff > 0 {
+        let nlfe_full = 2 * lff.to_u64() * ssc
+        let nlfe_part = (2 * lff.to_u64() * psc + 7) / 8
+        let nlfe = nlfe_full + nlfe_part
+        let raw_lfe = Vec.with_capacity<i32>(nlfe)
+        for _ in 0..nlfe {
+            raw_lfe.push(read_i32_signed(data, mut pos, 8)?)
+        }
+        let lfe_sc_idx = read_u8_bits(data, mut pos, 8)?.to_i32()
+        let lfe_scale = lookup_rms_scale(lfe_sc_idx, true)?.to_f64() * 0.035
+        for i in 0..nlfe {
+            lfe_decimated.push(raw_lfe[i].to_f64() * lfe_scale)
+        }
+    }
+    // 3. Normal subsubframes (8 subband samples each).
+    let inv_q22 = 1.0 / 4_194_304.0
+    for ssf in 0..ssc {
+        let t_off = ssf * 8
+        for ch in 0..nch {
+            let nvq = channels[ch].vq_start_subband.to_u64()
+            let base = ch * 32
+            for n in 0..nvq {
+                let ab = side.abits[base + n]
+                let sel: u8 = if ab >= 1 && ab <= 10 {
+                    channels[ch].quant_index_huffman[(ab - 1).to_u64()]
+                } else {
+                    0
+                }
+                let qvals: [i32; 8] = [0; 8]
+                read_quant_samples(ab, sel, 8, data, mut pos, mut qvals)?
+                if ab > 0 {
+                    let step_q22 = if is_lossless_quant {
+                        STEP_SIZE_LOSSLESS_Q22[ab.to_u64()]
+                    } else {
+                        STEP_SIZE_LOSSY_Q22[ab.to_u64()]
+                    }
+                    let tm = side.tmode[base + n].to_u64()
+                    let split = if tm == 0 { ssc } else { tm }
+                    let sc = if ssf < split {
+                        side.scales[(base + n) * 2]
+                    } else {
+                        side.scales[(base + n) * 2 + 1]
+                    }
+                    let adj = if ab <= 10 {
+                        SCALE_ADJ[channels[ch].scale_factor_adj_index[(ab - 1).to_u64()].to_u64()]
+                    } else {
+                        1.0
+                    }
+                    let gain = step_q22.to_f64() * inv_q22 * sc.to_f64() * adj
+                    let sbase = n * stride + t_off
+                    for m in 0..8u64 {
+                        subbands[ch][sbase + m] = qvals[m].to_f64() * gain
+                    }
+                }
+            }
+        }
+        if ssf == ssc - 1 || aspf {
+            let dsync = read_u16_bits(data, mut pos, 16)?
+            if dsync != SYNC_DSYNC {
+                fail .Malformed
+            }
+        }
+    }
+    // 4. Optional partial subsubframe (termination frames, psc in 1..=7).
+    if psc > 0 {
+        let t_off = ssc * 8
+        for ch in 0..nch {
+            let nvq = channels[ch].vq_start_subband.to_u64()
+            let base = ch * 32
+            for n in 0..nvq {
+                let ab = side.abits[base + n]
+                let sel: u8 = if ab >= 1 && ab <= 10 {
+                    channels[ch].quant_index_huffman[(ab - 1).to_u64()]
+                } else {
+                    0
+                }
+                let qvals: [i32; 8] = [0; 8]
+                read_quant_samples(ab, sel, psc, data, mut pos, mut qvals)?
+                if ab > 0 {
+                    let step_q22 = if is_lossless_quant {
+                        STEP_SIZE_LOSSLESS_Q22[ab.to_u64()]
+                    } else {
+                        STEP_SIZE_LOSSY_Q22[ab.to_u64()]
+                    }
+                    let tm = side.tmode[base + n]
+                    let sc = if tm > 0 {
+                        side.scales[(base + n) * 2 + 1]
+                    } else {
+                        side.scales[(base + n) * 2]
+                    }
+                    let adj = if ab <= 10 {
+                        SCALE_ADJ[channels[ch].scale_factor_adj_index[(ab - 1).to_u64()].to_u64()]
+                    } else {
+                        1.0
+                    }
+                    let gain = step_q22.to_f64() * inv_q22 * sc.to_f64() * adj
+                    let sbase = n * stride + t_off
+                    for m in 0..psc {
+                        subbands[ch][sbase + m] = qvals[m].to_f64() * gain
+                    }
+                }
+            }
+        }
+        let dsync = read_u16_bits(data, mut pos, 16)?
+        if dsync != SYNC_DSYNC {
+            fail .Malformed
+        }
+    }
+    // 5. Inverse ADPCM (4-tap, Annex C.2.2) across each active subband.
+    adpcm_ensure(mut adpcm, adpcm_ch_offset + nch, 32)
+    for ch in 0..nch {
+        let nsubs = channels[ch].subband_activity.to_u64()
+        let base = ch * 32
+        let ch_buf = swap_vec_f64(mut subbands, ch, [])
+        for n in 0..nsubs {
+            let use_pred = side.pmode[base + n] != 0
+            adpcm_apply_band(
+                mut adpcm, adpcm_ch_offset + ch, n, mut ch_buf, n * stride, total_t,
+                use_pred, side.pvq[base + n], vq,
+            )?
+        }
+        let _ = swap_vec_f64(mut subbands, ch, move ch_buf)
+    }
+    // 6. Joint intensity stereo reconstruction (Annex C.2.3).
+    // Uses `source_subbands` when copying from an earlier channel set (e.g. XCH/XXCH -> core),
+    // or from `subbands[src]` when `source_subbands` is empty (core internal).
+    let use_external_src = !source_subbands.is_empty()
+    for ch in 0..nch {
+        let jx = channels[ch].joint_intensity
+        if jx > 0 {
+            let src = (jx - 1).to_u64()
+            if src >= source_activities.len() {
+                fail .Malformed
+            }
+            if !use_external_src && src >= ch {
+                fail .Malformed
+            }
+            let cur_subs = channels[ch].subband_activity.to_u64()
+            let src_subs = source_activities[src].to_u64()
+            let base = ch * 32
+            if cur_subs < src_subs {
+                for n in cur_subs..src_subs {
+                    let jg = side.joint_scales[base + n]
+                    let sbase = n * stride
+                    if use_external_src {
+                        for m in 0..total_t {
+                            subbands[ch][sbase + m] = jg * source_subbands[src][sbase + m]
+                        }
+                    } else {
+                        for m in 0..total_t {
+                            subbands[ch][sbase + m] = jg * subbands[src][sbase + m]
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
