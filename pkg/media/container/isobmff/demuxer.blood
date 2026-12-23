@@ -1,0 +1,1162 @@
+/// Pure-Blood ISOBMFF / MP4 / MOV / M4A / 3GP / fMP4 / CMAF demuxer (`Mp4Demuxer`).
+namespace media.container
+
+priv const MP4_SOURCE_CHUNK_BYTES: u64 = 65_536
+
+/// Internal per-track parsed state retained by `Mp4Demuxer`.
+priv struct Mp4TrackState {
+    pub track_id: u32
+    pub stream_index: u32
+    pub handler: u32
+    pub timescale: u32
+    pub time_offset: i64
+    pub start_time: i64
+    pub next_raw_dts: i64
+    pub initial_media_time: u64
+    pub is_chapter_track: bool = false
+    pub roll_distances: Vec<i16>
+    pub roll_runs: Vec<Mp4SbgpEntry>
+    pub samples: Vec<Mp4Sample>
+    pub cursor: u64 = 0
+}
+
+/// Temporary raw `trak` parse output before cross-track resolution (`elst`, `tref/chap`, `moof`).
+priv struct Mp4ParsedTrack {
+    pub track_id: u32 = 0
+    pub tkhd_flags: u32 = 0
+    pub tkhd_width: u32 = 0
+    pub tkhd_height: u32 = 0
+    pub tkhd_matrix: Vec<u8>
+    pub handler: u32 = 0
+    pub timescale: u32 = 0
+    pub duration: u64 = 0
+    pub language: str = ""
+    pub handler_name: str = ""
+    pub edits: Vec<Mp4EditEntry>
+    pub chapter_refs: Vec<u32>
+    pub desc: Mp4SampleDesc
+    pub tables: Mp4SampleTables
+    pub tags: Vec<media.core.Tag>
+}
+
+/// Deferred top-level `moof` box range.
+@derive(Copy, Eq, Show)
+priv struct Mp4MoofSpan {
+    pub start: u64
+    pub body_start: u64
+    pub end: u64
+}
+
+/// Pure-Blood ISOBMFF demuxer supporting MP4, MOV, M4A/M4B, 3GP/3G2, and fragmented MP4 / CMAF.
+pub struct Mp4Demuxer {
+    priv options: DemuxOptions
+    priv data: Vec<u8>
+    priv meta: Info
+    priv brands: Mp4BrandInfo
+    priv movie_timescale: u32 = 0
+    priv movie_duration: u64 = 0
+    priv mehd_duration: Option<u64> = .None
+    priv is_fragmented: bool = false
+    priv fragment_count: u64 = 0
+    priv total_samples: u64 = 0
+    priv trexes: Vec<Mp4Trex>
+    priv tracks: Vec<Mp4TrackState>
+    priv index: SeekTable
+}
+
+/// Opens an `Mp4Demuxer` from an owned byte vector while enforcing `options.limits`.
+pub fn Mp4Demuxer.from_vec(move data: Vec<u8>, options: DemuxOptions) -> Mp4Demuxer fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), options.limits.max_output_bytes)?
+    mp4_demuxer_parse(move data, options)?
+}
+
+/// Opens an `Mp4Demuxer` from a `media.io.MemoryCursor` while enforcing `options.limits`.
+pub fn Mp4Demuxer.from_cursor(move cursor: media.io.MemoryCursor, options: DemuxOptions) -> Mp4Demuxer fails { media.core.Error } {
+    Mp4Demuxer.from_vec(move cursor.data, options)?
+}
+
+/// Reads an ISOBMFF stream from `media.io.Source` (bounded by `options.limits.max_output_bytes`)
+/// and opens an `Mp4Demuxer`. Works on both seekable and non-seekable sources.
+pub fn Mp4Demuxer.open_source(options: DemuxOptions) -> Mp4Demuxer needs { media.io.Source } fails { media.core.Error } {
+    let cap_hint: u64 = match media.io.Source.size() {
+        .Some(sz) => {
+            media.core.check_byte_limit(sz, options.limits.max_output_bytes)?
+            if sz < MP4_SOURCE_CHUNK_BYTES { sz } else { MP4_SOURCE_CHUNK_BYTES }
+        }
+        .None => 0
+    }
+    let buf = std.bytes.Bytes.with_capacity(cap_hint)
+    loop {
+        if buf.len() >= options.limits.max_output_bytes {
+            // Probe for 1 extra byte to distinguish exact-limit from over-limit.
+            let probe = std.bytes.Bytes.with_capacity(1)
+            let got = media.io.Source.read_some(1, mut probe)?
+            if got > 0 { fail .LimitExceeded }
+            break
+        }
+        let room = options.limits.max_output_bytes - buf.len()
+        let want = if room < MP4_SOURCE_CHUNK_BYTES { room } else { MP4_SOURCE_CHUNK_BYTES }
+        let got = media.io.Source.read_some(want, mut buf)?
+        if got == 0 { break }
+    }
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    Mp4Demuxer.from_vec(move raw, options)?
+}
+
+/// Appends a standalone fMP4/CMAF media segment (`styp`/`moof`/`mdat`) to a streaming `Mp4Demuxer`.
+/// Returns the number of newly indexed samples. Atomic on error: leaves `d` unchanged if parsing fails.
+pub fn Mp4Demuxer.append_fragment(mut d: Mp4Demuxer, fragment: [u8]) -> u64 fails { media.core.Error } {
+    if fragment.is_empty() {
+        return 0
+    }
+    let seg_base = d.data.len()
+    let new_len = mp4_checked_add_u64(seg_base, fragment.len())?
+    media.core.check_byte_limit(new_len, d.options.limits.max_output_bytes)?
+    // Validate top-level box framing on `fragment` before mutating `d.data`.
+    let spans: Vec<Mp4MoofSpan> = []
+    let p: u64 = 0
+    let top_boxes: u64 = 0
+    while p < fragment.len() {
+        top_boxes += 1
+        if top_boxes > d.options.limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let hdr = mp4_read_box_header(fragment, p, fragment.len())?
+        if hdr.box_type == MP4_MOOF {
+            spans.push(Mp4MoofSpan {
+                start: seg_base + hdr.start
+                body_start: seg_base + hdr.body_start()
+                end: seg_base + hdr.end
+            })
+        }
+        p = hdr.end
+    }
+    // Snapshot track/demuxer state so partial `moof` parsing rolls back cleanly on error.
+    let n_tracks = d.tracks.len()
+    let old_lens: Vec<u64> = Vec.with_capacity(n_tracks)
+    let old_next_dts: Vec<i64> = Vec.with_capacity(n_tracks)
+    let old_has_b: Vec<bool> = Vec.with_capacity(n_tracks)
+    for i in 0..n_tracks {
+        old_lens.push(d.tracks[i].samples.len())
+        old_next_dts.push(d.tracks[i].next_raw_dts)
+        let hb = match d.meta.streams[i].params {
+            .Video(vp) => vp.has_b_frames
+            _ => false
+        }
+        old_has_b.push(hb)
+    }
+    let old_total_samples = d.total_samples
+    let old_is_frag = d.is_fragmented
+    let old_frag_count = d.fragment_count
+
+    d.data.push_bytes(fragment)
+    let added = try {
+        let count: u64 = 0
+        for i in 0..spans.len() {
+            count += mp4_parse_moof(mut d, spans[i], seg_base, true)?
+            d.is_fragmented = true
+            d.fragment_count += 1
+        }
+        if d.options.build_index {
+            for ti in 0..n_tracks {
+                let after = d.tracks[ti].samples.len()
+                for k in old_lens[ti]..after {
+                    let s = d.tracks[ti].samples[k]
+                    d.index.push(SeekEntry {
+                        stream_index: s.stream_index
+                        pts: s.pts
+                        dts: s.dts
+                        pos: s.offset
+                        size: s.size
+                        is_keyframe: (s.flags & MP4_SAMPLE_KEYFRAME) != 0
+                    })?
+                }
+            }
+            d.index.sort()
+        }
+        count
+    } catch {
+        e => {
+            d.data.truncate(seg_base)
+            for i in 0..n_tracks {
+                d.tracks[i].samples.truncate(old_lens[i])
+                d.tracks[i].next_raw_dts = old_next_dts[i]
+                if d.meta.streams[i].params is .Video(vp) {
+                    d.meta.streams[i].params = .Video(media.core.VideoParams { has_b_frames: old_has_b[i], ..vp })
+                }
+            }
+            d.total_samples = old_total_samples
+            d.is_fragmented = old_is_frag
+            d.fragment_count = old_frag_count
+            fail e
+        }
+    }
+    added
+}
+
+/// Returns the parsed `ftyp` brand descriptor.
+pub fn Mp4Demuxer.brands(d: Mp4Demuxer) -> view Mp4BrandInfo {
+    d.brands
+}
+
+/// Returns the internal `SeekTable` populated when `DemuxOptions.build_index` is `true`.
+pub fn Mp4Demuxer.seek_table(d: Mp4Demuxer) -> view SeekTable {
+    d.index
+}
+
+/// True when the container carries `mvex` or one or more `moof` fragments.
+pub fn Mp4Demuxer.is_fragmented(d: Mp4Demuxer) -> bool {
+    d.is_fragmented
+}
+
+/// Number of `moof` movie fragments parsed so far.
+pub fn Mp4Demuxer.fragment_count(d: Mp4Demuxer) -> u64 {
+    d.fragment_count
+}
+
+/// Total indexed sample count for `stream_index` (0 if out of range).
+pub fn Mp4Demuxer.sample_count(d: Mp4Demuxer, stream_index: u32) -> u64 {
+    let idx = stream_index.to_u64()
+    if idx >= d.tracks.len() { 0 } else { d.tracks[idx].samples.len() }
+}
+
+/// Returns the `roll` pre-roll distance for `(stream_index, sample_index)` (0 when absent).
+pub fn Mp4Demuxer.roll_distance(d: Mp4Demuxer, stream_index: u32, sample_index: u64) -> i16 {
+    let idx = stream_index.to_u64()
+    if idx >= d.tracks.len() {
+        return 0
+    }
+    mp4_lookup_roll_distance(d.tracks[idx].roll_distances, d.tracks[idx].roll_runs, sample_index)
+}
+
+impl MemoryDemuxer for Mp4Demuxer {
+    fn from_bytes(data: [u8], options: DemuxOptions) -> Mp4Demuxer fails { media.core.Error } {
+        media.core.check_byte_limit(data.len(), options.limits.max_output_bytes)?
+        let owned = Vec.with_capacity_u8(data.len())
+        owned.push_bytes(data)
+        mp4_demuxer_parse(move owned, options)?
+    }
+}
+
+impl Demuxer for Mp4Demuxer {
+    fn info(d: Mp4Demuxer) -> view Info {
+        d.meta
+    }
+
+    fn read_packet(mut d: Mp4Demuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+        let best_opt: Option<u64> = .None
+        let best_dts: i64 = 0
+        let best_tb: u32 = 1
+        let best_off: u64 = 0
+        for i in 0..d.tracks.len() {
+            let cur = d.tracks[i].cursor
+            if cur >= d.tracks[i].samples.len() {
+                continue
+            }
+            let s = d.tracks[i].samples[cur]
+            let tb = d.tracks[i].timescale
+            let take = match best_opt {
+                .None => true
+                .Some(bi) => {
+                    let cmp = mp4_cmp_ts(s.dts, tb, best_dts, best_tb)
+                    if cmp is .Less {
+                        true
+                    } else if cmp is .Equal {
+                        s.offset < best_off || (s.offset == best_off && i < bi)
+                    } else {
+                        false
+                    }
+                }
+            }
+            if take {
+                best_opt = .Some(i)
+                best_dts = s.dts
+                best_tb = tb
+                best_off = s.offset
+            }
+        }
+        let .Some(ti) = best_opt else {
+            return .None
+        }
+        let s = d.tracks[ti].samples[d.tracks[ti].cursor]
+        d.tracks[ti].cursor += 1
+        let sz = s.size.to_u64()
+        media.core.check_byte_limit(sz, d.options.limits.max_packet_bytes)?
+        let end_off = mp4_checked_add_u64(s.offset, sz)?
+        if end_off > d.data.len() {
+            fail .Truncated
+        }
+        let payload = Vec.with_capacity_u8(sz)
+        if sz > 0 {
+            payload.push_bytes(d.data[s.offset..end_off])
+        }
+        let tb = d.meta.streams[ti].time_base
+        .Some(media.core.Packet {
+            stream_index: s.stream_index
+            timing: media.core.Timestamp {
+                pts: .Some(s.pts)
+                dts: .Some(s.dts)
+                duration: .Some(s.duration.to_i64())
+                time_base: tb
+            }
+            pos: .Some(s.offset)
+            keyframe: (s.flags & MP4_SAMPLE_KEYFRAME) != 0
+            corrupt: false
+            discard: (s.flags & MP4_SAMPLE_DISCARD) != 0
+            data: move payload
+            side_data: []
+        })
+    }
+
+    fn seek(mut d: Mp4Demuxer, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error } {
+        if !d.meta.seekable {
+            fail .Unsupported
+        }
+        if flags.byte_offset {
+            if timestamp < 0 {
+                fail .InvalidArgument
+            }
+            if stream_index is .Some(si) && si.to_u64() >= d.tracks.len() {
+                fail .InvalidArgument
+            }
+            let .Some(entry) = d.index.find_by_pos(stream_index, timestamp.to_u64(), flags) else {
+                fail .NotFound
+            }
+            for i in 0..d.tracks.len() {
+                if i == entry.stream_index.to_u64() {
+                    d.tracks[i].cursor = mp4_find_sample_by_entry(d.tracks[i].samples, entry)
+                } else {
+                    d.tracks[i].cursor = mp4_lower_bound_sample_pos(d.tracks[i].samples, entry.pos)
+                }
+            }
+            return
+        }
+        let si: u32 = match stream_index {
+            .Some(s) => {
+                if s.to_u64() >= d.tracks.len() {
+                    fail .InvalidArgument
+                }
+                s
+            }
+            .None => {
+                if d.tracks.is_empty() {
+                    fail .NotFound
+                }
+                mp4_primary_stream_index(d.meta.streams)
+            }
+        }
+        let si_u64 = si.to_u64()
+        let target_pts = match stream_index {
+            .Some(_) => timestamp
+            .None => media.core.rescale_ts(timestamp, TIME_BASE_US, d.meta.streams[si_u64].time_base, .Down)?
+        }
+        let .Some(entry) = d.index.find_by_pts(si, target_pts, flags)? else {
+            fail .NotFound
+        }
+        let ref_tb = d.tracks[si_u64].timescale
+        for i in 0..d.tracks.len() {
+            if i == si_u64 {
+                d.tracks[i].cursor = mp4_find_sample_by_entry(d.tracks[i].samples, entry)
+            } else {
+                d.tracks[i].cursor = mp4_lower_bound_sample_dts(d.tracks[i].samples, d.tracks[i].timescale, entry.dts, ref_tb)
+            }
+        }
+    }
+}
+
+priv fn mp4_primary_stream_index(streams: [media.core.StreamInfo]) -> u32 {
+    for i in 0..streams.len() {
+        if streams[i].kind is .Video { return streams[i].index }
+    }
+    for i in 0..streams.len() {
+        if streams[i].kind is .Audio { return streams[i].index }
+    }
+    0
+}
+
+priv fn mp4_find_sample_by_entry(samples: [Mp4Sample], entry: SeekEntry) -> u64 {
+    let lo: u64 = 0
+    let hi = samples.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if samples[mid].dts < entry.dts {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let i = lo
+    while i < samples.len() && samples[i].dts == entry.dts {
+        if samples[i].offset == entry.pos && samples[i].pts == entry.pts {
+            return i
+        }
+        i += 1
+    }
+    // Fallback linear scan in case `dts` was non-monotonic in a fragmented file.
+    for k in 0..samples.len() {
+        if samples[k].offset == entry.pos && samples[k].dts == entry.dts && samples[k].pts == entry.pts {
+            return k
+        }
+    }
+    lo
+}
+
+priv fn mp4_lower_bound_sample_dts(samples: [Mp4Sample], tb: u32, target_dts: i64, ref_tb: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = samples.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if mp4_cmp_ts(samples[mid].dts, tb, target_dts, ref_tb) is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn mp4_lower_bound_sample_pos(samples: [Mp4Sample], target_pos: u64) -> u64 {
+    for i in 0..samples.len() {
+        if samples[i].offset >= target_pos {
+            return i
+        }
+    }
+    samples.len()
+}
+
+priv fn mp4_demuxer_parse(move data: Vec<u8>, options: DemuxOptions) -> Mp4Demuxer fails { media.core.Error } {
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let file_len = data.len()
+    let brands = mp4_brand_info_empty()
+    let moov_span: Option<(u64, u64)> = .None
+    let moof_spans: Vec<Mp4MoofSpan> = []
+    let p: u64 = 0
+    let top_boxes: u64 = 0
+    while p < file_len {
+        top_boxes += 1
+        if top_boxes > options.limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let hdr = mp4_read_box_header(data, p, file_len)?
+        let bt = hdr.box_type
+        if bt == MP4_FTYP && !brands.has_ftyp {
+            brands = mp4_parse_ftyp(data[hdr.body_start()..hdr.end])?
+        } else if bt == MP4_MOOV && moov_span.is_none() {
+            moov_span = .Some((hdr.body_start(), hdr.end))
+        } else if bt == MP4_MOOF {
+            moof_spans.push(Mp4MoofSpan { start: hdr.start, body_start: hdr.body_start(), end: hdr.end })
+        }
+        p = hdr.end
+    }
+    let .Some((moov_start, moov_end)) = moov_span else {
+        if brands.has_ftyp { fail .Truncated } else { fail .Malformed }
+    }
+
+    let movie_timescale: u32 = 0
+    let movie_duration: u64 = 0
+    let mehd_duration: Option<u64> = .None
+    let has_mvex = false
+    let trexes: Vec<Mp4Trex> = []
+    let raw_tracks: Vec<Mp4ParsedTrack> = []
+    let udta_spans: Vec<(u64, u64)> = []
+
+    mp4_check_depth(1, options.limits)?
+    let mp = moov_start
+    while mp < moov_end {
+        let hdr = mp4_read_box_header(data, mp, moov_end)?
+        let bs = hdr.body_start()
+        let be = hdr.end
+        if hdr.box_type == MP4_MVHD {
+            let (ts, dur) = mp4_parse_mvhd(data, bs, be)?
+            movie_timescale = ts
+            movie_duration = dur
+        } else if hdr.box_type == MP4_MVEX {
+            mp4_check_depth(2, options.limits)?
+            has_mvex = true
+            let ep = bs
+            while ep < be {
+                let eh = mp4_read_box_header(data, ep, be)?
+                if eh.box_type == MP4_MEHD {
+                    let (fb, fp) = mp4_read_full_box(data, eh.body_start(), eh.end)?
+                    let fd_opt: Option<u64> = if fb.version == 1 {
+                        let raw = mp4_read_u64_be(data, fp, eh.end)?
+                        if raw == std.u64.MAX { .None } else { .Some(raw) }
+                    } else if fb.version == 0 {
+                        let raw = mp4_read_u32_be(data, fp, eh.end)?
+                        if raw == std.u32.MAX { .None } else { .Some(raw.to_u64()) }
+                    } else {
+                        fail .Unsupported
+                    }
+                    mehd_duration = fd_opt
+                } else if eh.box_type == MP4_TREX {
+                    trexes.push(mp4_parse_trex(data, eh.body_start(), eh.end)?)
+                }
+                ep = eh.end
+            }
+        } else if hdr.box_type == MP4_TRAK {
+            if raw_tracks.len() >= options.limits.max_streams.to_u64() {
+                fail .LimitExceeded
+            }
+            let pt = mp4_parse_trak(data, bs, be, 2, options)?
+            raw_tracks.push(move pt)
+        } else if hdr.box_type == MP4_UDTA {
+            udta_spans.push((bs, be))
+        }
+        mp = hdr.end
+    }
+
+    // Collect QuickTime chapter track IDs referenced via `tref/chap`.
+    let chapter_track_ids: Vec<u32> = []
+    for i in 0..raw_tracks.len() {
+        for j in 0..raw_tracks[i].chapter_refs.len() {
+            let cid = raw_tracks[i].chapter_refs[j]
+            if !chapter_track_ids.contains(cid) {
+                chapter_track_ids.push(cid)
+            }
+        }
+    }
+
+    let is_fragmented = has_mvex || !moof_spans.is_empty()
+    let (fmt_id, fmt_name, mime) = mp4_classify_format(brands, is_fragmented)
+    let meta = Info.new(fmt_id, fmt_name, mime)
+    meta.seekable = options.build_index
+
+    let eff_movie_dur = if movie_duration > 0 { movie_duration } else { mehd_duration ?? 0 }
+    let movie_dur_100ns: Option<i64> = if eff_movie_dur > 0 && movie_timescale > 0 {
+        let d_i64 = mp4_u64_to_i64_checked(eff_movie_dur)?
+        let mtb = media.core.Rational { num: 1, den: movie_timescale.to_i64() }
+        let ctb = media.core.Rational { num: 1, den: MP4_CHPL_TIMESCALE }
+        .Some(media.core.rescale_ts(d_i64, mtb, ctb, .NearHalfUp)?)
+    } else {
+        .None
+    }
+    if eff_movie_dur > 0 && movie_timescale > 0 {
+        let d_i64 = mp4_u64_to_i64_checked(eff_movie_dur)?
+        let mtb = media.core.Rational { num: 1, den: movie_timescale.to_i64() }
+        meta.duration_us = .Some(media.core.rescale_ts(d_i64, mtb, TIME_BASE_US, .NearHalfUp)?)
+    }
+
+    for i in 0..udta_spans.len() {
+        mp4_parse_udta(
+            data, udta_spans[i].0, udta_spans[i].1, 2, options, movie_dur_100ns,
+            mut meta.tags, mut meta.chapters, mut meta.attachments,
+        )?
+    }
+
+    // Check `iTunSMPB` gapless tag if present.
+    let gapless: Option<Mp4GaplessInfo> = match find_tag(meta.tags, "iTunSMPB") {
+        .Some(v) => mp4_parse_itunsmpb(v)
+        .None => .None
+    }
+
+    let index = SeekTable.with_max_entries(options.limits.max_index_entries)
+    let total_samples: u64 = 0
+    let tracks: Vec<Mp4TrackState> = []
+    let next_idx: u32 = 0
+    for rt in move raw_tracks {
+        if rt.timescale == 0 {
+            continue
+        }
+        let is_chap = chapter_track_ids.contains(rt.track_id)
+        let kind = mp4_handler_to_kind(rt.handler, is_chap)
+        let is_video = kind is .Video
+        let (time_offset, init_media_time, start_time) = mp4_compute_edit_offset(rt.edits, movie_timescale, rt.timescale)?
+        let rem_budget = options.limits.max_index_entries - total_samples
+        let (samples, next_raw_dts, has_b) = mp4_expand_sample_tables(
+            rt.tables, rt.desc, next_idx, is_video, time_offset, file_len, rem_budget, options.limits,
+        )?
+        total_samples += samples.len()
+        let stream_tags = rt.tags
+        if !rt.handler_name.is_empty() && options.read_tags {
+            mp4_push_tag_checked(mut stream_tags, "handler_name", rt.handler_name, options.limits)?
+        }
+        let side_data = rt.desc.side_data
+        if rt.tkhd_matrix.len() == 36 && !mp4_is_identity_matrix(rt.tkhd_matrix) {
+            mp4_push_side_data_checked(mut side_data, media.core.SideData {
+                kind: .DisplayMatrix
+                tag: "tkhd"
+                data: rt.tkhd_matrix
+            }, options.limits)?
+        }
+        let stream_params: media.core.StreamParams = match kind {
+            .Video | .Image => {
+                let vp = rt.desc.video
+                if vp.width == 0 && rt.tkhd_width > 0 { vp.width = rt.tkhd_width }
+                if vp.height == 0 && rt.tkhd_height > 0 { vp.height = rt.tkhd_height }
+                if vp.width > 0 || vp.height > 0 {
+                    let _ = options.limits.check_dimensions(vp.width, vp.height)?
+                }
+                vp.has_b_frames = has_b
+                if !samples.is_empty() && next_raw_dts > 0 {
+                    let fr_opt: Option<media.core.Rational> = try {
+                        let num_u = mp4_checked_mul_u64(samples.len(), rt.timescale.to_u64())?
+                        let num_i = mp4_u64_to_i64_checked(num_u)?
+                        .Some(media.core.Rational.from_pair(num_i, next_raw_dts)?)
+                    } catch {
+                        media.core.Error.Truncated | media.core.Error.Malformed | media.core.Error.Unsupported
+                        | media.core.Error.LimitExceeded | media.core.Error.InvalidArgument | media.core.Error.ChecksumMismatch
+                        | media.core.Error.Eof | media.core.Error.Again | media.core.Error.BufferTooSmall
+                        | media.core.Error.NotFound | media.core.Error.Io | media.core.Error.Canceled => .None
+                    }
+                    if fr_opt is .Some(fr) && fr.is_positive() {
+                        vp.frame_rate = fr
+                    }
+                }
+                .Video(vp)
+            }
+            .Audio => {
+                let ap = rt.desc.audio
+                if ap.sample_rate == 0 && rt.timescale <= options.limits.max_sample_rate {
+                    ap.sample_rate = rt.timescale
+                }
+                if ap.initial_padding == 0 && init_media_time > 0 {
+                    let pad = if ap.sample_rate > 0 && ap.sample_rate != rt.timescale {
+                        let ttb = media.core.Rational { num: 1, den: rt.timescale.to_i64() }
+                        let stb = media.core.Rational { num: 1, den: ap.sample_rate.to_i64() }
+                        let mt_i64 = mp4_u64_to_i64_checked(init_media_time)?
+                        let r = media.core.rescale_ts(mt_i64, ttb, stb, .NearHalfUp)?
+                        if r > 0 { r.to_u64() } else { 0 }
+                    } else {
+                        init_media_time
+                    }
+                    if pad <= std.u32.MAX.to_u64() {
+                        ap.initial_padding = pad.to_u32()
+                    }
+                }
+                if gapless is .Some(g) {
+                    if ap.initial_padding == 0 { ap.initial_padding = g.initial_padding }
+                    if ap.trailing_padding == 0 { ap.trailing_padding = g.trailing_padding }
+                }
+                if ap.layout.channels_checked() > options.limits.max_channels.to_u32() {
+                    fail .LimitExceeded
+                }
+                if ap.sample_rate > options.limits.max_sample_rate {
+                    fail .LimitExceeded
+                }
+                .Audio(ap)
+            }
+            .Subtitle => .Subtitle(rt.desc.subtitle)
+            _ => .None
+        }
+        if is_chap {
+            for s in mut samples {
+                s.flags |= MP4_SAMPLE_DISCARD
+            }
+        } else if kind is .Audio && init_media_time > 0 {
+            for si in 0..samples.len() {
+                let s = samples[si]
+                let end_pts = mp4_checked_add_i64(s.pts, s.duration.to_i64())?
+                if end_pts <= start_time {
+                    samples[si].flags |= MP4_SAMPLE_DISCARD
+                }
+            }
+        }
+        if options.build_index {
+            for si in 0..samples.len() {
+                let s = samples[si]
+                index.push(SeekEntry {
+                    stream_index: s.stream_index
+                    pts: s.pts
+                    dts: s.dts
+                    pos: s.offset
+                    size: s.size
+                    is_keyframe: (s.flags & MP4_SAMPLE_KEYFRAME) != 0
+                })?
+            }
+        }
+        let s_dur: Option<i64> = if rt.duration > 0 {
+            .Some(mp4_u64_to_i64_checked(rt.duration)?)
+        } else if next_raw_dts > 0 {
+            .Some(next_raw_dts)
+        } else {
+            .None
+        }
+        let sinfo = media.core.StreamInfo {
+            index: next_idx
+            id: rt.track_id.to_i64()
+            kind
+            codec: rt.desc.codec
+            codec_tag: rt.desc.codec_tag
+            time_base: media.core.Rational { num: 1, den: rt.timescale.to_i64() }
+            start_time: .Some(start_time)
+            duration: s_dur
+            bit_rate: rt.desc.bit_rate
+            language: rt.language
+            is_default: (rt.tkhd_flags & 1) != 0
+            is_forced: false
+            extradata: rt.desc.extradata
+            params: stream_params
+            tags: move stream_tags
+            side_data: move side_data
+        }
+        validate_stream_info(sinfo, options.limits)?
+        meta.streams.push(move sinfo)
+        tracks.push(Mp4TrackState {
+            track_id: rt.track_id
+            stream_index: next_idx
+            handler: rt.handler
+            timescale: rt.timescale
+            time_offset
+            start_time
+            next_raw_dts
+            initial_media_time: init_media_time
+            is_chapter_track: is_chap
+            roll_distances: rt.tables.roll_distances
+            roll_runs: rt.tables.roll_runs
+            samples: move samples
+            cursor: 0
+        })
+        next_idx += 1
+    }
+
+    // Parse QuickTime `chap` text track chapters if `chpl` was absent.
+    if options.read_chapters && meta.chapters.is_empty() {
+        for i in 0..tracks.len() {
+            if tracks[i].is_chapter_track {
+                mp4_extract_qt_chapter_track(data, tracks[i], options.limits, mut meta.chapters)?
+                if !meta.chapters.is_empty() { break }
+            }
+        }
+    }
+
+    let demuxer = Mp4Demuxer {
+        options: options.clone()
+        data: move data
+        meta: move meta
+        brands: move brands
+        movie_timescale
+        movie_duration
+        mehd_duration
+        is_fragmented
+        fragment_count: 0
+        total_samples
+        trexes: move trexes
+        tracks: move tracks
+        index: move index
+    }
+
+    for i in 0..moof_spans.len() {
+        let _ = mp4_parse_moof(mut demuxer, moof_spans[i], 0, false)?
+        demuxer.fragment_count += 1
+    }
+    // Fill missing durations from expanded fragment samples.
+    let max_end_us: i64 = 0
+    for i in 0..demuxer.tracks.len() {
+        let t_dur = demuxer.tracks[i].next_raw_dts
+        if demuxer.meta.streams[i].duration.is_none() && t_dur > 0 {
+            demuxer.meta.streams[i].duration = .Some(t_dur)
+        }
+        if t_dur > 0 {
+            let us = media.core.rescale_ts(t_dur, demuxer.meta.streams[i].time_base, TIME_BASE_US, .NearHalfUp)?
+            if us > max_end_us { max_end_us = us }
+        }
+    }
+    if demuxer.meta.duration_us.is_none() && max_end_us > 0 {
+        demuxer.meta.duration_us = .Some(max_end_us)
+    }
+    if demuxer.options.build_index {
+        demuxer.index.sort()
+    }
+    validate_info(demuxer.meta, demuxer.options.limits)?
+    demuxer
+}
+
+priv fn mp4_parse_moof(mut d: Mp4Demuxer, span: Mp4MoofSpan, seg_base: u64, defer_index: bool) -> u64 fails { media.core.Error } {
+    mp4_check_depth(1, d.options.limits)?
+    let p = span.body_start
+    let implicit_offset = span.start
+    let is_first_traf = true
+    let total_added: u64 = 0
+    while p < span.end {
+        let hdr = mp4_read_box_header(d.data, p, span.end)?
+        if hdr.box_type == MP4_TRAF {
+            let (next_off, added) = mp4_parse_traf(mut d, hdr.body_start(), hdr.end, span.start, implicit_offset, is_first_traf, seg_base, defer_index)?
+            implicit_offset = next_off
+            is_first_traf = false
+            total_added += added
+        }
+        p = hdr.end
+    }
+    total_added
+}
+
+priv fn mp4_find_trex(trexes: [Mp4Trex], track_id: u32) -> Option<Mp4Trex> {
+    for i in 0..trexes.len() {
+        if trexes[i].track_id == track_id {
+            return .Some(trexes[i])
+        }
+    }
+    .None
+}
+
+priv fn mp4_find_track_by_id(tracks: [Mp4TrackState], track_id: u32) -> Option<u64> {
+    for i in 0..tracks.len() {
+        if tracks[i].track_id == track_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mp4_parse_traf(
+    mut d: Mp4Demuxer,
+    start: u64,
+    end: u64,
+    moof_start: u64,
+    implicit_offset: u64,
+    is_first_traf: bool,
+    seg_base: u64,
+    defer_index: bool,
+) -> (u64, u64) fails { media.core.Error } {
+    mp4_check_depth(2, d.options.limits)?
+    let tfhd_opt: Option<Mp4Tfhd> = .None
+    let tfdt_opt: Option<u64> = .None
+    let trun_spans: Vec<(u64, u64)> = []
+    let p = start
+    while p < end {
+        let hdr = mp4_read_box_header(d.data, p, end)?
+        if hdr.box_type == MP4_TFHD {
+            tfhd_opt = .Some(mp4_parse_tfhd(d.data, hdr.body_start(), hdr.end)?)
+        } else if hdr.box_type == MP4_TFDT {
+            tfdt_opt = .Some(mp4_parse_tfdt(d.data, hdr.body_start(), hdr.end)?)
+        } else if hdr.box_type == MP4_TRUN {
+            trun_spans.push((hdr.body_start(), hdr.end))
+        }
+        p = hdr.end
+    }
+    let .Some(tfhd) = tfhd_opt else { fail .Malformed }
+    let base_offset: u64 = if tfhd.has_base_data_offset {
+        mp4_checked_add_u64(tfhd.base_data_offset, seg_base)?
+    } else if tfhd.default_base_is_moof || is_first_traf {
+        moof_start
+    } else {
+        implicit_offset
+    }
+    let cur_off = base_offset
+    let .Some(ti) = mp4_find_track_by_id(d.tracks, tfhd.track_id) else {
+        return (cur_off, 0)
+    }
+    let trex = mp4_find_trex(d.trexes, tfhd.track_id)
+    let def_dur: u32 = if tfhd.has_default_duration {
+        tfhd.default_duration
+    } else {
+        match trex { .Some(tx) => tx.default_duration, .None => 0 }
+    }
+    let def_sz: u32 = if tfhd.has_default_size {
+        tfhd.default_size
+    } else {
+        match trex { .Some(tx) => tx.default_size, .None => 0 }
+    }
+    let def_fl: u32 = if tfhd.has_default_flags {
+        tfhd.default_flags
+    } else {
+        match trex { .Some(tx) => tx.default_flags, .None => 0 }
+    }
+    if tfdt_opt is .Some(bmdt) {
+        d.tracks[ti].next_raw_dts = mp4_u64_to_i64_checked(bmdt)?
+    }
+    let added_total: u64 = 0
+    for i in 0..trun_spans.len() {
+        let before = d.tracks[ti].samples.len()
+        let si = d.tracks[ti].stream_index
+        let raw_dts = d.tracks[ti].next_raw_dts
+        let toff = d.tracks[ti].time_offset
+        let rem_budget = d.options.limits.max_index_entries - d.total_samples
+        let (next_off, next_dts, added, saw_b) = mp4_parse_trun(
+            d.data, trun_spans[i].0, trun_spans[i].1,
+            si, base_offset, cur_off, raw_dts, toff,
+            def_dur, def_sz, def_fl, d.data.len(), rem_budget, d.options.limits,
+            mut d.tracks[ti].samples,
+        )?
+        cur_off = next_off
+        d.tracks[ti].next_raw_dts = next_dts
+        d.total_samples += added
+        added_total += added
+        if saw_b {
+            match d.meta.streams[ti].params {
+                .Video(vp) => {
+                    let updated = media.core.VideoParams { has_b_frames: true, ..vp }
+                    d.meta.streams[ti].params = .Video(updated)
+                }
+                _ => {}
+            }
+        }
+        if d.options.build_index && !defer_index {
+            let after = d.tracks[ti].samples.len()
+            for k in before..after {
+                let s = d.tracks[ti].samples[k]
+                d.index.push(SeekEntry {
+                    stream_index: s.stream_index
+                    pts: s.pts
+                    dts: s.dts
+                    pos: s.offset
+                    size: s.size
+                    is_keyframe: (s.flags & MP4_SAMPLE_KEYFRAME) != 0
+                })?
+            }
+        }
+    }
+    (cur_off, added_total)
+}
+
+priv fn mp4_extract_qt_chapter_track(
+    data: [u8],
+    track: Mp4TrackState,
+    limits: media.core.Limits,
+    mut chapters: Vec<media.core.Chapter>,
+) fails { media.core.Error } {
+    if track.timescale == 0 { return }
+    let tb = media.core.Rational { num: 1, den: track.timescale.to_i64() }
+    for i in 0..track.samples.len() {
+        if chapters.len() >= limits.max_chapters.to_u64() {
+            fail .LimitExceeded
+        }
+        let s = track.samples[i]
+        if s.size < 2 { continue }
+        let end_off = mp4_checked_add_u64(s.offset, s.size.to_u64())?
+        if end_off > data.len() { fail .Truncated }
+        let tlen = std.bytes.load_u16_be(data, s.offset).to_u64()
+        let avail = s.size.to_u64() - 2
+        let use_len = if tlen <= avail { tlen } else { avail }
+        let title = mp4_decode_text_lossy(data[(s.offset + 2)..(s.offset + 2 + use_len)], limits.max_side_data_bytes)?
+        let end_ts = mp4_checked_add_i64(s.pts, s.duration.to_i64())?
+        let ctags: Vec<media.core.Tag> = [media.core.Tag { key: "title", value: move title }]
+        chapters.push(media.core.Chapter {
+            id: i.to_i64()
+            time_base: tb
+            start: s.pts
+            end: end_ts
+            tags: move ctags
+        })
+    }
+}
+
+priv fn mp4_handler_to_kind(handler: u32, is_chapter_track: bool) -> media.core.MediaKind {
+    if is_chapter_track { return .Data }
+    if handler == MP4_VIDE { .Video }
+    else if handler == MP4_SOUN { .Audio }
+    else if handler == MP4_SBTL || handler == MP4_SUBT || handler == MP4_TEXT || handler == MP4_SUBP || handler == MP4_CLCP { .Subtitle }
+    else { .Data }
+}
+
+priv fn mp4_parse_mvhd(data: [u8], start: u64, end: u64) -> (u32, u64) fails { media.core.Error } {
+    let (fb, p0) = mp4_read_full_box(data, start, end)?
+    if fb.version == 0 {
+        let ts = mp4_read_u32_be(data, p0 + 8, end)?
+        let raw = mp4_read_u32_be(data, p0 + 12, end)?
+        let dur: u64 = if raw == std.u32.MAX { 0 } else { raw.to_u64() }
+        (ts, dur)
+    } else if fb.version == 1 {
+        let ts = mp4_read_u32_be(data, p0 + 16, end)?
+        let raw = mp4_read_u64_be(data, p0 + 20, end)?
+        let dur: u64 = if raw == std.u64.MAX { 0 } else { raw }
+        (ts, dur)
+    } else {
+        fail .Unsupported
+    }
+}
+
+priv fn mp4_parse_trak(
+    data: [u8],
+    start: u64,
+    end: u64,
+    depth: u32,
+    options: DemuxOptions,
+) -> Mp4ParsedTrack fails { media.core.Error } {
+    mp4_check_depth(depth, options.limits)?
+    let out = Mp4ParsedTrack {
+        tkhd_matrix: []
+        edits: []
+        chapter_refs: []
+        desc: mp4_sample_desc_empty()
+        tables: mp4_sample_tables_empty()
+        tags: []
+    }
+    let p = start
+    while p < end {
+        let hdr = mp4_read_box_header(data, p, end)?
+        let bs = hdr.body_start()
+        let be = hdr.end
+        if hdr.box_type == MP4_TKHD {
+            let (fb, fp) = mp4_read_full_box(data, bs, be)?
+            out.tkhd_flags = fb.flags
+            if fb.version == 0 {
+                if be - fp < 80 { fail .Truncated }
+                out.track_id = std.bytes.load_u32_be(data, fp + 8)
+                out.tkhd_matrix = mp4_copy_slice(data, fp + 36, fp + 72, 36)?
+                out.tkhd_width = std.bytes.load_u32_be(data, fp + 72) >> 16
+                out.tkhd_height = std.bytes.load_u32_be(data, fp + 76) >> 16
+            } else if fb.version == 1 {
+                if be - fp < 92 { fail .Truncated }
+                out.track_id = std.bytes.load_u32_be(data, fp + 16)
+                out.tkhd_matrix = mp4_copy_slice(data, fp + 48, fp + 84, 36)?
+                out.tkhd_width = std.bytes.load_u32_be(data, fp + 84) >> 16
+                out.tkhd_height = std.bytes.load_u32_be(data, fp + 88) >> 16
+            } else {
+                fail .Unsupported
+            }
+        } else if hdr.box_type == MP4_EDTS {
+            mp4_check_depth(depth + 1, options.limits)?
+            let ep = bs
+            while ep < be {
+                let eh = mp4_read_box_header(data, ep, be)?
+                if eh.box_type == MP4_ELST {
+                    out.edits = mp4_parse_elst(data, eh.body_start(), eh.end, options.limits)?
+                }
+                ep = eh.end
+            }
+        } else if hdr.box_type == MP4_TREF {
+            mp4_check_depth(depth + 1, options.limits)?
+            let tp = bs
+            while tp < be {
+                let th = mp4_read_box_header(data, tp, be)?
+                if th.box_type == MP4_CHAP {
+                    let count = th.body_len() / 4
+                    let cap = if count > options.limits.max_streams.to_u64() { options.limits.max_streams.to_u64() } else { count }
+                    for ci in 0..cap {
+                        out.chapter_refs.push(std.bytes.load_u32_be(data, th.body_start() + ci * 4))
+                    }
+                }
+                tp = th.end
+            }
+        } else if hdr.box_type == MP4_MDIA {
+            mp4_parse_mdia(data, bs, be, depth + 1, options, mut out)?
+        } else if hdr.box_type == MP4_UDTA && options.read_tags {
+            let dummy_ch: Vec<media.core.Chapter> = []
+            let dummy_att: Vec<media.core.Attachment> = []
+            let track_opts = DemuxOptions { read_chapters: false, read_attachments: false, ..options.clone() }
+            mp4_parse_udta(data, bs, be, depth + 1, track_opts, .None, mut out.tags, mut dummy_ch, mut dummy_att)?
+        }
+        p = hdr.end
+    }
+    out
+}
+
+priv fn mp4_parse_mdia(
+    data: [u8],
+    start: u64,
+    end: u64,
+    depth: u32,
+    options: DemuxOptions,
+    mut out: Mp4ParsedTrack,
+) fails { media.core.Error } {
+    mp4_check_depth(depth, options.limits)?
+    let minf_span: Option<(u64, u64)> = .None
+    let p = start
+    while p < end {
+        let hdr = mp4_read_box_header(data, p, end)?
+        let bs = hdr.body_start()
+        let be = hdr.end
+        if hdr.box_type == MP4_MDHD {
+            let (fb, fp) = mp4_read_full_box(data, bs, be)?
+            if fb.version == 0 {
+                if be - fp < 18 { fail .Truncated }
+                out.timescale = std.bytes.load_u32_be(data, fp + 8)
+                let raw = std.bytes.load_u32_be(data, fp + 12)
+                out.duration = if raw == std.u32.MAX { 0 } else { raw.to_u64() }
+                out.language = mp4_decode_language(std.bytes.load_u16_be(data, fp + 16))
+            } else if fb.version == 1 {
+                if be - fp < 30 { fail .Truncated }
+                out.timescale = std.bytes.load_u32_be(data, fp + 16)
+                let raw = std.bytes.load_u64_be(data, fp + 20)
+                out.duration = if raw == std.u64.MAX { 0 } else { raw }
+                out.language = mp4_decode_language(std.bytes.load_u16_be(data, fp + 28))
+            } else {
+                fail .Unsupported
+            }
+        } else if hdr.box_type == MP4_HDLR {
+            let (_, fp) = mp4_read_full_box(data, bs, be)?
+            if be - fp < 20 { fail .Truncated }
+            out.handler = std.bytes.load_u32_be(data, fp + 4)
+            let name_start = fp + 20
+            if name_start < be {
+                let raw = data[name_start..be]
+                // Strip trailing NUL byte(s) in ISO `hdlr` names (or leading Pascal length in QTFF).
+                let trim_end = raw.len()
+                while trim_end > 0 && raw[trim_end - 1] == 0 {
+                    trim_end -= 1
+                }
+                if trim_end > 0 {
+                    let ns: u64 = if raw[0].to_u64() == raw.len() - 1 && raw[0] < 0x20 { 1 } else { 0 }
+                    let ne = if ns == 1 { raw.len() } else { trim_end }
+                    if ne > ns {
+                        out.handler_name = mp4_decode_text_lossy(raw[ns..ne], 1_024)?
+                    }
+                }
+            }
+        } else if hdr.box_type == MP4_MINF {
+            minf_span = .Some((bs, be))
+        }
+        p = hdr.end
+    }
+    if minf_span is .Some((ms, me)) {
+        mp4_parse_minf(data, ms, me, depth + 1, options.limits, mut out)?
+    }
+}
+
+priv fn mp4_parse_minf(
+    data: [u8],
+    start: u64,
+    end: u64,
+    depth: u32,
+    limits: media.core.Limits,
+    mut out: Mp4ParsedTrack,
+) fails { media.core.Error } {
+    mp4_check_depth(depth, limits)?
+    let p = start
+    while p < end {
+        let hdr = mp4_read_box_header(data, p, end)?
+        if hdr.box_type == MP4_STBL {
+            mp4_parse_stbl(data, hdr.body_start(), hdr.end, depth + 1, limits, mut out)?
+        }
+        p = hdr.end
+    }
+}
+
+priv fn mp4_parse_stbl(
+    data: [u8],
+    start: u64,
+    end: u64,
+    depth: u32,
+    limits: media.core.Limits,
+    mut out: Mp4ParsedTrack,
+) fails { media.core.Error } {
+    mp4_check_depth(depth, limits)?
+    let p = start
+    while p < end {
+        let hdr = mp4_read_box_header(data, p, end)?
+        let bs = hdr.body_start()
+        let be = hdr.end
+        let bt = hdr.box_type
+        if bt == MP4_STSD {
+            out.desc = mp4_parse_stsd(data, bs, be, out.handler, depth + 1, limits)?
+        } else if bt == MP4_STTS {
+            out.tables.stts = mp4_parse_stts(data, bs, be, limits)?
+        } else if bt == MP4_CTTS {
+            out.tables.ctts = mp4_parse_ctts(data, bs, be, limits)?
+        } else if bt == MP4_STSC {
+            out.tables.stsc = mp4_parse_stsc(data, bs, be, limits)?
+        } else if bt == MP4_STSZ {
+            mp4_parse_stsz(data, bs, be, limits, mut out.tables)?
+        } else if bt == MP4_STZ2 {
+            mp4_parse_stz2(data, bs, be, limits, mut out.tables)?
+        } else if bt == MP4_STCO {
+            out.tables.chunk_offsets = mp4_parse_stco(data, bs, be, limits)?
+        } else if bt == MP4_CO64 {
+            out.tables.chunk_offsets = mp4_parse_co64(data, bs, be, limits)?
+        } else if bt == MP4_STSS {
+            let ss = mp4_parse_stss(data, bs, be, limits)?
+            out.tables.has_stss = true
+            out.tables.sync_samples = move ss
+        } else if bt == MP4_SDTP {
+            out.tables.sdtp = mp4_parse_sdtp(data, bs, be, limits)?
+        } else if bt == MP4_SGPD {
+            mp4_parse_sgpd(data, bs, be, limits, mut out.tables)?
+        } else if bt == MP4_SBGP {
+            mp4_parse_sbgp(data, bs, be, limits, mut out.tables)?
+        }
+        p = hdr.end
+    }
+}

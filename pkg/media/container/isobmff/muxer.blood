@@ -1,0 +1,1099 @@
+/// Pure-Blood ISOBMFF / MP4 / MOV / M4A / 3GP / fMP4 / CMAF muxer (`Mp4Muxer`),
+/// supporting standard (`mdat` then `moov`), `fast_start` (`moov` before `mdat`),
+/// and `fragmented` (CMAF `moof`/`mfhd`/`traf`/`tfhd`/`tfdt`/`trun`/`mdat`).
+namespace media.container
+
+/// Recorded sample entry inside a non-fragmented muxer track (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct Mp4MuxSample {
+    pub rel_offset: u64
+    pub size: u32
+    pub dts: i64
+    pub pts: i64
+    pub duration: u32
+    pub has_duration: bool
+    pub keyframe: bool
+}
+
+/// Buffered packet awaiting emission in the next `moof`/`mdat` fragment.
+priv struct Mp4FragSample {
+    pub dts: i64
+    pub pts: i64
+    pub duration: u32
+    pub has_duration: bool
+    pub keyframe: bool
+    pub data: Vec<u8>
+}
+
+/// Per-track state inside `Mp4Muxer`.
+priv struct Mp4MuxTrack {
+    pub track_id: u32
+    pub timescale: u32
+    pub codec_tag: u32
+    pub stream: media.core.StreamInfo
+    pub samples: Vec<Mp4MuxSample>
+    pub frag_samples: Vec<Mp4FragSample>
+    pub last_dts: Option<i64> = .None
+    pub last_duration: u32 = 1
+    pub frag_dts_shift: Option<i64> = .None
+}
+
+/// Pure-Blood ISOBMFF muxer supporting standard, `fast_start`, and `fragmented` (fMP4/CMAF) layouts.
+pub struct Mp4Muxer {
+    priv options: MuxOptions
+    priv out: std.bytes.Bytes
+    priv mdat_buf: std.bytes.Bytes
+    priv format: media.core.ContainerId = .Mp4
+    priv tags: Vec<media.core.Tag>
+    priv chapters: Vec<media.core.Chapter>
+    priv attachments: Vec<media.core.Attachment>
+    priv tracks: Vec<Mp4MuxTrack>
+    priv header_written: bool = false
+    priv finalized: bool = false
+    priv mdat_free_pos: u64 = 0
+    priv mdat_hdr_pos: u64 = 0
+    priv mdat_payload_bytes: u64 = 0
+    priv frag_seq: u64 = 1
+    priv pending_frag_bytes: u64 = 0
+    priv total_written_bytes: u64 = 0
+}
+
+/// Creates a new `Mp4Muxer` with default options.
+pub fn Mp4Muxer.new() -> Mp4Muxer {
+    Mp4Muxer {
+        options: MuxOptions.default()
+        out: std.bytes.Bytes.new()
+        mdat_buf: std.bytes.Bytes.new()
+        tags: []
+        chapters: []
+        attachments: []
+        tracks: []
+    }
+}
+
+/// Drains and returns all currently emitted bytes without discarding muxer state
+/// (useful for streaming fragmented MP4 segments after `write_header` or `flush`).
+pub fn Mp4Muxer.take_bytes(mut m: Mp4Muxer) -> Vec<u8> {
+    let taken = std.mem.take(mut m.out)
+    std.bytes.Bytes.into_vec(move taken)
+}
+
+/// Flushes any pending fragment and writes all emitted bytes to `media.io.Sink`,
+/// clearing the internal output buffer (primarily for `fragmented` streaming).
+pub fn Mp4Muxer.flush_to_sink(mut m: Mp4Muxer) needs { media.io.Sink } fails { media.core.Error } {
+    if m.options.fragmented && m.header_written && !m.finalized {
+        mp4_mux_flush_fragment(mut m)?
+    }
+    if !m.out.is_empty() {
+        media.io.Sink.write_all(m.out)?
+        m.out.clear()
+    }
+    media.io.Sink.flush()?
+}
+
+impl MemoryMuxer for Mp4Muxer {
+    fn from_options(options: MuxOptions) -> Mp4Muxer fails { media.core.Error } {
+        Mp4Muxer {
+            options: options.clone()
+            out: std.bytes.Bytes.new()
+            mdat_buf: std.bytes.Bytes.new()
+            tags: []
+            chapters: []
+            attachments: []
+            tracks: []
+        }
+    }
+
+    fn as_bytes(m: Mp4Muxer) -> [u8] {
+        m.out
+    }
+
+    fn into_bytes(move m: Mp4Muxer) -> Vec<u8> {
+        std.bytes.Bytes.into_vec(move m.out)
+    }
+}
+
+impl Muxer for Mp4Muxer {
+    fn write_header(mut m: Mp4Muxer, info: Info) fails { media.core.Error } {
+        if m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_info(info, m.options.limits)?
+        if info.tags.len() > m.options.limits.max_tags {
+            fail .LimitExceeded
+        }
+        if m.options.strict_side_data && !info.side_data.is_empty() {
+            fail .Unsupported
+        }
+        let tracks: Vec<Mp4MuxTrack> = Vec.with_capacity(info.streams.len())
+        for i in 0..info.streams.len() {
+            let s = info.streams[i]
+            if !s.time_base.is_positive() {
+                fail .InvalidArgument
+            }
+            if s.params is .Audio(ap) {
+                if ap.layout.channels_checked() > m.options.limits.max_channels.to_u32() {
+                    fail .LimitExceeded
+                }
+            }
+            let ts = mp4_stream_timescale(s.time_base)?
+            let tag = mp4_resolve_codec_tag(s)?
+            if m.options.strict_side_data {
+                mp4_validate_stream_side_data(s, tag)?
+            }
+            let default_dur: u32 = match s.params {
+                .Video(vp) => if vp.frame_rate.is_positive() {
+                    let num_u = mp4_checked_mul_u64(ts.to_u64(), vp.frame_rate.den.to_u64())?
+                    let d = num_u / vp.frame_rate.num.to_u64()
+                    if d > 0 && d <= std.u32.MAX.to_u64() { d.to_u32() } else { 1 }
+                } else { 1 }
+                .Audio(ap) => if ap.frame_size > 0 { ap.frame_size } else { 1024 }
+                _ => 1
+            }
+            tracks.push(Mp4MuxTrack {
+                track_id: (i + 1).to_u32()
+                timescale: ts
+                codec_tag: tag
+                stream: s.clone()
+                samples: []
+                frag_samples: []
+                last_duration: default_dur
+            })
+        }
+        m.format = info.format
+        m.tags = info.tags.clone()
+        m.chapters = info.chapters.clone()
+        m.attachments = info.attachments.clone()
+        m.tracks = move tracks
+
+        if m.options.fragmented {
+            mp4_write_ftyp(mut m.out, m.format, true, m.tracks)?
+            let moov = mp4_build_moov(m.tracks, m.tags, m.chapters, m.attachments, m.options, 1_000, 0, false, true)?
+            m.out.push_bytes(moov)
+            mp4_mux_check_output(m)?
+        } else if !m.options.fast_start {
+            mp4_write_ftyp(mut m.out, m.format, false, m.tracks)?
+            // Reserve an 8-byte `free` box directly before `mdat` so `mdat` can upgrade to
+            // a 16-byte 64-bit `largesize` header if its payload exceeds `u32.MAX - 8`.
+            m.mdat_free_pos = m.out.len()
+            m.out.push_u32_be(8)
+            m.out.push_u32_be(MP4_FREE)
+            m.mdat_hdr_pos = m.out.len()
+            m.out.push_u32_be(8)
+            m.out.push_u32_be(MP4_MDAT)
+            mp4_mux_check_output(m)?
+        }
+        m.header_written = true
+    }
+
+    fn write_packet(mut m: Mp4Muxer, packet: media.core.Packet) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        let sc = m.tracks.len().to_u32()
+        validate_packet(packet, sc, m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        if packet.data.len() > std.u32.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+        let si = packet.stream_index.to_u64()
+        let ts = m.tracks[si].timescale
+        let dst_tb = media.core.Rational { num: 1, den: ts.to_i64() }
+        let src_tb = if packet.timing.time_base.is_positive() {
+            packet.timing.time_base
+        } else {
+            m.tracks[si].stream.time_base
+        }
+        let raw_pts: Option<i64> = match packet.timing.pts {
+            .Some(v) => .Some(media.core.rescale_ts(v, src_tb, dst_tb, .NearHalfUp)?)
+            .None => .None
+        }
+        let raw_dts: Option<i64> = match packet.timing.dts {
+            .Some(v) => .Some(media.core.rescale_ts(v, src_tb, dst_tb, .NearHalfUp)?)
+            .None => .None
+        }
+        let raw_dur: Option<i64> = match packet.timing.duration {
+            .Some(v) => .Some(media.core.rescale_ts(v, src_tb, dst_tb, .NearHalfUp)?)
+            .None => .None
+        }
+        let dts: i64 = match raw_dts {
+            .Some(d) => d
+            .None => match raw_pts {
+                .Some(p) => p
+                .None => match m.tracks[si].last_dts {
+                    .Some(prev) => mp4_checked_add_i64(prev, m.tracks[si].last_duration.to_i64())?
+                    .None => 0
+                }
+            }
+        }
+        let pts = raw_pts ?? dts
+        let (dur, has_dur): (u32, bool) = match raw_dur {
+            .Some(d) => {
+                if d < 0 || d > std.u32.MAX.to_i64() { fail .LimitExceeded }
+                (d.to_u32(), true)
+            }
+            .None => (m.tracks[si].last_duration, false)
+        }
+        if has_dur {
+            m.tracks[si].last_duration = dur
+        }
+        m.tracks[si].last_dts = .Some(dts)
+
+        if m.options.fragmented {
+            if m.tracks[si].frag_samples.len() >= m.options.limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            let next_pending = mp4_checked_add_u64(m.pending_frag_bytes, packet.data.len())?
+            let next_buffered = mp4_checked_add_u64(m.out.len(), next_pending)?
+            media.core.check_byte_limit(next_buffered, m.options.limits.max_output_bytes)?
+            // Backfill previous sample's inferred duration when omitted.
+            let fn_len = m.tracks[si].frag_samples.len()
+            if fn_len > 0 && !m.tracks[si].frag_samples[fn_len - 1].has_duration {
+                let prev_dts = m.tracks[si].frag_samples[fn_len - 1].dts
+                let diff = mp4_checked_sub_i64(dts, prev_dts)?
+                if diff >= 0 && diff <= std.u32.MAX.to_i64() {
+                    m.tracks[si].frag_samples[fn_len - 1].duration = diff.to_u32()
+                    m.tracks[si].frag_samples[fn_len - 1].has_duration = true
+                    m.tracks[si].last_duration = diff.to_u32()
+                    if !has_dur {
+                        dur = diff.to_u32()
+                    }
+                }
+            }
+            m.pending_frag_bytes = next_pending
+            m.tracks[si].frag_samples.push(Mp4FragSample {
+                dts
+                pts
+                duration: dur
+                has_duration: has_dur
+                keyframe: packet.keyframe
+                data: packet.data.clone()
+            })
+            return
+        }
+
+        if m.tracks[si].samples.len() >= m.options.limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let sn_len = m.tracks[si].samples.len()
+        if sn_len > 0 && !m.tracks[si].samples[sn_len - 1].has_duration {
+            let prev_dts = m.tracks[si].samples[sn_len - 1].dts
+            let diff = mp4_checked_sub_i64(dts, prev_dts)?
+            if diff >= 0 && diff <= std.u32.MAX.to_i64() {
+                m.tracks[si].samples[sn_len - 1].duration = diff.to_u32()
+                m.tracks[si].samples[sn_len - 1].has_duration = true
+                m.tracks[si].last_duration = diff.to_u32()
+                if !has_dur {
+                    dur = diff.to_u32()
+                }
+            }
+        }
+        let payload_len = packet.data.len()
+        let rel_offset = m.mdat_payload_bytes
+        if m.options.fast_start {
+            let next_sz = mp4_checked_add_u64(m.mdat_buf.len(), payload_len)?
+            media.core.check_byte_limit(next_sz, m.options.limits.max_output_bytes)?
+            m.mdat_buf.push_bytes(packet.data)
+        } else {
+            let next_sz = mp4_checked_add_u64(m.out.len(), payload_len)?
+            media.core.check_byte_limit(next_sz, m.options.limits.max_output_bytes)?
+            m.out.push_bytes(packet.data)
+        }
+        m.mdat_payload_bytes = mp4_checked_add_u64(m.mdat_payload_bytes, payload_len)?
+        m.tracks[si].samples.push(Mp4MuxSample {
+            rel_offset
+            size: payload_len.to_u32()
+            dts
+            pts
+            duration: dur
+            has_duration: has_dur
+            keyframe: packet.keyframe
+        })
+    }
+
+    fn flush(mut m: Mp4Muxer) fails { media.core.Error } {
+        if m.finalized {
+            fail .InvalidArgument
+        }
+        if m.options.fragmented && m.header_written {
+            mp4_mux_flush_fragment(mut m)?
+        }
+    }
+
+    fn write_trailer(mut m: Mp4Muxer) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        if m.options.fragmented {
+            mp4_mux_flush_fragment(mut m)?
+        } else if m.options.fast_start {
+            mp4_mux_finalize_fast_start(mut m)?
+        } else {
+            mp4_mux_finalize_standard(mut m)?
+        }
+        mp4_mux_check_output(m)?
+        m.finalized = true
+    }
+}
+
+priv fn mp4_mux_check_output(m: Mp4Muxer) fails { media.core.Error } {
+    media.core.check_byte_limit(m.out.len(), m.options.limits.max_output_bytes)?
+}
+
+priv fn mp4_stream_timescale(tb: media.core.Rational) -> u32 fails { media.core.Error } {
+    if !tb.is_positive() { fail .InvalidArgument }
+    if tb.num == 1 && tb.den <= std.u32.MAX.to_i64() {
+        return tb.den.to_u32()
+    }
+    if (tb.den % tb.num) == 0 {
+        let q = tb.den / tb.num
+        if q >= 1 && q <= std.u32.MAX.to_i64() {
+            return q.to_u32()
+        }
+    }
+    if tb.den <= std.u32.MAX.to_i64() {
+        return tb.den.to_u32()
+    }
+    fail .Unsupported
+}
+
+priv fn mp4_write_ftyp(
+    mut out: std.bytes.Bytes,
+    format: media.core.ContainerId,
+    fragmented: bool,
+    tracks: [Mp4MuxTrack],
+) fails { media.core.Error } {
+    let start = mp4_begin_box(mut out, MP4_FTYP)
+    if format is .Mov && !fragmented {
+        out.push_u32_be(MP4_BRAND_QT)
+        out.push_u32_be(0x0000_0200)
+        out.push_u32_be(MP4_BRAND_QT)
+    } else if format is .M4a && !fragmented {
+        out.push_u32_be(MP4_BRAND_M4A)
+        out.push_u32_be(0)
+        out.push_u32_be(MP4_BRAND_ISOM)
+        out.push_u32_be(MP4_BRAND_ISO2)
+        out.push_u32_be(MP4_BRAND_M4A)
+    } else if format is .ThreeGp && !fragmented {
+        out.push_u32_be(MP4_BRAND_3GP4)
+        out.push_u32_be(0x0000_0200)
+        out.push_u32_be(MP4_BRAND_ISOM)
+        out.push_u32_be(MP4_BRAND_3GP4)
+        out.push_u32_be(MP4_BRAND_3GP5)
+    } else if fragmented || format is .Fmp4 {
+        out.push_u32_be(MP4_BRAND_ISO5)
+        out.push_u32_be(0x0000_0200)
+        out.push_u32_be(MP4_BRAND_ISO5)
+        out.push_u32_be(MP4_BRAND_ISO6)
+        out.push_u32_be(MP4_BRAND_CMFC)
+        out.push_u32_be(MP4_BRAND_MP41)
+    } else {
+        out.push_u32_be(MP4_BRAND_ISOM)
+        out.push_u32_be(0x0000_0200)
+        out.push_u32_be(MP4_BRAND_ISOM)
+        out.push_u32_be(MP4_BRAND_ISO2)
+        let has_avc = false
+        let has_hevc = false
+        let has_av1 = false
+        for i in 0..tracks.len() {
+            let ct = tracks[i].codec_tag
+            if ct == MP4_AVC1 || ct == MP4_AVC3 { has_avc = true }
+            else if ct == MP4_HVC1 || ct == MP4_HEV1 { has_hevc = true }
+            else if ct == MP4_AV01 { has_av1 = true }
+        }
+        if has_avc { out.push_u32_be(MP4_AVC1) }
+        if has_hevc { out.push_u32_be(MP4_HVC1) }
+        if has_av1 { out.push_u32_be(MP4_AV01) }
+        out.push_u32_be(MP4_BRAND_MP41)
+    }
+    mp4_end_box(mut out, start)?
+}
+
+priv fn mp4_mux_finalize_standard(mut m: Mp4Muxer) fails { media.core.Error } {
+    let mdat_payload_start = m.mdat_hdr_pos + 8
+    let total_mdat_8 = mp4_checked_add_u64(8, m.mdat_payload_bytes)?
+    if total_mdat_8 <= std.u32.MAX.to_u64() {
+        m.out.put_u32_be(m.mdat_hdr_pos, total_mdat_8.to_u32())
+    } else {
+        let total_mdat_16 = mp4_checked_add_u64(16, m.mdat_payload_bytes)?
+        m.out.put_u32_be(m.mdat_free_pos, 1)
+        m.out.put_u32_be(m.mdat_free_pos + 4, MP4_MDAT)
+        m.out.put_u64_be(m.mdat_free_pos + 8, total_mdat_16)
+    }
+    let max_off = mp4_checked_add_u64(mdat_payload_start, m.mdat_payload_bytes)?
+    let use_co64 = max_off > std.u32.MAX.to_u64()
+    let movie_ts = mp4_pick_movie_timescale(m.tracks)
+    let moov = mp4_build_moov(m.tracks, m.tags, m.chapters, m.attachments, m.options, movie_ts, mdat_payload_start, use_co64, false)?
+    let final_len = mp4_checked_add_u64(m.out.len(), moov.len())?
+    media.core.check_byte_limit(final_len, m.options.limits.max_output_bytes)?
+    m.out.push_bytes(moov)
+}
+
+priv fn mp4_mux_finalize_fast_start(mut m: Mp4Muxer) fails { media.core.Error } {
+    let ftyp = std.bytes.Bytes.new()
+    mp4_write_ftyp(mut ftyp, m.format, false, m.tracks)?
+    let ftyp_len = ftyp.len()
+    let mdat_large = m.mdat_payload_bytes > std.u32.MAX.to_u64() - 8
+    let mdat_hdr_len: u64 = if mdat_large { 16 } else { 8 }
+    let movie_ts = mp4_pick_movie_timescale(m.tracks)
+    let use_co64 = false
+    let probe_moov = mp4_build_moov(m.tracks, m.tags, m.chapters, m.attachments, m.options, movie_ts, 0, use_co64, false)?
+    let data_start = mp4_checked_add_u64(mp4_checked_add_u64(ftyp_len, probe_moov.len())?, mdat_hdr_len)?
+    let max_off = mp4_checked_add_u64(data_start, m.mdat_payload_bytes)?
+    if max_off > std.u32.MAX.to_u64() {
+        use_co64 = true
+        probe_moov = mp4_build_moov(m.tracks, m.tags, m.chapters, m.attachments, m.options, movie_ts, 0, true, false)?
+        data_start = mp4_checked_add_u64(mp4_checked_add_u64(ftyp_len, probe_moov.len())?, mdat_hdr_len)?
+    }
+    let final_moov = mp4_build_moov(m.tracks, m.tags, m.chapters, m.attachments, m.options, movie_ts, data_start, use_co64, false)?
+    let total_len = mp4_checked_add_u64(mp4_checked_add_u64(ftyp_len, final_moov.len())?, mp4_checked_add_u64(mdat_hdr_len, m.mdat_buf.len())?)?
+    media.core.check_byte_limit(total_len, m.options.limits.max_output_bytes)?
+    m.out.push_bytes(ftyp)
+    m.out.push_bytes(final_moov)
+    if mdat_large {
+        m.out.push_u32_be(1)
+        m.out.push_u32_be(MP4_MDAT)
+        m.out.push_u64_be(mp4_checked_add_u64(16, m.mdat_buf.len())?)
+    } else {
+        m.out.push_u32_be((8 + m.mdat_buf.len()).to_u32())
+        m.out.push_u32_be(MP4_MDAT)
+    }
+    m.out.push_bytes(m.mdat_buf)
+    m.mdat_buf.clear()
+}
+
+priv fn mp4_pick_movie_timescale(tracks: [Mp4MuxTrack]) -> u32 {
+    for i in 0..tracks.len() {
+        if !tracks[i].samples.is_empty() && tracks[i].samples[0].dts > 0 {
+            if tracks.len() == 1 {
+                return tracks[0].timescale
+            }
+            return 1_000_000
+        }
+    }
+    1_000
+}
+
+priv fn mp4_mux_flush_fragment(mut m: Mp4Muxer) fails { media.core.Error } {
+    let any_pending = for i in 0..m.tracks.len() {
+        if !m.tracks[i].frag_samples.is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_pending {
+        return
+    }
+    if m.frag_seq > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let seq_num = m.frag_seq.to_u32()
+    // Concatenate each track's payload sequentially and record relative offsets inside `mdat`.
+    let mdat_payload = std.bytes.Bytes.new()
+    let track_rel_offs: Vec<u64> = Vec.with_capacity(m.tracks.len())
+    for i in 0..m.tracks.len() {
+        track_rel_offs.push(mdat_payload.len())
+        let fs = m.tracks[i].frag_samples
+        for j in 0..fs.len() {
+            let next_len = mp4_checked_add_u64(mdat_payload.len(), fs[j].data.len())?
+            media.core.check_byte_limit(next_len, m.options.limits.max_output_bytes)?
+            mdat_payload.push_bytes(fs[j].data)
+        }
+    }
+    let mdat_large = mdat_payload.len() > std.u32.MAX.to_u64() - 8
+    let mdat_hdr_len: u64 = if mdat_large { 16 } else { 8 }
+
+    // Build `moof` with placeholder `data_offset` and record patch positions.
+    let moof = std.bytes.Bytes.new()
+    let moof_start = mp4_begin_box(mut moof, MP4_MOOF)
+    let mfhd_start = mp4_begin_full_box(mut moof, MP4_MFHD, 0, 0)
+    moof.push_u32_be(seq_num)
+    mp4_end_box(mut moof, mfhd_start)?
+
+    let patch_positions: Vec<(u64, u64)> = []
+    let new_shifts: Vec<Option<i64>> = Vec.with_capacity(m.tracks.len())
+    for i in 0..m.tracks.len() {
+        new_shifts.push(m.tracks[i].frag_dts_shift)
+        if m.tracks[i].frag_samples.is_empty() {
+            continue
+        }
+        let fs = m.tracks[i].frag_samples
+        let first_dts = fs[0].dts
+        let shift: i64 = match m.tracks[i].frag_dts_shift {
+            .Some(s) => s
+            .None => {
+                if first_dts == MP4_I64_MIN { fail .LimitExceeded }
+                let s: i64 = if first_dts < 0 { -first_dts } else { 0 }
+                new_shifts[i] = .Some(s)
+                s
+            }
+        }
+        let base_dts = mp4_checked_add_i64(first_dts, shift)?
+        if base_dts < 0 { fail .InvalidArgument }
+
+        let has_cto = false
+        let has_neg_cto = false
+        let max_cto: i64 = 0
+        for j in 0..fs.len() {
+            let cto = mp4_checked_sub_i64(fs[j].pts, fs[j].dts)?
+            if cto != 0 { has_cto = true }
+            if cto < 0 { has_neg_cto = true }
+            if cto > max_cto { max_cto = cto }
+            if cto < MP4_I32_MIN_I64 || cto > std.u32.MAX.to_i64() { fail .LimitExceeded }
+        }
+        if has_neg_cto && max_cto > MP4_I32_MAX_I64 {
+            fail .LimitExceeded
+        }
+
+        let traf_start = mp4_begin_box(mut moof, MP4_TRAF)
+        // `tfhd`: default_base_is_moof (0x020000) | sample_description_index_present (0x000002)
+        let tfhd_start = mp4_begin_full_box(mut moof, MP4_TFHD, 0, 0x02_0002)
+        moof.push_u32_be(m.tracks[i].track_id)
+        moof.push_u32_be(1)
+        mp4_end_box(mut moof, tfhd_start)?
+
+        // `tfdt` v1 (64-bit baseMediaDecodeTime)
+        let tfdt_start = mp4_begin_full_box(mut moof, MP4_TFDT, 1, 0)
+        moof.push_u64_be(base_dts.to_u64())
+        mp4_end_box(mut moof, tfdt_start)?
+
+        // `trun`
+        let trun_ver: u8 = if has_neg_cto { 1 } else { 0 }
+        let trun_flags: u32 = 0x00_0701 | (if has_cto { 0x00_0800 } else { 0 })
+        let trun_start = mp4_begin_full_box(mut moof, MP4_TRUN, trun_ver, trun_flags)
+        if fs.len() > std.u32.MAX.to_u64() { fail .LimitExceeded }
+        moof.push_u32_be(fs.len().to_u32())
+        let doff_pos = moof.len()
+        moof.push_u32_be(0) // placeholder data_offset
+        patch_positions.push((doff_pos, track_rel_offs[i]))
+        for j in 0..fs.len() {
+            let s = fs[j]
+            moof.push_u32_be(s.duration)
+            moof.push_u32_be(s.data.len().to_u32())
+            // sample_flags: sync -> depends_on=2 (0x02000000), non-sync -> depends_on=1 + non_sync (0x01010000)
+            let sfl: u32 = if s.keyframe { 0x0200_0000 } else { 0x0101_0000 }
+            moof.push_u32_be(sfl)
+            if has_cto {
+                let cto = mp4_checked_sub_i64(s.pts, s.dts)?
+                if has_neg_cto {
+                    moof.push_u32_be(mp4_i32_to_u32_bits(cto.to_i32()))
+                } else {
+                    moof.push_u32_be(cto.to_u32())
+                }
+            }
+        }
+        mp4_end_box(mut moof, trun_start)?
+        mp4_end_box(mut moof, traf_start)?
+    }
+    mp4_end_box(mut moof, moof_start)?
+
+    let moof_len = moof.len()
+    for i in 0..patch_positions.len() {
+        let doff = mp4_checked_add_u64(mp4_checked_add_u64(moof_len, mdat_hdr_len)?, patch_positions[i].1)?
+        if doff > MP4_I32_MAX_I64.to_u64() { fail .LimitExceeded }
+        moof.put_u32_be(patch_positions[i].0, doff.to_u32())
+    }
+    let add_len = mp4_checked_add_u64(moof_len, mp4_checked_add_u64(mdat_hdr_len, mdat_payload.len())?)?
+    let next_out = mp4_checked_add_u64(m.out.len(), add_len)?
+    media.core.check_byte_limit(next_out, m.options.limits.max_output_bytes)?
+    let next_total = mp4_checked_add_u64(m.total_written_bytes, add_len)?
+    m.out.push_bytes(moof)
+    if mdat_large {
+        m.out.push_u32_be(1)
+        m.out.push_u32_be(MP4_MDAT)
+        m.out.push_u64_be(mp4_checked_add_u64(16, mdat_payload.len())?)
+    } else {
+        m.out.push_u32_be((8 + mdat_payload.len()).to_u32())
+        m.out.push_u32_be(MP4_MDAT)
+    }
+    m.out.push_bytes(mdat_payload)
+    m.frag_seq += 1
+    m.total_written_bytes = next_total
+    m.pending_frag_bytes = 0
+    for i in 0..m.tracks.len() {
+        m.tracks[i].frag_dts_shift = new_shifts[i]
+        m.tracks[i].frag_samples.clear()
+    }
+}
+
+priv fn mp4_build_moov(
+    tracks: [Mp4MuxTrack],
+    tags: [media.core.Tag],
+    chapters: [media.core.Chapter],
+    attachments: [media.core.Attachment],
+    options: MuxOptions,
+    movie_timescale: u32,
+    chunk_offset_base: u64,
+    use_co64: bool,
+    fragmented: bool,
+) -> Vec<u8> fails { media.core.Error } {
+    // Compute movie duration (in `movie_timescale`).
+    let mtb = media.core.Rational { num: 1, den: movie_timescale.to_i64() }
+    let movie_dur: u64 = 0
+    if !fragmented {
+        for i in 0..tracks.len() {
+            let td = mp4_track_media_duration(tracks[i].samples)?
+            let vis = mp4_track_visible_duration(tracks[i].samples, td)?
+            let delay: i64 = if !tracks[i].samples.is_empty() && tracks[i].samples[0].dts > 0 {
+                tracks[i].samples[0].dts
+            } else {
+                0
+            }
+            let total_t = mp4_checked_add_i64(mp4_u64_to_i64_checked(vis)?, delay)?
+            let ttb = media.core.Rational { num: 1, den: tracks[i].timescale.to_i64() }
+            let md = media.core.rescale_ts(total_t, ttb, mtb, .NearHalfUp)?
+            if md > 0 && md.to_u64() > movie_dur {
+                movie_dur = md.to_u64()
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let moov_start = mp4_begin_box(mut out, MP4_MOOV)
+    mp4_write_mvhd(mut out, movie_timescale, movie_dur, (tracks.len() + 1).to_u32())?
+    for i in 0..tracks.len() {
+        mp4_write_trak(mut out, tracks[i], movie_timescale, chunk_offset_base, use_co64, fragmented)?
+    }
+    if fragmented {
+        let mvex_start = mp4_begin_box(mut out, MP4_MVEX)
+        for i in 0..tracks.len() {
+            let trex_start = mp4_begin_full_box(mut out, MP4_TREX, 0, 0)
+            out.push_u32_be(tracks[i].track_id)
+            out.push_u32_be(1) // default_sample_description_index
+            out.push_u32_be(0) // default_sample_duration
+            out.push_u32_be(0) // default_sample_size
+            out.push_u32_be(0) // default_sample_flags
+            mp4_end_box(mut out, trex_start)?
+        }
+        mp4_end_box(mut out, mvex_start)?
+    }
+    mp4_write_udta(mut out, tags, chapters, attachments, options)?
+    mp4_end_box(mut out, moov_start)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mp4_track_media_duration(samples: [Mp4MuxSample]) -> u64 fails { media.core.Error } {
+    let total: u64 = 0
+    for i in 0..samples.len() {
+        total = mp4_checked_add_u64(total, samples[i].duration.to_u64())?
+    }
+    total
+}
+
+priv fn mp4_write_mvhd(mut out: std.bytes.Bytes, timescale: u32, duration: u64, next_track_id: u32) fails { media.core.Error } {
+    let v1 = duration > std.u32.MAX.to_u64()
+    let start = mp4_begin_full_box(mut out, MP4_MVHD, if v1 { 1 } else { 0 }, 0)
+    if v1 {
+        out.push_u64_be(0) // creation_time
+        out.push_u64_be(0) // modification_time
+        out.push_u32_be(timescale)
+        out.push_u64_be(duration)
+    } else {
+        out.push_u32_be(0)
+        out.push_u32_be(0)
+        out.push_u32_be(timescale)
+        out.push_u32_be(duration.to_u32())
+    }
+    out.push_u32_be(0x0001_0000) // rate 1.0
+    out.push_u16_be(0x0100) // volume 1.0
+    mp4_push_zeros(mut out, 10) // reserved
+    mp4_push_identity_matrix(mut out)
+    mp4_push_zeros(mut out, 24) // pre_defined
+    out.push_u32_be(next_track_id)
+    mp4_end_box(mut out, start)?
+}
+
+priv fn mp4_track_visible_duration(samples: [Mp4MuxSample], media_dur: u64) -> u64 fails { media.core.Error } {
+    if samples.is_empty() || media_dur == 0 {
+        return 0
+    }
+    if samples[0].dts < 0 {
+        let max_end: i64 = 0
+        for i in 0..samples.len() {
+            let e = mp4_checked_add_i64(samples[i].pts, samples[i].duration.to_i64())?
+            if e > max_end { max_end = e }
+        }
+        if max_end > 0 {
+            return max_end.to_u64()
+        }
+    }
+    media_dur
+}
+
+priv fn mp4_write_trak(
+    mut out: std.bytes.Bytes,
+    track: Mp4MuxTrack,
+    movie_timescale: u32,
+    chunk_offset_base: u64,
+    use_co64: bool,
+    fragmented: bool,
+) fails { media.core.Error } {
+    let s = track.stream
+    let media_dur: u64 = if fragmented { 0 } else { mp4_track_media_duration(track.samples)? }
+    let vis_media: u64 = if fragmented { 0 } else { mp4_track_visible_duration(track.samples, media_dur)? }
+    let ttb = media.core.Rational { num: 1, den: track.timescale.to_i64() }
+    let mtb = media.core.Rational { num: 1, den: movie_timescale.to_i64() }
+    let track_dur_movie: u64 = if vis_media > 0 {
+        let md = media.core.rescale_ts(mp4_u64_to_i64_checked(vis_media)?, ttb, mtb, .NearHalfUp)?
+        if md > 0 { md.to_u64() } else { 0 }
+    } else {
+        0
+    }
+    let trak_start = mp4_begin_box(mut out, MP4_TRAK)
+    // `tkhd`: enabled (1) | in_movie (2)
+    let tk_flags: u32 = if s.is_default { 3 } else { 2 }
+    let tk_v1 = track_dur_movie > std.u32.MAX.to_u64()
+    let tkhd_start = mp4_begin_full_box(mut out, MP4_TKHD, if tk_v1 { 1 } else { 0 }, tk_flags)
+    if tk_v1 {
+        out.push_u64_be(0)
+        out.push_u64_be(0)
+        out.push_u32_be(track.track_id)
+        out.push_u32_be(0)
+        out.push_u64_be(track_dur_movie)
+    } else {
+        out.push_u32_be(0)
+        out.push_u32_be(0)
+        out.push_u32_be(track.track_id)
+        out.push_u32_be(0)
+        out.push_u32_be(track_dur_movie.to_u32())
+    }
+    mp4_push_zeros(mut out, 8) // reserved
+    out.push_u16_be(0) // layer
+    out.push_u16_be(0) // alternate_group
+    out.push_u16_be(if s.kind is .Audio { 0x0100 } else { 0 })
+    out.push_u16_be(0) // reserved
+    let wrote_matrix = false
+    if find_side_data(s.side_data, .DisplayMatrix) is .Some(dm) && dm.data.len() == 36 {
+        out.push_bytes(dm.data)
+        wrote_matrix = true
+    }
+    if !wrote_matrix {
+        mp4_push_identity_matrix(mut out)
+    }
+    let (tk_w, tk_h): (u32, u32) = match s.params {
+        .Video(vp) => (vp.width, vp.height)
+        _ => (0, 0)
+    }
+    out.push_u32_be(tk_w << 16)
+    out.push_u32_be(tk_h << 16)
+    mp4_end_box(mut out, tkhd_start)?
+
+    // `edts`/`elst` when first sample has negative DTS (priming/B-frame shift) or positive start delay.
+    if !fragmented && !track.samples.is_empty() {
+        let first_dts = track.samples[0].dts
+        if first_dts < 0 {
+            if first_dts == MP4_I64_MIN { fail .LimitExceeded }
+            let media_time = (-first_dts).to_u64()
+            let seg_dur = track_dur_movie
+            let edts_start = mp4_begin_box(mut out, MP4_EDTS)
+            let v1 = seg_dur > std.u32.MAX.to_u64() || media_time > MP4_I32_MAX_I64.to_u64()
+            let elst_start = mp4_begin_full_box(mut out, MP4_ELST, if v1 { 1 } else { 0 }, 0)
+            out.push_u32_be(1)
+            if v1 {
+                out.push_u64_be(seg_dur)
+                out.push_u64_be(media_time)
+            } else {
+                out.push_u32_be(seg_dur.to_u32())
+                out.push_u32_be(media_time.to_u32())
+            }
+            out.push_u16_be(1) // media_rate_integer
+            out.push_u16_be(0) // media_rate_fraction
+            mp4_end_box(mut out, elst_start)?
+            mp4_end_box(mut out, edts_start)?
+        } else if first_dts > 0 {
+            let delay_m = media.core.rescale_ts(first_dts, ttb, mtb, .NearHalfUp)?
+            if delay_m > 0 {
+                let delay_u = delay_m.to_u64()
+                let edts_start = mp4_begin_box(mut out, MP4_EDTS)
+                let v1 = delay_u > std.u32.MAX.to_u64() || track_dur_movie > std.u32.MAX.to_u64()
+                let elst_start = mp4_begin_full_box(mut out, MP4_ELST, if v1 { 1 } else { 0 }, 0)
+                out.push_u32_be(2)
+                if v1 {
+                    out.push_u64_be(delay_u)
+                    out.push_u64_be(std.u64.MAX) // -1
+                    out.push_u16_be(1)
+                    out.push_u16_be(0)
+                    out.push_u64_be(track_dur_movie)
+                    out.push_u64_be(0)
+                    out.push_u16_be(1)
+                    out.push_u16_be(0)
+                } else {
+                    out.push_u32_be(delay_u.to_u32())
+                    out.push_u32_be(0xFFFF_FFFF) // -1
+                    out.push_u16_be(1)
+                    out.push_u16_be(0)
+                    out.push_u32_be(track_dur_movie.to_u32())
+                    out.push_u32_be(0)
+                    out.push_u16_be(1)
+                    out.push_u16_be(0)
+                }
+                mp4_end_box(mut out, elst_start)?
+                mp4_end_box(mut out, edts_start)?
+            }
+        }
+    }
+
+    // `mdia`
+    let mdia_start = mp4_begin_box(mut out, MP4_MDIA)
+    let md_v1 = media_dur > std.u32.MAX.to_u64()
+    let mdhd_start = mp4_begin_full_box(mut out, MP4_MDHD, if md_v1 { 1 } else { 0 }, 0)
+    if md_v1 {
+        out.push_u64_be(0)
+        out.push_u64_be(0)
+        out.push_u32_be(track.timescale)
+        out.push_u64_be(media_dur)
+    } else {
+        out.push_u32_be(0)
+        out.push_u32_be(0)
+        out.push_u32_be(track.timescale)
+        out.push_u32_be(media_dur.to_u32())
+    }
+    out.push_u16_be(mp4_encode_language(s.language))
+    out.push_u16_be(0)
+    mp4_end_box(mut out, mdhd_start)?
+
+    // `hdlr`
+    let (hdlr_type, hdlr_name): (u32, str) = match s.kind {
+        .Video | .Image => (MP4_VIDE, "VideoHandler")
+        .Audio => (MP4_SOUN, "SoundHandler")
+        .Subtitle => (if track.codec_tag == MP4_TX3G { MP4_SBTL } else { MP4_SUBT }, "SubtitleHandler")
+        _ => (MP4_META, "DataHandler")
+    }
+    let hdlr_start = mp4_begin_full_box(mut out, MP4_HDLR, 0, 0)
+    out.push_u32_be(0)
+    out.push_u32_be(hdlr_type)
+    mp4_push_zeros(mut out, 12)
+    out.push_str(hdlr_name)
+    out.push_byte(0)
+    mp4_end_box(mut out, hdlr_start)?
+
+    // `minf`
+    let minf_start = mp4_begin_box(mut out, MP4_MINF)
+    match s.kind {
+        .Video | .Image => {
+            let vmhd_start = mp4_begin_full_box(mut out, MP4_VMHD, 0, 1)
+            mp4_push_zeros(mut out, 8)
+            mp4_end_box(mut out, vmhd_start)?
+        }
+        .Audio => {
+            let smhd_start = mp4_begin_full_box(mut out, MP4_SMHD, 0, 0)
+            mp4_push_zeros(mut out, 4)
+            mp4_end_box(mut out, smhd_start)?
+        }
+        .Subtitle => {
+            if track.codec_tag == MP4_TX3G {
+                let nmhd_start = mp4_begin_full_box(mut out, MP4_NMHD, 0, 0)
+                mp4_end_box(mut out, nmhd_start)?
+            } else {
+                let sthd_start = mp4_begin_full_box(mut out, MP4_STHD, 0, 0)
+                mp4_end_box(mut out, sthd_start)?
+            }
+        }
+        _ => {
+            let nmhd_start = mp4_begin_full_box(mut out, MP4_NMHD, 0, 0)
+            mp4_end_box(mut out, nmhd_start)?
+        }
+    }
+    // `dinf`/`dref`/`url ` (self-contained flag = 1)
+    let dinf_start = mp4_begin_box(mut out, MP4_DINF)
+    let dref_start = mp4_begin_full_box(mut out, MP4_DREF, 0, 0)
+    out.push_u32_be(1)
+    let url_start = mp4_begin_full_box(mut out, MP4_URL_, 0, 1)
+    mp4_end_box(mut out, url_start)?
+    mp4_end_box(mut out, dref_start)?
+    mp4_end_box(mut out, dinf_start)?
+
+    // `stbl`
+    let stbl_start = mp4_begin_box(mut out, MP4_STBL)
+    mp4_write_stsd(mut out, s, track.track_id)?
+    if fragmented {
+        mp4_write_empty_sample_tables(mut out)?
+    } else {
+        mp4_write_sample_tables(mut out, track.samples, chunk_offset_base, use_co64)?
+    }
+    mp4_end_box(mut out, stbl_start)?
+    mp4_end_box(mut out, minf_start)?
+    mp4_end_box(mut out, mdia_start)?
+    mp4_end_box(mut out, trak_start)?
+}
+
+priv fn mp4_write_empty_sample_tables(mut out: std.bytes.Bytes) fails { media.core.Error } {
+    let stts = mp4_begin_full_box(mut out, MP4_STTS, 0, 0)
+    out.push_u32_be(0)
+    mp4_end_box(mut out, stts)?
+
+    let stsc = mp4_begin_full_box(mut out, MP4_STSC, 0, 0)
+    out.push_u32_be(0)
+    mp4_end_box(mut out, stsc)?
+
+    let stsz = mp4_begin_full_box(mut out, MP4_STSZ, 0, 0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    mp4_end_box(mut out, stsz)?
+
+    let stco = mp4_begin_full_box(mut out, MP4_STCO, 0, 0)
+    out.push_u32_be(0)
+    mp4_end_box(mut out, stco)?
+}
+
+priv fn mp4_write_sample_tables(
+    mut out: std.bytes.Bytes,
+    samples: [Mp4MuxSample],
+    chunk_offset_base: u64,
+    use_co64: bool,
+) fails { media.core.Error } {
+    let n = samples.len()
+    if n == 0 {
+        mp4_write_empty_sample_tables(mut out)?
+        return
+    }
+    // `stts` (run-length encoded)
+    let stts_runs: Vec<(u32, u32)> = []
+    for i in 0..n {
+        let dur = samples[i].duration
+        if !stts_runs.is_empty() && stts_runs[stts_runs.len() - 1].1 == dur {
+            let last = stts_runs.len() - 1
+            stts_runs[last] = (stts_runs[last].0 + 1, dur)
+        } else {
+            stts_runs.push((1, dur))
+        }
+    }
+    let stts_start = mp4_begin_full_box(mut out, MP4_STTS, 0, 0)
+    out.push_u32_be(stts_runs.len().to_u32())
+    for i in 0..stts_runs.len() {
+        out.push_u32_be(stts_runs[i].0)
+        out.push_u32_be(stts_runs[i].1)
+    }
+    mp4_end_box(mut out, stts_start)?
+
+    // `stss` (omit when all samples are keyframes)
+    let all_key = true
+    let syncs: Vec<u32> = []
+    for i in 0..n {
+        if samples[i].keyframe {
+            syncs.push((i + 1).to_u32())
+        } else {
+            all_key = false
+        }
+    }
+    if !all_key {
+        let stss_start = mp4_begin_full_box(mut out, MP4_STSS, 0, 0)
+        out.push_u32_be(syncs.len().to_u32())
+        for i in 0..syncs.len() {
+            out.push_u32_be(syncs[i])
+        }
+        mp4_end_box(mut out, stss_start)?
+    }
+
+    // `ctts` (omit when every sample has pts == dts; use v1 when any offset < 0)
+    let has_cto = false
+    let has_neg_cto = false
+    let ctts_runs: Vec<(u32, i64)> = []
+    for i in 0..n {
+        let cto = mp4_checked_sub_i64(samples[i].pts, samples[i].dts)?
+        if cto != 0 { has_cto = true }
+        if cto < 0 { has_neg_cto = true }
+        if cto < MP4_I32_MIN_I64 || cto > std.u32.MAX.to_i64() { fail .LimitExceeded }
+        if !ctts_runs.is_empty() && ctts_runs[ctts_runs.len() - 1].1 == cto {
+            let last = ctts_runs.len() - 1
+            ctts_runs[last] = (ctts_runs[last].0 + 1, cto)
+        } else {
+            ctts_runs.push((1, cto))
+        }
+    }
+    if has_cto {
+        if has_neg_cto {
+            for i in 0..ctts_runs.len() {
+                if ctts_runs[i].1 > MP4_I32_MAX_I64 { fail .LimitExceeded }
+            }
+        }
+        let ctts_start = mp4_begin_full_box(mut out, MP4_CTTS, if has_neg_cto { 1 } else { 0 }, 0)
+        out.push_u32_be(ctts_runs.len().to_u32())
+        for i in 0..ctts_runs.len() {
+            out.push_u32_be(ctts_runs[i].0)
+            let off = ctts_runs[i].1
+            if has_neg_cto {
+                out.push_u32_be(mp4_i32_to_u32_bits(off.to_i32()))
+            } else {
+                out.push_u32_be(off.to_u32())
+            }
+        }
+        mp4_end_box(mut out, ctts_start)?
+    }
+
+    // Group contiguous samples into chunks for `stsc` and `stco`/`co64`.
+    let chunk_offs: Vec<u64> = []
+    let chunk_counts: Vec<u32> = []
+    let expected_next: u64 = 0
+    for i in 0..n {
+        let abs_off = mp4_checked_add_u64(chunk_offset_base, samples[i].rel_offset)?
+        let sz = samples[i].size.to_u64()
+        if !chunk_offs.is_empty() && abs_off == expected_next {
+            let last = chunk_counts.len() - 1
+            chunk_counts[last] += 1
+        } else {
+            chunk_offs.push(abs_off)
+            chunk_counts.push(1)
+        }
+        expected_next = mp4_checked_add_u64(abs_off, sz)?
+    }
+    let stsc_runs: Vec<(u32, u32)> = []
+    for i in 0..chunk_counts.len() {
+        let cc = chunk_counts[i]
+        if stsc_runs.is_empty() || stsc_runs[stsc_runs.len() - 1].1 != cc {
+            stsc_runs.push(((i + 1).to_u32(), cc))
+        }
+    }
+    let stsc_start = mp4_begin_full_box(mut out, MP4_STSC, 0, 0)
+    out.push_u32_be(stsc_runs.len().to_u32())
+    for i in 0..stsc_runs.len() {
+        out.push_u32_be(stsc_runs[i].0)
+        out.push_u32_be(stsc_runs[i].1)
+        out.push_u32_be(1) // sample_description_index
+    }
+    mp4_end_box(mut out, stsc_start)?
+
+    // `stsz` (constant-size shorthand when all sizes are equal and > 0)
+    let first_sz = samples[0].size
+    let all_same_sz = first_sz > 0
+    if all_same_sz {
+        for i in 1..n {
+            if samples[i].size != first_sz {
+                all_same_sz = false
+                break
+            }
+        }
+    }
+    let stsz_start = mp4_begin_full_box(mut out, MP4_STSZ, 0, 0)
+    if all_same_sz {
+        out.push_u32_be(first_sz)
+        out.push_u32_be(n.to_u32())
+    } else {
+        out.push_u32_be(0)
+        out.push_u32_be(n.to_u32())
+        for i in 0..n {
+            out.push_u32_be(samples[i].size)
+        }
+    }
+    mp4_end_box(mut out, stsz_start)?
+
+    // `stco` or `co64`
+    if use_co64 {
+        let co_start = mp4_begin_full_box(mut out, MP4_CO64, 0, 0)
+        out.push_u32_be(chunk_offs.len().to_u32())
+        for i in 0..chunk_offs.len() {
+            out.push_u64_be(chunk_offs[i])
+        }
+        mp4_end_box(mut out, co_start)?
+    } else {
+        let co_start = mp4_begin_full_box(mut out, MP4_STCO, 0, 0)
+        out.push_u32_be(chunk_offs.len().to_u32())
+        for i in 0..chunk_offs.len() {
+            if chunk_offs[i] > std.u32.MAX.to_u64() { fail .LimitExceeded }
+            out.push_u32_be(chunk_offs[i].to_u32())
+        }
+        mp4_end_box(mut out, co_start)?
+    }
+}
