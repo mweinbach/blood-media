@@ -1,0 +1,783 @@
+/// True Audio (`TTA1`, `.tta`) container demuxer and muxer (`namespace media.container`).
+///
+/// Supports the 22-byte `TTA1` header, CRC-32/IEEE-verified seek table, optional leading
+/// ID3v2 tags, optional trailing APEv1/APEv2 and ID3v1 tags (reusing `Id3Tag` and `ApeTag`),
+/// O(log n) `SeekTable` seeking with exact fractional-µs (`Down == Up`) handling, and
+/// atomic `write_header` / `write_packet` / `write_trailer` muxing.
+namespace media.container
+
+/// Exact byte length of a `TTA1` file header (including trailing CRC-32/IEEE).
+pub const CTTA_HEADER_LEN: u64 = 22
+
+priv const CTTA_CRC_LEN: u64 = 4
+priv const CTTA_FORMAT_PCM: u16 = 1
+priv const CTTA_MAX_I64_U64: u64 = 9_223_372_036_854_775_807
+priv const CTTA_MAX_U32_U64: u64 = 4_294_967_295
+
+/// Parsed 22-byte `TTA1` container header (20 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TtaFileHeader {
+    pub audio_format: u16
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub sample_rate: u32
+    pub data_length: u32
+    pub crc: u32
+}
+
+/// Indexed span of one TTA1 frame inside the backing byte buffer (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct CttaFrameSpan {
+    priv offset: u64
+    priv size: u32
+    priv start_sample: u64
+    priv sample_count: u32
+}
+
+priv fn ctta_add_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn ctta_mul_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        fail .LimitExceeded
+    }
+    a * b
+}
+
+priv fn ctta_match_at(data: [u8], at: u64, needle: [u8]) -> bool {
+    if data.len() < at || data.len() - at < needle.len() {
+        return false
+    }
+    for i in 0u64..needle.len() {
+        if data[at + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ctta_copy_slice(data: [u8], start: u64, len: u64, limit: u64) -> Vec<u8> fails { media.core.Error } {
+    media.core.check_byte_limit(len, limit)?
+    if start > data.len() || data.len() - start < len {
+        fail .Truncated
+    }
+    let out = Vec.with_capacity_u8(len)
+    out.push_bytes(data[start..(start + len)])
+    out
+}
+
+/// Validates cumulative `SideData` item count and byte length (including `tag.len()`).
+priv fn ctta_check_side_data(
+    a: [media.core.SideData],
+    b: [media.core.SideData],
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    let count = ctta_add_u64(a.len(), b.len())?
+    if count > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let max_b = limits.max_side_data_bytes
+    let total: u64 = 0
+    for i in 0u64..a.len() {
+        let tl = a[i].tag.len()
+        let dl = a[i].data.len()
+        if tl > max_b || dl > max_b - tl || tl + dl > max_b - total {
+            fail .LimitExceeded
+        }
+        total += tl + dl
+    }
+    for i in 0u64..b.len() {
+        let tl = b[i].tag.len()
+        let dl = b[i].data.len()
+        if tl > max_b || dl > max_b - tl || tl + dl > max_b - total {
+            fail .LimitExceeded
+        }
+        total += tl + dl
+    }
+}
+
+priv fn ctta_frame_samples(sample_rate: u32) -> u32 fails { media.core.Error } {
+    if sample_rate == 0 {
+        fail .Malformed
+    }
+    let fl = (sample_rate.to_u64() * 256u64) / 245u64
+    if fl == 0 || fl > CTTA_MAX_U32_U64 {
+        fail .Malformed
+    }
+    fl.to_u32()
+}
+
+priv fn ctta_layout(channels: u16) -> media.core.ChannelLayout {
+    match channels {
+        1 => .Mono
+        2 => .Stereo
+        3 => .Surround30
+        4 => .Quad
+        5 => .Surround50
+        6 => .Surround51
+        7 => .Surround61
+        8 => .Surround71
+        _ => media.core.ChannelLayout.Unspecified { channels }
+    }
+}
+
+priv fn ctta_sample_format(bps: u16) -> media.core.SampleFormat fails { media.core.Error } {
+    match bps {
+        8 => .U8
+        16 => .S16
+        24 => .S24
+        0 => fail .Malformed
+        _ => fail .Unsupported
+    }
+}
+
+priv fn ctta_push_tag_checked(
+    mut tags: Vec<media.core.Tag>,
+    key: str,
+    move value: str,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if tags.len() >= limits.max_tags {
+        fail .LimitExceeded
+    }
+    tags.push(media.core.Tag { key: key.clone(), value: move value })
+}
+
+priv fn ctta_rescale_us(ticks: u64, tb: media.core.Rational) -> Option<i64> {
+    if !tb.is_positive() || ticks > CTTA_MAX_I64_U64 {
+        return .None
+    }
+    try {
+        .Some(media.core.rescale_ts(ticks.to_i64(), tb, TIME_BASE_US, .NearHalfUp)?)
+    } catch {
+        media.core.Error.LimitExceeded | media.core.Error.InvalidArgument
+        | media.core.Error.Eof | media.core.Error.Again | media.core.Error.Truncated
+        | media.core.Error.Malformed | media.core.Error.Unsupported | media.core.Error.ChecksumMismatch
+        | media.core.Error.BufferTooSmall | media.core.Error.NotFound | media.core.Error.Io
+        | media.core.Error.Canceled => .None
+    }
+}
+
+priv fn ctta_seek_target_pts(
+    stream_index: Option<u32>,
+    timestamp: i64,
+    tb: media.core.Rational,
+    flags: SeekFlags,
+) -> i64 fails { media.core.Error } {
+    match stream_index {
+        .Some(_) => timestamp
+        .None => {
+            if !tb.is_positive() {
+                fail .InvalidArgument
+            }
+            if flags.exact {
+                let lo = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, .Down)?
+                let hi = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, .Up)?
+                if lo != hi {
+                    fail .NotFound
+                }
+                lo
+            } else {
+                let rounding: media.core.Rounding = if flags.backward { .Down } else { .Up }
+                media.core.rescale_ts(timestamp, TIME_BASE_US, tb, rounding)?
+            }
+        }
+    }
+}
+
+/// Parses and CRC-verifies a 22-byte `TTA1` header starting at `at` in `data`.
+pub fn TtaFileHeader.parse_at(data: [u8], at: u64) -> TtaFileHeader fails { media.core.Error } {
+    if data.len() < at || data.len() - at < CTTA_HEADER_LEN {
+        if data.len() >= at && data.len() - at >= 4 && ctta_match_at(data, at, b"TTA2") {
+            fail .Unsupported
+        }
+        fail .Truncated
+    }
+    if ctta_match_at(data, at, b"TTA2") {
+        fail .Unsupported
+    }
+    if !ctta_match_at(data, at, b"TTA1") {
+        fail .Malformed
+    }
+    let audio_format = std.bytes.load_u16_le(data, at + 4)
+    let channels = std.bytes.load_u16_le(data, at + 6)
+    let bits_per_sample = std.bytes.load_u16_le(data, at + 8)
+    let sample_rate = std.bytes.load_u32_le(data, at + 10)
+    let data_length = std.bytes.load_u32_le(data, at + 14)
+    let crc = std.bytes.load_u32_le(data, at + 18)
+    if media.bitstream.crc32_ieee(data[at..(at + 18)]) != crc {
+        fail .ChecksumMismatch
+    }
+    if audio_format != CTTA_FORMAT_PCM {
+        fail .Unsupported
+    }
+    if channels == 0 || sample_rate == 0 || bits_per_sample == 0 {
+        fail .Malformed
+    }
+    if bits_per_sample != 8 && bits_per_sample != 16 && bits_per_sample != 24 {
+        fail .Unsupported
+    }
+    TtaFileHeader {
+        audio_format
+        channels
+        bits_per_sample
+        sample_rate
+        data_length
+        crc
+    }
+}
+
+/// Pure in-memory True Audio (`TTA1`) demuxer implementing `MemoryDemuxer` and `Demuxer`.
+pub struct TtaDemuxer {
+    priv data: Vec<u8>
+    priv info: Info
+    priv options: DemuxOptions
+    priv header: TtaFileHeader
+    priv frame_samples: u32
+    priv frames: Vec<CttaFrameSpan>
+    priv seek_table: SeekTable
+    priv cur_frame: u64
+}
+
+/// Returns the parsed 22-byte `TTA1` file header.
+pub fn TtaDemuxer.header(d: TtaDemuxer) -> TtaFileHeader { d.header }
+
+/// Returns the standard samples per channel in each non-final frame.
+pub fn TtaDemuxer.frame_samples(d: TtaDemuxer) -> u32 { d.frame_samples }
+
+/// Returns the total number of indexed frames in the stream.
+pub fn TtaDemuxer.frame_count(d: TtaDemuxer) -> u64 { d.frames.len() }
+
+/// Borrows the constructed `SeekTable`.
+pub fn TtaDemuxer.seek_table(d: TtaDemuxer) -> view SeekTable { d.seek_table }
+
+impl MemoryDemuxer for TtaDemuxer {
+    fn from_bytes(data: [u8], options: DemuxOptions) -> TtaDemuxer fails { media.core.Error } {
+        if data.is_empty() {
+            fail .Truncated
+        }
+        media.core.check_byte_limit(data.len(), options.limits.max_output_bytes)?
+        let info = Info.new(.Tta, "tta", "audio/x-tta")
+        info.seekable = true
+
+        // Skip/parse optional leading ID3v2 tag(s) under one shared cumulative budget.
+        let id3_budget = rawc_id3_budget_from_limits(options.limits)
+        let pos: u64 = 0
+        while data.len() - pos >= 3 && ctta_match_at(data, pos, b"ID3") {
+            let tags: Vec<media.core.Tag> = []
+            let attachments: Vec<media.core.Attachment> = []
+            let chapters: Vec<media.core.Chapter> = []
+            let tocs: Vec<Id3Toc> = []
+            let meta = rawc_id3_parse_v2_into(
+                data[pos..data.len()],
+                options.limits,
+                mut id3_budget,
+                mut tags,
+                mut attachments,
+                mut chapters,
+                mut tocs,
+                options.read_tags,
+                options.read_attachments,
+                options.read_chapters,
+            )?
+            let consumed = meta.5
+            if consumed == 0 || consumed > data.len() - pos {
+                fail .Malformed
+            }
+            if options.read_tags {
+                for i in 0u64..tags.len() {
+                    ctta_push_tag_checked(mut info.tags, tags[i].key, tags[i].value.clone(), options.limits)?
+                }
+            }
+            if options.read_attachments {
+                for i in 0u64..attachments.len() {
+                    add_attachment(mut info.attachments, attachments[i].clone(), options.limits)?
+                }
+            }
+            if options.read_chapters {
+                for i in 0u64..chapters.len() {
+                    if info.chapters.len() >= options.limits.max_chapters.to_u64() {
+                        fail .LimitExceeded
+                    }
+                    info.chapters.push(chapters[i].clone())
+                }
+            }
+            pos += consumed
+        }
+
+        let hdr_start = pos
+        let header = TtaFileHeader.parse_at(data, hdr_start)?
+        if header.channels > options.limits.max_channels || header.sample_rate > options.limits.max_sample_rate {
+            fail .LimitExceeded
+        }
+        let frame_samples = ctta_frame_samples(header.sample_rate)?
+        let fl64 = frame_samples.to_u64()
+        let dl64 = header.data_length.to_u64()
+        let num_frames: u64 = if dl64 == 0 { 0u64 } else { (dl64 - 1) / fl64 + 1 }
+
+        if num_frames > options.limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let by_bytes = options.limits.max_packet_bytes / SEEK_ENTRY_ACCOUNTING_BYTES
+        let seek_cap = if by_bytes < options.limits.max_index_entries { by_bytes } else { options.limits.max_index_entries }
+        if options.build_index && num_frames > seek_cap {
+            fail .LimitExceeded
+        }
+
+        let st_start = hdr_start + CTTA_HEADER_LEN
+        let st_body_bytes = ctta_mul_u64(num_frames, 4u64)?
+        let st_total_bytes = ctta_add_u64(st_body_bytes, CTTA_CRC_LEN)?
+        if data.len() - st_start < st_total_bytes {
+            fail .Truncated
+        }
+        let st_end = st_start + st_body_bytes
+        let st_crc = std.bytes.load_u32_le(data, st_end)
+        if media.bitstream.crc32_ieee(data[st_start..st_end]) != st_crc {
+            fail .ChecksumMismatch
+        }
+
+        let frames = Vec.with_capacity<CttaFrameSpan>(num_frames)
+        let seek_table = SeekTable.with_max_entries(seek_cap)
+        let cur_off = st_end + CTTA_CRC_LEN
+        let cur_sample: u64 = 0
+        for fi in 0u64..num_frames {
+            let sz = std.bytes.load_u32_le(data, st_start + fi * 4)
+            let sz64 = sz.to_u64()
+            if sz64 < CTTA_CRC_LEN {
+                fail .Malformed
+            }
+            media.core.check_byte_limit(sz64, options.limits.max_packet_bytes)?
+            if sz64 > data.len() - cur_off {
+                fail .Truncated
+            }
+            let rem = dl64 - cur_sample
+            let ns = if rem < fl64 { rem.to_u32() } else { frame_samples }
+            frames.push(CttaFrameSpan {
+                offset: cur_off
+                size: sz
+                start_sample: cur_sample
+                sample_count: ns
+            })
+            if options.build_index && cur_sample <= CTTA_MAX_I64_U64 {
+                let pts_i = cur_sample.to_i64()
+                seek_table.push(SeekEntry {
+                    stream_index: 0
+                    pts: pts_i
+                    dts: pts_i
+                    pos: cur_off
+                    size: sz
+                    is_keyframe: true
+                })?
+            }
+            cur_off += sz64
+            cur_sample += ns.to_u64()
+        }
+        seek_table.sort()
+
+        // Parse optional trailing ID3v1 and APEv1/APEv2 tags strictly after the audio payload.
+        let tail_start = cur_off
+        let tail_end = data.len()
+        let id3v1_tags: Vec<media.core.Tag> = []
+        if tail_end - tail_start >= ID3_V1_LEN && ctta_match_at(data, tail_end - ID3_V1_LEN, b"TAG") {
+            let parsed_v1: Option<Id3Tag> = try {
+                .Some(Id3Tag.parse_v1(data[(tail_end - ID3_V1_LEN)..tail_end])?)
+            } catch {
+                media.core.Error.Truncated | media.core.Error.Malformed | media.core.Error.Unsupported
+                | media.core.Error.Eof | media.core.Error.Again | media.core.Error.ChecksumMismatch
+                | media.core.Error.InvalidArgument | media.core.Error.LimitExceeded | media.core.Error.BufferTooSmall
+                | media.core.Error.NotFound | media.core.Error.Io | media.core.Error.Canceled => .None
+            }
+            if parsed_v1 is .Some(t1) {
+                id3v1_tags = move t1.tags
+                tail_end -= ID3_V1_LEN
+            }
+        }
+        if tail_end - tail_start >= APETAG_HEADER_LEN && ctta_match_at(data, tail_end - APETAG_HEADER_LEN, b"APETAGEX") {
+            let ape = ApeTag.parse_footer(data[tail_start..tail_end], options.limits)?
+            if options.read_tags {
+                for i in 0u64..ape.tags.len() {
+                    if find_tag_ci(info.tags, ape.tags[i].key) is .None {
+                        ctta_push_tag_checked(mut info.tags, ape.tags[i].key, ape.tags[i].value.clone(), options.limits)?
+                    }
+                }
+            }
+        }
+        if options.read_tags && !id3v1_tags.is_empty() {
+            for i in 0u64..id3v1_tags.len() {
+                if find_tag_ci(info.tags, id3v1_tags[i].key) is .None {
+                    ctta_push_tag_checked(mut info.tags, id3v1_tags[i].key, id3v1_tags[i].value.clone(), options.limits)?
+                }
+            }
+        }
+
+        let extradata = ctta_copy_slice(data, hdr_start, CTTA_HEADER_LEN, options.limits.max_extradata_bytes)?
+        let tb = media.core.Rational { num: 1, den: header.sample_rate.to_i64() }
+        let sfmt = ctta_sample_format(header.bits_per_sample)?
+        let stream = StreamBuilder.new(0, .Audio, .Tta)
+            .with_time_base(tb)
+            .with_start_time(0)
+            .with_duration(dl64.to_i64())
+            .with_extradata(move extradata)
+            .with_audio(media.core.AudioParams {
+                sample_rate: header.sample_rate
+                format: sfmt
+                layout: ctta_layout(header.channels)
+                bits_per_coded_sample: header.bits_per_sample
+                frame_size: frame_samples
+            })
+            .finish_checked(options.limits)?
+        info.streams.push(move stream)
+        info.start_time_us = .Some(0)
+        info.duration_us = ctta_rescale_us(dl64, tb)
+        if info.duration_us is .Some(du) && du > 0 {
+            let audio_bytes = cur_off - hdr_start
+            let bits = ctta_mul_u64(audio_bytes, 8u64)?
+            if bits <= std.u64.MAX / 1_000_000 {
+                info.bit_rate = .Some((bits * 1_000_000) / du.to_u64())
+            }
+        }
+
+        let owned = Vec.with_capacity_u8(data.len())
+        owned.push_bytes(data)
+        TtaDemuxer {
+            data: move owned
+            info: move info
+            options: options.clone()
+            header
+            frame_samples
+            frames: move frames
+            seek_table: move seek_table
+            cur_frame: 0
+        }
+    }
+}
+
+impl Demuxer for TtaDemuxer {
+    fn info(d: TtaDemuxer) -> view Info { d.info }
+
+    fn read_packet(mut d: TtaDemuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+        if d.cur_frame >= d.frames.len() {
+            return .None
+        }
+        let f = d.frames[d.cur_frame]
+        let payload = ctta_copy_slice(d.data.view_of(), f.offset, f.size.to_u64(), d.options.limits.max_packet_bytes)?
+        d.cur_frame += 1
+        let tb = media.core.Rational { num: 1, den: d.header.sample_rate.to_i64() }
+        let pts_i = f.start_sample.to_i64()
+        .Some(media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp {
+                pts: .Some(pts_i)
+                dts: .Some(pts_i)
+                duration: .Some(f.sample_count.to_i64())
+                time_base: tb
+            }
+            pos: .Some(f.offset)
+            keyframe: true
+            data: move payload
+            side_data: []
+        })
+    }
+
+    fn seek(mut d: TtaDemuxer, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error } {
+        if stream_index is .Some(si) && si != 0 {
+            fail .InvalidArgument
+        }
+        if flags.byte_offset && timestamp < 0 {
+            fail .InvalidArgument
+        }
+        if d.seek_table.is_empty() {
+            fail .Unsupported
+        }
+        let tb = media.core.Rational { num: 1, den: d.header.sample_rate.to_i64() }
+        let found = if flags.byte_offset {
+            d.seek_table.find_by_pos(.Some(0), timestamp.to_u64(), flags)
+        } else {
+            let target = ctta_seek_target_pts(stream_index, timestamp, tb, flags)?
+            d.seek_table.find_by_pts(0, target, flags)?
+        }
+        let .Some(entry) = found else {
+            fail .NotFound
+        }
+        let lo: u64 = 0
+        let hi: u64 = d.frames.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let off = d.frames[mid].offset
+            if off == entry.pos {
+                d.cur_frame = mid
+                return
+            } else if off < entry.pos {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        fail .NotFound
+    }
+}
+
+/// Pure in-memory True Audio (`TTA1`) muxer implementing `MemoryMuxer` and `Muxer`.
+///
+/// Buffers encoded TTA1 frames and writes the complete file (optional leading ID3v2.4 when
+/// attachments/chapters are present, 22-byte `TTA1` header, seek table + CRC-32/IEEE,
+/// concatenated frames, and optional trailing APEv2 tags) atomically in `write_trailer`.
+pub struct TtaMuxer {
+    priv options: MuxOptions
+    priv out: std.bytes.Bytes
+    priv staged: std.bytes.Bytes
+    priv sizes: Vec<u32>
+    priv header_written: bool = false
+    priv finalized: bool = false
+    priv saw_short_frame: bool = false
+    priv sample_rate: u32 = 0
+    priv channels: u16 = 0
+    priv bits_per_sample: u16 = 0
+    priv frame_samples: u32 = 0
+    priv total_samples: u64 = 0
+    priv expected_total: Option<u64> = .None
+    priv tags: Vec<media.core.Tag>
+    priv attachments: Vec<media.core.Attachment>
+    priv chapters: Vec<media.core.Chapter>
+}
+
+impl MemoryMuxer for TtaMuxer {
+    fn from_options(options: MuxOptions) -> TtaMuxer fails { media.core.Error } {
+        TtaMuxer {
+            options: options.clone()
+            out: std.bytes.Bytes.new()
+            staged: std.bytes.Bytes.new()
+            sizes: []
+            tags: []
+            attachments: []
+            chapters: []
+        }
+    }
+    fn as_bytes(m: TtaMuxer) -> [u8] { m.out }
+    fn into_bytes(move m: TtaMuxer) -> Vec<u8> { std.bytes.Bytes.into_vec(move m.out) }
+}
+
+priv fn ctta_mux_extract_params(
+    s: media.core.StreamInfo,
+    limits: media.core.Limits,
+) -> (u32, u16, u16, Option<u64>) fails { media.core.Error } {
+    if !s.extradata.is_empty() {
+        media.core.check_byte_limit(s.extradata.len(), limits.max_extradata_bytes)?
+    }
+    let (sr, ch, bps, exp_tot) = match s.params {
+        .Audio(ap) => {
+            let ch32 = ap.layout.channels_checked()
+            if ch32 == 0 || ap.sample_rate == 0 {
+                fail .InvalidArgument
+            }
+            if ch32 > limits.max_channels.to_u32() || ch32 > 65_535 {
+                fail .LimitExceeded
+            }
+            let b: u16 = match ap.format {
+                .U8 => 8
+                .S16 => 16
+                .S24 => 24
+                .Unknown => ap.bits_per_coded_sample
+                _ => fail .Unsupported
+            }
+            if b == 0 {
+                fail .InvalidArgument
+            }
+            if b != 8 && b != 16 && b != 24 {
+                fail .Unsupported
+            }
+            let none_tot: Option<u64> = .None
+            (ap.sample_rate, ch32.to_u16(), b, none_tot)
+        }
+        _ => {
+            if s.extradata.len() < CTTA_HEADER_LEN {
+                fail .InvalidArgument
+            }
+            let h = TtaFileHeader.parse_at(s.extradata.view_of(), 0)?
+            let et: Option<u64> = if h.data_length > 0 { .Some(h.data_length.to_u64()) } else { .None }
+            (h.sample_rate, h.channels, h.bits_per_sample, et)
+        }
+    }
+    if sr > limits.max_sample_rate || ch > limits.max_channels {
+        fail .LimitExceeded
+    }
+    let final_exp: Option<u64> = match s.duration {
+        .Some(d) => {
+            if d < 0 || d.to_u64() > CTTA_MAX_U32_U64 {
+                fail .InvalidArgument
+            }
+            .Some(d.to_u64())
+        }
+        .None => exp_tot
+    }
+    (sr, ch, bps, final_exp)
+}
+
+impl Muxer for TtaMuxer {
+    fn write_header(mut m: TtaMuxer, info: Info) fails { media.core.Error } {
+        if m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_info(info, m.options.limits)?
+        if info.streams.len() != 1 {
+            fail .Unsupported
+        }
+        let s = info.streams[0]
+        if !(s.kind is .Audio) || !(s.codec is .Tta) {
+            fail .Unsupported
+        }
+        ctta_check_side_data(info.side_data.view_of(), s.side_data.view_of(), m.options.limits)?
+        if m.options.strict_side_data && (!info.side_data.is_empty() || !s.side_data.is_empty()) {
+            fail .Unsupported
+        }
+        let (sr, ch, bps, exp_tot) = ctta_mux_extract_params(s, m.options.limits)?
+        let fl = ctta_frame_samples(sr)?
+        // Ensure minimal framing (`22B header + 4B seektable CRC`) fits in `max_output_bytes`.
+        media.core.check_byte_limit(CTTA_HEADER_LEN + CTTA_CRC_LEN, m.options.limits.max_output_bytes)?
+
+        let tags: Vec<media.core.Tag> = if m.options.write_tags { info.tags.clone() } else { [] }
+        let attachments: Vec<media.core.Attachment> = if m.options.write_attachments { info.attachments.clone() } else { [] }
+        let chapters: Vec<media.core.Chapter> = if m.options.write_chapters { info.chapters.clone() } else { [] }
+
+        m.sample_rate = sr
+        m.channels = ch
+        m.bits_per_sample = bps
+        m.frame_samples = fl
+        m.expected_total = exp_tot
+        m.tags = move tags
+        m.attachments = move attachments
+        m.chapters = move chapters
+        m.header_written = true
+    }
+
+    fn write_packet(mut m: TtaMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_packet(packet, 1, m.options.limits)?
+        ctta_check_side_data(packet.side_data.view_of(), [], m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        let bytes = packet.data.view_of()
+        if bytes.len() < CTTA_CRC_LEN {
+            fail .Malformed
+        }
+        if bytes.len() > CTTA_MAX_U32_U64 {
+            fail .LimitExceeded
+        }
+        let stored_crc = std.bytes.load_u32_le(bytes, bytes.len() - CTTA_CRC_LEN)
+        let actual_crc = media.bitstream.crc32_ieee(bytes[0..(bytes.len() - CTTA_CRC_LEN)])
+        if stored_crc != actual_crc {
+            fail .ChecksumMismatch
+        }
+        if m.saw_short_frame {
+            fail .InvalidArgument
+        }
+        if m.sizes.len() >= m.options.limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let fl64 = m.frame_samples.to_u64()
+        let ns: u64 = match packet.timing.duration {
+            .Some(d) => {
+                if d <= 0 || d.to_u64() > fl64 {
+                    fail .InvalidArgument
+                }
+                d.to_u64()
+            }
+            .None => match m.expected_total {
+                .Some(et) => {
+                    if m.total_samples >= et {
+                        fail .InvalidArgument
+                    }
+                    let rem = et - m.total_samples
+                    if rem < fl64 { rem } else { fl64 }
+                }
+                .None => fl64
+            }
+        }
+        let next_total = ctta_add_u64(m.total_samples, ns)?
+        if next_total > CTTA_MAX_U32_U64 {
+            fail .LimitExceeded
+        }
+        let next_count = m.sizes.len() + 1
+        let st_bytes = ctta_add_u64(ctta_mul_u64(next_count, 4u64)?, CTTA_CRC_LEN)?
+        let next_staged = ctta_add_u64(m.staged.len(), bytes.len())?
+        let min_out = ctta_add_u64(ctta_add_u64(CTTA_HEADER_LEN, st_bytes)?, next_staged)?
+        media.core.check_byte_limit(min_out, m.options.limits.max_output_bytes)?
+
+        m.staged.push_bytes(bytes)
+        m.sizes.push(bytes.len().to_u32())
+        m.total_samples = next_total
+        if ns < fl64 {
+            m.saw_short_frame = true
+        }
+    }
+
+    fn flush(mut m: TtaMuxer) fails { media.core.Error } {
+        if m.finalized {
+            fail .InvalidArgument
+        }
+    }
+
+    fn write_trailer(mut m: TtaMuxer) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        let lim = m.options.limits
+        let buf = std.bytes.Bytes.new()
+
+        // Emit leading ID3v2.4 when attachments or chapters are present (APEv2 carries tags only).
+        let use_id3v2 = !m.attachments.is_empty() || !m.chapters.is_empty()
+        if use_id3v2 {
+            Id3Tag.write_v24(m.tags, m.attachments, m.chapters, mut buf, lim)?
+        }
+
+        let st_body = ctta_mul_u64(m.sizes.len(), 4u64)?
+        let core_len = ctta_add_u64(
+            ctta_add_u64(CTTA_HEADER_LEN, ctta_add_u64(st_body, CTTA_CRC_LEN)?)?,
+            m.staged.len(),
+        )?
+        let after_core = ctta_add_u64(buf.len(), core_len)?
+        media.core.check_byte_limit(after_core, lim.max_output_bytes)?
+
+        let hdr_start = buf.len()
+        buf.push_bytes(b"TTA1")
+        buf.push_u16_le(CTTA_FORMAT_PCM)
+        buf.push_u16_le(m.channels)
+        buf.push_u16_le(m.bits_per_sample)
+        buf.push_u32_le(m.sample_rate)
+        buf.push_u32_le(m.total_samples.to_u32())
+        let hcrc = media.bitstream.crc32_ieee(buf.view_of()[hdr_start..(hdr_start + 18)])
+        buf.push_u32_le(hcrc)
+
+        let st_start = buf.len()
+        for i in 0u64..m.sizes.len() {
+            buf.push_u32_le(m.sizes[i])
+        }
+        let scrc = media.bitstream.crc32_ieee(buf.view_of()[st_start..(st_start + st_body)])
+        buf.push_u32_le(scrc)
+
+        buf.push_bytes(m.staged.view_of())
+
+        if !use_id3v2 && !m.tags.is_empty() {
+            let rem = lim.max_output_bytes - buf.len()
+            let ape_lim = media.core.Limits { max_output_bytes: rem, ..lim.clone() }
+            let ape_buf = std.bytes.Bytes.new()
+            ApeTag.write_apev2(m.tags, mut ape_buf, ape_lim)?
+            let final_len = ctta_add_u64(buf.len(), ape_buf.len())?
+            media.core.check_byte_limit(final_len, lim.max_output_bytes)?
+            buf.push_bytes(ape_buf.view_of())
+        }
+
+        m.out = move buf
+        m.finalized = true
+    }
+}

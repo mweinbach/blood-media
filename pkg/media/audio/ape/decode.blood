@@ -1,0 +1,293 @@
+/// Bit-exact Monkey's Audio (APE / `MAC `) frame decoder supporting format versions
+/// `3950..=4150` (including v3.97/3.98 adaptive-`k` and v3.99+ pivot/overflow coding),
+/// all five compression levels (`Fast`, `Normal`, `High`, `ExtraHigh`, `Insane`),
+/// 8/16/24-bit mono and stereo PCM, silence & pseudo-stereo frame flags, arbitrary
+/// `0..=3` word-alignment skips, and per-frame CRC-32/IEEE verification.
+namespace media.audio
+
+/// Result of decoding one Monkey's Audio frame.
+pub struct ApeCodecDecodedFrame {
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub sample_count: u32
+    pub frame_flags: u32
+    pub frame: media.core.AudioFrame
+}
+
+/// Bit-exact Monkey's Audio frame decoder with atomic error handling and `Limits` enforcement.
+pub struct ApeDecoder {
+    priv cfg: ApeCodecConfig
+    priv verify_crc: bool
+    priv decoded_samples: u64
+    priv decoded_frames: u64
+    priv limits: media.core.Limits
+}
+
+/// Creates an `ApeDecoder` from `ApeCodecConfig`, validating against `config.limits`.
+pub fn ApeDecoder.from_config(
+    codec_config: ApeCodecConfig,
+    config: DecodeConfig,
+) -> ApeDecoder fails { media.core.Error } {
+    aape_validate_config(codec_config, config.limits)?
+    ApeDecoder {
+        cfg: codec_config
+        verify_crc: true
+        decoded_samples: 0
+        decoded_frames: 0
+        limits: config.limits.clone()
+    }
+}
+
+/// Creates an `ApeDecoder` from 6-byte codec extradata (`[version, compression, flags]` LE)
+/// and container stream parameters.
+pub fn ApeDecoder.from_extradata(
+    extradata: [u8],
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    blocks_per_frame: u32,
+    config: DecodeConfig,
+) -> ApeDecoder fails { media.core.Error } {
+    media.core.check_byte_limit(extradata.len(), config.limits.max_extradata_bytes)?
+    let cc = ApeCodecConfig.from_extradata(extradata, sample_rate, channels, bits_per_sample, blocks_per_frame)?
+    ApeDecoder.from_config(cc, config)?
+}
+
+/// Toggles verification of the per-frame 31-bit CRC-32/IEEE (`crc32(pcm) >> 1`).
+pub fn ApeDecoder.with_verify_crc(move d: ApeDecoder, verify: bool) -> ApeDecoder {
+    ApeDecoder { verify_crc: verify, ..d }
+}
+
+/// Resets running decoded sample and frame counters (call after seeking).
+pub fn ApeDecoder.reset(mut d: ApeDecoder) {
+    d.decoded_samples = 0
+    d.decoded_frames = 0
+}
+
+/// Returns the decoder's `ApeCodecConfig`.
+pub fn ApeDecoder.config(d: ApeDecoder) -> ApeCodecConfig { d.cfg }
+
+/// Returns cumulative decoded samples per channel since creation or last `reset`.
+pub fn ApeDecoder.decoded_samples(d: ApeDecoder) -> u64 { d.decoded_samples }
+
+/// Returns cumulative decoded frame count since creation or last `reset`.
+pub fn ApeDecoder.decoded_frames(d: ApeDecoder) -> u64 { d.decoded_frames }
+
+priv fn aape_push_pcm_sample(mut out: std.bytes.Bytes, v: i32, bps: u16) {
+    let u = v.cast_unsigned()
+    if bps == 8 {
+        out.push_byte(aape_add_i32(v, 0x80).cast_unsigned().to_u8())
+    } else if bps == 16 {
+        out.push_u16_le((u & 0xFFFFu32).to_u16())
+    } else {
+        out.push_u24_le(u & 0x00FF_FFFFu32)
+    }
+}
+
+priv fn aape_decode_entropy(
+    mut rd: AapeRangeDecoder,
+    data: [u8],
+    mut ent: AapeEntropy,
+    is_3990: bool,
+) -> i32 fails { media.core.Error } {
+    if is_3990 {
+        aape_decode_val_3990(mut rd, data, mut ent)?
+    } else {
+        aape_decode_val_3980(mut rd, data, mut ent)?
+    }
+}
+
+priv fn aape_apply_filters_dec(mut filters: Vec<AapeNnFilter>, val: i32) -> i32 {
+    let cur = val
+    let i = filters.len()
+    while i > 0 {
+        let idx = i - 1
+        cur = aape_nn_decode(mut filters[idx], cur)
+        i = idx
+    }
+    cur
+}
+
+/// Decodes one 4-byte-aligned Monkey's Audio frame buffer containing `nblocks` samples per
+/// channel, starting at logical byte offset `byte_skip` (`0..=3`). On error, `d` is unchanged.
+pub fn ApeDecoder.decode_frame(
+    mut d: ApeDecoder,
+    frame_bytes: [u8],
+    nblocks: u32,
+    byte_skip: u32,
+) -> ApeCodecDecodedFrame fails { media.core.Error } {
+    d.decode_frame_inner(frame_bytes, nblocks, byte_skip, media.core.Timestamp {}, [], 0u64)?
+}
+
+/// Decodes one framed `media.core.Packet` prefixed with `[nblocks: u32 LE][skip: u32 LE]`
+/// (as emitted by `ApeDemuxer`), preserving `timing` and `side_data`. On error, `d` is unchanged.
+pub fn ApeDecoder.decode_packet(
+    mut d: ApeDecoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let sd_bytes = aape_side_data_bytes(packet.side_data.view_of(), d.limits)?
+    let raw = packet.data.view_of()
+    media.core.check_byte_limit(raw.len(), d.limits.max_packet_bytes)?
+    if raw.len() < AAPE_PACKET_PREFIX_LEN {
+        fail .Truncated
+    }
+    let nblocks = std.bytes.load_u32_le(raw, 0)
+    let skip = std.bytes.load_u32_le(raw, 4)
+    let decoded = d.decode_frame_inner(raw[AAPE_PACKET_PREFIX_LEN..raw.len()], nblocks, skip, packet.timing, packet.side_data.view_of(), sd_bytes)?
+    decoded.frame
+}
+
+priv fn ApeDecoder.decode_frame_inner(
+    mut d: ApeDecoder,
+    frame_bytes: [u8],
+    nblocks: u32,
+    byte_skip: u32,
+    timing: media.core.Timestamp,
+    side_data_in: [media.core.SideData],
+    sd_bytes: u64,
+) -> ApeCodecDecodedFrame fails { media.core.Error } {
+    media.core.check_byte_limit(frame_bytes.len(), d.limits.max_packet_bytes)?
+    if byte_skip >= 4u32 {
+        fail .Malformed
+    }
+    let max_blk = if d.cfg.blocks_per_frame > 0 { d.cfg.blocks_per_frame } else { AAPE_MAX_BLOCKS_PER_FRAME }
+    if nblocks == 0 || nblocks > max_blk {
+        fail .InvalidArgument
+    }
+    let skip64 = byte_skip.to_u64()
+    if frame_bytes.len() < skip64 + 4u64 {
+        fail .Truncated
+    }
+    let ch = d.cfg.channels.to_u64()
+    let bps = d.cfg.bits_per_sample
+    let w = (bps / 8).to_u64()
+    let out_bytes = aape_mul_u64(aape_mul_u64(nblocks.to_u64(), ch)?, w)?
+    media.core.check_byte_limit(out_bytes, d.limits.max_frame_bytes)?
+
+    let rd = aape_rd_new(frame_bytes.len(), byte_skip)
+    let raw_crc = aape_rd_read_u32(mut rd, frame_bytes)?
+    let has_flags = (raw_crc & 0x8000_0000u32) != 0
+    let stored_crc = raw_crc & 0x7FFF_FFFFu32
+    let frame_flags: u32 = if has_flags {
+        if frame_bytes.len() < rd.stream_pos + 4u64 {
+            fail .Truncated
+        }
+        aape_rd_read_u32(mut rd, frame_bytes)?
+    } else {
+        0u32
+    }
+    if (frame_flags & 0xFFFF_FFF8u32) != 0 {
+        fail .Unsupported
+    }
+    let is_pseudo = ch == 2 && (frame_flags & AAPE_FRAMECODE_PSEUDO_STEREO) != 0
+    let is_silent = if ch == 1 || is_pseudo {
+        (frame_flags & AAPE_FRAMECODE_STEREO_SILENCE) != 0
+    } else {
+        let low2 = frame_flags & AAPE_FRAMECODE_STEREO_SILENCE
+        if low2 == AAPE_FRAMECODE_LEFT_SILENCE || low2 == AAPE_FRAMECODE_RIGHT_SILENCE {
+            fail .Unsupported
+        }
+        low2 == AAPE_FRAMECODE_STEREO_SILENCE
+    }
+    let coded_ch: u64 = if ch == 2 && !is_pseudo { 2u64 } else { 1u64 }
+    let scratch: u64 = if is_silent { 0u64 } else { aape_scratch_bytes(d.cfg.compression_level, coded_ch) }
+    media.core.check_byte_limit(aape_add_u64(aape_add_u64(out_bytes, scratch)?, sd_bytes)?, d.limits.max_output_bytes)?
+
+    let pcm = std.bytes.Bytes.with_capacity(out_bytes)
+    if is_silent {
+        let fill: u8 = if bps == 8 { 0x80u8 } else { 0x00u8 }
+        for _ in 0u64..out_bytes {
+            pcm.push_byte(fill)
+        }
+    } else {
+        // Guard against non-silent decompression bombs before decoding: every sample consumes
+        // >= 1.73 bits under the fixed APE cumulative model (max prob 19578/65536).
+        let rem_bytes = if frame_bytes.len() > rd.stream_pos { frame_bytes.len() - rd.stream_pos } else { 0u64 }
+        let max_coded_samples = aape_mul_u64(aape_add_u64(rem_bytes, AAPE_MAX_OVERREAD)?, 8u64)?
+        if aape_mul_u64(nblocks.to_u64(), coded_ch)? > max_coded_samples {
+            fail .Truncated
+        }
+        if frame_bytes.len() < rd.stream_pos + 2u64 {
+            fail .Truncated
+        }
+        aape_rd_start(mut rd, frame_bytes)?
+        let is_3990 = d.cfg.version >= 3_990
+        let fy = aape_build_filters(d.cfg.compression_level, d.cfg.version)?
+        let fx = if coded_ch == 2 {
+            aape_build_filters(d.cfg.compression_level, d.cfg.version)?
+        } else {
+            []
+        }
+        let pred = aape_pred_new()
+        let ent_y = AapeEntropy {}
+        let ent_x = AapeEntropy {}
+        let prev_x: i32 = 0
+        for _ in 0u64..nblocks.to_u64() {
+            if coded_ch == 1 {
+                let ry = aape_decode_entropy(mut rd, frame_bytes, mut ent_y, is_3990)?
+                let dy = aape_apply_filters_dec(mut fy, ry)
+                let s = aape_pred_step_arm_dec(mut pred.y, pred.pos, dy, false, 0i32)
+                aape_pred_advance(mut pred, false)
+                aape_push_pcm_sample(mut pcm, s, bps)
+                if is_pseudo {
+                    aape_push_pcm_sample(mut pcm, s, bps)
+                }
+            } else {
+                let ry = aape_decode_entropy(mut rd, frame_bytes, mut ent_y, is_3990)?
+                let rx = aape_decode_entropy(mut rd, frame_bytes, mut ent_x, is_3990)?
+                let dy = aape_apply_filters_dec(mut fy, ry)
+                let dx = aape_apply_filters_dec(mut fx, rx)
+                let y_val = aape_pred_step_arm_dec(mut pred.y, pred.pos, dy, true, prev_x)
+                let x_val = aape_pred_step_arm_dec(mut pred.x, pred.pos, dx, true, y_val)
+                prev_x = x_val
+                aape_pred_advance(mut pred, true)
+                let left = aape_sub_i32(x_val, aape_div2_trunc(y_val))
+                let right = aape_add_i32(left, y_val)
+                aape_push_pcm_sample(mut pcm, left, bps)
+                aape_push_pcm_sample(mut pcm, right, bps)
+            }
+        }
+    }
+
+    if d.verify_crc {
+        let actual_crc = media.bitstream.crc32_ieee(pcm.view_of()) >> 1
+        if actual_crc != stored_crc {
+            fail .ChecksumMismatch
+        }
+    }
+
+    let side_data = if side_data_in.is_empty() { [] } else { aape_clone_side_data(side_data_in, d.limits)? }
+    // Commit decoder counters atomically after CRC passes.
+    d.decoded_samples = aape_add_u64(d.decoded_samples, nblocks.to_u64())?
+    d.decoded_frames = aape_add_u64(d.decoded_frames, 1u64)?
+    let planes: Vec<Vec<u8>> = []
+    planes.push(std.bytes.Bytes.into_vec(move pcm))
+    let format = aape_sample_format(bps)?
+    let out_timing = media.core.Timestamp {
+        pts: timing.pts
+        dts: timing.dts
+        duration: .Some(nblocks.to_i64())
+        time_base: if timing.time_base.is_positive() {
+            timing.time_base
+        } else {
+            media.core.Rational { num: 1, den: d.cfg.sample_rate.to_i64() }
+        }
+    }
+    ApeCodecDecodedFrame {
+        sample_rate: d.cfg.sample_rate
+        channels: d.cfg.channels
+        bits_per_sample: bps
+        sample_count: nblocks
+        frame_flags
+        frame: media.core.AudioFrame {
+            sample_rate: d.cfg.sample_rate
+            sample_count: nblocks
+            format
+            layout: aape_layout(d.cfg.channels)
+            planes: move planes
+            timing: out_timing
+            side_data: move side_data
+        }
+    }
+}

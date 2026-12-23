@@ -1,0 +1,1055 @@
+/// Monkey's Audio (`MAC `, `.ape`) container demuxer and muxer (`namespace media.container`).
+///
+/// Supports `version >= 3980` descriptor+header files (`52B` descriptor + `24B` header +
+/// seek table + optional WAV header/tail) and `version 3950..=3979` legacy flat headers,
+/// optional leading ID3v2 and trailing APEv1/APEv2 + ID3v1 tags, exact fractional-µs
+/// (`Down == Up`) seeking, and atomic v3.99 muxing.
+///
+/// Packets are emitted with the standard 8-byte `[nblocks: u32 LE][skip: u32 LE]` prefix
+/// followed by the 4-byte-aligned frame bytes (zero-padded to a 4-byte multiple at EOF),
+/// matching `media.audio.ApeDecoder.decode_packet` and FFmpeg/Matroska conventions.
+namespace media.container
+
+/// Minimum supported APE container format version (`3.95`).
+pub const CAPE_MIN_VERSION: u16 = 3_950
+
+/// Maximum supported APE container format version (`4.15`).
+pub const CAPE_MAX_VERSION: u16 = 4_150
+
+/// Minimum byte length of the `>= 3980` `MAC ` descriptor.
+pub const CAPE_DESCRIPTOR_LEN: u64 = 52
+
+/// Minimum byte length of the `>= 3980` APE header.
+pub const CAPE_HEADER_LEN: u64 = 24
+
+/// Fixed prefix byte length of a `< 3980` legacy APE header.
+pub const CAPE_LEGACY_HEADER_LEN: u64 = 32
+
+priv const CAPE_FLAG_8BIT: u16 = 0x0001
+priv const CAPE_FLAG_HAS_PEAK_LEVEL: u16 = 0x0004
+priv const CAPE_FLAG_24BIT: u16 = 0x0008
+priv const CAPE_FLAG_HAS_SEEK_ELEMENTS: u16 = 0x0010
+priv const CAPE_FLAG_NO_WAV_HEADER: u16 = 0x0020
+
+priv const CAPE_LEGACY_BLOCKS_PER_FRAME: u32 = 294_912
+priv const CAPE_MAX_BLOCKS_PER_FRAME: u32 = 1_179_648
+priv const CAPE_PACKET_PREFIX_LEN: u64 = 8
+priv const CAPE_EXTRADATA_LEN: u64 = 6
+priv const CAPE_MAX_I64_U64: u64 = 9_223_372_036_854_775_807
+priv const CAPE_MAX_U32_U64: u64 = 4_294_967_295
+
+/// Opaque `SideData` tags used to preserve APE descriptor MD5 and embedded WAV header/tail blobs.
+pub const CAPE_MD5_TAG: str = "ape.md5"
+pub const CAPE_WAV_HEADER_TAG: str = "ape.wav_header"
+pub const CAPE_WAV_TAIL_TAG: str = "ape.wav_tail"
+
+/// Parsed Monkey's Audio (`MAC `) container header metadata (48 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct ApeFileHeader {
+    pub version: u16
+    pub compression_level: u16
+    pub format_flags: u16
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub sample_rate: u32
+    pub blocks_per_frame: u32
+    pub final_frame_blocks: u32
+    pub total_frames: u32
+    pub seek_elements: u32
+    pub wav_header_bytes: u32
+    pub wav_tail_bytes: u32
+    pub peak_level: u32
+}
+
+/// Indexed span of one APE frame inside the backing byte buffer (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct CapeFrameSpan {
+    priv aligned_offset: u64
+    priv aligned_len: u64
+    priv byte_skip: u32
+    priv raw_pos: u64
+    priv start_block: u64
+    priv nblocks: u32
+}
+
+priv fn cape_add_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b { fail .LimitExceeded }
+    a + b
+}
+
+priv fn cape_mul_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a == 0 || b == 0 { return 0 }
+    if a > std.u64.MAX / b { fail .LimitExceeded }
+    a * b
+}
+
+priv fn cape_match_at(data: [u8], at: u64, needle: [u8]) -> bool {
+    if data.len() < at || data.len() - at < needle.len() {
+        return false
+    }
+    for i in 0u64..needle.len() {
+        if data[at + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cape_copy_slice(data: [u8], start: u64, len: u64, limit: u64) -> Vec<u8> fails { media.core.Error } {
+    media.core.check_byte_limit(len, limit)?
+    if start > data.len() || data.len() - start < len {
+        fail .Truncated
+    }
+    let out = Vec.with_capacity_u8(len)
+    out.push_bytes(data[start..(start + len)])
+    out
+}
+
+priv fn cape_check_side_data(
+    a: [media.core.SideData],
+    b: [media.core.SideData],
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    let count = cape_add_u64(a.len(), b.len())?
+    if count > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let max_b = limits.max_side_data_bytes
+    let total: u64 = 0
+    for i in 0u64..a.len() {
+        let tl = a[i].tag.len()
+        let dl = a[i].data.len()
+        if tl > max_b || dl > max_b - tl || tl + dl > max_b - total {
+            fail .LimitExceeded
+        }
+        total += tl + dl
+    }
+    for i in 0u64..b.len() {
+        let tl = b[i].tag.len()
+        let dl = b[i].data.len()
+        if tl > max_b || dl > max_b - tl || tl + dl > max_b - total {
+            fail .LimitExceeded
+        }
+        total += tl + dl
+    }
+}
+
+priv fn cape_push_tag_checked(
+    mut tags: Vec<media.core.Tag>,
+    key: str,
+    move value: str,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if tags.len() >= limits.max_tags {
+        fail .LimitExceeded
+    }
+    tags.push(media.core.Tag { key: key.clone(), value: move value })
+}
+
+priv fn cape_rescale_us(ticks: u64, tb: media.core.Rational) -> Option<i64> {
+    if !tb.is_positive() || ticks > CAPE_MAX_I64_U64 {
+        return .None
+    }
+    try {
+        .Some(media.core.rescale_ts(ticks.to_i64(), tb, TIME_BASE_US, .NearHalfUp)?)
+    } catch {
+        media.core.Error.LimitExceeded | media.core.Error.InvalidArgument
+        | media.core.Error.Eof | media.core.Error.Again | media.core.Error.Truncated
+        | media.core.Error.Malformed | media.core.Error.Unsupported | media.core.Error.ChecksumMismatch
+        | media.core.Error.BufferTooSmall | media.core.Error.NotFound | media.core.Error.Io
+        | media.core.Error.Canceled => .None
+    }
+}
+
+priv fn cape_seek_target_pts(
+    stream_index: Option<u32>,
+    timestamp: i64,
+    tb: media.core.Rational,
+    flags: SeekFlags,
+) -> i64 fails { media.core.Error } {
+    match stream_index {
+        .Some(_) => timestamp
+        .None => {
+            if !tb.is_positive() {
+                fail .InvalidArgument
+            }
+            if flags.exact {
+                let lo = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, .Down)?
+                let hi = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, .Up)?
+                if lo != hi {
+                    fail .NotFound
+                }
+                lo
+            } else {
+                let rounding: media.core.Rounding = if flags.backward { .Down } else { .Up }
+                media.core.rescale_ts(timestamp, TIME_BASE_US, tb, rounding)?
+            }
+        }
+    }
+}
+
+priv fn cape_is_valid_level(level: u16) -> bool {
+    level == 1_000 || level == 2_000 || level == 3_000 || level == 4_000 || level == 5_000
+}
+
+priv fn cape_is_nonzero_md5(m: [u8; 16]) -> bool {
+    for i in 0u64..16 {
+        if m[i] != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure in-memory Monkey's Audio (`MAC `) demuxer implementing `MemoryDemuxer` and `Demuxer`.
+pub struct ApeDemuxer {
+    priv data: Vec<u8>
+    priv info: Info
+    priv options: DemuxOptions
+    priv header: ApeFileHeader
+    priv file_md5: [u8; 16]
+    priv wav_header: Vec<u8>
+    priv wav_tail: Vec<u8>
+    priv total_blocks: u64
+    priv frames: Vec<CapeFrameSpan>
+    priv seek_table: SeekTable
+    priv cur_frame: u64
+}
+
+/// Returns the parsed `ApeFileHeader`.
+pub fn ApeDemuxer.header(d: ApeDemuxer) -> ApeFileHeader { d.header }
+
+/// Returns the 16-byte `cFileMD5` from the `>= 3980` descriptor (zeros for `< 3980` or unset).
+pub fn ApeDemuxer.file_md5(d: ApeDemuxer) -> [u8; 16] { d.file_md5 }
+
+/// Borrows the embedded WAV header bytes (empty when `CAPE_FLAG_NO_WAV_HEADER` or absent).
+pub fn ApeDemuxer.wav_header(d: ApeDemuxer) -> [u8] { d.wav_header }
+
+/// Borrows the embedded trailing WAV terminating bytes (empty when absent).
+pub fn ApeDemuxer.wav_tail(d: ApeDemuxer) -> [u8] { d.wav_tail }
+
+/// Returns the total sample blocks per channel across all frames.
+pub fn ApeDemuxer.total_blocks(d: ApeDemuxer) -> u64 { d.total_blocks }
+
+/// Returns the number of indexed frames in the file.
+pub fn ApeDemuxer.frame_count(d: ApeDemuxer) -> u64 { d.frames.len() }
+
+/// Borrows the constructed `SeekTable`.
+pub fn ApeDemuxer.seek_table(d: ApeDemuxer) -> view SeekTable { d.seek_table }
+
+impl MemoryDemuxer for ApeDemuxer {
+    fn from_bytes(data: [u8], options: DemuxOptions) -> ApeDemuxer fails { media.core.Error } {
+        if data.is_empty() {
+            fail .Truncated
+        }
+        media.core.check_byte_limit(data.len(), options.limits.max_output_bytes)?
+        let info = Info.new(.Ape, "ape", "audio/x-ape")
+        info.seekable = true
+
+        // Skip/parse optional leading ID3v2 tag(s) under one shared cumulative budget.
+        let id3_budget = rawc_id3_budget_from_limits(options.limits)
+        let pos: u64 = 0
+        while data.len() - pos >= 3 && cape_match_at(data, pos, b"ID3") {
+            let tags: Vec<media.core.Tag> = []
+            let attachments: Vec<media.core.Attachment> = []
+            let chapters: Vec<media.core.Chapter> = []
+            let tocs: Vec<Id3Toc> = []
+            let meta = rawc_id3_parse_v2_into(
+                data[pos..data.len()],
+                options.limits,
+                mut id3_budget,
+                mut tags,
+                mut attachments,
+                mut chapters,
+                mut tocs,
+                options.read_tags,
+                options.read_attachments,
+                options.read_chapters,
+            )?
+            let consumed = meta.5
+            if consumed == 0 || consumed > data.len() - pos {
+                fail .Malformed
+            }
+            if options.read_tags {
+                for i in 0u64..tags.len() {
+                    cape_push_tag_checked(mut info.tags, tags[i].key, tags[i].value.clone(), options.limits)?
+                }
+            }
+            if options.read_attachments {
+                for i in 0u64..attachments.len() {
+                    add_attachment(mut info.attachments, attachments[i].clone(), options.limits)?
+                }
+            }
+            if options.read_chapters {
+                for i in 0u64..chapters.len() {
+                    if info.chapters.len() >= options.limits.max_chapters.to_u64() {
+                        fail .LimitExceeded
+                    }
+                    info.chapters.push(chapters[i].clone())
+                }
+            }
+            pos += consumed
+        }
+
+        // Strip trailing ID3v1 (128B) and APEv1/APEv2 footer (parsed after `pos`).
+        let audio_file_end = data.len()
+        let id3v1_tags: Vec<media.core.Tag> = []
+        let ape_tags: Vec<media.core.Tag> = []
+        if audio_file_end - pos >= ID3_V1_LEN && cape_match_at(data, audio_file_end - ID3_V1_LEN, b"TAG") {
+            let parsed_v1: Option<Id3Tag> = try {
+                .Some(Id3Tag.parse_v1(data[(audio_file_end - ID3_V1_LEN)..audio_file_end])?)
+            } catch {
+                media.core.Error.Truncated | media.core.Error.Malformed | media.core.Error.Unsupported
+                | media.core.Error.Eof | media.core.Error.Again | media.core.Error.ChecksumMismatch
+                | media.core.Error.InvalidArgument | media.core.Error.LimitExceeded | media.core.Error.BufferTooSmall
+                | media.core.Error.NotFound | media.core.Error.Io | media.core.Error.Canceled => .None
+            }
+            if parsed_v1 is .Some(t1) {
+                id3v1_tags = move t1.tags
+                audio_file_end -= ID3_V1_LEN
+            }
+        }
+        if audio_file_end - pos >= APETAG_HEADER_LEN && cape_match_at(data, audio_file_end - APETAG_HEADER_LEN, b"APETAGEX") {
+            let ape = ApeTag.parse_footer(data[pos..audio_file_end], options.limits)?
+            if ape.total_bytes > audio_file_end - pos {
+                fail .Malformed
+            }
+            audio_file_end -= ape.total_bytes
+            ape_tags = move ape.tags
+        }
+        if options.read_tags {
+            for i in 0u64..ape_tags.len() {
+                if find_tag_ci(info.tags, ape_tags[i].key) is .None {
+                    cape_push_tag_checked(mut info.tags, ape_tags[i].key, ape_tags[i].value.clone(), options.limits)?
+                }
+            }
+            for i in 0u64..id3v1_tags.len() {
+                if find_tag_ci(info.tags, id3v1_tags[i].key) is .None {
+                    cape_push_tag_checked(mut info.tags, id3v1_tags[i].key, id3v1_tags[i].value.clone(), options.limits)?
+                }
+            }
+        }
+
+        let hdr_start = pos
+        if audio_file_end - hdr_start < 6 {
+            fail .Truncated
+        }
+        if !cape_match_at(data, hdr_start, b"MAC ") {
+            fail .Malformed
+        }
+        let version = std.bytes.load_u16_le(data, hdr_start + 4)
+        if version < CAPE_MIN_VERSION || version > CAPE_MAX_VERSION {
+            fail .Unsupported
+        }
+
+        let file_md5: [u8; 16] = [0; 16]
+        let compression_level: u16 = 0
+        let format_flags: u16 = 0
+        let blocks_per_frame: u32 = 0
+        let final_frame_blocks: u32 = 0
+        let total_frames: u32 = 0
+        let bits_per_sample: u16 = 0
+        let channels: u16 = 0
+        let sample_rate: u32 = 0
+        let seek_elements: u32 = 0
+        let wav_header_bytes: u32 = 0
+        let wav_tail_bytes: u32 = 0
+        let peak_level: u32 = 0
+        let seektable_off: u64 = 0
+        let wav_header_off: u64 = 0
+        let first_byte_min: u64 = 0
+        let audio_data_end: u64 = audio_file_end
+
+        if version >= 3_980 {
+            if audio_file_end - hdr_start < CAPE_DESCRIPTOR_LEN {
+                fail .Truncated
+            }
+            let desc_bytes = std.bytes.load_u32_le(data, hdr_start + 8).to_u64()
+            let hdr_bytes = std.bytes.load_u32_le(data, hdr_start + 12).to_u64()
+            let st_bytes = std.bytes.load_u32_le(data, hdr_start + 16).to_u64()
+            wav_header_bytes = std.bytes.load_u32_le(data, hdr_start + 20)
+            let audio_lo = std.bytes.load_u32_le(data, hdr_start + 24).to_u64()
+            let audio_hi = std.bytes.load_u32_le(data, hdr_start + 28).to_u64()
+            wav_tail_bytes = std.bytes.load_u32_le(data, hdr_start + 32)
+            for i in 0u64..16 {
+                file_md5[i] = data[hdr_start + 36 + i]
+            }
+            if desc_bytes < CAPE_DESCRIPTOR_LEN || hdr_bytes < CAPE_HEADER_LEN || (st_bytes & 3u64) != 0 {
+                fail .Malformed
+            }
+            let hdr_off = cape_add_u64(hdr_start, desc_bytes)?
+            if hdr_off > audio_file_end || audio_file_end - hdr_off < hdr_bytes {
+                fail .Truncated
+            }
+            compression_level = std.bytes.load_u16_le(data, hdr_off)
+            format_flags = std.bytes.load_u16_le(data, hdr_off + 2)
+            blocks_per_frame = std.bytes.load_u32_le(data, hdr_off + 4)
+            final_frame_blocks = std.bytes.load_u32_le(data, hdr_off + 8)
+            total_frames = std.bytes.load_u32_le(data, hdr_off + 12)
+            bits_per_sample = std.bytes.load_u16_le(data, hdr_off + 16)
+            channels = std.bytes.load_u16_le(data, hdr_off + 18)
+            sample_rate = std.bytes.load_u32_le(data, hdr_off + 20)
+            seek_elements = (st_bytes / 4u64).to_u32()
+            seektable_off = cape_add_u64(hdr_off, hdr_bytes)?
+            if seektable_off > audio_file_end || audio_file_end - seektable_off < st_bytes {
+                fail .Truncated
+            }
+            wav_header_off = seektable_off + st_bytes
+            if audio_file_end - wav_header_off < wav_header_bytes.to_u64() {
+                fail .Truncated
+            }
+            first_byte_min = wav_header_off + wav_header_bytes.to_u64()
+            let audio_declared = audio_lo | (audio_hi << 32)
+            let declared_end = cape_add_u64(first_byte_min, audio_declared)?
+            let with_tail = cape_add_u64(declared_end, wav_tail_bytes.to_u64())?
+            if with_tail > audio_file_end {
+                fail .Truncated
+            }
+            audio_data_end = declared_end
+        } else {
+            if audio_file_end - hdr_start < CAPE_LEGACY_HEADER_LEN {
+                fail .Truncated
+            }
+            compression_level = std.bytes.load_u16_le(data, hdr_start + 6)
+            format_flags = std.bytes.load_u16_le(data, hdr_start + 8)
+            channels = std.bytes.load_u16_le(data, hdr_start + 10)
+            sample_rate = std.bytes.load_u32_le(data, hdr_start + 12)
+            wav_header_bytes = std.bytes.load_u32_le(data, hdr_start + 16)
+            wav_tail_bytes = std.bytes.load_u32_le(data, hdr_start + 20)
+            total_frames = std.bytes.load_u32_le(data, hdr_start + 24)
+            final_frame_blocks = std.bytes.load_u32_le(data, hdr_start + 28)
+            blocks_per_frame = CAPE_LEGACY_BLOCKS_PER_FRAME
+            bits_per_sample = if (format_flags & CAPE_FLAG_8BIT) != 0 {
+                8u16
+            } else if (format_flags & CAPE_FLAG_24BIT) != 0 {
+                24u16
+            } else {
+                16u16
+            }
+            let cur = hdr_start + CAPE_LEGACY_HEADER_LEN
+            if (format_flags & CAPE_FLAG_HAS_PEAK_LEVEL) != 0 {
+                if audio_file_end - cur < 4 { fail .Truncated }
+                peak_level = std.bytes.load_u32_le(data, cur)
+                cur += 4
+            }
+            if (format_flags & CAPE_FLAG_HAS_SEEK_ELEMENTS) != 0 {
+                if audio_file_end - cur < 4 { fail .Truncated }
+                seek_elements = std.bytes.load_u32_le(data, cur)
+                cur += 4
+            } else {
+                seek_elements = total_frames
+            }
+            let wh_len: u64 = if (format_flags & CAPE_FLAG_NO_WAV_HEADER) != 0 { 0u64 } else { wav_header_bytes.to_u64() }
+            if audio_file_end - cur < wh_len {
+                fail .Truncated
+            }
+            wav_header_off = cur
+            wav_header_bytes = wh_len.to_u32()
+            seektable_off = cur + wh_len
+            let st_bytes = cape_mul_u64(seek_elements.to_u64(), 4u64)?
+            if audio_file_end - seektable_off < st_bytes {
+                fail .Truncated
+            }
+            first_byte_min = seektable_off + st_bytes
+            if audio_file_end - first_byte_min < wav_tail_bytes.to_u64() {
+                fail .Truncated
+            }
+            audio_data_end = audio_file_end - wav_tail_bytes.to_u64()
+        }
+
+        if !cape_is_valid_level(compression_level) {
+            fail .Unsupported
+        }
+        if sample_rate == 0 || channels == 0 || bits_per_sample == 0 || total_frames == 0 || blocks_per_frame == 0 {
+            fail .Malformed
+        }
+        if sample_rate > options.limits.max_sample_rate || channels > options.limits.max_channels {
+            fail .LimitExceeded
+        }
+        if channels > 2 || (bits_per_sample != 8 && bits_per_sample != 16 && bits_per_sample != 24) {
+            fail .Unsupported
+        }
+        if blocks_per_frame > CAPE_MAX_BLOCKS_PER_FRAME {
+            fail .LimitExceeded
+        }
+        if final_frame_blocks == 0 || final_frame_blocks > blocks_per_frame {
+            fail .Malformed
+        }
+        let nf = total_frames.to_u64()
+        if seek_elements.to_u64() < nf {
+            fail .Malformed
+        }
+        if nf > options.limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let by_bytes = options.limits.max_packet_bytes / SEEK_ENTRY_ACCOUNTING_BYTES
+        let seek_cap = if by_bytes < options.limits.max_index_entries { by_bytes } else { options.limits.max_index_entries }
+        if options.build_index && nf > seek_cap {
+            fail .LimitExceeded
+        }
+
+        // Validate and read seek table offsets before allocating frame array.
+        let offsets = Vec.with_capacity<u64>(nf)
+        let prev_off: u64 = 0
+        for i in 0u64..nf {
+            let rel = std.bytes.load_u32_le(data, seektable_off + i * 4).to_u64()
+            let abs = cape_add_u64(hdr_start, rel)?
+            if abs < first_byte_min || abs >= audio_data_end {
+                fail .Malformed
+            }
+            if i > 0 && abs <= prev_off {
+                fail .Malformed
+            }
+            offsets.push(abs)
+            prev_off = abs
+        }
+
+        let frames = Vec.with_capacity<CapeFrameSpan>(nf)
+        let seek_table = SeekTable.with_max_entries(seek_cap)
+        let cur_block: u64 = 0
+        for i in 0u64..nf {
+            let raw_pos = offsets[i]
+            let next_pos = if i + 1 < nf { offsets[i + 1] } else { audio_data_end }
+            let rel_audio = raw_pos - first_byte_min
+            let skip = (rel_audio & 3u64).to_u32()
+            let aligned_off = raw_pos - skip.to_u64()
+            let span = next_pos - aligned_off
+            // Include any trailing bytes needed to complete the final 32-bit LE word containing `next_pos - 1`.
+            let rem4 = span & 3u64
+            let padded_span = if rem4 == 0 { span } else { cape_add_u64(span, 4u64 - rem4)? }
+            let avail_end = if aligned_off + padded_span <= audio_data_end {
+                aligned_off + padded_span
+            } else {
+                audio_data_end
+            }
+            let aligned_len = avail_end - aligned_off
+            let pkt_total = cape_add_u64(CAPE_PACKET_PREFIX_LEN, padded_span)?
+            media.core.check_byte_limit(pkt_total, options.limits.max_packet_bytes)?
+            let nb = if i + 1 < nf { blocks_per_frame } else { final_frame_blocks }
+            frames.push(CapeFrameSpan {
+                aligned_offset: aligned_off
+                aligned_len
+                byte_skip: skip
+                raw_pos
+                start_block: cur_block
+                nblocks: nb
+            })
+            if options.build_index && cur_block <= CAPE_MAX_I64_U64 && pkt_total <= CAPE_MAX_U32_U64 {
+                let pts_i = cur_block.to_i64()
+                seek_table.push(SeekEntry {
+                    stream_index: 0
+                    pts: pts_i
+                    dts: pts_i
+                    pos: raw_pos
+                    size: pkt_total.to_u32()
+                    is_keyframe: true
+                })?
+            }
+            cur_block = cape_add_u64(cur_block, nb.to_u64())?
+        }
+        seek_table.sort()
+
+        // Pre-check cumulative SideData and backing allocations before copying wav_header/wav_tail.
+        let has_md5 = cape_is_nonzero_md5(file_md5)
+        let wh64 = wav_header_bytes.to_u64()
+        let wt64 = wav_tail_bytes.to_u64()
+        let sd_count: u64 = (if has_md5 { 1u64 } else { 0u64 })
+            + (if wh64 > 0 { 1u64 } else { 0u64 })
+            + (if wt64 > 0 { 1u64 } else { 0u64 })
+        if sd_count > options.limits.max_side_data_items {
+            fail .LimitExceeded
+        }
+        let sd_bytes: u64 = 0
+        if has_md5 {
+            sd_bytes = cape_add_u64(sd_bytes, CAPE_MD5_TAG.len() + 16u64)?
+        }
+        if wh64 > 0 {
+            sd_bytes = cape_add_u64(sd_bytes, cape_add_u64(CAPE_WAV_HEADER_TAG.len(), wh64)?)?
+        }
+        if wt64 > 0 {
+            sd_bytes = cape_add_u64(sd_bytes, cape_add_u64(CAPE_WAV_TAIL_TAG.len(), wt64)?)?
+        }
+        media.core.check_byte_limit(sd_bytes, options.limits.max_side_data_bytes)?
+        let extra_mem = cape_add_u64(cape_add_u64(wh64, wt64)?, sd_bytes)?
+        media.core.check_byte_limit(cape_add_u64(data.len(), extra_mem)?, options.limits.max_output_bytes)?
+
+        let wh_vec = if wh64 > 0 {
+            cape_copy_slice(data, wav_header_off, wh64, options.limits.max_side_data_bytes)?
+        } else {
+            []
+        }
+        let wt_vec = if wt64 > 0 {
+            cape_copy_slice(data, audio_data_end, wt64, options.limits.max_side_data_bytes)?
+        } else {
+            []
+        }
+
+        // Build cumulative SideData (md5, wav_header, wav_tail).
+        let sd = Vec.with_capacity<media.core.SideData>(sd_count)
+        if has_md5 {
+            let mv = Vec.with_capacity_u8(16)
+            for i in 0u64..16 { mv.push(file_md5[i]) }
+            sd.push(media.core.SideData { kind: .Opaque, tag: CAPE_MD5_TAG, data: move mv })
+        }
+        if !wh_vec.is_empty() {
+            sd.push(media.core.SideData { kind: .Opaque, tag: CAPE_WAV_HEADER_TAG, data: wh_vec.clone() })
+        }
+        if !wt_vec.is_empty() {
+            sd.push(media.core.SideData { kind: .Opaque, tag: CAPE_WAV_TAIL_TAG, data: wt_vec.clone() })
+        }
+
+        media.core.check_byte_limit(CAPE_EXTRADATA_LEN, options.limits.max_extradata_bytes)?
+        let extra = std.bytes.Bytes.with_capacity(CAPE_EXTRADATA_LEN)
+        extra.push_u16_le(version)
+        extra.push_u16_le(compression_level)
+        extra.push_u16_le(format_flags)
+        let tb = media.core.Rational { num: 1, den: sample_rate.to_i64() }
+        let sfmt: media.core.SampleFormat = match bits_per_sample {
+            8 => .U8
+            16 => .S16
+            _ => .S24
+        }
+        let layout: media.core.ChannelLayout = if channels == 1 { .Mono } else { .Stereo }
+        let sb = StreamBuilder.new(0, .Audio, .MonkeyAudio)
+            .with_time_base(tb)
+            .with_start_time(0)
+            .with_extradata(std.bytes.Bytes.into_vec(move extra))
+            .with_audio(media.core.AudioParams {
+                sample_rate
+                format: sfmt
+                layout
+                bits_per_coded_sample: bits_per_sample
+                frame_size: blocks_per_frame
+            })
+        let sb2 = if cur_block <= CAPE_MAX_I64_U64 { sb.with_duration(cur_block.to_i64()) } else { sb }
+        let stream = sb2.finish_checked(options.limits)?
+        stream.side_data = move sd
+        info.streams.push(move stream)
+        info.start_time_us = .Some(0)
+        info.duration_us = cape_rescale_us(cur_block, tb)
+        if info.duration_us is .Some(du) && du > 0 {
+            let bits = cape_mul_u64(audio_file_end - hdr_start, 8u64)?
+            if bits <= std.u64.MAX / 1_000_000 {
+                info.bit_rate = .Some((bits * 1_000_000) / du.to_u64())
+            }
+        }
+
+        let header = ApeFileHeader {
+            version
+            compression_level
+            format_flags
+            channels
+            bits_per_sample
+            sample_rate
+            blocks_per_frame
+            final_frame_blocks
+            total_frames
+            seek_elements
+            wav_header_bytes
+            wav_tail_bytes
+            peak_level
+        }
+        let owned = Vec.with_capacity_u8(data.len())
+        owned.push_bytes(data)
+        ApeDemuxer {
+            data: move owned
+            info: move info
+            options: options.clone()
+            header
+            file_md5
+            wav_header: move wh_vec
+            wav_tail: move wt_vec
+            total_blocks: cur_block
+            frames: move frames
+            seek_table: move seek_table
+            cur_frame: 0
+        }
+    }
+}
+
+impl Demuxer for ApeDemuxer {
+    fn info(d: ApeDemuxer) -> view Info { d.info }
+
+    fn read_packet(mut d: ApeDemuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+        if d.cur_frame >= d.frames.len() {
+            return .None
+        }
+        let f = d.frames[d.cur_frame]
+        let rem4 = f.aligned_len & 3u64
+        let pad = if rem4 == 0 { 0u64 } else { 4u64 - rem4 }
+        let total = cape_add_u64(CAPE_PACKET_PREFIX_LEN, cape_add_u64(f.aligned_len, pad)?)?
+        media.core.check_byte_limit(total, d.options.limits.max_packet_bytes)?
+        let out = std.bytes.Bytes.with_capacity(total)
+        out.push_u32_le(f.nblocks)
+        out.push_u32_le(f.byte_skip)
+        out.push_bytes(d.data.view_of()[f.aligned_offset..(f.aligned_offset + f.aligned_len)])
+        for _ in 0u64..pad {
+            out.push_byte(0u8)
+        }
+        d.cur_frame += 1
+        let tb = media.core.Rational { num: 1, den: d.header.sample_rate.to_i64() }
+        let pts_opt: Option<i64> = if f.start_block <= CAPE_MAX_I64_U64 { .Some(f.start_block.to_i64()) } else { .None }
+        .Some(media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp {
+                pts: pts_opt
+                dts: pts_opt
+                duration: .Some(f.nblocks.to_i64())
+                time_base: tb
+            }
+            pos: .Some(f.raw_pos)
+            keyframe: true
+            data: std.bytes.Bytes.into_vec(move out)
+            side_data: []
+        })
+    }
+
+    fn seek(mut d: ApeDemuxer, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error } {
+        if stream_index is .Some(si) && si != 0 {
+            fail .InvalidArgument
+        }
+        if flags.byte_offset && timestamp < 0 {
+            fail .InvalidArgument
+        }
+        if d.seek_table.is_empty() {
+            fail .Unsupported
+        }
+        let tb = media.core.Rational { num: 1, den: d.header.sample_rate.to_i64() }
+        let found = if flags.byte_offset {
+            d.seek_table.find_by_pos(.Some(0), timestamp.to_u64(), flags)
+        } else {
+            let target = cape_seek_target_pts(stream_index, timestamp, tb, flags)?
+            d.seek_table.find_by_pts(0, target, flags)?
+        }
+        let .Some(entry) = found else {
+            fail .NotFound
+        }
+        let lo: u64 = 0
+        let hi: u64 = d.frames.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let off = d.frames[mid].raw_pos
+            if off == entry.pos {
+                d.cur_frame = mid
+                return
+            } else if off < entry.pos {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        fail .NotFound
+    }
+}
+
+/// Pure in-memory Monkey's Audio (`MAC ` v3.99) muxer implementing `MemoryMuxer` and `Muxer`.
+///
+/// Accepts `[nblocks: u32 LE][skip: u32 LE][aligned_words...]` packets (re-packing any non-zero
+/// `skip` frames cleanly onto 4-byte word boundaries by reversing/shifting 32-bit LE words),
+/// and emits the finalized `MAC ` file atomically in `write_trailer`.
+pub struct ApeMuxer {
+    priv options: MuxOptions
+    priv out: std.bytes.Bytes
+    priv staged: std.bytes.Bytes
+    priv rel_offsets: Vec<u32>
+    priv header_written: bool = false
+    priv finalized: bool = false
+    priv saw_short_frame: bool = false
+    priv version: u16 = 3_990
+    priv compression_level: u16 = 2_000
+    priv format_flags: u16 = CAPE_FLAG_NO_WAV_HEADER
+    priv sample_rate: u32 = 0
+    priv channels: u16 = 0
+    priv bits_per_sample: u16 = 0
+    priv blocks_per_frame: u32 = 73_728
+    priv last_frame_blocks: u32 = 0
+    priv file_md5: [u8; 16]
+    priv wav_header: Vec<u8>
+    priv wav_tail: Vec<u8>
+    priv tags: Vec<media.core.Tag>
+}
+
+impl MemoryMuxer for ApeMuxer {
+    fn from_options(options: MuxOptions) -> ApeMuxer fails { media.core.Error } {
+        ApeMuxer {
+            options: options.clone()
+            out: std.bytes.Bytes.new()
+            staged: std.bytes.Bytes.new()
+            rel_offsets: []
+            file_md5: [0; 16]
+            wav_header: []
+            wav_tail: []
+            tags: []
+        }
+    }
+    fn as_bytes(m: ApeMuxer) -> [u8] { m.out }
+    fn into_bytes(move m: ApeMuxer) -> Vec<u8> { std.bytes.Bytes.into_vec(move m.out) }
+}
+
+priv fn cape_realign_words(body: [u8], skip: u32, max_bytes: u64) -> Vec<u8> fails { media.core.Error } {
+    if (body.len() & 3u64) != 0 || skip >= 4u32 {
+        fail .Malformed
+    }
+    if skip == 0 {
+        media.core.check_byte_limit(body.len(), max_bytes)?
+        let out = Vec.with_capacity_u8(body.len())
+        out.push_bytes(body)
+        return out
+    }
+    let skip64 = skip.to_u64()
+    if body.len() <= skip64 {
+        fail .Truncated
+    }
+    let logical_len = body.len() - skip64
+    let rem4 = logical_len & 3u64
+    let padded = if rem4 == 0 { logical_len } else { cape_add_u64(logical_len, 4u64 - rem4)? }
+    media.core.check_byte_limit(padded, max_bytes)?
+    let out = Vec.with_capacity_u8(padded)
+    let i: u64 = 0
+    while i < padded {
+        let g: [u8; 4] = [0; 4]
+        for lane in 0u64..4 {
+            let li = i + lane
+            if li < logical_len {
+                let lp = skip64 + li
+                let phys = (lp & (std.u64.MAX - 3u64)) + (3u64 - (lp & 3u64))
+                g[lane] = body[phys]
+            }
+        }
+        out.push(g[3])
+        out.push(g[2])
+        out.push(g[1])
+        out.push(g[0])
+        i += 4
+    }
+    out
+}
+
+impl Muxer for ApeMuxer {
+    fn write_header(mut m: ApeMuxer, info: Info) fails { media.core.Error } {
+        if m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_info(info, m.options.limits)?
+        if info.streams.len() != 1 {
+            fail .Unsupported
+        }
+        let s = info.streams[0]
+        if !(s.kind is .Audio) || !(s.codec is .MonkeyAudio) {
+            fail .Unsupported
+        }
+        cape_check_side_data(info.side_data.view_of(), s.side_data.view_of(), m.options.limits)?
+        if m.options.strict_side_data && !info.side_data.is_empty() {
+            fail .Unsupported
+        }
+        if !s.extradata.is_empty() {
+            media.core.check_byte_limit(s.extradata.len(), m.options.limits.max_extradata_bytes)?
+        }
+        let (sr, ch, bps, bpf) = match s.params {
+            .Audio(ap) => {
+                let ch32 = ap.layout.channels_checked()
+                if ch32 == 0 || ap.sample_rate == 0 {
+                    fail .InvalidArgument
+                }
+                if ch32 > m.options.limits.max_channels.to_u32() || ap.sample_rate > m.options.limits.max_sample_rate {
+                    fail .LimitExceeded
+                }
+                if ch32 > 2 {
+                    fail .Unsupported
+                }
+                let b: u16 = match ap.format {
+                    .U8 => 8
+                    .S16 => 16
+                    .S24 => 24
+                    .Unknown => ap.bits_per_coded_sample
+                    _ => fail .Unsupported
+                }
+                if b == 0 { fail .InvalidArgument }
+                if b != 8 && b != 16 && b != 24 { fail .Unsupported }
+                let fb = if ap.frame_size > 0 { ap.frame_size } else { 73_728u32 }
+                if fb > CAPE_MAX_BLOCKS_PER_FRAME { fail .LimitExceeded }
+                (ap.sample_rate, ch32.to_u16(), b, fb)
+            }
+            _ => fail .InvalidArgument
+        }
+        let (ver, comp, fflags) = if !s.extradata.is_empty() {
+            if s.extradata.len() < CAPE_EXTRADATA_LEN {
+                fail .Truncated
+            }
+            let v = std.bytes.load_u16_le(s.extradata.view_of(), 0)
+            let c = std.bytes.load_u16_le(s.extradata.view_of(), 2)
+            let fl = std.bytes.load_u16_le(s.extradata.view_of(), 4)
+            if v < 3_980 || v > CAPE_MAX_VERSION || !cape_is_valid_level(c) {
+                fail .Unsupported
+            }
+            (v, c, fl)
+        } else {
+            let fl: u16 = CAPE_FLAG_NO_WAV_HEADER
+                | (if bps == 8 { CAPE_FLAG_8BIT } else { 0u16 })
+                | (if bps == 24 { CAPE_FLAG_24BIT } else { 0u16 })
+            (3_990u16, 2_000u16, fl)
+        }
+
+        // Validate and measure SideData before cloning wav_header/wav_tail.
+        let md5_idx: Option<u64> = .None
+        let wh_idx: Option<u64> = .None
+        let wt_idx: Option<u64> = .None
+        let wh_len: u64 = 0
+        let wt_len: u64 = 0
+        for i in 0u64..s.side_data.len() {
+            let sd = s.side_data[i]
+            if (sd.kind is .Opaque) && sd.tag == CAPE_MD5_TAG && sd.data.len() == 16 && (md5_idx is .None) {
+                md5_idx = .Some(i)
+            } else if (sd.kind is .Opaque) && sd.tag == CAPE_WAV_HEADER_TAG && (wh_idx is .None) && sd.data.len() <= CAPE_MAX_U32_U64 {
+                wh_idx = .Some(i)
+                wh_len = sd.data.len()
+            } else if (sd.kind is .Opaque) && sd.tag == CAPE_WAV_TAIL_TAG && (wt_idx is .None) && sd.data.len() <= CAPE_MAX_U32_U64 {
+                wt_idx = .Some(i)
+                wt_len = sd.data.len()
+            } else if m.options.strict_side_data {
+                fail .Unsupported
+            }
+        }
+        let base_overhead = cape_add_u64(CAPE_DESCRIPTOR_LEN + CAPE_HEADER_LEN, cape_add_u64(wh_len, wt_len)?)?
+        media.core.check_byte_limit(base_overhead, m.options.limits.max_output_bytes)?
+        let md5: [u8; 16] = [0; 16]
+        if md5_idx is .Some(mi) {
+            for k in 0u64..16 { md5[k] = s.side_data[mi].data[k] }
+        }
+        let wh: Vec<u8> = match wh_idx {
+            .Some(wi) => s.side_data[wi].data.clone()
+            .None => []
+        }
+        let wt: Vec<u8> = match wt_idx {
+            .Some(ti) => s.side_data[ti].data.clone()
+            .None => []
+        }
+        let tags: Vec<media.core.Tag> = if m.options.write_tags { info.tags.clone() } else { [] }
+
+        m.version = ver
+        m.compression_level = comp
+        m.format_flags = if wh.is_empty() { fflags | CAPE_FLAG_NO_WAV_HEADER } else { fflags & (0xFFFFu16 ^ CAPE_FLAG_NO_WAV_HEADER) }
+        m.sample_rate = sr
+        m.channels = ch
+        m.bits_per_sample = bps
+        m.blocks_per_frame = bpf
+        m.file_md5 = md5
+        m.wav_header = move wh
+        m.wav_tail = move wt
+        m.tags = move tags
+        m.header_written = true
+    }
+
+    fn write_packet(mut m: ApeMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_packet(packet, 1, m.options.limits)?
+        cape_check_side_data(packet.side_data.view_of(), [], m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        let raw = packet.data.view_of()
+        if raw.len() < CAPE_PACKET_PREFIX_LEN {
+            fail .Malformed
+        }
+        let nblocks = std.bytes.load_u32_le(raw, 0)
+        let skip = std.bytes.load_u32_le(raw, 4)
+        if nblocks == 0 || nblocks > m.blocks_per_frame || m.saw_short_frame {
+            fail .InvalidArgument
+        }
+        if m.rel_offsets.len() >= m.options.limits.max_index_entries || m.rel_offsets.len() >= CAPE_MAX_U32_U64 {
+            fail .LimitExceeded
+        }
+        let body = raw[CAPE_PACKET_PREFIX_LEN..raw.len()]
+        let aligned = cape_realign_words(body, skip, m.options.limits.max_packet_bytes)?
+        if aligned.len() < 4 {
+            fail .Malformed
+        }
+        if m.staged.len() > CAPE_MAX_U32_U64 {
+            fail .LimitExceeded
+        }
+        let next_staged = cape_add_u64(m.staged.len(), aligned.len())?
+        let next_st = cape_mul_u64(m.rel_offsets.len() + 1, 4u64)?
+        let total = cape_add_u64(
+            cape_add_u64(CAPE_DESCRIPTOR_LEN + CAPE_HEADER_LEN, next_st)?,
+            cape_add_u64(cape_add_u64(m.wav_header.len(), next_staged)?, m.wav_tail.len())?,
+        )?
+        media.core.check_byte_limit(total, m.options.limits.max_output_bytes)?
+        // Ensure final seektable offset fits in u32.
+        let first_audio = cape_add_u64(cape_add_u64(CAPE_DESCRIPTOR_LEN + CAPE_HEADER_LEN, next_st)?, m.wav_header.len())?
+        if cape_add_u64(first_audio, m.staged.len())? > CAPE_MAX_U32_U64 {
+            fail .LimitExceeded
+        }
+
+        m.rel_offsets.push(m.staged.len().to_u32())
+        m.staged.push_bytes(aligned.view_of())
+        m.last_frame_blocks = nblocks
+        if nblocks < m.blocks_per_frame {
+            m.saw_short_frame = true
+        }
+    }
+
+    fn flush(mut m: ApeMuxer) fails { media.core.Error } {
+        if m.finalized {
+            fail .InvalidArgument
+        }
+    }
+
+    fn write_trailer(mut m: ApeMuxer) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        if m.rel_offsets.is_empty() {
+            fail .InvalidArgument
+        }
+        let nf = m.rel_offsets.len()
+        let st_bytes = cape_mul_u64(nf, 4u64)?
+        let first_audio = cape_add_u64(cape_add_u64(CAPE_DESCRIPTOR_LEN + CAPE_HEADER_LEN, st_bytes)?, m.wav_header.len())?
+        let audio_len = m.staged.len()
+        let core_len = cape_add_u64(cape_add_u64(first_audio, audio_len)?, m.wav_tail.len())?
+        let lim = m.options.limits
+        media.core.check_byte_limit(core_len, lim.max_output_bytes)?
+
+        let buf = std.bytes.Bytes.with_capacity(core_len)
+        buf.push_bytes(b"MAC ")
+        buf.push_u16_le(m.version)
+        buf.push_u16_le(0u16)
+        buf.push_u32_le(CAPE_DESCRIPTOR_LEN.to_u32())
+        buf.push_u32_le(CAPE_HEADER_LEN.to_u32())
+        buf.push_u32_le(st_bytes.to_u32())
+        buf.push_u32_le(m.wav_header.len().to_u32())
+        buf.push_u32_le((audio_len & 0xFFFF_FFFFu64).to_u32())
+        buf.push_u32_le((audio_len >> 32).to_u32())
+        buf.push_u32_le(m.wav_tail.len().to_u32())
+        for i in 0u64..16 {
+            buf.push_byte(m.file_md5[i])
+        }
+        buf.push_u16_le(m.compression_level)
+        buf.push_u16_le(m.format_flags)
+        buf.push_u32_le(m.blocks_per_frame)
+        buf.push_u32_le(m.last_frame_blocks)
+        buf.push_u32_le(nf.to_u32())
+        buf.push_u16_le(m.bits_per_sample)
+        buf.push_u16_le(m.channels)
+        buf.push_u32_le(m.sample_rate)
+        for i in 0u64..nf {
+            let abs = cape_add_u64(first_audio, m.rel_offsets[i].to_u64())?
+            buf.push_u32_le(abs.to_u32())
+        }
+        buf.push_bytes(m.wav_header.view_of())
+        buf.push_bytes(m.staged.view_of())
+        buf.push_bytes(m.wav_tail.view_of())
+
+        if !m.tags.is_empty() {
+            let rem = lim.max_output_bytes - buf.len()
+            let ape_lim = media.core.Limits { max_output_bytes: rem, ..lim.clone() }
+            let ape_buf = std.bytes.Bytes.new()
+            ApeTag.write_apev2(m.tags, mut ape_buf, ape_lim)?
+            media.core.check_byte_limit(cape_add_u64(buf.len(), ape_buf.len())?, lim.max_output_bytes)?
+            buf.push_bytes(ape_buf.view_of())
+        }
+        m.out = move buf
+        m.finalized = true
+    }
+}

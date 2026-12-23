@@ -1,0 +1,1164 @@
+/// Windows Media Audio 1 & 2 (`WMA1` / `WMA2`, tags `0x0160` / `0x0161`) decoder
+/// (`namespace media.audio`).
+///
+/// Supports mono and stereo streams, both VLC-delta Bark-band exponents (v1 `5-bit + 10`
+/// base and v2 `36` predictor) and 10-order LSP envelopes, superframe bit-reservoir framing
+/// (including multi-packet continuations), variable MDCT block lengths (`128..=2048`),
+/// high-band noise substitution and deterministic dither, mid/side stereo decoding
+/// (including uncoded side channel reuse), v1 per-channel byte alignment and
+/// `1 / sqrt(block_len / 2)` transform normalization, and overlap-add synthesis using
+/// `media.dsp.MdctPlan` and `media.dsp.sine_window`.
+///
+/// Outputs planar 32-bit float PCM (`SampleFormat.F32p`, IEEE-754 little-endian bytes).
+/// Every decode error is atomic: internal reservoir, exponent, and overlap-add state
+/// is committed only after the full packet succeeds.
+namespace media.audio
+
+/// Mutable per-channel decode workspace (not `Copy`; owns spectral/overlap buffers).
+priv struct AwmaChannel {
+    priv coded: bool = false
+    priv exponents: Vec<f64>
+    priv exp_bsize: u64 = 0
+    priv exp_ready: bool = false
+    priv max_exponent: f64 = 0.0
+    priv levels: Vec<f64>
+    priv spectrum: Vec<f64>
+    priv high_band_coded: Vec<bool>
+    priv high_band_values: Vec<i32>
+    priv frame_out: Vec<f64>
+}
+
+priv fn awma_channel_new(frame_len: u64) -> AwmaChannel {
+    AwmaChannel {
+        exponents: Vec.filled<f64>(frame_len, 0.0)
+        levels: Vec.filled<f64>(frame_len, 0.0)
+        spectrum: Vec.filled<f64>(frame_len, 0.0)
+        high_band_coded: Vec.filled<bool>(AWMA_MAX_BANDS, false)
+        high_band_values: Vec.filled<i32>(AWMA_MAX_BANDS, 0i32)
+        frame_out: Vec.filled<f64>(frame_len * 2u64, 0.0)
+    }
+}
+
+priv fn awma_channel_clone(c: AwmaChannel) -> AwmaChannel {
+    AwmaChannel {
+        coded: c.coded
+        exponents: c.exponents.clone()
+        exp_bsize: c.exp_bsize
+        exp_ready: c.exp_ready
+        max_exponent: c.max_exponent
+        levels: c.levels.clone()
+        spectrum: c.spectrum.clone()
+        high_band_coded: c.high_band_coded.clone()
+        high_band_values: c.high_band_values.clone()
+        frame_out: c.frame_out.clone()
+    }
+}
+
+priv fn awma_channel_reset(mut c: AwmaChannel) {
+    c.coded = false
+    c.exp_ready = false
+    c.exp_bsize = 0
+    c.max_exponent = 0.0
+    for elem in mut c.frame_out {
+        elem = 0.0
+    }
+    for elem in mut c.exponents {
+        elem = 0.0
+    }
+}
+
+/// Snapshot-able mutable decoder state (enables atomic rollback on decode error).
+priv struct AwmaState {
+    priv ch: Vec<AwmaChannel>
+    priv reservoir: Vec<u8>
+    priv reservoir_bit: u32 = 0
+    priv reset_block_lengths: bool = true
+    priv prev_block_len_bits: u32
+    priv block_len_bits: u32
+    priv next_block_len_bits: u32
+    priv block_pos: u64 = 0
+    priv ms_stereo: bool = false
+    priv noise_index: u64 = 0
+    priv skip_remaining: u64
+    priv frames_decoded: u64 = 0
+}
+
+priv fn awma_state_clone(s: AwmaState) -> AwmaState {
+    let ch = Vec.with_capacity<AwmaChannel>(s.ch.len())
+    for i in 0u64..s.ch.len() {
+        ch.push(awma_channel_clone(s.ch[i]))
+    }
+    AwmaState {
+        ch: move ch
+        reservoir: s.reservoir.clone()
+        reservoir_bit: s.reservoir_bit
+        reset_block_lengths: s.reset_block_lengths
+        prev_block_len_bits: s.prev_block_len_bits
+        block_len_bits: s.block_len_bits
+        next_block_len_bits: s.next_block_len_bits
+        block_pos: s.block_pos
+        ms_stereo: s.ms_stereo
+        noise_index: s.noise_index
+        skip_remaining: s.skip_remaining
+        frames_decoded: s.frames_decoded
+    }
+}
+
+/// Pure-Blood Windows Media Audio 1 & 2 decoder.
+pub struct WmaDecoder {
+    priv cfg: WmaConfig
+    priv frame_len_bits: u32
+    priv frame_len: u64
+    priv nb_block_sizes: u64
+    priv block_idx_bits: u32
+    priv use_exp_vlc: bool
+    priv use_bit_reservoir: bool
+    priv use_variable_block_len: bool
+    priv use_noise_coding: bool
+    priv skip_delay: bool
+    priv byte_offset_bits: u32
+    priv noise_mult: f64
+    priv noise_table: Vec<f64>
+    priv layouts: Vec<AwmaLayout>
+    priv coef_vlc_idx: [u8; 2]
+    priv coef_vlc0: AwmaVlc
+    priv coef_vlc1: AwmaVlc
+    priv exp_vlc: AwmaVlc
+    priv hgain_vlc: AwmaVlc
+    priv imdct_plans: Vec<media.dsp.MdctPlan>
+    priv windows: Vec<Vec<f64>>
+    priv lsp_codebook: Vec<f64>
+    priv state: AwmaState
+    priv limits: media.core.Limits
+}
+
+/// Creates a `WmaDecoder` from `WmaConfig` and `DecodeConfig`.
+/// Returns `.Unsupported` for `WmaVersion.Pro`, `WmaVersion.Lossless`, or `channels > 2`.
+pub fn WmaDecoder.new(
+    codec_config: WmaConfig,
+    config: DecodeConfig,
+) -> WmaDecoder fails { media.core.Error } {
+    let cfg = codec_config
+    if (cfg.version is .Pro) || (cfg.version is .Lossless) {
+        fail .Unsupported
+    }
+    if cfg.sample_rate == 0 || cfg.channels == 0 || cfg.bit_rate == 0 {
+        fail .InvalidArgument
+    }
+    if cfg.sample_rate > config.limits.max_sample_rate || cfg.channels > config.limits.max_channels {
+        fail .LimitExceeded
+    }
+    if cfg.channels > 2 {
+        fail .Unsupported
+    }
+    if cfg.sample_rate > AWMA_MAX_SAMPLE_RATE {
+        fail .Unsupported
+    }
+    if cfg.block_align == 0 {
+        fail .InvalidArgument
+    }
+    if cfg.block_align.to_u64() > config.limits.max_packet_bytes {
+        fail .LimitExceeded
+    }
+    let fl_bits = awma_frame_len_bits(cfg.version, cfg.sample_rate)
+    if fl_bits > AWMA_BLOCK_MAX_BITS {
+        fail .Unsupported
+    }
+    let frame_len = 1u64 << fl_bits.to_u64()
+    let use_exp_vlc = (cfg.flags2 & WMA_FLAG_EXP_VLC) != 0
+    let use_bit_reservoir = (cfg.flags2 & WMA_FLAG_BIT_RESERVOIR) != 0
+    let use_variable_block_len = (cfg.flags2 & WMA_FLAG_VARIABLE_BLOCK_LEN) != 0
+
+    let nb_block_sizes: u64 = if use_variable_block_len {
+        let nb: u32 = ((cfg.flags2 >> 3) & 3u16).to_u32() + 1u32
+        let br_per_ch = cfg.bit_rate.to_u64() / cfg.channels.to_u64()
+        if br_per_ch >= 32_000u64 {
+            nb += 2u32
+        }
+        let max_diff = fl_bits - AWMA_BLOCK_MIN_BITS
+        let clamped = if nb > max_diff { max_diff } else { nb }
+        clamped.to_u64() + 1u64
+    } else {
+        1u64
+    }
+    let block_idx_bits: u32 = if nb_block_sizes > 1 {
+        awma_floor_log2_u64(nb_block_sizes - 1u64) + 1u32
+    } else {
+        0u32
+    }
+
+    let (use_noise_coding, high_freq, bps, vlc_class) = awma_rate_params(
+        cfg.version,
+        cfg.sample_rate,
+        cfg.channels,
+        cfg.bit_rate,
+    )
+    let fbytes_f = bps * frame_len.to_f64() / 8.0 + 0.5
+    let fbytes: u64 = if fbytes_f <= 1.0 { 1u64 } else { fbytes_f.to_u64() }
+    let raw_bob = awma_floor_log2_u64(fbytes) + 2u32
+    let byte_offset_bits = if raw_bob > 24u32 { 24u32 } else { raw_bob }
+
+    let layouts = Vec.with_capacity<AwmaLayout>(nb_block_sizes)
+    let imdct_plans = Vec.with_capacity<media.dsp.MdctPlan>(nb_block_sizes)
+    let windows = Vec.with_capacity<Vec<f64>>(nb_block_sizes)
+    for k in 0u64..nb_block_sizes {
+        let ku = k.to_u32()
+        let bl = frame_len >> k
+        layouts.push(awma_build_layout(cfg.version, cfg.sample_rate, fl_bits, ku, high_freq))
+        imdct_plans.push(media.dsp.MdctPlan.new(bl * 2u64, config.limits)?)
+        // Half-window of a symmetric sine window of length `2 * bl`: sin((i + 0.5) * PI / (2 * bl)).
+        let half_win = Vec.with_capacity<f64>(bl)
+        for i in 0u64..bl {
+            half_win.push(media.dsp.sine_window(i, bl * 2u64))
+        }
+        windows.push(move half_win)
+    }
+
+    let noise_mult = if use_exp_vlc { 0.02 } else { 0.04 }
+    let noise_table = if use_noise_coding {
+        awma_build_noise_table(noise_mult)
+    } else {
+        []
+    }
+
+    let c0_idx: u8 = vlc_class * 2u8
+    let c1_idx: u8 = vlc_class * 2u8 + 1u8
+    let coef_vlc0 = awma_build_coef_vlc(c0_idx)?
+    let coef_vlc1 = awma_build_coef_vlc(c1_idx)?
+    let exp_vlc = awma_vlc_build(AWMA_EXP_CODES)?
+    let hgain_vlc = awma_vlc_build(AWMA_HGAIN_CODES)?
+
+    let lsp_codebook = Vec.with_capacity<f64>(160)
+    for i in 0u64..160 {
+        lsp_codebook.push(awma_f32_from_bits(AWMA_LSP_CB[i]))
+    }
+
+    let ch_vec = Vec.with_capacity<AwmaChannel>(cfg.channels.to_u64())
+    for _ in 0u64..cfg.channels.to_u64() {
+        ch_vec.push(awma_channel_new(frame_len))
+    }
+    let state = AwmaState {
+        ch: move ch_vec
+        reservoir: []
+        prev_block_len_bits: fl_bits
+        block_len_bits: fl_bits
+        next_block_len_bits: fl_bits
+        skip_remaining: frame_len * 2u64
+    }
+    WmaDecoder {
+        cfg
+        frame_len_bits: fl_bits
+        frame_len
+        nb_block_sizes
+        block_idx_bits
+        use_exp_vlc
+        use_bit_reservoir
+        use_variable_block_len
+        use_noise_coding
+        skip_delay: true
+        byte_offset_bits
+        noise_mult
+        noise_table: move noise_table
+        layouts: move layouts
+        coef_vlc_idx: [c0_idx, c1_idx]
+        coef_vlc0: move coef_vlc0
+        coef_vlc1: move coef_vlc1
+        exp_vlc: move exp_vlc
+        hgain_vlc: move hgain_vlc
+        imdct_plans: move imdct_plans
+        windows: move windows
+        lsp_codebook: move lsp_codebook
+        state: move state
+        limits: config.limits.clone()
+    }
+}
+
+/// Creates a `WmaDecoder` from version-specific `WAVEFORMATEX` extradata.
+pub fn WmaDecoder.from_extradata(
+    version: WmaVersion,
+    sample_rate: u32,
+    channels: u16,
+    bit_rate: u32,
+    block_align: u32,
+    extradata: [u8],
+    config: DecodeConfig,
+) -> WmaDecoder fails { media.core.Error } {
+    media.core.check_byte_limit(extradata.len(), config.limits.max_extradata_bytes)?
+    let wc = WmaConfig.from_extradata(version, sample_rate, channels, bit_rate, block_align, extradata)?
+    WmaDecoder.new(wc, config)?
+}
+
+/// Creates a `WmaDecoder` from a `media.core.StreamInfo` and container `block_align`.
+pub fn WmaDecoder.from_stream_info(
+    stream: media.core.StreamInfo,
+    block_align: u32,
+    config: DecodeConfig,
+) -> WmaDecoder fails { media.core.Error } {
+    let wc = WmaConfig.from_stream_info(stream, block_align, config.limits)?
+    WmaDecoder.new(wc, config)?
+}
+
+/// Controls whether the initial `2 * frame_len` priming-delay samples are suppressed (default `true`,
+/// matching FFmpeg's `wmav1`/`wmav2` output alignment).
+pub fn WmaDecoder.with_skip_delay(move d: WmaDecoder, skip: bool) -> WmaDecoder {
+    d.skip_delay = skip
+    d.state.skip_remaining = if skip { d.frame_len * 2u64 } else { 0u64 }
+    d
+}
+
+/// Resets overlap-add buffers, exponent cache, and bit reservoir (call after seeking).
+pub fn WmaDecoder.reset(mut d: WmaDecoder) {
+    for c in mut d.state.ch {
+        awma_channel_reset(mut c)
+    }
+    d.state.reservoir = []
+    d.state.reservoir_bit = 0
+    d.state.reset_block_lengths = true
+    d.state.prev_block_len_bits = d.frame_len_bits
+    d.state.block_len_bits = d.frame_len_bits
+    d.state.next_block_len_bits = d.frame_len_bits
+    d.state.block_pos = 0
+    d.state.ms_stereo = false
+    d.state.noise_index = 0
+    d.state.skip_remaining = if d.skip_delay { d.frame_len * 2u64 } else { 0u64 }
+    d.state.frames_decoded = 0
+}
+
+/// Returns the stream `WmaConfig`.
+pub fn WmaDecoder.config(d: WmaDecoder) -> WmaConfig { d.cfg }
+
+/// Returns the nominal samples per channel per decoded WMA frame (`512`, `1024`, or `2048`).
+pub fn WmaDecoder.frame_len(d: WmaDecoder) -> u32 { d.frame_len.to_u32() }
+
+/// Returns the codec priming delay in samples per channel (`2 * frame_len`).
+pub fn WmaDecoder.delay(d: WmaDecoder) -> u32 { (d.frame_len * 2u64).to_u32() }
+
+/// Returns cumulative completed WMA frames decoded since creation or last `reset`.
+pub fn WmaDecoder.frames_decoded(d: WmaDecoder) -> u64 { d.state.frames_decoded }
+
+/// Decodes one WMA packet (`block_align` bytes) into planar `F32p` PCM, returning `.None`
+/// while only priming-delay frames or a partial reservoir continuation were consumed.
+/// On error, `d` is left unchanged.
+pub fn WmaDecoder.decode_bytes(
+    mut d: WmaDecoder,
+    data: [u8],
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    d.decode_inner(data, media.core.Timestamp {}, [], 0u64)?
+}
+
+/// Decodes one `media.core.Packet` into planar `F32p` PCM, preserving `timing` and `side_data`.
+/// On error, `d` is left unchanged.
+pub fn WmaDecoder.decode_packet(
+    mut d: WmaDecoder,
+    packet: media.core.Packet,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    let sd_bytes = awma_side_data_bytes(packet.side_data.view_of(), d.limits)?
+    d.decode_inner(packet.data.view_of(), packet.timing, packet.side_data.view_of(), sd_bytes)?
+}
+
+/// Emits the final buffered overlap-add tail (`frame_len` samples per channel, if any frame
+/// has been decoded) and resets the decoder.
+pub fn WmaDecoder.flush(mut d: WmaDecoder) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    if d.state.frames_decoded == 0 {
+        d.reset()
+        return .None
+    }
+    let ch = d.cfg.channels.to_u64()
+    let fl = d.frame_len
+    let first = awma_min_u64(d.state.skip_remaining, fl)
+    let emit = fl - first
+    if emit == 0 {
+        d.reset()
+        return .None
+    }
+    let out_bytes = awma_mul_u64(awma_mul_u64(emit, ch)?, 4u64)?
+    let cap = awma_min_u64(d.limits.max_frame_bytes, d.limits.max_output_bytes)
+    media.core.check_byte_limit(out_bytes, cap)?
+    let planes = Vec.with_capacity<Vec<u8>>(ch)
+    for ci in 0u64..ch {
+        let buf = std.bytes.Bytes.with_capacity(emit * 4u64)
+        for i in first..fl {
+            let s = (d.state.ch[ci].frame_out[i] / 32_768.0).to_f32()
+            buf.push_u32_le(s.to_bits())
+        }
+        planes.push(std.bytes.Bytes.into_vec(move buf))
+    }
+    let frame = media.core.AudioFrame {
+        sample_rate: d.cfg.sample_rate
+        sample_count: emit.to_u32()
+        format: .F32p
+        layout: if ch == 1 { .Mono } else { .Stereo }
+        planes: move planes
+        timing: media.core.Timestamp {
+            duration: .Some(emit.to_i64())
+            time_base: media.core.Rational { num: 1, den: d.cfg.sample_rate.to_i64() }
+        }
+        side_data: []
+    }
+    d.reset()
+    .Some(move frame)
+}
+
+priv fn awma_next_noise(d: WmaDecoder, mut st: AwmaState) -> f64 {
+    let idx = st.noise_index
+    st.noise_index = (idx + 1u64) & (AWMA_NOISE_TAB_SIZE - 1u64)
+    d.noise_table[idx]
+}
+
+priv fn awma_read_block_bits(d: WmaDecoder, mut br: AwmaBitReader, data: [u8]) -> u32 fails { media.core.Error } {
+    if d.block_idx_bits == 0 {
+        return d.frame_len_bits
+    }
+    let v = awma_br_bits(mut br, data, d.block_idx_bits)?.to_u64()
+    if v >= d.nb_block_sizes {
+        fail .Malformed
+    }
+    d.frame_len_bits - v.to_u32()
+}
+
+priv fn awma_decode_exponents_vlc(
+    d: WmaDecoder,
+    mut st: AwmaState,
+    mut br: AwmaBitReader,
+    data: [u8],
+    ci: u64,
+    bsize: u64,
+    block_len: u64,
+) fails { media.core.Error } {
+    let bands = d.layouts[bsize].exponent_bands.view_of()
+    let last: i32 = 36
+    let max_val: f64 = 0.0
+    let q: u64 = 0
+    for bi in 0u64..bands.len() {
+        if q >= block_len {
+            break
+        }
+        if (d.cfg.version is .V1) && bi == 0 {
+            last = awma_br_bits(mut br, data, 5u32)?.to_i32() + 10
+        } else {
+            let code = awma_vlc_read(d.exp_vlc, mut br, data)?.to_i32()
+            last += code - 60
+        }
+        if last < -60 || last > 195 {
+            fail .Malformed
+        }
+        let v = awma_pow10(last.to_f64() / 16.0)
+        if !v.is_finite() || v <= 0.0 {
+            fail .Malformed
+        }
+        if v > max_val {
+            max_val = v
+        }
+        let w = bands[bi]
+        let end = awma_min_u64(q + w, block_len)
+        for k in q..end {
+            st.ch[ci].exponents[k] = v
+        }
+        q = end
+    }
+    if max_val <= 0.0 {
+        fail .Malformed
+    }
+    st.ch[ci].max_exponent = max_val
+    st.ch[ci].exp_bsize = bsize
+    st.ch[ci].exp_ready = true
+}
+
+priv fn awma_decode_exponents_lsp(
+    d: WmaDecoder,
+    mut st: AwmaState,
+    mut br: AwmaBitReader,
+    data: [u8],
+    ci: u64,
+    bsize: u64,
+    block_len: u64,
+) fails { media.core.Error } {
+    let lsp: [f64; 10] = [0.0; 10]
+    for j in 0u64..10 {
+        let nb = AWMA_LSP_BITS[j].to_u32()
+        let idx = awma_br_bits(mut br, data, nb)?.to_u64()
+        lsp[j] = d.lsp_codebook[j * 16u64 + idx]
+    }
+    let nf = block_len.to_f64()
+    let pi = 3.141_592_653_589_793_238_46
+    let max_val: f64 = 0.0
+    for i in 0u64..block_len {
+        let c = std.f64.cos(pi * i.to_f64() / nf)
+        let w = 2.0 * c
+        let p = 0.5 * (1.0 + c)
+        let q = 0.5 * (1.0 - c)
+        let e0 = w + lsp[0]; p = p * e0 * e0
+        let e2 = w + lsp[2]; p = p * e2 * e2
+        let e4 = w + lsp[4]; p = p * e4 * e4
+        let e6 = w + lsp[6]; p = p * e6 * e6
+        let e8 = w + lsp[8]; p = p * e8 * e8
+        let o1 = w + lsp[1]; q = q * o1 * o1
+        let o3 = w + lsp[3]; q = q * o3 * o3
+        let o5 = w + lsp[5]; q = q * o5 * o5
+        let o7 = w + lsp[7]; q = q * o7 * o7
+        let o9 = w + lsp[9]; q = q * o9 * o9
+        let pq = p + q
+        if pq <= 0.0 || !pq.is_finite() {
+            fail .Malformed
+        }
+        // `(p + q)^(-0.25) = 1 / sqrt(sqrt(p + q))`.
+        let val = 1.0 / std.f64.sqrt(std.f64.sqrt(pq))
+        if !val.is_finite() || val <= 0.0 {
+            fail .Malformed
+        }
+        st.ch[ci].exponents[i] = val
+        if val > max_val {
+            max_val = val
+        }
+    }
+    if max_val <= 0.0 {
+        fail .Malformed
+    }
+    st.ch[ci].max_exponent = max_val
+    st.ch[ci].exp_bsize = bsize
+    st.ch[ci].exp_ready = true
+}
+
+priv fn awma_decode_run_level(
+    d: WmaDecoder,
+    mut st: AwmaState,
+    mut br: AwmaBitReader,
+    data: [u8],
+    ci: u64,
+    table_sel: u64,
+    coefs_start: u64,
+    num_coefs: u64,
+    block_len: u64,
+    coef_nb_bits: u32,
+) fails { media.core.Error } {
+    for i in 0u64..block_len {
+        st.ch[ci].levels[i] = 0.0
+    }
+    let tbl = d.coef_vlc_idx[table_sel]
+    let mask = block_len - 1u64
+    let offset: u64 = 0
+    while offset < num_coefs {
+        let sym = if table_sel == 0 {
+            awma_vlc_read(d.coef_vlc0, mut br, data)?
+        } else {
+            awma_vlc_read(d.coef_vlc1, mut br, data)?
+        }
+        if sym == 1u32 {
+            break
+        } else if sym >= 2u32 {
+            let idx = (sym - 2u32).to_u64()
+            let packed = awma_coef_rl_at(tbl, idx)?
+            let run = (packed & 0xFFFFu32).to_u64()
+            let level = (packed >> 16).to_f64()
+            offset += run
+            let sign = awma_br_bit(mut br, data)?
+            st.ch[ci].levels[(coefs_start + offset) & mask] = if sign != 0 { level } else { 0.0 - level }
+        } else {
+            let level = awma_br_bits(mut br, data, coef_nb_bits)?.to_f64()
+            let run = awma_br_bits(mut br, data, d.frame_len_bits)?.to_u64()
+            offset += run
+            let sign = awma_br_bit(mut br, data)?
+            st.ch[ci].levels[(coefs_start + offset) & mask] = if sign != 0 { level } else { 0.0 - level }
+        }
+        offset += 1
+    }
+    if (d.cfg.version is .V1) && (br.pos & 7u64) != 0 {
+        let pad = 8u64 - (br.pos & 7u64)
+        let _ = awma_br_bits(mut br, data, pad.to_u32())?
+    }
+}
+
+priv fn awma_dequant_with_noise(
+    d: WmaDecoder,
+    mut st: AwmaState,
+    ci: u64,
+    bsize: u64,
+    block_len: u64,
+    mult: f64,
+    mdct_norm: f64,
+) fails { media.core.Error } {
+    let layout = d.layouts[bsize]
+    let esize = st.ch[ci].exp_bsize
+    let hbands = layout.high_bands.view_of()
+    let n_high = hbands.len()
+    if n_high > AWMA_MAX_BANDS {
+        fail .Malformed
+    }
+    let cs = layout.coefs_start
+    let hbs = layout.high_band_start
+
+    let power: [f64; 32] = [0.0; 32]
+    let last_high: u64 = 0
+    let any_high = false
+    let e_pos = hbs
+    for j in 0u64..n_high {
+        let n = hbands[j]
+        if st.ch[ci].high_band_coded[j] {
+            let sum: f64 = 0.0
+            for i in 0u64..n {
+                let ev = st.ch[ci].exponents[((e_pos + i) << bsize) >> esize]
+                sum += ev * ev
+            }
+            power[j] = sum / n.to_f64()
+            last_high = j
+            any_high = true
+        }
+        e_pos += n
+    }
+    if any_high && (power[last_high] <= 0.0 || !power[last_high].is_finite()) {
+        fail .Malformed
+    }
+
+    let out: u64 = 0
+    while out < cs {
+        let ev = st.ch[ci].exponents[(out << bsize) >> esize]
+        let nv = awma_next_noise(d, mut st)
+        st.ch[ci].spectrum[out] = nv * ev * mult
+        out += 1
+    }
+    let li: u64 = 0
+    let low_end = if hbs > cs { hbs } else { cs }
+    while out < low_end {
+        let ev = st.ch[ci].exponents[(out << bsize) >> esize]
+        let nv = awma_next_noise(d, mut st)
+        let lv = st.ch[ci].levels[cs + li]
+        st.ch[ci].spectrum[out] = (lv + nv) * ev * mult
+        out += 1
+        li += 1
+    }
+    for j in 0u64..n_high {
+        let n = hbands[j]
+        if st.ch[ci].high_band_coded[j] {
+            let ratio = power[j] / power[last_high]
+            let hg = awma_pow10(st.ch[ci].high_band_values[j].to_f64() * 0.05)
+            let m = std.f64.sqrt(ratio) * hg / (st.ch[ci].max_exponent * d.noise_mult) * mdct_norm
+            if !m.is_finite() {
+                fail .Malformed
+            }
+            for _ in 0u64..n {
+                if out >= block_len { break }
+                let ev = st.ch[ci].exponents[(out << bsize) >> esize]
+                let nv = awma_next_noise(d, mut st)
+                st.ch[ci].spectrum[out] = nv * ev * m
+                out += 1
+            }
+        } else {
+            for _ in 0u64..n {
+                if out >= block_len { break }
+                let ev = st.ch[ci].exponents[(out << bsize) >> esize]
+                let nv = awma_next_noise(d, mut st)
+                let lv = if cs + li < block_len { st.ch[ci].levels[cs + li] } else { 0.0 }
+                st.ch[ci].spectrum[out] = (lv + nv) * ev * mult
+                out += 1
+                li += 1
+            }
+        }
+    }
+    let last_exp_idx = if out > 0 { ((out - 1u64) << bsize) >> esize } else { 0u64 }
+    let tail_m = mult * st.ch[ci].exponents[last_exp_idx]
+    while out < block_len {
+        let nv = awma_next_noise(d, mut st)
+        st.ch[ci].spectrum[out] = nv * tail_m
+        out += 1
+    }
+}
+
+priv fn awma_decode_spectrum(
+    d: WmaDecoder,
+    mut st: AwmaState,
+    mut br: AwmaBitReader,
+    data: [u8],
+    bsize: u64,
+    block_len: u64,
+) fails { media.core.Error } {
+    let total_gain: i32 = 1
+    loop {
+        if br.pos + 7u64 > br.nbits {
+            fail .Truncated
+        }
+        let a = awma_br_bits(mut br, data, 7u32)?.to_i32()
+        total_gain += a
+        if total_gain > AWMA_MAX_TOTAL_GAIN {
+            fail .Malformed
+        }
+        if a != 127 {
+            break
+        }
+    }
+    let coef_nb_bits: u32 = if total_gain < 15 {
+        13u32
+    } else if total_gain < 32 {
+        12u32
+    } else if total_gain < 40 {
+        11u32
+    } else if total_gain < 45 {
+        10u32
+    } else {
+        9u32
+    }
+
+    let layout = d.layouts[bsize]
+    let cs = layout.coefs_start
+    let ce = layout.coefs_end
+    if ce < cs {
+        fail .Malformed
+    }
+    let ch_count = d.cfg.channels.to_u64()
+    let nb_coefs: [u64; 2] = [ce - cs, ce - cs]
+
+    if d.use_noise_coding {
+        let n_high = layout.high_bands.len()
+        if n_high > AWMA_MAX_BANDS {
+            fail .Malformed
+        }
+        for ci in 0u64..ch_count {
+            if st.ch[ci].coded {
+                for j in 0u64..n_high {
+                    let bit = awma_br_bit(mut br, data)? != 0
+                    st.ch[ci].high_band_coded[j] = bit
+                    if bit {
+                        let hw = layout.high_bands[j]
+                        if hw > nb_coefs[ci] {
+                            fail .Malformed
+                        }
+                        nb_coefs[ci] -= hw
+                    }
+                }
+            }
+        }
+        for ci in 0u64..ch_count {
+            if st.ch[ci].coded {
+                let has_val = false
+                let val: i32 = 0
+                for j in 0u64..n_high {
+                    if st.ch[ci].high_band_coded[j] {
+                        if !has_val {
+                            val = awma_br_bits(mut br, data, 7u32)?.to_i32() - 19
+                            has_val = true
+                        } else {
+                            let code = awma_vlc_read(d.hgain_vlc, mut br, data)?.to_i32()
+                            val += code - 18
+                        }
+                        if val < -256 || val > 512 {
+                            fail .Malformed
+                        }
+                        st.ch[ci].high_band_values[j] = val
+                    }
+                }
+            }
+        }
+    }
+
+    let read_exp = st.block_len_bits == d.frame_len_bits || awma_br_bit(mut br, data)? != 0
+    if read_exp {
+        for ci in 0u64..ch_count {
+            if st.ch[ci].coded {
+                if d.use_exp_vlc {
+                    awma_decode_exponents_vlc(d, mut st, mut br, data, ci, bsize, block_len)?
+                } else {
+                    awma_decode_exponents_lsp(d, mut st, mut br, data, ci, bsize, block_len)?
+                }
+            }
+        }
+    }
+    for ci in 0u64..ch_count {
+        if st.ch[ci].coded && !st.ch[ci].exp_ready {
+            fail .Malformed
+        }
+    }
+
+    for ci in 0u64..ch_count {
+        if !st.ch[ci].coded {
+            continue
+        }
+        let table_sel: u64 = if ci == 1 && st.ms_stereo { 1u64 } else { 0u64 }
+        awma_decode_run_level(d, mut st, mut br, data, ci, table_sel, cs, nb_coefs[ci], block_len, coef_nb_bits)?
+    }
+
+    let gain = awma_pow10(total_gain.to_f64() * 0.05)
+    // `MdctPlan.inverse(2 * block_len)` already multiplies by `2 / block_len = 1 / (block_len / 2)`.
+    // WMA's IMDCT sign is negated relative to `MdctPlan.inverse`; v1 scales by `1 / sqrt(block_len / 2)`.
+    let mdct_norm: f64 = if d.cfg.version is .V1 {
+        0.0 - std.f64.sqrt((block_len >> 1).to_f64())
+    } else {
+        -1.0
+    }
+    for ci in 0u64..ch_count {
+        if !st.ch[ci].coded {
+            continue
+        }
+        let mult = gain / st.ch[ci].max_exponent * mdct_norm
+        if !mult.is_finite() {
+            fail .Malformed
+        }
+        if d.use_noise_coding {
+            awma_dequant_with_noise(d, mut st, ci, bsize, block_len, mult, mdct_norm)?
+        } else {
+            let esize = st.ch[ci].exp_bsize
+            let n = nb_coefs[ci]
+            for i in 0u64..cs {
+                st.ch[ci].spectrum[i] = 0.0
+            }
+            for i in 0u64..n {
+                let idx = cs + i
+                st.ch[ci].spectrum[idx] = st.ch[ci].levels[idx] * st.ch[ci].exponents[(idx << bsize) >> esize] * mult
+            }
+            for i in (cs + n)..block_len {
+                st.ch[ci].spectrum[i] = 0.0
+            }
+        }
+    }
+
+    if ch_count == 2 && st.ms_stereo && st.ch[1].coded {
+        if !st.ch[0].coded {
+            for i in 0u64..block_len {
+                st.ch[0].spectrum[i] = 0.0
+            }
+            st.ch[0].coded = true
+        }
+        for i in 0u64..block_len {
+            let m = st.ch[0].spectrum[i]
+            let s = st.ch[1].spectrum[i]
+            st.ch[0].spectrum[i] = m + s
+            st.ch[1].spectrum[i] = m - s
+        }
+    }
+}
+
+priv fn awma_window_add(
+    d: WmaDecoder,
+    mut st: AwmaState,
+    ci: u64,
+    index: u64,
+    imdct_out: [f64],
+) {
+    let fb = d.frame_len_bits
+    let bl = 1u64 << st.block_len_bits.to_u64()
+    if st.block_len_bits <= st.prev_block_len_bits {
+        let w = d.windows[(fb - st.block_len_bits).to_u64()].view_of()
+        for i in 0u64..bl {
+            st.ch[ci].frame_out[index + i] += imdct_out[i] * w[i]
+        }
+    } else {
+        let len = 1u64 << st.prev_block_len_bits.to_u64()
+        let n = (bl - len) >> 1
+        let w = d.windows[(fb - st.prev_block_len_bits).to_u64()].view_of()
+        for i in 0u64..len {
+            st.ch[ci].frame_out[index + n + i] += imdct_out[n + i] * w[i]
+        }
+        for i in (n + len)..bl {
+            st.ch[ci].frame_out[index + i] = imdct_out[i]
+        }
+    }
+    let out_base = index + bl
+    if st.block_len_bits <= st.next_block_len_bits {
+        let w = d.windows[(fb - st.block_len_bits).to_u64()].view_of()
+        for i in 0u64..bl {
+            st.ch[ci].frame_out[out_base + i] = imdct_out[bl + i] * w[bl - 1u64 - i]
+        }
+    } else {
+        let len = 1u64 << st.next_block_len_bits.to_u64()
+        let n = (bl - len) >> 1
+        let w = d.windows[(fb - st.next_block_len_bits).to_u64()].view_of()
+        for i in 0u64..n {
+            st.ch[ci].frame_out[out_base + i] = imdct_out[bl + i]
+        }
+        for i in 0u64..len {
+            st.ch[ci].frame_out[out_base + n + i] = imdct_out[bl + n + i] * w[len - 1u64 - i]
+        }
+        for i in (n + len)..bl {
+            st.ch[ci].frame_out[out_base + i] = 0.0
+        }
+    }
+}
+
+priv fn awma_decode_block(
+    d: WmaDecoder,
+    mut st: AwmaState,
+    mut br: AwmaBitReader,
+    data: [u8],
+) -> bool fails { media.core.Error } {
+    if d.use_variable_block_len {
+        if st.reset_block_lengths {
+            st.reset_block_lengths = false
+            st.prev_block_len_bits = awma_read_block_bits(d, mut br, data)?
+            st.block_len_bits = awma_read_block_bits(d, mut br, data)?
+        } else {
+            st.prev_block_len_bits = st.block_len_bits
+            st.block_len_bits = st.next_block_len_bits
+        }
+        st.next_block_len_bits = awma_read_block_bits(d, mut br, data)?
+    } else {
+        st.prev_block_len_bits = d.frame_len_bits
+        st.block_len_bits = d.frame_len_bits
+        st.next_block_len_bits = d.frame_len_bits
+    }
+    let bsize = (d.frame_len_bits - st.block_len_bits).to_u64()
+    let block_len = 1u64 << st.block_len_bits.to_u64()
+    if st.block_pos + block_len > d.frame_len {
+        fail .Malformed
+    }
+    let half = block_len >> 1
+    let left_anchor = (d.frame_len >> 1) + st.block_pos
+    if left_anchor < half {
+        fail .Malformed
+    }
+    let index = left_anchor - half
+
+    let ch_count = d.cfg.channels.to_u64()
+    if ch_count == 2 {
+        st.ms_stereo = awma_br_bit(mut br, data)? != 0
+    } else {
+        st.ms_stereo = false
+    }
+    let any_coded = false
+    for ci in 0u64..ch_count {
+        let coded = awma_br_bit(mut br, data)? != 0
+        st.ch[ci].coded = coded
+        if coded {
+            any_coded = true
+        }
+    }
+    if any_coded {
+        awma_decode_spectrum(d, mut st, mut br, data, bsize, block_len)?
+    }
+
+    let last_imdct: Vec<f64> = Vec.filled<f64>(block_len * 2u64, 0.0)
+    for ci in 0u64..ch_count {
+        if st.ch[ci].coded {
+            let td = d.imdct_plans[bsize].inverse(st.ch[ci].spectrum.view_of()[0..block_len])?
+            last_imdct = move td
+        } else if !(st.ms_stereo && ci == 1) {
+            for i in 0u64..(block_len * 2u64) {
+                last_imdct[i] = 0.0
+            }
+        }
+        awma_window_add(d, mut st, ci, index, last_imdct.view_of())
+    }
+    st.block_pos += block_len
+    st.block_pos >= d.frame_len
+}
+
+priv fn awma_decode_frame(
+    d: WmaDecoder,
+    mut st: AwmaState,
+    mut br: AwmaBitReader,
+    data: [u8],
+    mut out_planes: Vec<Vec<f32>>,
+    mut emitted_samples: u64,
+    max_total_samples: u64,
+) fails { media.core.Error } {
+    st.block_pos = 0
+    let guard: u64 = 0
+    loop {
+        if guard > d.frame_len {
+            fail .Malformed
+        }
+        guard += 1
+        if awma_decode_block(d, mut st, mut br, data)? {
+            break
+        }
+    }
+    let fl = d.frame_len
+    let first = awma_min_u64(st.skip_remaining, fl)
+    st.skip_remaining -= first
+    let emit = fl - first
+    if emit > 0 {
+        let next_total = awma_add_u64(emitted_samples, emit)?
+        if next_total > max_total_samples {
+            fail .LimitExceeded
+        }
+        for ci in 0u64..d.cfg.channels.to_u64() {
+            for i in first..fl {
+                out_planes[ci].push((st.ch[ci].frame_out[i] / 32_768.0).to_f32())
+            }
+        }
+        emitted_samples = next_total
+    }
+    for ci in 0u64..d.cfg.channels.to_u64() {
+        for i in 0u64..fl {
+            st.ch[ci].frame_out[i] = st.ch[ci].frame_out[fl + i]
+        }
+    }
+    st.frames_decoded += 1
+}
+
+priv fn WmaDecoder.decode_inner(
+    mut d: WmaDecoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    side_data_in: [media.core.SideData],
+    sd_bytes: u64,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), d.limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    if sd_bytes > d.limits.max_output_bytes {
+        fail .LimitExceeded
+    }
+    let ch = d.cfg.channels.to_u64()
+    let cap = awma_min_u64(d.limits.max_frame_bytes, d.limits.max_output_bytes - sd_bytes)
+    let max_total_samples = cap / (ch * 4u64)
+
+    let st = awma_state_clone(d.state)
+    let out_planes = Vec.with_capacity<Vec<f32>>(ch)
+    for _ in 0u64..ch {
+        out_planes.push([])
+    }
+    let emitted: u64 = 0
+
+    let res_cap = awma_min_u64(AWMA_MAX_RESERVOIR_BYTES, d.limits.max_output_bytes)
+    let br = awma_br_new(data.len())?
+    if !d.use_bit_reservoir {
+        st.reset_block_lengths = true
+        awma_decode_frame(d, mut st, mut br, data, mut out_planes, mut emitted, max_total_samples)?
+        if br.pos > br.nbits + AWMA_MAX_OVERREAD_BITS {
+            fail .Truncated
+        }
+    } else {
+        if br.nbits < 8u64 {
+            fail .Truncated
+        }
+        let _sf_idx = awma_br_bits(mut br, data, 4u32)?
+        let raw_nb = awma_br_bits(mut br, data, 4u32)?.to_i32()
+        let had_res = !st.reservoir.is_empty()
+        let nb_frames = raw_nb - (if had_res { 0 } else { 1 })
+        if nb_frames < 0 || nb_frames.to_u64() > AWMA_MAX_SUPERFRAME_FRAMES {
+            fail .Malformed
+        }
+        if nb_frames == 0 {
+            if !had_res {
+                // Packet with raw_nb == 1 and empty reservoir begins a frame that ends in a later packet.
+                if br.nbits < 8u64 + d.byte_offset_bits.to_u64() + 3u64 {
+                    fail .Truncated
+                }
+                let bit_off = awma_br_bits(mut br, data, d.byte_offset_bits + 3u32)?.to_u64()
+                let pos = br.pos + bit_off
+                if pos > br.nbits {
+                    fail .Truncated
+                }
+                let tail_bytes = data.len() - (pos >> 3)
+                if tail_bytes > res_cap {
+                    fail .LimitExceeded
+                }
+                let res = Vec.with_capacity_u8(tail_bytes)
+                res.push_bytes(data[(pos >> 3)..data.len()])
+                st.reservoir = move res
+                st.reservoir_bit = (pos & 7u64).to_u32()
+                st.reset_block_lengths = true
+            } else {
+                // Whole continuation packet appends to the active reservoir.
+                if data.len() <= 2 {
+                    fail .Malformed
+                }
+                let add_len = data.len() - 1
+                if awma_add_u64(st.reservoir.len(), add_len)? > res_cap {
+                    fail .LimitExceeded
+                }
+                st.reservoir.push_bytes(data[1..data.len()])
+            }
+            d.state = move st
+            return .None
+        }
+
+        let carry_bits = d.byte_offset_bits + 3u32
+        if br.nbits < 8u64 + carry_bits.to_u64() {
+            fail .Truncated
+        }
+        let bit_offset = awma_br_bits(mut br, data, carry_bits)?.to_u64()
+        let header_bits = br.pos
+        let next_pos = awma_add_u64(header_bits, bit_offset)?
+        if next_pos > br.nbits {
+            fail .Truncated
+        }
+
+        let rem_frames = nb_frames.to_u64()
+        if had_res {
+            let extra_bytes = (bit_offset + 7u64) >> 3
+            if awma_add_u64(st.reservoir.len(), extra_bytes)? > res_cap {
+                fail .LimitExceeded
+            }
+            let combined = Vec.with_capacity_u8(st.reservoir.len() + extra_bytes)
+            combined.push_bytes(st.reservoir.view_of())
+            let left = bit_offset
+            while left >= 8u64 {
+                combined.push(awma_br_bits(mut br, data, 8u32)?.to_u8())
+                left -= 8u64
+            }
+            if left > 0u64 {
+                let lu = left.to_u32()
+                let tail_b = (awma_br_bits(mut br, data, lu)? << (8u32 - lu)).to_u8()
+                combined.push(tail_b)
+            }
+            st.reservoir = []
+            let fr = awma_br_new(combined.len())?
+            fr.pos = st.reservoir_bit.to_u64()
+            st.reservoir_bit = 0
+            awma_decode_frame(d, mut st, mut fr, combined.view_of(), mut out_planes, mut emitted, max_total_samples)?
+            rem_frames -= 1
+        }
+
+        br.pos = next_pos
+        br.overread_bits = 0
+        st.reset_block_lengths = true
+        for _ in 0u64..rem_frames {
+            awma_decode_frame(d, mut st, mut br, data, mut out_planes, mut emitted, max_total_samples)?
+        }
+        if br.pos > br.nbits {
+            fail .Truncated
+        }
+        let tail_start = br.pos >> 3
+        let tail_len = data.len() - tail_start
+        if tail_len > res_cap {
+            fail .LimitExceeded
+        }
+        if tail_len > 0 && br.pos < br.nbits {
+            let res = Vec.with_capacity_u8(tail_len)
+            res.push_bytes(data[tail_start..data.len()])
+            st.reservoir = move res
+            st.reservoir_bit = (br.pos & 7u64).to_u32()
+        } else {
+            st.reservoir = []
+            st.reservoir_bit = 0
+        }
+    }
+
+    // Clone side_data before committing state so every error leaves `d` untouched.
+    let side_data = if emitted == 0 || side_data_in.is_empty() {
+        []
+    } else {
+        awma_clone_side_data(side_data_in, d.limits)?
+    }
+    d.state = move st
+    if emitted == 0 {
+        return .None
+    }
+    let planes = Vec.with_capacity<Vec<u8>>(ch)
+    for ci in 0u64..ch {
+        let buf = std.bytes.Bytes.with_capacity(emitted * 4u64)
+        for i in 0u64..emitted {
+            buf.push_u32_le(out_planes[ci][i].to_bits())
+        }
+        planes.push(std.bytes.Bytes.into_vec(move buf))
+    }
+    let out_timing = media.core.Timestamp {
+        pts: timing.pts
+        dts: timing.dts
+        duration: .Some(emitted.to_i64())
+        time_base: if timing.time_base.is_positive() {
+            timing.time_base
+        } else {
+            media.core.Rational { num: 1, den: d.cfg.sample_rate.to_i64() }
+        }
+    }
+    .Some(media.core.AudioFrame {
+        sample_rate: d.cfg.sample_rate
+        sample_count: emitted.to_u32()
+        format: .F32p
+        layout: if ch == 1 { .Mono } else { .Stereo }
+        planes: move planes
+        timing: out_timing
+        side_data: move side_data
+    })
+}

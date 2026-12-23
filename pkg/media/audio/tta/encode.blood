@@ -1,0 +1,348 @@
+/// Bit-exact True Audio (TTA1) lossless audio frame encoder supporting 8/16/24-bit
+/// PCM (`U8`, `S16`, `S24`) across arbitrary channel counts (1..=`Limits.max_channels`).
+namespace media.audio
+
+/// Configuration for `TtaEncoder` (24 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TtaEncodeOptions {
+    pub sample_rate: u32 = 44_100
+    pub format: media.core.SampleFormat = .S16
+    pub layout: media.core.ChannelLayout = .Stereo
+}
+
+/// Default TTA1 encoder options (44.1 kHz, `S16`, stereo).
+pub fn TtaEncodeOptions.default() -> TtaEncodeOptions {
+    TtaEncodeOptions {}
+}
+
+/// Bounded LSB-first bitstream writer for a single TTA1 frame payload.
+priv struct AttaBitWriter {
+    priv out: std.bytes.Bytes
+    priv cache: u64 = 0
+    priv bits: u32 = 0
+    priv max_bytes: u64
+}
+
+priv fn atta_bw_new(cap: u64, max_bytes: u64) -> AttaBitWriter {
+    AttaBitWriter {
+        out: std.bytes.Bytes.with_capacity(cap)
+        max_bytes
+    }
+}
+
+priv fn atta_bw_flush_full(mut bw: AttaBitWriter) fails { media.core.Error } {
+    while bw.bits >= 8 {
+        if bw.out.len() >= bw.max_bytes {
+            fail .LimitExceeded
+        }
+        bw.out.push_byte((bw.cache & 0xFFu64).to_u8())
+        bw.cache = bw.cache >> 8
+        bw.bits -= 8
+    }
+}
+
+priv fn atta_bw_write_bits(mut bw: AttaBitWriter, val: u64, count: u32) fails { media.core.Error } {
+    if count == 0 {
+        return
+    }
+    if bw.bits + count > 64 {
+        atta_bw_flush_full(mut bw)?
+    }
+    let mask = if count == 64 { std.u64.MAX } else { (1u64 << count) - 1u64 }
+    bw.cache = bw.cache | ((val & mask) << bw.bits)
+    bw.bits += count
+    if bw.bits >= 32 {
+        atta_bw_flush_full(mut bw)?
+    }
+}
+
+/// Writes `ones` `1` bits followed by a single terminating `0` bit (LSB-first).
+priv fn atta_bw_write_unary(mut bw: AttaBitWriter, ones: u64) fails { media.core.Error } {
+    let rem = ones
+    while rem >= 32 {
+        atta_bw_write_bits(mut bw, 0xFFFF_FFFFu64, 32)?
+        rem -= 32
+    }
+    if rem > 0 {
+        let bits = (1u64 << rem) - 1u64
+        atta_bw_write_bits(mut bw, bits, rem.to_u32())?
+    }
+    atta_bw_write_bits(mut bw, 0u64, 1)?
+}
+
+priv fn atta_bw_finish_with_crc(move bw: AttaBitWriter, total_cap: u64) -> Vec<u8> fails { media.core.Error } {
+    atta_bw_flush_full(mut bw)?
+    if bw.bits > 0 {
+        if bw.out.len() >= bw.max_bytes {
+            fail .LimitExceeded
+        }
+        bw.out.push_byte((bw.cache & 0xFFu64).to_u8())
+    }
+    let final_len = atta_add_u64(bw.out.len(), TTA_CRC_LEN)?
+    media.core.check_byte_limit(final_len, total_cap)?
+    let crc = media.bitstream.crc32_ieee(bw.out.view_of())
+    bw.out.push_u32_le(crc)
+    std.bytes.Bytes.into_vec(move bw.out)
+}
+
+@overflow(wrap)
+priv fn atta_zigzag(v: i32) -> u64 {
+    if v > 0 {
+        (v.to_u64() << 1) - 1u64
+    } else {
+        let neg: i64 = 0i64 - v.to_i64()
+        neg.to_u64() << 1
+    }
+}
+
+priv fn atta_encode_residual(
+    mut bw: AttaBitWriter,
+    mut rice: AttaRice,
+    value: i32,
+) fails { media.core.Error } {
+    let uval = atta_zigzag(value)
+    let k0 = rice.k0
+    let k0_limit = ATTA_BIT_SHIFT[k0.to_u64()]
+    if uval < k0_limit {
+        atta_bw_write_bits(mut bw, 0u64, 1)?
+        atta_bw_write_bits(mut bw, uval, k0.to_u32())?
+        atta_rice_update0(mut rice, uval)
+        return
+    }
+    let rem = uval - k0_limit
+    let k1 = rice.k1
+    let unary = (rem >> k1.to_u64()) + 1u64
+    let binary = rem & (ATTA_BIT_SHIFT[k1.to_u64()] - 1u64)
+    atta_bw_write_unary(mut bw, unary)?
+    atta_bw_write_bits(mut bw, binary, k1.to_u32())?
+    atta_rice_update1(mut rice, rem)
+    atta_rice_update0(mut rice, uval)
+}
+
+/// Bit-exact TTA1 frame encoder with atomic error handling and `Limits` enforcement.
+pub struct TtaEncoder {
+    priv sample_rate: u32
+    priv channels: u16
+    priv bits_per_sample: u16
+    priv format: media.core.SampleFormat
+    priv layout: media.core.ChannelLayout
+    priv frame_samples: u32
+    priv encoded_samples: u64
+    priv limits: media.core.Limits
+}
+
+priv fn atta_encode_bps(fmt: media.core.SampleFormat) -> u16 fails { media.core.Error } {
+    match fmt {
+        .U8 => 8
+        .S16 => 16
+        .S24 => 24
+        .Unknown => fail .InvalidArgument
+        _ => fail .Unsupported
+    }
+}
+
+/// Creates a `TtaEncoder` from `TtaEncodeOptions`, validating against `limits`.
+pub fn TtaEncoder.new(
+    options: TtaEncodeOptions,
+    limits: media.core.Limits,
+) -> TtaEncoder fails { media.core.Error } {
+    let bps = atta_encode_bps(options.format)?
+    let ch_u32 = options.layout.channels_checked()
+    if ch_u32 == 0 {
+        fail .InvalidArgument
+    }
+    if ch_u32 > limits.max_channels.to_u32() || ch_u32 > 65_535 {
+        fail .LimitExceeded
+    }
+    let channels = ch_u32.to_u16()
+    atta_validate_params(options.sample_rate, channels, bps, limits)?
+    let frame_samples = tta_frame_samples(options.sample_rate)?
+    TtaEncoder {
+        sample_rate: options.sample_rate
+        channels
+        bits_per_sample: bps
+        format: options.format
+        layout: options.layout
+        frame_samples
+        encoded_samples: 0
+        limits: limits.clone()
+    }
+}
+
+/// Creates a `TtaEncoder` from shared `EncodeConfig`.
+pub fn TtaEncoder.from_config(
+    config: EncodeConfig,
+    limits: media.core.Limits,
+) -> TtaEncoder fails { media.core.Error } {
+    TtaEncoder.new(
+        TtaEncodeOptions {
+            sample_rate: config.sample_rate
+            format: config.format
+            layout: config.layout
+        },
+        limits,
+    )?
+}
+
+/// Resets the running encoded sample counter to `0`.
+pub fn TtaEncoder.reset(mut e: TtaEncoder) {
+    e.encoded_samples = 0
+}
+
+/// Returns the canonical full-frame sample count per channel.
+pub fn TtaEncoder.frame_samples(e: TtaEncoder) -> u32 { e.frame_samples }
+
+/// Returns the cumulative encoded samples per channel since creation or last `reset`.
+pub fn TtaEncoder.encoded_samples(e: TtaEncoder) -> u64 { e.encoded_samples }
+
+/// Builds a CRC-populated `TtaHeader` for `total_samples` samples per channel.
+pub fn TtaEncoder.header_for(e: TtaEncoder, total_samples: u32) -> TtaHeader {
+    TtaHeader {
+        audio_format: TTA_FORMAT_PCM
+        channels: e.channels
+        bits_per_sample: e.bits_per_sample
+        sample_rate: e.sample_rate
+        data_length: total_samples
+        crc: 0
+    }.with_computed_crc()
+}
+
+/// Encodes one frame of interleaved LE PCM (`U8`, `S16`, or `S24`) into `payload || crc32_le`.
+/// Must contain `1..=frame_samples` samples per channel. On error, `e` is left unchanged.
+pub fn TtaEncoder.encode_frame(
+    mut e: TtaEncoder,
+    pcm_le: [u8],
+) -> Vec<u8> fails { media.core.Error } {
+    e.encode_frame_with_sd(pcm_le, 0u64)?
+}
+
+priv fn TtaEncoder.encode_frame_with_sd(
+    mut e: TtaEncoder,
+    pcm_le: [u8],
+    sd_bytes: u64,
+) -> Vec<u8> fails { media.core.Error } {
+    let ch = e.channels.to_u64()
+    let bps = e.bits_per_sample
+    let w = (bps / 8).to_u64()
+    let stride = ch * w
+    if pcm_le.is_empty() || (pcm_le.len() % stride) != 0 {
+        fail .InvalidArgument
+    }
+    media.core.check_byte_limit(pcm_le.len(), e.limits.max_frame_bytes)?
+    let ns = pcm_le.len() / stride
+    if ns == 0 || ns > e.frame_samples.to_u64() {
+        fail .InvalidArgument
+    }
+    let scratch = atta_mul_u64(ch, 160u64)?
+    let fixed = atta_add_u64(scratch, sd_bytes)?
+    if fixed > e.limits.max_output_bytes {
+        fail .LimitExceeded
+    }
+    let total_cap = atta_min_u64(e.limits.max_packet_bytes, e.limits.max_output_bytes - fixed)
+    if total_cap < TTA_CRC_LEN {
+        fail .LimitExceeded
+    }
+    let payload_cap = total_cap - TTA_CRC_LEN
+    let init_cap = atta_min_u64(atta_add_u64(pcm_le.len(), 64)?, payload_cap)
+    let bw = atta_bw_new(init_cap, payload_cap)
+
+    let rices = Vec.with_capacity<AttaRice>(ch)
+    let filters = Vec.with_capacity<AttaFilter>(ch)
+    for _ in 0u64..ch {
+        rices.push(AttaRice {})
+        filters.push(atta_filter_new(bps))
+    }
+    let row = Vec.filled<i32>(ch, 0i32)
+
+    let off: u64 = 0
+    for _ in 0u64..ns {
+        for c in 0u64..ch {
+            let s: i32 = if bps == 8 {
+                pcm_le[off].to_i32() - 0x80
+            } else if bps == 16 {
+                let u = std.bytes.load_u16_le(pcm_le, off)
+                if u >= 0x8000u16 { u.to_i32() - 65_536 } else { u.to_i32() }
+            } else {
+                let u = std.bytes.load_u24_le(pcm_le, off)
+                if (u & 0x0080_0000u32) != 0 {
+                    (u | 0xFF00_0000u32).cast_signed()
+                } else {
+                    u.cast_signed()
+                }
+            }
+            row[c] = s
+            off += w
+        }
+        if ch > 1 {
+            let last_i = ch - 1
+            for c in 0u64..last_i {
+                row[c] = atta_sub_i32(row[c + 1], row[c])
+            }
+            row[last_i] = atta_sub_i32(row[last_i], atta_div2_trunc(row[last_i - 1]))
+        }
+        for c in 0u64..ch {
+            let val = row[c]
+            let pred = atta_fixed_predict(filters[c].last, bps)
+            filters[c].last = val
+            let diff = atta_sub_i32(val, pred)
+            let res = atta_filter_encode(mut filters[c], diff)
+            let r = rices[c]
+            atta_encode_residual(mut bw, mut r, res)?
+            rices[c] = r
+        }
+    }
+
+    let bytes = atta_bw_finish_with_crc(move bw, total_cap)?
+    e.encoded_samples = atta_add_u64(e.encoded_samples, ns)?
+    bytes
+}
+
+/// Encodes one interleaved `media.core.AudioFrame` into a `media.core.Packet`, preserving
+/// `timing` and `side_data` (checked against `Limits` including `tag.len()`).
+/// On error, `e` is left unchanged.
+pub fn TtaEncoder.encode_audio_frame(
+    mut e: TtaEncoder,
+    frame: media.core.AudioFrame,
+) -> media.core.Packet fails { media.core.Error } {
+    let sd_bytes = atta_side_data_bytes(frame.side_data.view_of(), e.limits)?
+    if frame.sample_rate != e.sample_rate || !(frame.format == e.format) {
+        fail .InvalidArgument
+    }
+    if frame.layout.channels_checked() != e.channels.to_u32() {
+        fail .InvalidArgument
+    }
+    if frame.planes.len() != 1 || frame.sample_count == 0 {
+        fail .InvalidArgument
+    }
+    let expected_bytes = atta_mul_u64(
+        atta_mul_u64(frame.sample_count.to_u64(), e.channels.to_u64())?,
+        (e.bits_per_sample / 8).to_u64(),
+    )?
+    if frame.planes[0].len() != expected_bytes {
+        fail .InvalidArgument
+    }
+    let start_pts = e.encoded_samples
+    let data = e.encode_frame_with_sd(frame.planes[0].view_of(), sd_bytes)?
+    let sd = atta_clone_side_data(frame.side_data.view_of(), e.limits)?
+    let tb = if frame.timing.time_base.is_positive() {
+        frame.timing.time_base
+    } else {
+        media.core.Rational { num: 1, den: e.sample_rate.to_i64() }
+    }
+    let pts_opt: Option<i64> = match frame.timing.pts {
+        .Some(p) => .Some(p)
+        .None => if start_pts <= 9_223_372_036_854_775_807u64 { .Some(start_pts.to_i64()) } else { .None }
+    }
+    media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp {
+            pts: pts_opt
+            dts: pts_opt
+            duration: .Some(frame.sample_count.to_i64())
+            time_base: tb
+        }
+        keyframe: true
+        data: move data
+        side_data: move sd
+    }
+}
