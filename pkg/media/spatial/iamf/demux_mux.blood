@@ -1,0 +1,559 @@
+/// High-level standalone IAMF demuxer and muxer (`IamfDemuxer` / `IamfMuxer`).
+///
+/// `media.spatial` does not depend on `media.container`, so these types expose
+/// standalone methods directly while returning `media.core.StreamInfo` and
+/// `media.core.Packet` (preserving `SideDataKind.IamfConfig`, trimming metadata,
+/// and per-temporal-unit parameter blocks).
+namespace media.spatial
+
+@derive(Copy)
+priv struct IamfSubstreamMeta {
+    pub substream_id: u32
+    pub stream_index: u32
+    pub audio_element_id: u32
+    pub is_coupled: bool
+    pub sample_rate: u32
+    pub num_samples_per_frame: u32
+    pub is_keyframe_codec: bool
+    pub next_pts: i64
+}
+
+/// Standalone IA Sequence demuxer backed by an owned byte buffer.
+pub struct IamfDemuxer {
+    priv data: Vec<u8>
+    priv pos: u64
+    priv limits: media.core.Limits
+    priv descriptors: IamfDescriptors
+    priv param_reg: IamfParamRegistry
+    priv streams: Vec<media.core.StreamInfo>
+    priv substreams: Vec<IamfSubstreamMeta>
+    priv pending_packets: Vec<media.core.Packet>
+    priv pending_head: u64
+}
+
+priv fn iamf_substream_is_coupled(ae: IamfAudioElementObu, local_index: u64) -> bool {
+    match ae.config {
+        .ChannelBased(scl) => {
+            let offset: u64 = 0
+            for i in 0u64..scl.layers.len() {
+                let l = scl.layers[i]
+                let cnt = l.substream_count.to_u64()
+                if local_index < offset + cnt {
+                    return (local_index - offset) < l.coupled_substream_count.to_u64()
+                }
+                offset += cnt
+            }
+            false
+        }
+        .SceneBased(amb) => match amb {
+            .Mono(_) => false
+            .Projection(pc) => local_index < pc.coupled_substream_count.to_u64()
+        }
+        .ObjectBased(obj) => obj.num_objects == 2u8 && ae.audio_substream_ids.len() == 1u64 && local_index == 0u64
+        .Extension { .. } => false
+    }
+}
+
+priv fn iamf_find_codec_config(desc: IamfDescriptors, id: u32) -> Option<u64> {
+    for i in 0u64..desc.codec_configs.len() {
+        if desc.codec_configs[i].codec_config_id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn iamf_map_core_codec(cfg: IamfCodecConfig) -> (media.core.CodecId, media.core.SampleFormat, u16, u32) {
+    match cfg.parsed {
+        .Ipcm(ipcm) => {
+            let le = ipcm.is_little_endian()
+            match ipcm.sample_size {
+                16u8 => (if le { .PcmS16Le } else { .PcmS16Be }, .S16, 16u16, 0u32)
+                24u8 => (if le { .PcmS24Le } else { .PcmS24Be }, .S24, 24u16, 0u32)
+                32u8 => (if le { .PcmS32Le } else { .PcmS32Be }, .S32, 32u16, 0u32)
+                _ => (.Unknown, .Unknown, 0u16, 0u32)
+            }
+        }
+        .Opus(op) => (.Opus, .F32, 0u16, op.pre_skip.to_u32())
+        .Aac { .. } => (.Aac, .F32, 0u16, 0u32)
+        .Flac { stream_info, .. } => (.Flac, .Unknown, stream_info.bits_per_sample.to_u16(), 0u32)
+        .Raw(_) => (.Unknown, .Unknown, 0u16, 0u32)
+    }
+}
+
+priv fn iamf_primary_language(desc: IamfDescriptors) -> str {
+    if desc.mix_presentations.is_empty() {
+        return ""
+    }
+    let mp = desc.mix_presentations[0]
+    if mp.tags is .Some(ts) {
+        for i in 0u64..ts.len() {
+            if ts[i].name == "content_language" {
+                return ts[i].value.clone()
+            }
+        }
+    }
+    if !mp.annotations_language.is_empty() {
+        return mp.annotations_language[0].clone()
+    }
+    ""
+}
+
+priv fn iamf_build_streams(
+    desc: IamfDescriptors,
+    iacb_bytes: Vec<u8>,
+    limits: media.core.Limits,
+) -> (Vec<media.core.StreamInfo>, Vec<IamfSubstreamMeta>) fails { media.core.Error } {
+    media.core.check_byte_limit(iacb_bytes.len(), limits.max_side_data_bytes)?
+    let streams: Vec<media.core.StreamInfo> = []
+    let metas: Vec<IamfSubstreamMeta> = []
+    let profile_str = iamf_profile_name(desc.sequence_header.primary_profile)
+    let lang = iamf_primary_language(desc)
+    let total_extradata: u64 = 0
+
+    for ei in 0u64..desc.audio_elements.len() {
+        let ae = desc.audio_elements[ei]
+        let .Some(cc_idx) = iamf_find_codec_config(desc, ae.codec_config_id) else {
+            fail .Malformed
+        }
+        let cc = desc.codec_configs[cc_idx].config
+        let dc_len = cc.decoder_config.len()
+        let sr = cc.sample_rate()
+        let mapped = iamf_map_core_codec(cc)
+        let tb = if sr > 0u32 {
+            media.core.Rational { num: 1i64, den: sr.to_i64() }
+        } else {
+            media.core.Rational.unknown()
+        }
+        for si in 0u64..ae.audio_substream_ids.len() {
+            if dc_len > limits.max_output_bytes || total_extradata > limits.max_output_bytes - dc_len {
+                fail .LimitExceeded
+            }
+            total_extradata += dc_len
+            let sid = ae.audio_substream_ids[si]
+            let coupled = iamf_substream_is_coupled(ae, si)
+            let stream_index = streams.len().to_u32()
+            let layout: media.core.ChannelLayout = if coupled { .Stereo } else { .Mono }
+            let side_data: Vec<media.core.SideData> = []
+            if stream_index == 0u32 {
+                side_data.push(media.core.SideData {
+                    kind: .IamfConfig
+                    tag: "iacb"
+                    data: iacb_bytes.clone()
+                })
+            }
+            let tags: Vec<media.core.Tag> = []
+            tags.push(media.core.Tag { key: "iamf_audio_element_id", value: std.text.show(ae.audio_element_id) })
+            tags.push(media.core.Tag { key: "iamf_substream_id", value: std.text.show(sid) })
+            streams.push(media.core.StreamInfo {
+                index: stream_index
+                id: sid.to_i64()
+                kind: .Audio
+                codec: mapped.0
+                codec_tag: cc.codec_id.to_fourcc()
+                profile: profile_str.clone()
+                time_base: tb
+                language: lang.clone()
+                is_default: stream_index == 0u32
+                extradata: cc.decoder_config.clone()
+                params: .Audio(media.core.AudioParams {
+                    sample_rate: sr
+                    format: mapped.1
+                    layout
+                    bits_per_coded_sample: mapped.2
+                    initial_padding: mapped.3
+                    frame_size: cc.num_samples_per_frame
+                })
+                tags
+                side_data
+            })
+            metas.push(IamfSubstreamMeta {
+                substream_id: sid
+                stream_index
+                audio_element_id: ae.audio_element_id
+                is_coupled: coupled
+                sample_rate: sr
+                num_samples_per_frame: cc.num_samples_per_frame
+                is_keyframe_codec: cc.audio_roll_distance == 0
+                next_pts: 0i64
+            })
+        }
+    }
+    (streams, metas)
+}
+
+/// Opens a standalone IAMF IA Sequence from `data` and parses its leading descriptor OBUs.
+pub fn IamfDemuxer.from_bytes(data: [u8], limits: media.core.Limits) -> IamfDemuxer fails { media.core.Error } {
+    if data.is_empty() {
+        fail .Truncated
+    }
+    media.core.check_byte_limit(data.len(), limits.max_output_bytes)?
+    let parsed = iamf_parse_descriptors_at(data, 0u64, limits)?
+    let desc = parsed.0
+    let pos = parsed.1
+    let param_reg = iamf_param_registry_from_descriptors(desc, limits)?
+    if pos > IAMF_MAX_LEB128_VALUE {
+        fail .LimitExceeded
+    }
+    let iacb_len = 1u64 + iamf_leb128_len(pos.to_u32()) + pos
+    media.core.check_byte_limit(iacb_len, limits.max_side_data_bytes)?
+    let cfg_box = IamfConfigBox {
+        configuration_version: IAMF_CONFIG_BOX_VERSION
+        config_obus: iamf_copy_slice(data, 0u64, pos)?
+    }
+    let iacb_bytes = cfg_box.to_bytes()?
+    let built = iamf_build_streams(desc, iacb_bytes, limits)?
+    let owned = iamf_copy_slice(data, 0u64, data.len())?
+    IamfDemuxer {
+        data: owned
+        pos
+        limits: limits.clone()
+        descriptors: desc
+        param_reg
+        streams: built.0
+        substreams: built.1
+        pending_packets: []
+        pending_head: 0u64
+    }
+}
+
+/// Borrows the parsed IAMF descriptor OBUs.
+pub fn IamfDemuxer.descriptors(d: IamfDemuxer) -> view IamfDescriptors {
+    d.descriptors
+}
+
+/// Returns the elementary substream catalog exposed as `media.core.StreamInfo`.
+pub fn IamfDemuxer.streams(d: IamfDemuxer) -> Vec<media.core.StreamInfo> {
+    d.streams.clone()
+}
+
+/// Builds an `IamfConfigBox` (`iacb`) encoding the demuxer's descriptor OBUs.
+pub fn IamfDemuxer.config_box(d: IamfDemuxer) -> IamfConfigBox fails { media.core.Error } {
+    IamfConfigBox.from_descriptors(d.descriptors, d.limits)?
+}
+
+priv fn iamf_find_substream_meta(metas: [IamfSubstreamMeta], sid: u32) -> Option<u64> {
+    for i in 0u64..metas.len() {
+        if metas[i].substream_id == sid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn iamf_unit_has_content(unit: IamfTemporalUnit) -> bool {
+    unit.has_temporal_delimiter
+        || !unit.parameter_blocks.is_empty()
+        || !unit.audio_frames.is_empty()
+        || !unit.extra_obus.is_empty()
+}
+
+priv fn iamf_read_temporal_unit_with_offsets(
+    mut d: IamfDemuxer,
+) -> Option<(IamfTemporalUnit, Vec<u64>)> fails { media.core.Error } {
+    let unit = IamfTemporalUnit {
+        has_temporal_delimiter: false
+        parameter_blocks: []
+        audio_frames: []
+        extra_obus: []
+    }
+    let frame_offsets: Vec<u64> = []
+    let seen_subs: Vec<u32> = []
+    let seen_params: Vec<u32> = []
+    let data_view = d.data.view_of()
+
+    while d.pos < data_view.len() {
+        let obu_start = d.pos
+        let b0 = data_view[obu_start]
+        let peek_type = (b0 >> 3) & 0x1Fu8
+        let peek_redundant = ((b0 >> 2) & 0x01u8) != 0u8
+
+        // Mid-stream descriptor repetition or configuration change (IAMF §5.1 / §5.2).
+        if peek_type == IAMF_OBU_SEQUENCE_HEADER {
+            if iamf_unit_has_content(unit) {
+                return .Some((unit, frame_offsets))
+            }
+            if !peek_redundant {
+                // Mid-stream non-redundant sequence header (IAMF configuration change §5.2).
+                fail .Unsupported
+            }
+            let skip = iamf_parse_descriptors_at(data_view, obu_start, d.limits)?
+            d.pos = skip.1
+            continue
+        }
+        if peek_type == IAMF_OBU_CODEC_CONFIG
+            || peek_type == IAMF_OBU_AUDIO_ELEMENT
+            || peek_type == IAMF_OBU_MIX_PRESENTATION {
+            if !peek_redundant {
+                fail .Malformed
+            }
+            if iamf_unit_has_content(unit) {
+                return .Some((unit, frame_offsets))
+            }
+            let skip = iamf_parse_obu_with_reg(data_view, obu_start, d.param_reg, d.limits)?
+            d.pos = skip.1
+            continue
+        }
+
+        if peek_type == IAMF_OBU_TEMPORAL_DELIMITER && iamf_unit_has_content(unit) {
+            return .Some((unit, frame_offsets))
+        }
+
+        let step = iamf_parse_obu_with_reg(data_view, obu_start, d.param_reg, d.limits)?
+        let env = step.0
+        let next_pos = step.1
+
+        match env.obu {
+            .TemporalDelimiter => {
+                unit.has_temporal_delimiter = true
+                d.pos = next_pos
+            }
+            .AudioFrame(f) => {
+                if iamf_vec_contains_u32(seen_subs.view_of(), f.audio_substream_id) {
+                    // Without a TemporalDelimiter, a repeated substream starts the next Temporal Unit.
+                    return .Some((unit, frame_offsets))
+                }
+                if unit.audio_frames.len() >= d.limits.max_streams.to_u64() {
+                    fail .LimitExceeded
+                }
+                seen_subs.push(f.audio_substream_id)
+                unit.audio_frames.push(f.clone())
+                frame_offsets.push(obu_start)
+                d.pos = next_pos
+            }
+            .ParameterBlock(pb) => {
+                if env.redundant_copy && iamf_vec_contains_u32(seen_params.view_of(), pb.parameter_id) {
+                    d.pos = next_pos
+                    continue
+                }
+                if iamf_vec_contains_u32(seen_params.view_of(), pb.parameter_id) {
+                    return .Some((unit, frame_offsets))
+                }
+                if unit.parameter_blocks.len() >= d.limits.max_side_data_items {
+                    fail .LimitExceeded
+                }
+                seen_params.push(pb.parameter_id)
+                unit.parameter_blocks.push(pb.clone())
+                d.pos = next_pos
+            }
+            .Padding(_) | .Unknown { .. } => {
+                if unit.extra_obus.len() >= d.limits.max_side_data_items {
+                    fail .LimitExceeded
+                }
+                unit.extra_obus.push(env.clone())
+                d.pos = next_pos
+            }
+            .SequenceHeader(_) | .CodecConfig(_) | .AudioElement(_) | .MixPresentation(_) => {
+                fail .Malformed
+            }
+        }
+    }
+
+    if iamf_unit_has_content(unit) {
+        .Some((unit, frame_offsets))
+    } else {
+        .None
+    }
+}
+
+/// Reads the next Temporal Unit, returning `.None` at clean EOF.
+pub fn IamfDemuxer.read_temporal_unit(mut d: IamfDemuxer) -> Option<IamfTemporalUnit> fails { media.core.Error } {
+    match iamf_read_temporal_unit_with_offsets(mut d)? {
+        .Some(pair) => .Some(pair.0)
+        .None => .None
+    }
+}
+
+/// Reads the next elementary audio frame packet, returning `.None` at clean EOF.
+///
+/// Preserves per-frame trimming in `SideData { kind: .Opaque, tag: "iamf_skip_samples" }`
+/// (`trim_start: u32 LE`, `trim_end: u32 LE`) and attaches serialized parameter-block OBUs
+/// for the Temporal Unit onto its first packet as `SideData { kind: .IamfConfig, tag: "iamf_param_blocks" }`.
+pub fn IamfDemuxer.read_packet(mut d: IamfDemuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+    loop {
+        if d.pending_head < d.pending_packets.len() {
+            let pkt = d.pending_packets[d.pending_head].clone()
+            d.pending_head += 1u64
+            if d.pending_head == d.pending_packets.len() {
+                d.pending_packets.clear()
+                d.pending_head = 0u64
+            }
+            return .Some(pkt)
+        }
+        let .Some(pair) = iamf_read_temporal_unit_with_offsets(mut d)? else {
+            return .None
+        }
+        let unit = pair.0
+        let offsets = pair.1
+        if unit.audio_frames.is_empty() {
+            continue
+        }
+
+        let pb_bytes: Vec<u8> = []
+        if !unit.parameter_blocks.is_empty() {
+            let buf = std.bytes.Bytes.new()
+            for pi in 0u64..unit.parameter_blocks.len() {
+                if buf.len() > d.limits.max_side_data_bytes {
+                    fail .LimitExceeded
+                }
+                let rem_sd = d.limits.max_side_data_bytes - buf.len()
+                iamf_write_obu_within(
+                    IamfObuEnvelope.plain(IamfObu.ParameterBlock(unit.parameter_blocks[pi].clone())),
+                    d.limits,
+                    rem_sd,
+                    mut buf,
+                )?
+            }
+            pb_bytes = std.bytes.Bytes.into_vec(move buf)
+        }
+
+        for fi in 0u64..unit.audio_frames.len() {
+            let frame = unit.audio_frames[fi]
+            let .Some(mi) = iamf_find_substream_meta(d.substreams.view_of(), frame.audio_substream_id) else {
+                fail .Malformed
+            }
+            let meta = d.substreams[mi]
+            let pts = meta.next_pts
+            let dur = meta.num_samples_per_frame.to_i64()
+            if pts > std.i64.MAX - dur {
+                fail .LimitExceeded
+            }
+            let has_skip = frame.num_samples_to_trim_at_start != 0u32 || frame.num_samples_to_trim_at_end != 0u32
+            if has_skip {
+                media.core.check_byte_limit(8u64, d.limits.max_side_data_bytes)?
+            }
+            d.substreams[mi].next_pts = pts + dur
+            let tb = if meta.sample_rate > 0u32 {
+                media.core.Rational { num: 1i64, den: meta.sample_rate.to_i64() }
+            } else {
+                media.core.Rational.unknown()
+            }
+            let sd: Vec<media.core.SideData> = []
+            if fi == 0u64 && !pb_bytes.is_empty() {
+                sd.push(media.core.SideData {
+                    kind: .IamfConfig
+                    tag: "iamf_param_blocks"
+                    data: pb_bytes.clone()
+                })
+            }
+            if has_skip {
+                let tbuf = std.bytes.Bytes.with_capacity(8u64)
+                tbuf.push_u32_le(frame.num_samples_to_trim_at_start)
+                tbuf.push_u32_le(frame.num_samples_to_trim_at_end)
+                sd.push(media.core.SideData {
+                    kind: .Opaque
+                    tag: "iamf_skip_samples"
+                    data: std.bytes.Bytes.into_vec(move tbuf)
+                })
+            }
+            d.pending_packets.push(media.core.Packet {
+                stream_index: meta.stream_index
+                timing: media.core.Timestamp {
+                    pts: .Some(pts)
+                    dts: .Some(pts)
+                    duration: .Some(dur)
+                    time_base: tb
+                }
+                pos: .Some(offsets[fi])
+                keyframe: meta.is_keyframe_codec
+                data: frame.data.clone()
+                side_data: sd
+            })
+        }
+    }
+}
+
+/// Standalone IAMF IA Sequence muxer writing canonical OBUs into an in-memory buffer.
+pub struct IamfMuxer {
+    priv limits: media.core.Limits
+    priv out: std.bytes.Bytes
+}
+
+/// Creates a new empty `IamfMuxer` bounded by `limits`.
+pub fn IamfMuxer.new(limits: media.core.Limits) -> IamfMuxer {
+    IamfMuxer {
+        limits: limits.clone()
+        out: std.bytes.Bytes.new()
+    }
+}
+
+priv fn iamf_muxer_remaining(m: IamfMuxer) -> u64 {
+    if m.limits.max_output_bytes >= m.out.len() {
+        m.limits.max_output_bytes - m.out.len()
+    } else {
+        0u64
+    }
+}
+
+/// Writes a complete `IamfDescriptors` block in canonical IAMF §5.1.1 order.
+/// On error or `LimitExceeded`, `m` is left unchanged.
+pub fn IamfMuxer.write_descriptors(
+    mut m: IamfMuxer,
+    descriptors: IamfDescriptors,
+) fails { media.core.Error } {
+    let rem = std.num.min(iamf_muxer_remaining(m), m.limits.max_extradata_bytes)
+    let tmp = std.bytes.Bytes.new()
+    iamf_write_descriptors_within(descriptors, m.limits, rem, mut tmp)?
+    m.out.push_bytes(tmp.view_of())
+}
+
+/// Writes one `IamfTemporalUnit` (optional `TemporalDelimiter`, extra OBUs, parameter blocks, audio frames).
+/// On error or `LimitExceeded`, `m` is left unchanged.
+pub fn IamfMuxer.write_temporal_unit(
+    mut m: IamfMuxer,
+    unit: IamfTemporalUnit,
+) fails { media.core.Error } {
+    let rem = iamf_muxer_remaining(m)
+    let tmp = std.bytes.Bytes.new()
+    if unit.has_temporal_delimiter {
+        iamf_write_obu_within(IamfObuEnvelope.plain(.TemporalDelimiter), m.limits, rem, mut tmp)?
+    }
+    for i in 0u64..unit.extra_obus.len() {
+        let left = rem - tmp.len()
+        iamf_write_obu_within(unit.extra_obus[i].clone(), m.limits, left, mut tmp)?
+    }
+    for i in 0u64..unit.parameter_blocks.len() {
+        let left = rem - tmp.len()
+        iamf_write_obu_within(
+            IamfObuEnvelope.plain(IamfObu.ParameterBlock(unit.parameter_blocks[i].clone())),
+            m.limits,
+            left,
+            mut tmp,
+        )?
+    }
+    for i in 0u64..unit.audio_frames.len() {
+        let left = rem - tmp.len()
+        iamf_write_obu_within(
+            IamfObuEnvelope.plain(IamfObu.AudioFrame(unit.audio_frames[i].clone())),
+            m.limits,
+            left,
+            mut tmp,
+        )?
+    }
+    m.out.push_bytes(tmp.view_of())
+}
+
+/// Writes a single non-redundant `IamfObu` with no extension header.
+/// On error or `LimitExceeded`, `m` is left unchanged.
+pub fn IamfMuxer.write_obu(mut m: IamfMuxer, obu: IamfObu) fails { media.core.Error } {
+    let rem = iamf_muxer_remaining(m)
+    iamf_write_obu_within(IamfObuEnvelope.plain(obu.clone()), m.limits, rem, mut m.out)?
+}
+
+/// Writes a single `IamfObuEnvelope` preserving `redundant_copy` and `extension_header_bytes`.
+/// On error or `LimitExceeded`, `m` is left unchanged.
+pub fn IamfMuxer.write_obu_envelope(mut m: IamfMuxer, env: IamfObuEnvelope) fails { media.core.Error } {
+    let rem = iamf_muxer_remaining(m)
+    iamf_write_obu_within(env, m.limits, rem, mut m.out)?
+}
+
+/// Returns the number of bytes written so far.
+pub fn IamfMuxer.len(m: IamfMuxer) -> u64 {
+    m.out.len()
+}
+
+/// Consumes `m` and returns the serialized IA Sequence bytes.
+pub fn IamfMuxer.into_bytes(move m: IamfMuxer) -> Vec<u8> {
+    let mux = move m
+    std.bytes.Bytes.into_vec(move mux.out)
+}
