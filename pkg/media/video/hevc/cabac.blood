@@ -1,0 +1,531 @@
+/// H.265 / HEVC CABAC engine, binarization helpers, WPP save/restore, `I_PCM` alignment,
+/// and `residual_coding()` reusing `media.bitstream.CabacDecoder` and `CabacModel`
+/// (ITU-T H.265 §7.3.8.11, §9.3).
+namespace media.video.hevc
+
+/// Stateful HEVC CABAC engine + context table (`CTX_COUNT = 173`) + RExt persistent Rice state.
+priv struct CabacState {
+    pub dec: media.bitstream.CabacDecoder
+    pub ctx: Vec<media.bitstream.CabacModel>
+    pub stat_coeff: [u8; 4]
+}
+
+/// Snapshot of CABAC context models and `StatCoeff` saved at the top-right CTU for WPP or
+/// dependent slice segments.
+priv struct CabacSaved {
+    pub ctx: Vec<media.bitstream.CabacModel>
+    pub stat_coeff: [u8; 4]
+}
+
+/// Result flags returned from `cabac_residual_coding()`.
+@derive(Copy, Eq, Show)
+priv struct ResidualFlags {
+    pub transform_skip: bool = false
+    pub explicit_rdpcm_flag: bool = false
+    pub explicit_rdpcm_dir: u8 = 0
+}
+
+/// Initializes CABAC context models and arithmetic decoder at `byte_offset` inside `rbsp`.
+priv fn cabac_init(
+    rbsp: [u8],
+    byte_offset: u64,
+    init_type: u8,
+    slice_qp_y: i32,
+) -> CabacState fails { media.core.Error } {
+    let dec = media.bitstream.CabacDecoder.from_bytes_at(rbsp, byte_offset)?
+    let ctx = Vec.with_capacity<media.bitstream.CabacModel>(CTX_COUNT)
+    for i in 0u64..CTX_COUNT {
+        let iv = if init_type == 0 {
+            CABAC_INIT_I[i]
+        } else if init_type == 1 {
+            CABAC_INIT_P[i]
+        } else {
+            CABAC_INIT_B[i]
+        }
+        ctx.push(media.bitstream.CabacModel.from_init_value(slice_qp_y, iv))
+    }
+    CabacState { dec, ctx, stat_coeff: [0, 0, 0, 0] }
+}
+
+/// Re-initializes CABAC context models and arithmetic decoder in place (e.g. new tile).
+priv fn cabac_reinit_contexts(
+    mut st: CabacState,
+    rbsp: [u8],
+    byte_offset: u64,
+    init_type: u8,
+    slice_qp_y: i32,
+) fails { media.core.Error } {
+    st.dec = media.bitstream.CabacDecoder.from_bytes_at(rbsp, byte_offset)?
+    for i in 0u64..CTX_COUNT {
+        let iv = if init_type == 0 {
+            CABAC_INIT_I[i]
+        } else if init_type == 1 {
+            CABAC_INIT_P[i]
+        } else {
+            CABAC_INIT_B[i]
+        }
+        st.ctx[i] = media.bitstream.CabacModel.from_init_value(slice_qp_y, iv)
+    }
+    st.stat_coeff = [0, 0, 0, 0]
+}
+
+/// Saves a snapshot of the current CABAC context models and `stat_coeff`.
+priv fn cabac_save(st: CabacState) -> CabacSaved {
+    CabacSaved { ctx: st.ctx.clone(), stat_coeff: st.stat_coeff }
+}
+
+/// Restores saved CABAC context models and restarts the arithmetic engine at `byte_offset`.
+priv fn cabac_restore(
+    rbsp: [u8],
+    byte_offset: u64,
+    saved: CabacSaved,
+) -> CabacState fails { media.core.Error } {
+    let dec = media.bitstream.CabacDecoder.from_bytes_at(rbsp, byte_offset)?
+    CabacState { dec, ctx: saved.ctx.clone(), stat_coeff: saved.stat_coeff }
+}
+
+/// Restores saved CABAC context models in place and restarts the arithmetic engine at `byte_offset`.
+priv fn cabac_load_into(
+    mut st: CabacState,
+    rbsp: [u8],
+    byte_offset: u64,
+    saved: CabacSaved,
+) fails { media.core.Error } {
+    st.dec = media.bitstream.CabacDecoder.from_bytes_at(rbsp, byte_offset)?
+    for i in 0u64..CTX_COUNT {
+        st.ctx[i] = saved.ctx[i]
+    }
+    st.stat_coeff = saved.stat_coeff
+}
+
+/// Restarts only the arithmetic decoder at `byte_offset` (after `I_PCM` sample bytes).
+priv fn cabac_restart_engine(mut st: CabacState, rbsp: [u8], byte_offset: u64) fails { media.core.Error } {
+    st.dec = media.bitstream.CabacDecoder.from_bytes_at(rbsp, byte_offset)?
+}
+
+priv fn cabac_bin(mut st: CabacState, rbsp: [u8], ctx_idx: u64) -> bool fails { media.core.Error } {
+    let model = st.ctx[ctx_idx]
+    let b = st.dec.decode_decision(rbsp, mut model)?
+    st.ctx[ctx_idx] = model
+    b
+}
+
+priv fn cabac_bypass(mut st: CabacState, rbsp: [u8]) -> bool fails { media.core.Error } {
+    st.dec.decode_bypass(rbsp)?
+}
+
+priv fn cabac_bypass_bits(mut st: CabacState, rbsp: [u8], count: u8) -> u32 fails { media.core.Error } {
+    let out: u32 = 0
+    for _ in 0..count {
+        let b = if st.dec.decode_bypass(rbsp)? { 1u32 } else { 0u32 }
+        out = (out << 1) | b
+    }
+    out
+}
+
+priv fn cabac_terminate(mut st: CabacState, rbsp: [u8]) -> bool fails { media.core.Error } {
+    st.dec.decode_terminate(rbsp)?
+}
+
+/// Decodes a truncated unary bypass value in `0..=c_max`.
+priv fn cabac_tu_bypass(mut st: CabacState, rbsp: [u8], c_max: u8) -> u8 fails { media.core.Error } {
+    let v: u8 = 0
+    while v < c_max {
+        if !cabac_bypass(mut st, rbsp)? {
+            break
+        }
+        v += 1
+    }
+    v
+}
+
+/// Decodes an unsigned `k`-th order Exp-Golomb code using CABAC bypass bins (`EGk`).
+priv fn cabac_egk_bypass(mut st: CabacState, rbsp: [u8], k: u8) -> u32 fails { media.core.Error } {
+    let prefix: u8 = 0
+    while cabac_bypass(mut st, rbsp)? {
+        prefix += 1
+        if prefix + k > 24 {
+            fail .Malformed
+        }
+    }
+    let suffix_bits = prefix + k
+    let suffix = cabac_bypass_bits(mut st, rbsp, suffix_bits)?
+    let base = (1u32 << suffix_bits.to_u32()) - (1u32 << k.to_u32())
+    base + suffix
+}
+
+/// Decodes `coeff_abs_level_remaining` (ITU-T H.265 §9.3.3.11: TRk(cMax = 4<<k) + EGk).
+priv fn cabac_coeff_abs_remaining(mut st: CabacState, rbsp: [u8], rice: u8) -> u32 fails { media.core.Error } {
+    let prefix: u8 = 0
+    while cabac_bypass(mut st, rbsp)? {
+        prefix += 1
+        if prefix > 24 {
+            fail .Malformed
+        }
+    }
+    if prefix < 4 {
+        let rem = cabac_bypass_bits(mut st, rbsp, rice)?
+        (prefix.to_u32() << rice.to_u32()) | rem
+    } else {
+        let suffix_bits = (prefix - 3) + rice
+        if suffix_bits > 24 {
+            fail .Malformed
+        }
+        let rem = cabac_bypass_bits(mut st, rbsp, suffix_bits)?
+        let base = ((1u32 << (prefix - 3).to_u32()) + 2u32) << rice.to_u32()
+        base + rem
+    }
+}
+
+/// Decodes `last_sig_coeff_{x,y}_prefix` (ITU-T H.265 §9.3.4.2.3).
+priv fn cabac_last_sig_prefix(
+    mut st: CabacState,
+    rbsp: [u8],
+    base_ctx: u64,
+    log2_size: u8,
+    c_idx: u8,
+) -> u8 fails { media.core.Error } {
+    let c_max = (log2_size << 1) - 1
+    let ctx_offset: u64 = if c_idx == 0 {
+        (3 * (log2_size - 2) + ((log2_size - 1) >> 2)).to_u64()
+    } else {
+        15
+    }
+    let ctx_shift: u64 = if c_idx == 0 {
+        ((log2_size + 1) >> 2).to_u64()
+    } else {
+        (log2_size - 2).to_u64()
+    }
+    let v: u8 = 0
+    while v < c_max {
+        let inc = ctx_offset + (v.to_u64() >> ctx_shift)
+        if !cabac_bin(mut st, rbsp, base_ctx + inc)? {
+            break
+        }
+        v += 1
+    }
+    v
+}
+
+/// Decodes `last_sig_coeff_{x,y}` full coordinate from prefix + optional bypass suffix.
+priv fn cabac_last_sig_suffix(mut st: CabacState, rbsp: [u8], prefix: u8) -> u64 fails { media.core.Error } {
+    if prefix < 4 {
+        return prefix.to_u64()
+    }
+    let cnt = (prefix >> 1) - 1
+    let suffix = cabac_bypass_bits(mut st, rbsp, cnt)?
+    (((2u32 + (prefix & 1).to_u32()) << cnt.to_u32()) + suffix).to_u64()
+}
+
+/// Decodes `residual_coding(x0, y0, log2TrafoSize, cIdx)` (ITU-T H.265 §7.3.8.11)
+/// into row-major `coeffs` (`n * n`, zeroed by this function).
+priv fn cabac_residual_coding(
+    mut st: CabacState,
+    rbsp: [u8],
+    log2_size: u8,
+    c_idx: u8,
+    is_intra: bool,
+    scan_idx: u8,
+    tq_bypass: bool,
+    sps: Sps,
+    pps: Pps,
+    mut coeffs: [i32],
+) -> ResidualFlags fails { media.core.Error } {
+    let n = 1u64 << log2_size.to_u64()
+    let total = n * n
+    for i in 0..total {
+        coeffs[i] = 0
+    }
+    let flags = ResidualFlags {}
+    let is_chroma = c_idx != 0
+    let comp_ctx: u64 = if is_chroma { 1 } else { 0 }
+    let max_ts_log2 = pps.range_ext.log2_max_transform_skip_block_size_minus2 + 2
+    if pps.transform_skip_enabled_flag && !tq_bypass && log2_size <= max_ts_log2 {
+        flags.transform_skip = cabac_bin(mut st, rbsp, CTX_TRANSFORM_SKIP + comp_ctx)?
+    }
+    if !is_intra && sps.range_ext.explicit_rdpcm_enabled_flag && (flags.transform_skip || tq_bypass) {
+        flags.explicit_rdpcm_flag = cabac_bin(mut st, rbsp, CTX_EXPLICIT_RDPCM_FLAG + comp_ctx)?
+        if flags.explicit_rdpcm_flag {
+            flags.explicit_rdpcm_dir = if cabac_bin(mut st, rbsp, CTX_EXPLICIT_RDPCM_DIR + comp_ctx)? { 1 } else { 0 }
+        }
+    }
+
+    let last_x_pre = cabac_last_sig_prefix(mut st, rbsp, CTX_LAST_X_PREFIX, log2_size, c_idx)?
+    let last_y_pre = cabac_last_sig_prefix(mut st, rbsp, CTX_LAST_Y_PREFIX, log2_size, c_idx)?
+    let last_x = cabac_last_sig_suffix(mut st, rbsp, last_x_pre)?
+    let last_y = cabac_last_sig_suffix(mut st, rbsp, last_y_pre)?
+    if scan_idx == SCAN_VERT {
+        let tmp = last_x
+        last_x = last_y
+        last_y = tmp
+    }
+    if last_x >= n || last_y >= n {
+        fail .Malformed
+    }
+
+    let log2_sb = log2_size - 2
+    let sb_grid = 1u64 << log2_sb.to_u64()
+    let num_sb = sb_grid * sb_grid
+    let last_sb_x = last_x >> 2
+    let last_sb_y = last_y >> 2
+    let last_sub_block: u64 = 0
+    for s in 0..num_sb {
+        let xy = scan_xy(sb_grid, scan_idx, s)
+        if xy.0 == last_sb_x && xy.1 == last_sb_y {
+            last_sub_block = s
+            break
+        }
+    }
+    let last_in_x = last_x & 3
+    let last_in_y = last_y & 3
+    let last_scan_pos: u64 = 0
+    for p in 0u64..16u64 {
+        let xy = scan_xy(4, scan_idx, p)
+        if xy.0 == last_in_x && xy.1 == last_in_y {
+            last_scan_pos = p
+            break
+        }
+    }
+
+    let coded_sb: [bool; 64] = [false; 64]
+    let sig_flags: [bool; 16] = [false; 16]
+    let gt1_flags: [bool; 16] = [false; 16]
+    let sign_flags: [bool; 16] = [false; 16]
+    let coeff_abs: [u32; 16] = [0; 16]
+    let greater1_ctx: u64 = 1
+    let use_ts_ctx = sps.range_ext.transform_skip_context_enabled_flag && (flags.transform_skip || tq_bypass)
+    let use_persist_rice = sps.range_ext.persistent_rice_adaptation_enabled_flag
+    let sb_type: u64 = (if flags.transform_skip || tq_bypass { 2u64 } else { 0u64 }) + comp_ctx
+    let bd = if is_chroma { sps.bit_depth_c() } else { sps.bit_depth_y() }
+    let max_coeff_abs: u32 = if sps.range_ext.extended_precision_processing_flag && bd > 9 {
+        1u32 << (bd + 6).to_u32()
+    } else {
+        32_768u32
+    }
+
+    let sb_iter = last_sub_block + 1
+    while sb_iter > 0 {
+        sb_iter -= 1
+        let sb_i = sb_iter
+        let sxy = scan_xy(sb_grid, scan_idx, sb_i)
+        let xs = sxy.0
+        let ys = sxy.1
+        let right = xs + 1 < sb_grid && coded_sb[ys * sb_grid + xs + 1]
+        let below = ys + 1 < sb_grid && coded_sb[(ys + 1) * sb_grid + xs]
+        let infer_dc = false
+        if sb_i < last_sub_block && sb_i > 0 {
+            let csbf_ctx: u64 = if right || below { 1 } else { 0 }
+            let c_off = CTX_CODED_SUB_BLOCK + (if is_chroma { 2 + csbf_ctx } else { csbf_ctx })
+            let is_coded = cabac_bin(mut st, rbsp, c_off)?
+            coded_sb[ys * sb_grid + xs] = is_coded
+            if !is_coded {
+                continue
+            }
+            infer_dc = true
+        } else {
+            coded_sb[ys * sb_grid + xs] = true
+        }
+
+        for k in 0u64..16u64 {
+            sig_flags[k] = false
+            gt1_flags[k] = false
+            sign_flags[k] = false
+            coeff_abs[k] = 0
+        }
+        let prev_csbf: u8 = (if right { 1u8 } else { 0u8 }) + (if below { 2u8 } else { 0u8 })
+        let start_p: u64 = if sb_i == last_sub_block {
+            sig_flags[last_scan_pos] = true
+            last_scan_pos
+        } else {
+            16
+        }
+        let p_iter = start_p
+        while p_iter > 0 {
+            p_iter -= 1
+            if p_iter > 0 || !infer_dc {
+                let cxy = scan_xy(4, scan_idx, p_iter)
+                let xc = cxy.0
+                let yc = cxy.1
+                let sig_ctx = derive_sig_coeff_ctx(log2_size, is_chroma, scan_idx, xs, ys, xc, yc, prev_csbf, use_ts_ctx)
+                let is_sig = cabac_bin(mut st, rbsp, CTX_SIG_COEFF + sig_ctx)?
+                sig_flags[p_iter] = is_sig
+                if is_sig {
+                    infer_dc = false
+                }
+            } else {
+                sig_flags[0] = true
+            }
+        }
+
+        let first_nz_pos: i32 = 16
+        let last_nz_pos: i32 = -1
+        let num_sig: u32 = 0
+        for p in 0u64..16u64 {
+            if sig_flags[p] {
+                let pi = p.to_i32()
+                if first_nz_pos == 16 { first_nz_pos = pi }
+                last_nz_pos = pi
+                num_sig += 1
+            }
+        }
+        if num_sig == 0 {
+            continue
+        }
+
+        let ctx_set: u64 = if sb_i > 0 && !is_chroma { 2 } else { 0 }
+        if sb_i < last_sub_block && greater1_ctx == 0 {
+            ctx_set += 1
+        }
+        let cur_gt1_ctx: u64 = 1
+        let num_gt1: u32 = 0
+        let first_gt1_pos: i32 = -1
+        let g_iter: u64 = 16
+        while g_iter > 0 {
+            g_iter -= 1
+            if sig_flags[g_iter] && num_gt1 < 8 {
+                let c_off = CTX_GREATER1 + (if is_chroma { 16 } else { 0 }) + ctx_set * 4 + cur_gt1_ctx
+                let gt1 = cabac_bin(mut st, rbsp, c_off)?
+                gt1_flags[g_iter] = gt1
+                if gt1 {
+                    if first_gt1_pos < 0 {
+                        first_gt1_pos = g_iter.to_i32()
+                    }
+                    cur_gt1_ctx = 0
+                } else if cur_gt1_ctx > 0 && cur_gt1_ctx < 3 {
+                    cur_gt1_ctx += 1
+                }
+                num_gt1 += 1
+            }
+        }
+        greater1_ctx = cur_gt1_ctx
+
+        let first_gt2 = false
+        if first_gt1_pos >= 0 {
+            let c_off = CTX_GREATER2 + (if is_chroma { 4 } else { 0 }) + ctx_set
+            first_gt2 = cabac_bin(mut st, rbsp, c_off)?
+        }
+
+        let sign_hidden = pps.sign_data_hiding_enabled_flag && !tq_bypass && (last_nz_pos - first_nz_pos >= 4)
+        let s_iter: u64 = 16
+        while s_iter > 0 {
+            s_iter -= 1
+            if sig_flags[s_iter] {
+                if !sign_hidden || s_iter.to_i32() != first_nz_pos {
+                    sign_flags[s_iter] = cabac_bypass(mut st, rbsp)?
+                }
+            }
+        }
+
+        let rice: u8 = if use_persist_rice { st.stat_coeff[sb_type] >> 2 } else { 0 }
+        let init_rice = rice
+        let updated_stat = false
+        let sig_seen: u32 = 0
+        let sum_abs: u32 = 0
+        let r_iter: u64 = 16
+        while r_iter > 0 {
+            r_iter -= 1
+            if sig_flags[r_iter] {
+                let pi = r_iter.to_i32()
+                let is_gt1 = gt1_flags[r_iter]
+                let is_gt2 = first_gt2 && pi == first_gt1_pos
+                let base_lv: u32 = 1 + (if is_gt1 { 1u32 } else { 0u32 }) + (if is_gt2 { 1u32 } else { 0u32 })
+                let need_rem = (sig_seen >= 8)
+                    || (is_gt1 && pi != first_gt1_pos)
+                    || is_gt2
+                let abs_lv = if need_rem {
+                    let rem = cabac_coeff_abs_remaining(mut st, rbsp, rice)?
+                    if use_persist_rice && !updated_stat {
+                        let sc = st.stat_coeff[sb_type]
+                        let shift_up = if init_rice == 0 { 1u32 } else { init_rice.to_u32() + 1 }
+                        if rem >= (3u32 << shift_up) && sc < 28 {
+                            st.stat_coeff[sb_type] = sc + 2
+                        } else if (2 * rem) < (1u32 << init_rice.to_u32()) && sc > 0 {
+                            st.stat_coeff[sb_type] = sc - 1
+                        }
+                        updated_stat = true
+                    }
+                    let lv = base_lv + rem
+                    let thresh = 3u32 << rice.to_u32()
+                    if lv > thresh {
+                        let cap: u8 = if use_persist_rice { init_rice + 4 } else { 4 }
+                        if rice < cap && rice < 7 {
+                            rice += 1
+                        }
+                    }
+                    lv
+                } else {
+                    base_lv
+                }
+                if abs_lv > max_coeff_abs && !tq_bypass {
+                    fail .Malformed
+                }
+                coeff_abs[r_iter] = if abs_lv > max_coeff_abs { max_coeff_abs } else { abs_lv }
+                sum_abs = (sum_abs + (coeff_abs[r_iter] & 1)) & 1
+                sig_seen += 1
+            }
+        }
+        if sign_hidden {
+            sign_flags[first_nz_pos.to_u64()] = (sum_abs & 1) != 0
+        }
+        for p in 0u64..16u64 {
+            if sig_flags[p] {
+                let cxy = scan_xy(4, scan_idx, p)
+                let fx = xs * 4 + cxy.0
+                let fy = ys * 4 + cxy.1
+                let mag = coeff_abs[p].to_i32()
+                coeffs[fy * n + fx] = if sign_flags[p] { -mag } else { mag }
+            }
+        }
+    }
+    flags
+}
+
+/// Derives `sig_coeff_flag` `ctxIdxInc` (ITU-T H.265 §9.3.4.2.5).
+priv fn derive_sig_coeff_ctx(
+    log2_size: u8,
+    is_chroma: bool,
+    scan_idx: u8,
+    xs: u64,
+    ys: u64,
+    xc: u64,
+    yc: u64,
+    prev_csbf: u8,
+    use_ts_ctx: bool,
+) -> u64 {
+    if use_ts_ctx {
+        return if is_chroma { 43 } else { 42 }
+    }
+    if log2_size == 2 {
+        return SIG_CTX_MAP_4X4[yc * 4 + xc].to_u64() + (if is_chroma { 27 } else { 0 })
+    }
+    if xs == 0 && ys == 0 && xc == 0 && yc == 0 {
+        return if is_chroma { 27 } else { 0 }
+    }
+    let sig_ctx: u64 = if prev_csbf == 0 {
+        if xc == 0 && yc == 0 {
+            2
+        } else if xc + yc < 3 {
+            1
+        } else {
+            0
+        }
+    } else if prev_csbf == 1 {
+        if yc == 0 { 2 } else if yc == 1 { 1 } else { 0 }
+    } else if prev_csbf == 2 {
+        if xc == 0 { 2 } else if xc == 1 { 1 } else { 0 }
+    } else {
+        2
+    }
+    if !is_chroma {
+        let base = if xs + ys > 0 { sig_ctx + 3 } else { sig_ctx }
+        if log2_size == 3 {
+            base + (if scan_idx == SCAN_DIAG { 9 } else { 15 })
+        } else {
+            base + 21
+        }
+    } else if log2_size == 3 {
+        27 + sig_ctx + 9
+    } else {
+        27 + sig_ctx + 12
+    }
+}

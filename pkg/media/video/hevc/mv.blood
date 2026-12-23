@@ -1,0 +1,644 @@
+/// H.265 / HEVC motion vector derivation: scaling, temporal MV prediction (TMVP),
+/// merging candidate list (spatial, temporal, combined bi-pred, zero), AMVP, and MVD decoding
+/// (ITU-T H.265 §7.3.8.9, §8.5.3.2).
+namespace media.video.hevc
+
+/// Partition mode constants (ITU-T H.265 Table 7-10).
+priv const PART_2NX2N: u8 = 0
+priv const PART_2NXN: u8 = 1
+priv const PART_NX2N: u8 = 2
+priv const PART_NXN: u8 = 3
+priv const PART_2NXNU: u8 = 4
+priv const PART_2NXND: u8 = 5
+priv const PART_NLX2N: u8 = 6
+priv const PART_NRX2N: u8 = 7
+
+/// Prediction mode constants stored in `FrameState.b4_pred_mode`.
+priv const PM_NONE: u8 = 0
+priv const PM_INTRA: u8 = 1
+priv const PM_INTER: u8 = 2
+priv const PM_SKIP: u8 = 3
+
+/// Per-PU / per-4x4 motion vector and reference index state (`12` bytes, `<= 64`).
+@derive(Copy, Eq, Show)
+priv struct MvInfo {
+    pub mv_l0_x: i16 = 0
+    pub mv_l0_y: i16 = 0
+    pub mv_l1_x: i16 = 0
+    pub mv_l1_y: i16 = 0
+    /// Reference index in `RefPicList0`, or `-1` if L0 is not used.
+    pub ref_l0: i8 = -1
+    /// Reference index in `RefPicList1`, or `-1` if L1 is not used.
+    pub ref_l1: i8 = -1
+}
+
+/// Combined bi-predictive merge candidate index pairs (ITU-T H.265 Table 8-6).
+priv const COMB_IDX_L0: [u8; 12] = [0, 1, 0, 2, 1, 2, 0, 3, 1, 3, 2, 3]
+priv const COMB_IDX_L1: [u8; 12] = [1, 0, 2, 0, 2, 1, 3, 0, 3, 1, 3, 2]
+
+priv fn mv_info_eq(a: MvInfo, b: MvInfo) -> bool {
+    a.ref_l0 == b.ref_l0
+        && a.ref_l1 == b.ref_l1
+        && (a.ref_l0 < 0 || (a.mv_l0_x == b.mv_l0_x && a.mv_l0_y == b.mv_l0_y))
+        && (a.ref_l1 < 0 || (a.mv_l1_x == b.mv_l1_x && a.mv_l1_y == b.mv_l1_y))
+}
+
+/// Adds `mvd` to `pred` modulo `2^16` into `[-32768, 32767]` (H.265 §8.5.3.2.5).
+priv fn mv_add_wrap(pred: i16, mvd: i32) -> i16 {
+    let u = (pred.to_i64() + mvd.to_i64()) & 0xFFFFi64
+    if u >= 32_768 { (u - 65_536).to_i16() } else { u.to_i16() }
+}
+
+/// Scales a motion vector using POC distances (ITU-T H.265 eq. 8-137..8-144).
+priv fn mv_scale(
+    mx: i16,
+    my: i16,
+    cur_poc: i32,
+    cur_ref_poc: i32,
+    col_poc: i32,
+    col_ref_poc: i32,
+) -> (i16, i16) {
+    let td = clip3_i64(-128, 127, wrap_sub_i64(col_poc.to_i64(), col_ref_poc.to_i64()))
+    let tb = clip3_i64(-128, 127, wrap_sub_i64(cur_poc.to_i64(), cur_ref_poc.to_i64()))
+    if td == 0 || td == tb {
+        return (mx, my)
+    }
+    let tx = (16_384i64 + (abs_i64(td) / 2)) / td
+    let dsf = clip3_i64(-4_096, 4_095, (tb * tx + 32) >> 6)
+    let px = dsf * mx.to_i64()
+    let py = dsf * my.to_i64()
+    let sx = if px >= 0 { (px + 127) >> 8 } else { -((-px + 127) >> 8) }
+    let sy = if py >= 0 { (py + 127) >> 8 } else { -((-py + 127) >> 8) }
+    (clip3_i64(-32_768, 32_767, sx).to_i16(), clip3_i64(-32_768, 32_767, sy).to_i16())
+}
+
+/// Decodes `mvd_coding()` (ITU-T H.265 §7.3.8.9).
+priv fn cabac_decode_mvd(mut st: CabacState, rbsp: [u8]) -> (i32, i32) fails { media.core.Error } {
+    let gt0_x = cabac_bin(mut st, rbsp, CTX_ABS_MVD_GT0)?
+    let gt0_y = cabac_bin(mut st, rbsp, CTX_ABS_MVD_GT0)?
+    let gt1_x = if gt0_x { cabac_bin(mut st, rbsp, CTX_ABS_MVD_GT1)? } else { false }
+    let gt1_y = if gt0_y { cabac_bin(mut st, rbsp, CTX_ABS_MVD_GT1)? } else { false }
+    let mvd_x: i32 = if gt0_x {
+        let mag = if gt1_x { cabac_egk_bypass(mut st, rbsp, 1)? + 2 } else { 1 }
+        let sign = cabac_bypass(mut st, rbsp)?
+        let m = if mag > 32_768 { 32_768i32 } else { mag.to_i32() }
+        if sign { -m } else { m }
+    } else {
+        0
+    }
+    let mvd_y: i32 = if gt0_y {
+        let mag = if gt1_y { cabac_egk_bypass(mut st, rbsp, 1)? + 2 } else { 1 }
+        let sign = cabac_bypass(mut st, rbsp)?
+        let m = if mag > 32_768 { 32_768i32 } else { mag.to_i32() }
+        if sign { -m } else { m }
+    } else {
+        0
+    }
+    (mvd_x, mvd_y)
+}
+
+/// Checks whether an inter neighbor at luma pixel `(nx, ny)` is available from `(cur_x, cur_y)`.
+priv fn mv_neighbor_info(
+    fs: FrameState,
+    sps: Sps,
+    cur_x: i32,
+    cur_y: i32,
+    nx: i32,
+    ny: i32,
+) -> Option<MvInfo> {
+    if nx < 0 || ny < 0 || nx >= sps.pic_width_in_luma_samples.to_i32() || ny >= sps.pic_height_in_luma_samples.to_i32() {
+        return .None
+    }
+    let nb_idx = (ny >> 2).to_u64() * fs.b4_stride.to_u64() + (nx >> 2).to_u64()
+    if !fs.b4_decoded[nb_idx] {
+        return .None
+    }
+    let ctb_shift = sps.ctb_log2_size_y().to_i32()
+    let cur_ctb = ((cur_y >> ctb_shift).to_u32() * fs.ctb_w + (cur_x >> ctb_shift).to_u32()).to_u64()
+    let nb_ctb = ((ny >> ctb_shift).to_u32() * fs.ctb_w + (nx >> ctb_shift).to_u32()).to_u64()
+    if cur_ctb != nb_ctb {
+        if fs.tm.ctb_rs_to_tile_id[cur_ctb] != fs.tm.ctb_rs_to_tile_id[nb_ctb] {
+            return .None
+        }
+        if fs.ctb_slice_addr[cur_ctb] != fs.ctb_slice_addr[nb_ctb] {
+            return .None
+        }
+    }
+    let pm = fs.b4_pred_mode[nb_idx]
+    if pm != PM_INTER && pm != PM_SKIP {
+        return .None
+    }
+    .Some(MvInfo {
+        mv_l0_x: fs.b4_mv_l0_x[nb_idx]
+        mv_l0_y: fs.b4_mv_l0_y[nb_idx]
+        mv_l1_x: fs.b4_mv_l1_x[nb_idx]
+        mv_l1_y: fs.b4_mv_l1_y[nb_idx]
+        ref_l0: fs.b4_ref_l0[nb_idx]
+        ref_l1: fs.b4_ref_l1[nb_idx]
+    })
+}
+
+priv fn same_merge_region(x1: i32, y1: i32, x2: i32, y2: i32, log2_pml: i32) -> bool {
+    (x1 >> log2_pml) == (x2 >> log2_pml) && (y1 >> log2_pml) == (y2 >> log2_pml)
+}
+
+priv fn ref_poc_and_lt(dpb: Dpb, ref_list: [i32], ref_idx: i8, cur_poc: i32) -> (i32, bool) {
+    if ref_idx < 0 || ref_idx.to_u64() >= ref_list.len() {
+        return (cur_poc, false)
+    }
+    let slot = ref_list[ref_idx.to_u64()]
+    if slot < 0 || slot.to_u64() >= dpb.slots.len() {
+        return (cur_poc, false)
+    }
+    let p = dpb.slots[slot.to_u64()]
+    (p.poc, p.ref_kind == REF_LONG_TERM)
+}
+
+/// Returns `NoBackwardPredFlag`: true when every active reference in L0 and L1 has `poc <= cur_poc`.
+priv fn compute_no_backward_pred(dpb: Dpb, hdr: SliceHeader, ref_l0: [i32], ref_l1: [i32]) -> bool {
+    for i in 0..ref_l0.len() {
+        let s = ref_l0[i]
+        if s >= 0 && s.to_u64() < dpb.slots.len() && dpb.slots[s.to_u64()].poc > hdr.poc {
+            return false
+        }
+    }
+    if hdr.slice_type is .B {
+        for i in 0..ref_l1.len() {
+            let s = ref_l1[i]
+            if s >= 0 && s.to_u64() < dpb.slots.len() && dpb.slots[s.to_u64()].poc > hdr.poc {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Derives temporal MV candidate for `(x_pb, y_pb, pb_w, pb_h)` and target `(ref_idx, is_l1)`
+/// (ITU-T H.265 §8.5.3.2.7 / §8.5.3.2.8).
+priv fn derive_temporal_mv(
+    dpb: Dpb,
+    hdr: SliceHeader,
+    sps: Sps,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    no_backward: bool,
+    x_pb: i32,
+    y_pb: i32,
+    pb_w: i32,
+    pb_h: i32,
+    ref_idx: i8,
+    is_l1: bool,
+) -> Option<(i16, i16)> {
+    if !hdr.temporal_mvp_enabled_flag {
+        return .None
+    }
+    let col_list = if hdr.collocated_from_l0_flag { ref_l0 } else { ref_l1 }
+    if hdr.collocated_ref_idx.to_u64() >= col_list.len() {
+        return .None
+    }
+    let col_slot = col_list[hdr.collocated_ref_idx.to_u64()]
+    if col_slot < 0 || col_slot.to_u64() >= dpb.slots.len() {
+        return .None
+    }
+    let col_pic = dpb.slots[col_slot.to_u64()]
+    if !pic_compat_with_sps(col_pic, sps) {
+        return .None
+    }
+    let ctb_shift = sps.ctb_log2_size_y().to_i32()
+    let pic_w = sps.pic_width_in_luma_samples.to_i32()
+    let pic_h = sps.pic_height_in_luma_samples.to_i32()
+
+    let br_x = x_pb + pb_w
+    let br_y = y_pb + pb_h
+    let col_idx: Option<u64> = if (y_pb >> ctb_shift) == (br_y >> ctb_shift) && br_y < pic_h && br_x < pic_w {
+        let idx = (br_y >> 4).to_u64() * col_pic.col_w.to_u64() + (br_x >> 4).to_u64()
+        if idx < col_pic.col_flags.len() && (col_pic.col_flags[idx] & (COL_PRED_L0 | COL_PRED_L1)) != 0 {
+            .Some(idx)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if col_idx.is_none() {
+        let cx = x_pb + (pb_w >> 1)
+        let cy = y_pb + (pb_h >> 1)
+        if cx < pic_w && cy < pic_h {
+            let idx = (cy >> 4).to_u64() * col_pic.col_w.to_u64() + (cx >> 4).to_u64()
+            if idx < col_pic.col_flags.len() && (col_pic.col_flags[idx] & (COL_PRED_L0 | COL_PRED_L1)) != 0 {
+                col_idx = .Some(idx)
+            }
+        }
+    }
+    let .Some(cidx) = col_idx else { return .None }
+    let flags = col_pic.col_flags[cidx]
+    let has0 = (flags & COL_PRED_L0) != 0
+    let has1 = (flags & COL_PRED_L1) != 0
+    let use_col_l1 = if !has0 {
+        true
+    } else if !has1 {
+        false
+    } else if no_backward {
+        is_l1
+    } else {
+        hdr.collocated_from_l0_flag
+    }
+    let mvx = if use_col_l1 { col_pic.col_mv_l1_x[cidx] } else { col_pic.col_mv_l0_x[cidx] }
+    let mvy = if use_col_l1 { col_pic.col_mv_l1_y[cidx] } else { col_pic.col_mv_l0_y[cidx] }
+    let col_ref_poc = if use_col_l1 { col_pic.col_ref_poc_l1[cidx] } else { col_pic.col_ref_poc_l0[cidx] }
+    let col_is_lt = if use_col_l1 { (flags & COL_LT_L1) != 0 } else { (flags & COL_LT_L0) != 0 }
+
+    let cur_list = if is_l1 { ref_l1 } else { ref_l0 }
+    let cur_ref = ref_poc_and_lt(dpb, cur_list, ref_idx, hdr.poc)
+    if col_is_lt != cur_ref.1 {
+        return .None
+    }
+    if cur_ref.1 || wrap_sub_i64(col_pic.poc.to_i64(), col_ref_poc.to_i64()) == wrap_sub_i64(hdr.poc.to_i64(), cur_ref.0.to_i64()) {
+        .Some((mvx, mvy))
+    } else {
+        .Some(mv_scale(mvx, mvy, hdr.poc, cur_ref.0, col_pic.poc, col_ref_poc))
+    }
+}
+
+/// Derives the merging candidate `merge_idx` (`0..hdr.max_num_merge_cand`) for a PU
+/// (ITU-T H.265 §8.5.3.2.2).
+priv fn derive_merge_candidate(
+    fs: FrameState,
+    dpb: Dpb,
+    hdr: SliceHeader,
+    sps: Sps,
+    pps: Pps,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    no_backward: bool,
+    x_cb: i32,
+    y_cb: i32,
+    cb_size: i32,
+    x_pb_in: i32,
+    y_pb_in: i32,
+    pb_w_in: i32,
+    pb_h_in: i32,
+    part_mode: u8,
+    part_idx: u8,
+    merge_idx: u8,
+) -> MvInfo {
+    let max_cand = hdr.max_num_merge_cand.to_u64()
+    let log2_pml = (pps.log2_parallel_merge_level_minus2 + 2).to_i32()
+    let single_mcl = log2_pml > 2 && cb_size == 8
+    let x_pb = if single_mcl { x_cb } else { x_pb_in }
+    let y_pb = if single_mcl { y_cb } else { y_pb_in }
+    let pb_w = if single_mcl { cb_size } else { pb_w_in }
+    let pb_h = if single_mcl { cb_size } else { pb_h_in }
+    let p_idx = if single_mcl { 0u8 } else { part_idx }
+
+    let cands: [MvInfo; 5] = [MvInfo {}; 5]
+    let count: u64 = 0
+
+    // Spatial A1.
+    let skip_a1 = p_idx == 1 && (part_mode == PART_NX2N || part_mode == PART_NLX2N || part_mode == PART_NRX2N)
+    let a1_x = x_pb - 1
+    let a1_y = y_pb + pb_h - 1
+    let a1: Option<MvInfo> = if !skip_a1 && !same_merge_region(x_pb, y_pb, a1_x, a1_y, log2_pml) {
+        mv_neighbor_info(fs, sps, x_pb, y_pb, a1_x, a1_y)
+    } else {
+        .None
+    }
+    if a1 is .Some(m) && count < max_cand {
+        cands[count] = m
+        count += 1
+    }
+
+    // Spatial B1.
+    let skip_b1 = p_idx == 1 && (part_mode == PART_2NXN || part_mode == PART_2NXNU || part_mode == PART_2NXND)
+    let b1_x = x_pb + pb_w - 1
+    let b1_y = y_pb - 1
+    let b1: Option<MvInfo> = if !skip_b1 && !same_merge_region(x_pb, y_pb, b1_x, b1_y, log2_pml) {
+        let raw = mv_neighbor_info(fs, sps, x_pb, y_pb, b1_x, b1_y)
+        match raw {
+            .Some(m) => match a1 {
+                .Some(ma) => if mv_info_eq(m, ma) { .None } else { .Some(m) }
+                .None => .Some(m)
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    if b1 is .Some(m) && count < max_cand {
+        cands[count] = m
+        count += 1
+    }
+
+    // Spatial B0 (pruned against B1).
+    let b1_raw: Option<MvInfo> = if !skip_b1 && !same_merge_region(x_pb, y_pb, b1_x, b1_y, log2_pml) {
+        mv_neighbor_info(fs, sps, x_pb, y_pb, b1_x, b1_y)
+    } else {
+        .None
+    }
+    let b0_x = x_pb + pb_w
+    let b0_y = y_pb - 1
+    let b0: Option<MvInfo> = if !same_merge_region(x_pb, y_pb, b0_x, b0_y, log2_pml) {
+        match mv_neighbor_info(fs, sps, x_pb, y_pb, b0_x, b0_y) {
+            .Some(m) => match b1_raw {
+                .Some(mb) => if mv_info_eq(m, mb) { .None } else { .Some(m) }
+                .None => .Some(m)
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    if b0 is .Some(m) && count < max_cand {
+        cands[count] = m
+        count += 1
+    }
+
+    // Spatial A0 (pruned against A1).
+    let a0_x = x_pb - 1
+    let a0_y = y_pb + pb_h
+    let a0: Option<MvInfo> = if !same_merge_region(x_pb, y_pb, a0_x, a0_y, log2_pml) {
+        match mv_neighbor_info(fs, sps, x_pb, y_pb, a0_x, a0_y) {
+            .Some(m) => match a1 {
+                .Some(ma) => if mv_info_eq(m, ma) { .None } else { .Some(m) }
+                .None => .Some(m)
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    if a0 is .Some(m) && count < max_cand {
+        cands[count] = m
+        count += 1
+    }
+
+    // Spatial B2 (only if fewer than 4 of {A1, B1, B0, A0} are available).
+    let spatial_cnt = (if a1.is_some() { 1u64 } else { 0 })
+        + (if b1.is_some() { 1u64 } else { 0 })
+        + (if b0.is_some() { 1u64 } else { 0 })
+        + (if a0.is_some() { 1u64 } else { 0 })
+    if spatial_cnt < 4 && count < max_cand {
+        let b2_x = x_pb - 1
+        let b2_y = y_pb - 1
+        if !same_merge_region(x_pb, y_pb, b2_x, b2_y, log2_pml) {
+            if mv_neighbor_info(fs, sps, x_pb, y_pb, b2_x, b2_y) is .Some(m) {
+                let dup_a = match a1 { .Some(ma) => mv_info_eq(m, ma), .None => false }
+                let dup_b = match b1_raw { .Some(mb) => mv_info_eq(m, mb), .None => false }
+                if !dup_a && !dup_b {
+                    cands[count] = m
+                    count += 1
+                }
+            }
+        }
+    }
+
+    let is_b = hdr.slice_type is .B
+    // Temporal candidate.
+    if count < max_cand && hdr.temporal_mvp_enabled_flag {
+        let col0 = derive_temporal_mv(dpb, hdr, sps, ref_l0, ref_l1, no_backward, x_pb, y_pb, pb_w, pb_h, 0, false)
+        let col1: Option<(i16, i16)> = if is_b {
+            derive_temporal_mv(dpb, hdr, sps, ref_l0, ref_l1, no_backward, x_pb, y_pb, pb_w, pb_h, 0, true)
+        } else {
+            .None
+        }
+        if col0.is_some() || col1.is_some() {
+            let tm = MvInfo {}
+            if col0 is .Some(m0) {
+                tm.ref_l0 = 0
+                tm.mv_l0_x = m0.0
+                tm.mv_l0_y = m0.1
+            }
+            if col1 is .Some(m1) {
+                tm.ref_l1 = 0
+                tm.mv_l1_x = m1.0
+                tm.mv_l1_y = m1.1
+            }
+            cands[count] = tm
+            count += 1
+        }
+    }
+
+    // Combined bi-predictive candidates (B slice, §8.5.3.2.3).
+    if is_b && count > 1 && count < max_cand {
+        let num_orig = count
+        let max_comb = num_orig * (num_orig - 1)
+        let ci: u64 = 0
+        while ci < max_comb && ci < 12 && count < max_cand {
+            let i0 = COMB_IDX_L0[ci].to_u64()
+            let i1 = COMB_IDX_L1[ci].to_u64()
+            let c0 = cands[i0]
+            let c1 = cands[i1]
+            if c0.ref_l0 >= 0 && c1.ref_l1 >= 0 {
+                let p0 = ref_poc_and_lt(dpb, ref_l0, c0.ref_l0, hdr.poc).0
+                let p1 = ref_poc_and_lt(dpb, ref_l1, c1.ref_l1, hdr.poc).0
+                let same_mv = p0 == p1 && c0.mv_l0_x == c1.mv_l1_x && c0.mv_l0_y == c1.mv_l1_y
+                if !same_mv {
+                    cands[count] = MvInfo {
+                        mv_l0_x: c0.mv_l0_x
+                        mv_l0_y: c0.mv_l0_y
+                        mv_l1_x: c1.mv_l1_x
+                        mv_l1_y: c1.mv_l1_y
+                        ref_l0: c0.ref_l0
+                        ref_l1: c1.ref_l1
+                    }
+                    count += 1
+                }
+            }
+            ci += 1
+        }
+    }
+
+    // Zero motion vector candidates (§8.5.3.2.4).
+    let num_ref: i32 = if is_b {
+        min_i32(hdr.num_ref_idx_l0_active.to_i32(), hdr.num_ref_idx_l1_active.to_i32())
+    } else {
+        hdr.num_ref_idx_l0_active.to_i32()
+    }
+    let z_idx: i32 = 0
+    while count < max_cand {
+        let r = if z_idx < num_ref { z_idx.to_i8() } else { 0i8 }
+        cands[count] = MvInfo {
+            ref_l0: r
+            ref_l1: if is_b { r } else { -1 }
+        }
+        count += 1
+        z_idx += 1
+    }
+
+    let pick = merge_idx.to_u64()
+    let chosen = if pick < max_cand { cands[pick] } else { cands[0] }
+    if chosen.ref_l0 >= 0 && chosen.ref_l1 >= 0 && pb_w_in + pb_h_in == 12 {
+        chosen.ref_l1 = -1
+    }
+    chosen
+}
+
+priv fn amvp_try_unscaled(
+    nb: MvInfo,
+    dpb: Dpb,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    cur_poc: i32,
+    cur_ref_poc: i32,
+    is_l1: bool,
+) -> Option<(i16, i16)> {
+    let r_x = if is_l1 { nb.ref_l1 } else { nb.ref_l0 }
+    if r_x >= 0 {
+        let p = ref_poc_and_lt(dpb, if is_l1 { ref_l1 } else { ref_l0 }, r_x, cur_poc).0
+        if p == cur_ref_poc {
+            return .Some(if is_l1 { (nb.mv_l1_x, nb.mv_l1_y) } else { (nb.mv_l0_x, nb.mv_l0_y) })
+        }
+    }
+    let r_y = if is_l1 { nb.ref_l0 } else { nb.ref_l1 }
+    if r_y >= 0 {
+        let p = ref_poc_and_lt(dpb, if is_l1 { ref_l0 } else { ref_l1 }, r_y, cur_poc).0
+        if p == cur_ref_poc {
+            return .Some(if is_l1 { (nb.mv_l0_x, nb.mv_l0_y) } else { (nb.mv_l1_x, nb.mv_l1_y) })
+        }
+    }
+    .None
+}
+
+priv fn amvp_try_scaled(
+    nb: MvInfo,
+    dpb: Dpb,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    cur_poc: i32,
+    cur_ref_poc: i32,
+    is_l1: bool,
+) -> Option<(i16, i16)> {
+    let r_x = if is_l1 { nb.ref_l1 } else { nb.ref_l0 }
+    if r_x >= 0 {
+        let info = ref_poc_and_lt(dpb, if is_l1 { ref_l1 } else { ref_l0 }, r_x, cur_poc)
+        if !info.1 && info.0 != cur_ref_poc {
+            let mx = if is_l1 { nb.mv_l1_x } else { nb.mv_l0_x }
+            let my = if is_l1 { nb.mv_l1_y } else { nb.mv_l0_y }
+            return .Some(mv_scale(mx, my, cur_poc, cur_ref_poc, cur_poc, info.0))
+        }
+    }
+    let r_y = if is_l1 { nb.ref_l0 } else { nb.ref_l1 }
+    if r_y >= 0 {
+        let info = ref_poc_and_lt(dpb, if is_l1 { ref_l0 } else { ref_l1 }, r_y, cur_poc)
+        if !info.1 && info.0 != cur_ref_poc {
+            let mx = if is_l1 { nb.mv_l0_x } else { nb.mv_l1_x }
+            let my = if is_l1 { nb.mv_l0_y } else { nb.mv_l1_y }
+            return .Some(mv_scale(mx, my, cur_poc, cur_ref_poc, cur_poc, info.0))
+        }
+    }
+    .None
+}
+
+/// Derives AMVP motion vector predictor selected by `mvp_flag` (`false` = 0, `true` = 1)
+/// (ITU-T H.265 §8.5.3.2.5 / §8.5.3.2.6).
+priv fn derive_amvp(
+    fs: FrameState,
+    dpb: Dpb,
+    hdr: SliceHeader,
+    sps: Sps,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    no_backward: bool,
+    x_pb: i32,
+    y_pb: i32,
+    pb_w: i32,
+    pb_h: i32,
+    ref_idx: i8,
+    is_l1: bool,
+    mvp_flag: bool,
+) -> (i16, i16) {
+    let cur_list = if is_l1 { ref_l1 } else { ref_l0 }
+    let cur_ref = ref_poc_and_lt(dpb, cur_list, ref_idx, hdr.poc)
+    let cur_ref_poc = cur_ref.0
+    let cur_is_lt = cur_ref.1
+
+    let a0 = mv_neighbor_info(fs, sps, x_pb, y_pb, x_pb - 1, y_pb + pb_h)
+    let a1 = mv_neighbor_info(fs, sps, x_pb, y_pb, x_pb - 1, y_pb + pb_h - 1)
+    let is_scaled = a0.is_some() || a1.is_some()
+
+    let mv_a: Option<(i16, i16)> = .None
+    if a0 is .Some(m) {
+        mv_a = amvp_try_unscaled(m, dpb, ref_l0, ref_l1, hdr.poc, cur_ref_poc, is_l1)
+    }
+    if mv_a.is_none() {
+        if a1 is .Some(m) {
+            mv_a = amvp_try_unscaled(m, dpb, ref_l0, ref_l1, hdr.poc, cur_ref_poc, is_l1)
+        }
+    }
+    if mv_a.is_none() && !cur_is_lt {
+        if a0 is .Some(m) {
+            mv_a = amvp_try_scaled(m, dpb, ref_l0, ref_l1, hdr.poc, cur_ref_poc, is_l1)
+        }
+        if mv_a.is_none() {
+            if a1 is .Some(m) {
+                mv_a = amvp_try_scaled(m, dpb, ref_l0, ref_l1, hdr.poc, cur_ref_poc, is_l1)
+            }
+        }
+    }
+    // ITU-T H.265 §8.5.3.2.6: `isScaledFlagLX` is true whenever A0 or A1 is an available inter
+    // block, even if its reference kind prevents scaling `mv_a` (e.g. LT neighbor for ST current).
+    let b0 = mv_neighbor_info(fs, sps, x_pb, y_pb, x_pb + pb_w, y_pb - 1)
+    let b1 = mv_neighbor_info(fs, sps, x_pb, y_pb, x_pb + pb_w - 1, y_pb - 1)
+    let b2 = mv_neighbor_info(fs, sps, x_pb, y_pb, x_pb - 1, y_pb - 1)
+    let mv_b: Option<(i16, i16)> = .None
+    if b0 is .Some(m) {
+        mv_b = amvp_try_unscaled(m, dpb, ref_l0, ref_l1, hdr.poc, cur_ref_poc, is_l1)
+    }
+    if mv_b.is_none() {
+        if b1 is .Some(m) {
+            mv_b = amvp_try_unscaled(m, dpb, ref_l0, ref_l1, hdr.poc, cur_ref_poc, is_l1)
+        }
+    }
+    if mv_b.is_none() {
+        if b2 is .Some(m) {
+            mv_b = amvp_try_unscaled(m, dpb, ref_l0, ref_l1, hdr.poc, cur_ref_poc, is_l1)
+        }
+    }
+    if !is_scaled {
+        if mv_b is .Some(mb) {
+            mv_a = .Some(mb)
+        }
+        mv_b = .None
+        if !cur_is_lt {
+            if b0 is .Some(m) {
+                mv_b = amvp_try_scaled(m, dpb, ref_l0, ref_l1, hdr.poc, cur_ref_poc, is_l1)
+            }
+            if mv_b.is_none() {
+                if b1 is .Some(m) {
+                    mv_b = amvp_try_scaled(m, dpb, ref_l0, ref_l1, hdr.poc, cur_ref_poc, is_l1)
+                }
+            }
+            if mv_b.is_none() {
+                if b2 is .Some(m) {
+                    mv_b = amvp_try_scaled(m, dpb, ref_l0, ref_l1, hdr.poc, cur_ref_poc, is_l1)
+                }
+            }
+        }
+    }
+
+    let list_x: [i16; 2] = [0, 0]
+    let list_y: [i16; 2] = [0, 0]
+    let cnt: u64 = 0
+    if mv_a is .Some(ma) {
+        list_x[0] = ma.0
+        list_y[0] = ma.1
+        cnt = 1
+    }
+    if mv_b is .Some(mb) {
+        let dup = cnt == 1 && list_x[0] == mb.0 && list_y[0] == mb.1
+        if !dup && cnt < 2 {
+            list_x[cnt] = mb.0
+            list_y[cnt] = mb.1
+            cnt += 1
+        }
+    }
+    if cnt < 2 && hdr.temporal_mvp_enabled_flag {
+        if derive_temporal_mv(dpb, hdr, sps, ref_l0, ref_l1, no_backward, x_pb, y_pb, pb_w, pb_h, ref_idx, is_l1) is .Some(mc) {
+            list_x[cnt] = mc.0
+            list_y[cnt] = mc.1
+            cnt += 1
+        }
+    }
+    let idx: u64 = if mvp_flag { 1 } else { 0 }
+    (list_x[idx], list_y[idx])
+}

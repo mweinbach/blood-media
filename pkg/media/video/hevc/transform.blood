@@ -1,0 +1,356 @@
+/// H.265 / HEVC chroma QP mapping, inverse quantization, scaling lists,
+/// exact integer inverse transforms (4/8/16/32 DCT-II, 4x4 DST-VII), transform skip,
+/// `rotate_coeffs`, RDPCM (explicit/implicit), and cross-component prediction
+/// (ITU-T H.265 §8.6.1..§8.6.8).
+namespace media.video.hevc
+
+/// Normative `qPc` lookup table for 4:2:0 `qPi = 30..=43` (ITU-T H.265 Table 8-10).
+priv const QPC_TABLE_420: [i32; 14] = [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37]
+
+/// Normative dequantization `levelScale[0..=5]` (ITU-T H.265 §8.6.3).
+priv const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72]
+
+/// Derives `QpC` (excluding `QpBdOffsetC`) from `qPi` and `chroma_array_type` (H.265 §8.6.1).
+priv fn derive_qp_c(qp_i: i32, chroma_array_type: u8, qp_bd_offset_c: i32) -> i32 {
+    let qpi = clip3(-qp_bd_offset_c, 57, qp_i)
+    let qpc = if chroma_array_type == 1 {
+        if qpi < 30 {
+            qpi
+        } else if qpi > 43 {
+            qpi - 6
+        } else {
+            QPC_TABLE_420[(qpi - 30).to_u64()]
+        }
+    } else {
+        min_i32(qpi, 51)
+    }
+    qpc + qp_bd_offset_c
+}
+
+/// Returns `ScalingFactor[sizeId][matrixId][y][x]` (ITU-T H.265 §7.4.5, eq. 7-35..7-38).
+priv fn scaling_factor(sl: ScalingListData, log2_size: u8, matrix_id: u64, x: u64, y: u64) -> i64 {
+    let size_id = log2_size - 2
+    if size_id == 0 {
+        sl.list_4x4[matrix_id * 16 + y * 4 + x].to_i64()
+    } else if size_id == 1 {
+        sl.list_8x8[matrix_id * 64 + y * 8 + x].to_i64()
+    } else if size_id == 2 {
+        if x == 0 && y == 0 {
+            sl.dc_16x16[matrix_id].to_i64()
+        } else {
+            sl.list_16x16[matrix_id * 64 + (y >> 1) * 8 + (x >> 1)].to_i64()
+        }
+    } else {
+        if x == 0 && y == 0 {
+            sl.dc_32x32[matrix_id].to_i64()
+        } else {
+            sl.list_32x32[matrix_id * 64 + (y >> 2) * 8 + (x >> 2)].to_i64()
+        }
+    }
+}
+
+/// Computes `coeffMin` / `coeffMax` (H.265 §7.4.3.2.2) given `bit_depth` and `extended_precision`.
+priv fn coeff_bounds(bit_depth: u8, extended_precision: bool) -> (i64, i64) {
+    let bits: i64 = if extended_precision && bit_depth > 9 { (bit_depth + 6).to_i64() } else { 15 }
+    let lim = 1i64 << bits
+    (-lim, lim - 1)
+}
+
+/// Applies `rotate_coeffs` in-place (180-degree rotation) for 4x4 intra skipped/bypassed blocks
+/// when `transform_skip_rotation_enabled_flag == true` (H.265 §8.6.2).
+priv fn tx_rotate_4x4(mut coeffs: [i32]) {
+    let i: u64 = 0
+    while i < 8 {
+        let j = 15 - i
+        let tmp = coeffs[i]
+        coeffs[i] = coeffs[j]
+        coeffs[j] = tmp
+        i += 1
+    }
+}
+
+/// Applies inverse RDPCM (horizontal `dir == 0`, vertical `dir == 1`) in-place (H.265 §8.6.6).
+priv fn tx_rdpcm_inplace(mut blk: [i32], n: u64, dir: u8) {
+    if dir == 0 {
+        for y in 0..n {
+            let row = y * n
+            for x in 1..n {
+                blk[row + x] = wrap_add_i32(blk[row + x], blk[row + x - 1])
+            }
+        }
+    } else {
+        for y in 1..n {
+            let row = y * n
+            let prev = (y - 1) * n
+            for x in 0..n {
+                blk[row + x] = wrap_add_i32(blk[row + x], blk[prev + x])
+            }
+        }
+    }
+}
+
+/// Performs full H.265 §8.6.2..§8.6.6 scaling, inverse transform (or transform skip / bypass),
+/// and optional RDPCM on a row-major `n x n` (`n = 1 << log2_size`, `n in {4, 8, 16, 32}`)
+/// transform coefficient array `coeffs`, returning the residual samples in `res_out` (`i32`).
+/// Uses caller-owned scratch slice `tmp` (length >= `n * n`) to avoid per-TU heap allocations.
+priv fn tx_reconstruct_residual(
+    coeffs: [i32],
+    mut tmp: [i32],
+    mut res_out: [i32],
+    log2_size: u8,
+    c_idx: u8,
+    is_intra: bool,
+    tq_bypass: bool,
+    transform_skip: bool,
+    intra_mode: u8,
+    explicit_rdpcm_flag: bool,
+    explicit_rdpcm_dir: u8,
+    qp_prime: i32,
+    bit_depth: u8,
+    sps: Sps,
+    sl: ScalingListData,
+) {
+    let n = 1u64 << log2_size.to_u64()
+    let total = n * n
+    let rext = sps.range_ext
+    let do_rotate = rext.transform_skip_rotation_enabled_flag && log2_size == 2 && is_intra && (tq_bypass || transform_skip)
+    let do_implicit_rdpcm = rext.implicit_rdpcm_enabled_flag
+        && is_intra
+        && (tq_bypass || transform_skip)
+        && (intra_mode == 10 || intra_mode == 26)
+    let do_explicit_rdpcm = rext.explicit_rdpcm_enabled_flag
+        && !is_intra
+        && (tq_bypass || transform_skip)
+        && explicit_rdpcm_flag
+
+    if tq_bypass {
+        for i in 0..total {
+            res_out[i] = coeffs[i]
+        }
+        if do_rotate {
+            tx_rotate_4x4(mut res_out)
+        }
+        if do_implicit_rdpcm {
+            let dir: u8 = if intra_mode == 10 { 0 } else { 1 }
+            tx_rdpcm_inplace(mut res_out, n, dir)
+        } else if do_explicit_rdpcm {
+            tx_rdpcm_inplace(mut res_out, n, explicit_rdpcm_dir)
+        }
+        return
+    }
+
+    // Step 1: Dequantization (§8.6.3) using `i64` arithmetic for overflow safety.
+    let bounds = coeff_bounds(bit_depth, rext.extended_precision_processing_flag)
+    let c_min = bounds.0
+    let c_max = bounds.1
+    let log2_tr_range: i32 = if rext.extended_precision_processing_flag {
+        max_i32(15, bit_depth.to_i32() + 6)
+    } else {
+        15
+    }
+    let bd_shift = bit_depth.to_i32() + log2_size.to_i32() + 10 - log2_tr_range
+    let qp_clamped = max_i32(0, qp_prime)
+    let qp_per = qp_clamped / 6
+    let qp_rem = qp_clamped % 6
+    let lscale = LEVEL_SCALE[qp_rem.to_u64()]
+    let use_sl = sps.scaling_list_enabled_flag
+    let mid: u64 = (if is_intra { 0u64 } else { 3u64 }) + c_idx.to_u64()
+    let shift_diff = bd_shift - qp_per
+
+    for y in 0..n {
+        let row = y * n
+        for x in 0..n {
+            let src_idx = if do_rotate { (3 - y) * 4 + (3 - x) } else { row + x }
+            let lv = coeffs[src_idx].to_i64()
+            if lv == 0 {
+                res_out[row + x] = 0
+            } else {
+                let m: i64 = if use_sl { scaling_factor(sl, log2_size, mid, x, y) } else { 16 }
+                let prod = lv * m * lscale
+                let scaled = if shift_diff > 0 {
+                    let s = shift_diff.to_i64()
+                    let add = 1i64 << (s - 1)
+                    (prod + add) >> s
+                } else {
+                    let s = (-shift_diff).to_i64()
+                    let clamped_s = if s > 30 { 30i64 } else { s }
+                    prod << clamped_s
+                }
+                res_out[row + x] = clip3_i64(c_min, c_max, scaled).to_i32()
+            }
+        }
+    }
+
+    // Step 2: Transform skip (§8.6.4.2) or inverse 2D transform (§8.6.4.2, §8.6.4.3).
+    if transform_skip {
+        let bd_shift_ts = if rext.extended_precision_processing_flag {
+            max_i32(20 - bit_depth.to_i32(), 11)
+        } else {
+            20 - bit_depth.to_i32()
+        }
+        let s_ts = bd_shift_ts - (5 + log2_size.to_i32())
+        for i in 0..total {
+            let v = res_out[i].to_i64()
+            let out_v = if s_ts > 0 {
+                let s = s_ts.to_i64()
+                (v + (1i64 << (s - 1))) >> s
+            } else {
+                let s = (-s_ts).to_i64()
+                v << s
+            }
+            res_out[i] = clip3_i64(-32_768_000, 32_768_000, out_v).to_i32()
+        }
+        if do_implicit_rdpcm {
+            let dir: u8 = if intra_mode == 10 { 0 } else { 1 }
+            tx_rdpcm_inplace(mut res_out, n, dir)
+        } else if do_explicit_rdpcm {
+            tx_rdpcm_inplace(mut res_out, n, explicit_rdpcm_dir)
+        }
+        return
+    }
+
+    let shift1: u32 = 7
+    let shift2: u32 = if rext.extended_precision_processing_flag {
+        max_i32(20 - bit_depth.to_i32(), 11).to_u32()
+    } else {
+        (20 - bit_depth.to_i32()).to_u32()
+    }
+    let use_dst = log2_size == 2 && c_idx == 0 && is_intra
+
+    // ITU-T H.265 §8.6.4.2: vertical pass (columns) first with shift1 = 7 and clamp to [c_min, c_max],
+    // then horizontal pass (rows) second with shift2.
+    let in32: [i32; 32] = [0; 32]
+    let out32: [i32; 32] = [0; 32]
+
+    // Stage 1: vertical pass (columns).
+    for x in 0..n {
+        let any_nz = false
+        for y in 0..n {
+            let v = res_out[y * n + x]
+            in32[y] = v
+            if v != 0 { any_nz = true }
+        }
+        if !any_nz {
+            for y in 0..n { tmp[y * n + x] = 0 }
+        } else {
+            tx_inv_1d(in32, n, use_dst, shift1, mut out32)
+            for y in 0..n {
+                tmp[y * n + x] = clip3_i64(c_min, c_max, out32[y].to_i64()).to_i32()
+            }
+        }
+    }
+
+    // Stage 2: horizontal pass (rows).
+    for y in 0..n {
+        let row = y * n
+        let any_nz = false
+        for x in 0..n {
+            let v = tmp[row + x]
+            in32[x] = v
+            if v != 0 { any_nz = true }
+        }
+        if !any_nz {
+            for x in 0..n { res_out[row + x] = 0 }
+        } else {
+            tx_inv_1d(in32, n, use_dst, shift2, mut out32)
+            for x in 0..n {
+                res_out[row + x] = out32[x]
+            }
+        }
+    }
+}
+
+/// 1D inverse transform (`n in {4, 8, 16, 32}`): HEVC DCT-II via `media.dsp.idct*_i32` or 4-pt DST-VII.
+priv fn tx_inv_1d(input: [i32; 32], n: u64, use_dst: bool, shift: u32, mut out: [i32; 32]) {
+    if n == 4 {
+        if use_dst {
+            tx_idst4(input[0], input[1], input[2], input[3], shift, mut out)
+        } else {
+            let r = media.dsp.idct4_i32([input[0], input[1], input[2], input[3]], shift)
+            out[0] = r[0]
+            out[1] = r[1]
+            out[2] = r[2]
+            out[3] = r[3]
+        }
+    } else if n == 8 {
+        let r = media.dsp.idct8_i32([
+            input[0], input[1], input[2], input[3],
+            input[4], input[5], input[6], input[7],
+        ], shift)
+        for i in 0u64..8u64 { out[i] = r[i] }
+    } else if n == 16 {
+        let a: [i32; 16] = [0; 16]
+        for i in 0u64..16u64 { a[i] = input[i] }
+        let r = media.dsp.idct16_i32(a, shift)
+        for i in 0u64..16u64 { out[i] = r[i] }
+    } else {
+        let r = media.dsp.idct32_i32(input, shift)
+        for i in 0u64..32u64 { out[i] = r[i] }
+    }
+}
+
+/// Exact ITU-T H.265 §8.6.4.1 4-point inverse DST-VII (`[29, 55, 74, 84]`) in `i64`.
+priv fn tx_idst4(x0: i32, x1: i32, x2: i32, x3: i32, shift: u32, mut out: [i32; 32]) {
+    let a = x0.to_i64()
+    let b = x1.to_i64()
+    let c = x2.to_i64()
+    let d = x3.to_i64()
+    let s0 = a + c
+    let s1 = c + d
+    let s2 = a - d
+    let s3 = 74i64 * b
+    let sh = shift.to_i64()
+    let add = 1i64 << (sh - 1)
+    out[0] = ((29i64 * s0 + 55i64 * s1 + s3 + add) >> sh).to_i32()
+    out[1] = ((55i64 * s2 - 29i64 * s1 + s3 + add) >> sh).to_i32()
+    out[2] = ((74i64 * (a - c + d) + add) >> sh).to_i32()
+    out[3] = ((55i64 * s0 + 29i64 * s2 - s3 + add) >> sh).to_i32()
+}
+
+/// Applies cross-component prediction (`res_scale_val`) from luma residual `luma_res` into `chroma_res`
+/// (ITU-T H.265 §8.6.5, RExt 4:4:4).
+priv fn tx_apply_ccp(
+    mut chroma_res: [i32],
+    luma_res: [i32],
+    total: u64,
+    res_scale_val: i32,
+    bit_depth_y: u8,
+    bit_depth_c: u8,
+) {
+    if res_scale_val == 0 {
+        return
+    }
+    let scale = res_scale_val.to_i64()
+    let bd_diff = bit_depth_y.to_i64() - bit_depth_c.to_i64()
+    for i in 0..total {
+        let lr = luma_res[i].to_i64()
+        let adj = if bd_diff >= 0 {
+            (scale * (lr << bd_diff)) >> 3
+        } else {
+            (scale * (lr >> (-bd_diff))) >> 3
+        }
+        chroma_res[i] = wrap_add_i32(chroma_res[i], adj.to_i32())
+    }
+}
+
+/// Adds residual `res` (`n x n` row-major) into `plane` at `(x0, y0)` with stride `stride`,
+/// clamping to `[0, max_val]`. Uses wrapping `i32` addition so extreme crafted residuals never trap.
+priv fn tx_add_residual(
+    mut plane: [u16],
+    stride: u64,
+    x0: u64,
+    y0: u64,
+    n: u64,
+    res: [i32],
+    max_val: i32,
+) {
+    for y in 0..n {
+        let dst = (y0 + y) * stride + x0
+        let src = y * n
+        for x in 0..n {
+            let p = plane[dst + x].to_i64()
+            let r = res[src + x].to_i64()
+            plane[dst + x] = clip_sample_i64(p + r, max_val.to_i64())
+        }
+    }
+}

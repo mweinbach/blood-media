@@ -1,0 +1,627 @@
+/// H.265 / HEVC in-loop filters: deblocking filter (ITU-T H.265 §8.7.2)
+/// and Sample Adaptive Offset (SAO, ITU-T H.265 §8.7.3) using a 2-row rolling buffer.
+namespace media.video.hevc
+
+/// Boundary flag bits stored in `FrameState.b4_flags`.
+priv const B4_TU_EDGE_V: u8 = 1
+priv const B4_TU_EDGE_H: u8 = 2
+priv const B4_PU_EDGE_V: u8 = 4
+priv const B4_PU_EDGE_H: u8 = 8
+priv const B4_CBF_Y: u8 = 16
+priv const B4_IS_PCM: u8 = 32
+priv const B4_TQ_BYPASS: u8 = 64
+
+/// Normative `beta'` table for `Q = 0..=51` (ITU-T H.265 Table 8-10).
+priv const DBF_BETA_TABLE: [i32; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24,
+    26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56,
+    58, 60, 62, 64,
+]
+
+/// Normative `tC'` table for `Q = 0..=53` (ITU-T H.265 Table 8-10).
+priv const DBF_TC_TABLE: [i32; 54] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2,
+    3, 3, 3, 3,
+    4, 4, 4,
+    5, 5,
+    6, 6,
+    7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
+]
+
+/// Per-component SAO parameters for one CTU (`8` bytes).
+@derive(Copy, Eq, Show)
+priv struct SaoComp {
+    /// `0` = not applied, `1` = band offset (BO), `2` = edge offset (EO).
+    pub type_idx: u8 = 0
+    /// `0..=31` band position (BO) or `0..=3` edge class (EO).
+    pub band_or_class: u8 = 0
+    pub o0: i16 = 0
+    pub o1: i16 = 0
+    pub o2: i16 = 0
+    pub o3: i16 = 0
+}
+
+/// Full 3-component SAO parameters for one CTU (`24` bytes, `<= 64`).
+@derive(Copy, Eq, Show)
+priv struct SaoCtu {
+    pub y: SaoComp = SaoComp {}
+    pub cb: SaoComp = SaoComp {}
+    pub cr: SaoComp = SaoComp {}
+}
+
+/// Per-slice loop-filter parameters stored in `FrameState.slices` (`12` bytes, `<= 64`).
+@derive(Copy, Eq, Show)
+priv struct SliceFilterInfo {
+    pub deblock_disabled: bool = false
+    pub beta_offset_div2: i8 = 0
+    pub tc_offset_div2: i8 = 0
+    pub lf_across_slices: bool = true
+    pub sao_luma: bool = false
+    pub sao_chroma: bool = false
+}
+
+priv fn ctb_of_b4(fs: FrameState, sps: Sps, bx: u32, by: u32) -> u64 {
+    let sh = (sps.ctb_log2_size_y() - 2).to_u32()
+    ((by >> sh) * fs.ctb_w + (bx >> sh)).to_u64()
+}
+
+priv fn b4_ref_poc(fs: FrameState, b_idx: u64, is_l1: bool) -> i32 {
+    if is_l1 { fs.b4_ref_poc_l1[b_idx] } else { fs.b4_ref_poc_l0[b_idx] }
+}
+
+/// Derives deblocking boundary strength `bS` (`0..=2`) between adjacent 4x4 blocks `p` and `q`
+/// (ITU-T H.265 §8.7.2.4).
+priv fn dbf_derive_bs(fs: FrameState, p_idx: u64, q_idx: u64, is_vert: bool) -> i32 {
+    let qf = fs.b4_flags[q_idx]
+    let tu_edge = (qf & (if is_vert { B4_TU_EDGE_V } else { B4_TU_EDGE_H })) != 0
+    let pu_edge = (qf & (if is_vert { B4_PU_EDGE_V } else { B4_PU_EDGE_H })) != 0
+    if !tu_edge && !pu_edge {
+        return 0
+    }
+    if fs.b4_pred_mode[p_idx] == PM_INTRA || fs.b4_pred_mode[q_idx] == PM_INTRA {
+        return 2
+    }
+    if tu_edge && (((fs.b4_flags[p_idx] & B4_CBF_Y) != 0) || ((qf & B4_CBF_Y) != 0)) {
+        return 1
+    }
+    if !pu_edge {
+        return 0
+    }
+    let pr0 = fs.b4_ref_l0[p_idx]
+    let pr1 = fs.b4_ref_l1[p_idx]
+    let qr0 = fs.b4_ref_l0[q_idx]
+    let qr1 = fs.b4_ref_l1[q_idx]
+    let p_cnt: i32 = (if pr0 >= 0 { 1i32 } else { 0i32 }) + (if pr1 >= 0 { 1i32 } else { 0i32 })
+    let q_cnt: i32 = (if qr0 >= 0 { 1i32 } else { 0i32 }) + (if qr1 >= 0 { 1i32 } else { 0i32 })
+    if p_cnt != q_cnt {
+        return 1
+    }
+    if p_cnt == 0 {
+        return 0
+    }
+    if p_cnt == 1 {
+        let p_is1 = pr0 < 0
+        let q_is1 = qr0 < 0
+        let pp = b4_ref_poc(fs, p_idx, p_is1)
+        let qp = b4_ref_poc(fs, q_idx, q_is1)
+        if pp != qp {
+            return 1
+        }
+        let pmx = if p_is1 { fs.b4_mv_l1_x[p_idx].to_i32() } else { fs.b4_mv_l0_x[p_idx].to_i32() }
+        let pmy = if p_is1 { fs.b4_mv_l1_y[p_idx].to_i32() } else { fs.b4_mv_l0_y[p_idx].to_i32() }
+        let qmx = if q_is1 { fs.b4_mv_l1_x[q_idx].to_i32() } else { fs.b4_mv_l0_x[q_idx].to_i32() }
+        let qmy = if q_is1 { fs.b4_mv_l1_y[q_idx].to_i32() } else { fs.b4_mv_l0_y[q_idx].to_i32() }
+        return if abs_i32(pmx - qmx) >= 4 || abs_i32(pmy - qmy) >= 4 { 1 } else { 0 }
+    }
+    // Both bi-predicted.
+    let pp0 = b4_ref_poc(fs, p_idx, false)
+    let pp1 = b4_ref_poc(fs, p_idx, true)
+    let qp0 = b4_ref_poc(fs, q_idx, false)
+    let qp1 = b4_ref_poc(fs, q_idx, true)
+    let pmx0 = fs.b4_mv_l0_x[p_idx].to_i32()
+    let pmy0 = fs.b4_mv_l0_y[p_idx].to_i32()
+    let pmx1 = fs.b4_mv_l1_x[p_idx].to_i32()
+    let pmy1 = fs.b4_mv_l1_y[p_idx].to_i32()
+    let qmx0 = fs.b4_mv_l0_x[q_idx].to_i32()
+    let qmy0 = fs.b4_mv_l0_y[q_idx].to_i32()
+    let qmx1 = fs.b4_mv_l1_x[q_idx].to_i32()
+    let qmy1 = fs.b4_mv_l1_y[q_idx].to_i32()
+    if (pp0 == qp0 && pp1 == qp1) || (pp0 == qp1 && pp1 == qp0) {
+        let direct_diff = abs_i32(pmx0 - qmx0) >= 4 || abs_i32(pmy0 - qmy0) >= 4
+            || abs_i32(pmx1 - qmx1) >= 4 || abs_i32(pmy1 - qmy1) >= 4
+        let cross_diff = abs_i32(pmx0 - qmx1) >= 4 || abs_i32(pmy0 - qmy1) >= 4
+            || abs_i32(pmx1 - qmx0) >= 4 || abs_i32(pmy1 - qmy0) >= 4
+        if pp0 != pp1 {
+            if pp0 == qp0 {
+                if direct_diff { 1 } else { 0 }
+            } else if cross_diff {
+                1
+            } else {
+                0
+            }
+        } else if direct_diff && cross_diff {
+            1
+        } else {
+            0
+        }
+    } else {
+        1
+    }
+}
+
+priv fn dbf_edge_enabled(fs: FrameState, sps: Sps, pps: Pps, p_ctb: u64, q_ctb: u64) -> Option<SliceFilterInfo> {
+    let q_sid = fs.ctb_slice_id[q_ctb].to_u64()
+    if q_sid >= fs.slices.len() {
+        return .None
+    }
+    let sinfo = fs.slices[q_sid]
+    if sinfo.deblock_disabled {
+        return .None
+    }
+    if p_ctb != q_ctb {
+        if !pps.loop_filter_across_tiles_enabled_flag && fs.tm.ctb_rs_to_tile_id[p_ctb] != fs.tm.ctb_rs_to_tile_id[q_ctb] {
+            return .None
+        }
+        if !sinfo.lf_across_slices && fs.ctb_slice_addr[p_ctb] != fs.ctb_slice_addr[q_ctb] {
+            return .None
+        }
+    }
+    let _ = sps
+    .Some(sinfo)
+}
+
+priv fn dbf_sample_bypassed(flags: u8, pcm_lf_disabled: bool) -> bool {
+    (flags & B4_TQ_BYPASS) != 0 || (pcm_lf_disabled && (flags & B4_IS_PCM) != 0)
+}
+
+priv fn dbf_filter_luma_seg(
+    mut y_plane: [u16],
+    stride: u64,
+    x: u64,
+    y: u64,
+    is_vert: bool,
+    beta: i32,
+    tc: i32,
+    no_p: bool,
+    no_q: bool,
+    max_val: i32,
+) {
+    let step: u64 = if is_vert { 1 } else { stride }
+    let line_step: u64 = if is_vert { stride } else { 1 }
+    let base = y * stride + x
+
+    let b0 = base
+    let b3 = base + 3 * line_step
+    let p3_0 = y_plane[b0 - 4 * step].to_i32()
+    let p2_0 = y_plane[b0 - 3 * step].to_i32()
+    let p1_0 = y_plane[b0 - 2 * step].to_i32()
+    let p0_0 = y_plane[b0 - step].to_i32()
+    let q0_0 = y_plane[b0].to_i32()
+    let q1_0 = y_plane[b0 + step].to_i32()
+    let q2_0 = y_plane[b0 + 2 * step].to_i32()
+    let q3_0 = y_plane[b0 + 3 * step].to_i32()
+
+    let p3_3 = y_plane[b3 - 4 * step].to_i32()
+    let p2_3 = y_plane[b3 - 3 * step].to_i32()
+    let p1_3 = y_plane[b3 - 2 * step].to_i32()
+    let p0_3 = y_plane[b3 - step].to_i32()
+    let q0_3 = y_plane[b3].to_i32()
+    let q1_3 = y_plane[b3 + step].to_i32()
+    let q2_3 = y_plane[b3 + 2 * step].to_i32()
+    let q3_3 = y_plane[b3 + 3 * step].to_i32()
+
+    let dp0 = abs_i32(p2_0 - 2 * p1_0 + p0_0)
+    let dp3 = abs_i32(p2_3 - 2 * p1_3 + p0_3)
+    let dq0 = abs_i32(q2_0 - 2 * q1_0 + q0_0)
+    let dq3 = abs_i32(q2_3 - 2 * q1_3 + q0_3)
+    let dp = dp0 + dp3
+    let dq = dq0 + dq3
+    if dp + dq >= beta {
+        return
+    }
+    let strong = (2 * (dp0 + dq0) < (beta >> 2))
+        && (2 * (dp3 + dq3) < (beta >> 2))
+        && (abs_i32(p3_0 - p0_0) + abs_i32(q0_0 - q3_0) < (beta >> 3))
+        && (abs_i32(p3_3 - p0_3) + abs_i32(q0_3 - q3_3) < (beta >> 3))
+        && (abs_i32(p0_0 - q0_0) < ((5 * tc + 1) >> 1))
+        && (abs_i32(p0_3 - q0_3) < ((5 * tc + 1) >> 1))
+
+    if strong {
+        let tc2 = tc * 2
+        for k in 0u64..4u64 {
+            let bk = base + k * line_step
+            let p3 = y_plane[bk - 4 * step].to_i32()
+            let p2 = y_plane[bk - 3 * step].to_i32()
+            let p1 = y_plane[bk - 2 * step].to_i32()
+            let p0 = y_plane[bk - step].to_i32()
+            let q0 = y_plane[bk].to_i32()
+            let q1 = y_plane[bk + step].to_i32()
+            let q2 = y_plane[bk + 2 * step].to_i32()
+            let q3 = y_plane[bk + 3 * step].to_i32()
+            if !no_p {
+                y_plane[bk - step] = clip3(p0 - tc2, p0 + tc2, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3).to_u16()
+                y_plane[bk - 2 * step] = clip3(p1 - tc2, p1 + tc2, (p2 + p1 + p0 + q0 + 2) >> 2).to_u16()
+                y_plane[bk - 3 * step] = clip3(p2 - tc2, p2 + tc2, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3).to_u16()
+            }
+            if !no_q {
+                y_plane[bk] = clip3(q0 - tc2, q0 + tc2, (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3).to_u16()
+                y_plane[bk + step] = clip3(q1 - tc2, q1 + tc2, (p0 + q0 + q1 + q2 + 2) >> 2).to_u16()
+                y_plane[bk + 2 * step] = clip3(q2 - tc2, q2 + tc2, (p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3).to_u16()
+            }
+        }
+    } else {
+        let th_ep = (beta + (beta >> 1)) >> 3
+        let dep = !no_p && dp < th_ep
+        let deq = !no_q && dq < th_ep
+        let tc_half = tc >> 1
+        let tc10 = 10 * tc
+        for k in 0u64..4u64 {
+            let bk = base + k * line_step
+            let p2 = y_plane[bk - 3 * step].to_i32()
+            let p1 = y_plane[bk - 2 * step].to_i32()
+            let p0 = y_plane[bk - step].to_i32()
+            let q0 = y_plane[bk].to_i32()
+            let q1 = y_plane[bk + step].to_i32()
+            let q2 = y_plane[bk + 2 * step].to_i32()
+            let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4
+            if abs_i32(delta) < tc10 {
+                let dc = clip3(-tc, tc, delta)
+                if !no_p {
+                    y_plane[bk - step] = clip_sample(p0 + dc, max_val)
+                }
+                if !no_q {
+                    y_plane[bk] = clip_sample(q0 - dc, max_val)
+                }
+                if dep {
+                    let dp1 = clip3(-tc_half, tc_half, (((p2 + p0 + 1) >> 1) - p1 + dc) >> 1)
+                    y_plane[bk - 2 * step] = clip_sample(p1 + dp1, max_val)
+                }
+                if deq {
+                    let dq1 = clip3(-tc_half, tc_half, (((q2 + q0 + 1) >> 1) - q1 - dc) >> 1)
+                    y_plane[bk + step] = clip_sample(q1 + dq1, max_val)
+                }
+            }
+        }
+    }
+}
+
+priv fn dbf_filter_chroma_seg(
+    mut c_plane: [u16],
+    stride: u64,
+    x: u64,
+    y: u64,
+    len: u64,
+    is_vert: bool,
+    tc: i32,
+    no_p: bool,
+    no_q: bool,
+    max_val: i32,
+) {
+    if tc == 0 || (no_p && no_q) {
+        return
+    }
+    let step: u64 = if is_vert { 1 } else { stride }
+    let line_step: u64 = if is_vert { stride } else { 1 }
+    let base = y * stride + x
+    for k in 0..len {
+        let bk = base + k * line_step
+        let p1 = c_plane[bk - 2 * step].to_i32()
+        let p0 = c_plane[bk - step].to_i32()
+        let q0 = c_plane[bk].to_i32()
+        let q1 = c_plane[bk + step].to_i32()
+        let delta = clip3(-tc, tc, (((q0 - p0) << 2) + p1 - q1 + 4) >> 3)
+        if !no_p {
+            c_plane[bk - step] = clip_sample(p0 + delta, max_val)
+        }
+        if !no_q {
+            c_plane[bk] = clip_sample(q0 - delta, max_val)
+        }
+    }
+}
+
+/// Applies the full HEVC deblocking filter (all vertical edges, then all horizontal edges) to `pic`.
+priv fn deblock_frame(mut pic: Picture, fs: FrameState, sps: Sps, pps: Pps) {
+    let w = pic.coded_w.to_u64()
+    let h = pic.coded_h.to_u64()
+    let b4_s = fs.b4_stride.to_u64()
+    let bd_y = pic.bit_depth_y
+    let bd_c = pic.bit_depth_c
+    let scale_y = 1i32 << (bd_y - 8).to_i32()
+    let scale_c = 1i32 << (bd_c - 8).to_i32()
+    let max_y = (1i32 << bd_y.to_i32()) - 1
+    let max_c = (1i32 << bd_c.to_i32()) - 1
+    let pcm_dis = sps.pcm_loop_filter_disabled_flag
+    let has_chroma = pic.chroma_format_idc != 0
+    let cat = sps.chroma_array_type()
+    let sx = sps.sub_width_c().to_u64()
+    let sy = sps.sub_height_c().to_u64()
+    let cw = pic.chroma_w.to_u64()
+    let c_edge_x = 8 * sx
+    let c_edge_y = 8 * sy
+    let c_seg_v = 4 / sy
+    let c_seg_h = 4 / sx
+
+    // Pass 1: vertical edges (x = 8, 16, ...).
+    let x: u64 = 8
+    while x < w {
+        let bx = (x >> 2).to_u32()
+        let y: u64 = 0
+        while y < h {
+            let by = (y >> 2).to_u32()
+            let p_idx = by.to_u64() * b4_s + (bx - 1).to_u64()
+            let q_idx = by.to_u64() * b4_s + bx.to_u64()
+            let p_ctb = ctb_of_b4(fs, sps, bx - 1, by)
+            let q_ctb = ctb_of_b4(fs, sps, bx, by)
+            if dbf_edge_enabled(fs, sps, pps, p_ctb, q_ctb) is .Some(sinfo) {
+                let bs = dbf_derive_bs(fs, p_idx, q_idx, true)
+                if bs > 0 {
+                    let qp_p = fs.b4_qp_y[p_idx].to_i32()
+                    let qp_q = fs.b4_qp_y[q_idx].to_i32()
+                    let qp_l = (qp_p + qp_q + 1) >> 1
+                    let q_beta = clip3(0, 51, qp_l + (sinfo.beta_offset_div2.to_i32() << 1))
+                    let q_tc = clip3(0, 53, qp_l + 2 * (bs - 1) + (sinfo.tc_offset_div2.to_i32() << 1))
+                    let beta = DBF_BETA_TABLE[q_beta.to_u64()] * scale_y
+                    let tc = DBF_TC_TABLE[q_tc.to_u64()] * scale_y
+                    let no_p = dbf_sample_bypassed(fs.b4_flags[p_idx], pcm_dis)
+                    let no_q = dbf_sample_bypassed(fs.b4_flags[q_idx], pcm_dis)
+                    if beta > 0 && tc > 0 && !(no_p && no_q) {
+                        dbf_filter_luma_seg(mut pic.y, w, x, y, true, beta, tc, no_p, no_q, max_y)
+                    }
+                    if has_chroma && bs == 2 && (x % c_edge_x) == 0 {
+                        let qpi_cb = qp_l + pps.cb_qp_offset.to_i32()
+                        let qpc_cb = derive_qp_c(qpi_cb, cat, sps.qp_bd_offset_c()) - sps.qp_bd_offset_c()
+                        let q_tcb = clip3(0, 53, qpc_cb + 2 + (sinfo.tc_offset_div2.to_i32() << 1))
+                        let tcb = DBF_TC_TABLE[q_tcb.to_u64()] * scale_c
+                        dbf_filter_chroma_seg(mut pic.cb, cw, x / sx, y / sy, c_seg_v, true, tcb, no_p, no_q, max_c)
+
+                        let qpi_cr = qp_l + pps.cr_qp_offset.to_i32()
+                        let qpc_cr = derive_qp_c(qpi_cr, cat, sps.qp_bd_offset_c()) - sps.qp_bd_offset_c()
+                        let q_tcr = clip3(0, 53, qpc_cr + 2 + (sinfo.tc_offset_div2.to_i32() << 1))
+                        let tcr = DBF_TC_TABLE[q_tcr.to_u64()] * scale_c
+                        dbf_filter_chroma_seg(mut pic.cr, cw, x / sx, y / sy, c_seg_v, true, tcr, no_p, no_q, max_c)
+                    }
+                }
+            }
+            y += 4
+        }
+        x += 8
+    }
+
+    // Pass 2: horizontal edges (y = 8, 16, ...).
+    let yh: u64 = 8
+    while yh < h {
+        let by = (yh >> 2).to_u32()
+        let xh: u64 = 0
+        while xh < w {
+            let bx = (xh >> 2).to_u32()
+            let p_idx = (by - 1).to_u64() * b4_s + bx.to_u64()
+            let q_idx = by.to_u64() * b4_s + bx.to_u64()
+            let p_ctb = ctb_of_b4(fs, sps, bx, by - 1)
+            let q_ctb = ctb_of_b4(fs, sps, bx, by)
+            if dbf_edge_enabled(fs, sps, pps, p_ctb, q_ctb) is .Some(sinfo) {
+                let bs = dbf_derive_bs(fs, p_idx, q_idx, false)
+                if bs > 0 {
+                    let qp_p = fs.b4_qp_y[p_idx].to_i32()
+                    let qp_q = fs.b4_qp_y[q_idx].to_i32()
+                    let qp_l = (qp_p + qp_q + 1) >> 1
+                    let q_beta = clip3(0, 51, qp_l + (sinfo.beta_offset_div2.to_i32() << 1))
+                    let q_tc = clip3(0, 53, qp_l + 2 * (bs - 1) + (sinfo.tc_offset_div2.to_i32() << 1))
+                    let beta = DBF_BETA_TABLE[q_beta.to_u64()] * scale_y
+                    let tc = DBF_TC_TABLE[q_tc.to_u64()] * scale_y
+                    let no_p = dbf_sample_bypassed(fs.b4_flags[p_idx], pcm_dis)
+                    let no_q = dbf_sample_bypassed(fs.b4_flags[q_idx], pcm_dis)
+                    if beta > 0 && tc > 0 && !(no_p && no_q) {
+                        dbf_filter_luma_seg(mut pic.y, w, xh, yh, false, beta, tc, no_p, no_q, max_y)
+                    }
+                    if has_chroma && bs == 2 && (yh % c_edge_y) == 0 {
+                        let qpi_cb = qp_l + pps.cb_qp_offset.to_i32()
+                        let qpc_cb = derive_qp_c(qpi_cb, cat, sps.qp_bd_offset_c()) - sps.qp_bd_offset_c()
+                        let q_tcb = clip3(0, 53, qpc_cb + 2 + (sinfo.tc_offset_div2.to_i32() << 1))
+                        let tcb = DBF_TC_TABLE[q_tcb.to_u64()] * scale_c
+                        dbf_filter_chroma_seg(mut pic.cb, cw, xh / sx, yh / sy, c_seg_h, false, tcb, no_p, no_q, max_c)
+
+                        let qpi_cr = qp_l + pps.cr_qp_offset.to_i32()
+                        let qpc_cr = derive_qp_c(qpi_cr, cat, sps.qp_bd_offset_c()) - sps.qp_bd_offset_c()
+                        let q_tcr = clip3(0, 53, qpc_cr + 2 + (sinfo.tc_offset_div2.to_i32() << 1))
+                        let tcr = DBF_TC_TABLE[q_tcr.to_u64()] * scale_c
+                        dbf_filter_chroma_seg(mut pic.cr, cw, xh / sx, yh / sy, c_seg_h, false, tcr, no_p, no_q, max_c)
+                    }
+                }
+            }
+            xh += 4
+        }
+        yh += 8
+    }
+}
+
+// --- Sample Adaptive Offset (SAO, ITU-T H.265 §8.7.3) ---
+
+priv fn sao_neighbor_crosses_blocked(
+    fs: FrameState,
+    sps: Sps,
+    pps: Pps,
+    cur_ctb: u64,
+    lx: i32,
+    ly: i32,
+) -> bool {
+    if lx < 0 || ly < 0 || lx >= sps.pic_width_in_luma_samples.to_i32() || ly >= sps.pic_height_in_luma_samples.to_i32() {
+        return true
+    }
+    let sh = sps.ctb_log2_size_y().to_i32()
+    let nb_ctb = ((ly >> sh).to_u32() * fs.ctb_w + (lx >> sh).to_u32()).to_u64()
+    if nb_ctb == cur_ctb {
+        return false
+    }
+    if !pps.loop_filter_across_tiles_enabled_flag
+        && fs.tm.ctb_rs_to_tile_id[cur_ctb] != fs.tm.ctb_rs_to_tile_id[nb_ctb]
+    {
+        return true
+    }
+    if fs.ctb_slice_addr[cur_ctb] != fs.ctb_slice_addr[nb_ctb] {
+        // Boundary is governed by `slice_loop_filter_across_slices_enabled_flag` of the later slice in tile scan.
+        let later_ctb = if fs.tm.ctb_rs_to_ts[cur_ctb] > fs.tm.ctb_rs_to_ts[nb_ctb] { cur_ctb } else { nb_ctb }
+        let sid = fs.ctb_slice_id[later_ctb].to_u64()
+        if sid < fs.slices.len() && !fs.slices[sid].lf_across_slices {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sao_filter_plane(
+    mut plane: [u16],
+    w: u64,
+    h: u64,
+    c_idx: u8,
+    bit_depth: u8,
+    fs: FrameState,
+    sps: Sps,
+    pps: Pps,
+) {
+    if w == 0 || h == 0 {
+        return
+    }
+    let sx: i32 = if c_idx == 0 { 1 } else { sps.sub_width_c().to_i32() }
+    let sy: i32 = if c_idx == 0 { 1 } else { sps.sub_height_c().to_i32() }
+    let ctb_sh = sps.ctb_log2_size_y().to_i32()
+    let b4_s = fs.b4_stride.to_u64()
+    let pcm_dis = sps.pcm_loop_filter_disabled_flag
+    let max_val = (1i32 << bit_depth.to_i32()) - 1
+    let band_shift = (bit_depth - 5).to_i32()
+
+    let prev_row = Vec.filled(w, 0u16)
+    let cur_row = Vec.filled(w, 0u16)
+    for x in 0..w {
+        cur_row[x] = plane[x]
+    }
+    let eo_dx0: [i32; 4] = [-1, 0, -1, 1]
+    let eo_dy0: [i32; 4] = [0, -1, -1, -1]
+    let eo_dx1: [i32; 4] = [1, 0, 1, -1]
+    let eo_dy1: [i32; 4] = [0, 1, 1, 1]
+
+    for y in 0..h {
+        let yi = y.to_i32()
+        let ly = yi * sy
+        let ctb_y = (ly >> ctb_sh).to_u32()
+        let by = (ly >> 2).to_u64()
+        let next_row_base = (y + 1) * w
+        let dst_row_base = y * w
+        for x in 0..w {
+            let xi = x.to_i32()
+            let lx = xi * sx
+            let ctb_x = (lx >> ctb_sh).to_u32()
+            let ctb = (ctb_y * fs.ctb_w + ctb_x).to_u64()
+            let sid = fs.ctb_slice_id[ctb].to_u64()
+            if sid >= fs.slices.len() {
+                continue
+            }
+            let sinfo = fs.slices[sid]
+            let enabled = if c_idx == 0 { sinfo.sao_luma } else { sinfo.sao_chroma }
+            if !enabled {
+                continue
+            }
+            let sc = if c_idx == 0 {
+                fs.sao[ctb].y
+            } else if c_idx == 1 {
+                fs.sao[ctb].cb
+            } else {
+                fs.sao[ctb].cr
+            }
+            if sc.type_idx == 0 {
+                continue
+            }
+            let b_idx = by * b4_s + (lx >> 2).to_u64()
+            if dbf_sample_bypassed(fs.b4_flags[b_idx], pcm_dis) {
+                continue
+            }
+            let rec = cur_row[x].to_i32()
+            if sc.type_idx == 1 {
+                let band = (rec >> band_shift) & 31
+                let b0 = sc.band_or_class.to_i32()
+                let off: i32 = if band == b0 {
+                    sc.o0.to_i32()
+                } else if band == ((b0 + 1) & 31) {
+                    sc.o1.to_i32()
+                } else if band == ((b0 + 2) & 31) {
+                    sc.o2.to_i32()
+                } else if band == ((b0 + 3) & 31) {
+                    sc.o3.to_i32()
+                } else {
+                    0
+                }
+                if off != 0 {
+                    plane[dst_row_base + x] = clip_sample(rec + off, max_val)
+                }
+            } else {
+                let cls = sc.band_or_class.to_u64()
+                let nx0 = xi + eo_dx0[cls]
+                let ny0 = yi + eo_dy0[cls]
+                let nx1 = xi + eo_dx1[cls]
+                let ny1 = yi + eo_dy1[cls]
+                if sao_neighbor_crosses_blocked(fs, sps, pps, ctb, nx0 * sx, ny0 * sy)
+                    || sao_neighbor_crosses_blocked(fs, sps, pps, ctb, nx1 * sx, ny1 * sy)
+                {
+                    continue
+                }
+                let s0 = if eo_dy0[cls] < 0 {
+                    prev_row[nx0.to_u64()].to_i32()
+                } else if eo_dy0[cls] == 0 {
+                    cur_row[nx0.to_u64()].to_i32()
+                } else {
+                    plane[next_row_base + nx0.to_u64()].to_i32()
+                }
+                let s1 = if eo_dy1[cls] < 0 {
+                    prev_row[nx1.to_u64()].to_i32()
+                } else if eo_dy1[cls] == 0 {
+                    cur_row[nx1.to_u64()].to_i32()
+                } else {
+                    plane[next_row_base + nx1.to_u64()].to_i32()
+                }
+                let e_idx = 2 + sign_i32(rec - s0) + sign_i32(rec - s1)
+                let off: i32 = match e_idx {
+                    0 => sc.o0.to_i32()
+                    1 => sc.o1.to_i32()
+                    3 => sc.o2.to_i32()
+                    4 => sc.o3.to_i32()
+                    _ => 0
+                }
+                if off != 0 {
+                    plane[dst_row_base + x] = clip_sample(rec + off, max_val)
+                }
+            }
+        }
+        for x in 0..w {
+            prev_row[x] = cur_row[x]
+        }
+        if y + 1 < h {
+            for x in 0..w {
+                cur_row[x] = plane[next_row_base + x]
+            }
+        }
+    }
+}
+
+/// Applies SAO across all active planes of `pic` when enabled in the SPS.
+priv fn sao_frame(mut pic: Picture, fs: FrameState, sps: Sps, pps: Pps) {
+    if !sps.sample_adaptive_offset_enabled_flag {
+        return
+    }
+    let any_y = false
+    let any_c = false
+    for i in 0..fs.slices.len() {
+        if fs.slices[i].sao_luma { any_y = true }
+        if fs.slices[i].sao_chroma { any_c = true }
+    }
+    if any_y {
+        sao_filter_plane(mut pic.y, pic.coded_w.to_u64(), pic.coded_h.to_u64(), 0, pic.bit_depth_y, fs, sps, pps)
+    }
+    if any_c && pic.chroma_format_idc != 0 {
+        let cw = pic.chroma_w.to_u64()
+        let ch = pic.chroma_h.to_u64()
+        sao_filter_plane(mut pic.cb, cw, ch, 1, pic.bit_depth_c, fs, sps, pps)
+        sao_filter_plane(mut pic.cr, cw, ch, 2, pic.bit_depth_c, fs, sps, pps)
+    }
+}

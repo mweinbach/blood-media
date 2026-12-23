@@ -1,0 +1,635 @@
+/// Stateful H.265 / HEVC decoder coordinating Annex-B / HVCC framing, `hvcC` loading,
+/// VPS/SPS/PPS caching, prefix & suffix SEI + Dolby Vision `UNSPEC62`/`UNSPEC63` side-data
+/// passthrough, multi-slice assembly, deblocking + SAO, DPB reordering, and atomic error staging.
+namespace media.video.hevc
+
+/// Stateful progressive H.265 / HEVC video decoder (Main, Main 10, Main 12, RExt 4:2:2/4:4:4/mono/RGB).
+pub struct Decoder {
+    priv config: media.video.DecodeConfig
+    priv vps: Vec<Option<Vps>>
+    priv sps: Vec<Option<Sps>>
+    priv pps: Vec<Option<Pps>>
+    priv active_sps_id: Option<u8> = .None
+    priv nal_length_size: Option<u8> = .None
+    priv dpb: Dpb
+    priv poc_state: PocState = PocState {}
+    // In-progress picture assembly (supports multi-slice & dependent slice segments).
+    priv cur_pic: Option<Picture> = .None
+    priv cur_fs: Option<FrameState> = .None
+    priv cur_hdr: Option<SliceHeader> = .None
+    priv cur_sps: Option<Sps> = .None
+    priv cur_pps: Option<Pps> = .None
+    priv cur_rps: Option<RpsSlots> = .None
+    priv cur_skip_rasl: bool = false
+    // Pending prefix SEI / packet / DV side data for the next access unit.
+    priv pending_side_data: Vec<media.core.SideData>
+    priv pending_alt_transfer: Option<media.core.ColorTransfer> = .None
+    priv pending_recovery_point: Option<RecoveryPoint> = .None
+    priv last_sei: Option<SeiInfo> = .None
+}
+
+/// Creates a new HEVC `Decoder` configured with `config` (Annex-B by default).
+pub fn Decoder.new(config: media.video.DecodeConfig) -> Decoder {
+    Decoder {
+        config: config.clone()
+        vps: Vec.filled(16u64, Option<Vps>.None)
+        sps: Vec.filled(16u64, Option<Sps>.None)
+        pps: Vec.filled(64u64, Option<Pps>.None)
+        dpb: dpb_new()
+        pending_side_data: []
+    }
+}
+
+/// Creates a new `Decoder` initialized from an ISOBMFF `hvcC` extradata record (setting HVCC length size).
+pub fn Decoder.from_hvcc(extradata: [u8], config: media.video.DecodeConfig) -> Decoder fails { media.core.Error } {
+    let dec = Decoder.new(config)
+    dec.load_hvcc(extradata)?
+    dec
+}
+
+/// Atomically loads VPS/SPS/PPS (and SEI) plus NAL length-prefix size from `hvcC` extradata.
+/// On any validation failure, the decoder's existing parameter sets and `nal_length_size` remain unchanged.
+pub fn Decoder.load_hvcc(mut dec: Decoder, extradata: [u8]) fails { media.core.Error } {
+    let cfg = parse_hvcc(extradata, dec.config.limits)?
+    let new_vps = dec.vps.clone()
+    for i in 0..cfg.vps_list.len() {
+        let nal = parse_nal_unit(cfg.vps_list[i].view_of(), dec.config.limits)?
+        if nal.unit_type == NAL_VPS {
+            let v = parse_vps(nal.rbsp.view_of(), dec.config.limits)?
+            let id = v.id.to_u64()
+            new_vps[id] = .Some(move v)
+        }
+    }
+    let new_sps = dec.sps.clone()
+    let new_active = dec.active_sps_id
+    for i in 0..cfg.sps_list.len() {
+        let nal = parse_nal_unit(cfg.sps_list[i].view_of(), dec.config.limits)?
+        if nal.unit_type == NAL_SPS && nal.layer_id == 0 {
+            let s = parse_sps(nal.rbsp.view_of(), dec.config.limits)?
+            let id = s.id
+            new_sps[id.to_u64()] = .Some(move s)
+            new_active = .Some(id)
+        }
+    }
+    let new_pps: Vec<(u8, Pps)> = Vec.with_capacity(cfg.pps_list.len())
+    for i in 0..cfg.pps_list.len() {
+        let nal = parse_nal_unit(cfg.pps_list[i].view_of(), dec.config.limits)?
+        if nal.unit_type == NAL_PPS && nal.layer_id == 0 {
+            let p = parse_pps(nal.rbsp.view_of(), new_sps.view_of(), dec.config.limits)?
+            let id = p.id
+            new_pps.push((id, move p))
+        }
+    }
+    // Stage any extradata SEI side data before committing.
+    let staged_sd: Vec<media.core.SideData> = []
+    let staged_sei = dec.last_sei.clone()
+    let staged_alt = dec.pending_alt_transfer
+    for i in 0..cfg.sei_list.len() {
+        let nal = parse_nal_unit(cfg.sei_list[i].view_of(), dec.config.limits)?
+        if nal.unit_type == NAL_PREFIX_SEI || nal.unit_type == NAL_SUFFIX_SEI {
+            let is_suf = nal.unit_type == NAL_SUFFIX_SEI
+            let info = parse_sei(nal.rbsp.view_of(), is_suf, new_sps.view_of(), new_active, dec.config.limits)?
+            check_side_data_batch_fit(staged_sd.view_of(), info.side_data.view_of(), dec.config.limits)?
+            if info.alternative_transfer is .Some(tr) {
+                staged_alt = .Some(tr)
+            }
+            for k in 0..info.side_data.len() {
+                staged_sd.push(media.core.SideData {
+                    kind: info.side_data[k].kind
+                    tag: info.side_data[k].tag.clone()
+                    data: info.side_data[k].data.clone()
+                })
+            }
+            staged_sei = .Some(move info)
+        }
+    }
+    check_side_data_batch_fit(dec.pending_side_data.view_of(), staged_sd.view_of(), dec.config.limits)?
+
+    // Commit staged state atomically.
+    dec.nal_length_size = .Some(cfg.length_size())
+    dec.vps = move new_vps
+    dec.sps = move new_sps
+    dec.active_sps_id = new_active
+    for entry in move new_pps {
+        dec.pps[entry.0.to_u64()] = .Some(move entry.1)
+    }
+    for sd in move staged_sd {
+        dec.pending_side_data.push(move sd)
+    }
+    dec.last_sei = move staged_sei
+    dec.pending_alt_transfer = staged_alt
+}
+
+/// Resets decoding state (DPB, POC, in-progress picture, pending SEI) while retaining VPS/SPS/PPS.
+pub fn Decoder.reset(mut dec: Decoder) {
+    dpb_reset(mut dec.dpb)
+    dec.poc_state = PocState {}
+    dec_clear_current(mut dec)
+    dec.pending_side_data.clear()
+    dec.pending_alt_transfer = .None
+    dec.pending_recovery_point = .None
+    dec.last_sei = .None
+}
+
+/// Returns the configured HVCC NAL length prefix size (`1..=4`), or `.None` for Annex-B mode.
+pub fn Decoder.nal_length_size(dec: Decoder) -> Option<u8> {
+    dec.nal_length_size
+}
+
+/// Looks up a cached `Vps` by `vps_video_parameter_set_id` (`0..=15`).
+pub fn Decoder.vps(dec: Decoder, id: u8) -> Option<Vps> {
+    if id.to_u64() >= dec.vps.len() { .None } else { dec.vps[id.to_u64()].clone() }
+}
+
+/// Looks up a cached `Sps` by `sps_seq_parameter_set_id` (`0..=15`).
+pub fn Decoder.sps(dec: Decoder, id: u8) -> Option<Sps> {
+    if id.to_u64() >= dec.sps.len() { .None } else { dec.sps[id.to_u64()].clone() }
+}
+
+/// Looks up a cached `Pps` by `pps_pic_parameter_set_id` (`0..=63`).
+pub fn Decoder.pps(dec: Decoder, id: u8) -> Option<Pps> {
+    if id.to_u64() >= dec.pps.len() { .None } else { dec.pps[id.to_u64()].clone() }
+}
+
+/// Returns the most recently parsed `SeiInfo`, if any.
+pub fn Decoder.last_sei(dec: Decoder) -> Option<SeiInfo> {
+    dec.last_sei.clone()
+}
+
+/// Decodes a `media.core.Packet` (HVCC if `load_hvcc` was called, otherwise Annex-B),
+/// returning any newly ready display-ordered `VideoFrame`s.
+pub fn Decoder.decode_packet(mut dec: Decoder, packet: media.core.Packet) -> Vec<media.core.VideoFrame> fails { media.core.Error } {
+    let nals = match dec.nal_length_size {
+        .Some(ls) => split_hvcc(packet.data.view_of(), ls, dec.config.limits)?
+        .None => split_annexb(packet.data.view_of(), dec.config.limits)?
+    }
+    dec.decode_nals(nals, packet.timing, packet.side_data.view_of())?
+}
+
+/// Decodes raw Annex-B bytes (one or more access units), returning any newly ready frames.
+pub fn Decoder.decode_annexb(mut dec: Decoder, data: [u8]) -> Vec<media.core.VideoFrame> fails { media.core.Error } {
+    let nals = split_annexb(data, dec.config.limits)?
+    dec.decode_nals(nals, media.core.Timestamp {}, [])?
+}
+
+/// Decodes raw HVCC length-prefixed bytes using `length_size` (`1..=4`).
+pub fn Decoder.decode_hvcc(mut dec: Decoder, data: [u8], length_size: u8) -> Vec<media.core.VideoFrame> fails { media.core.Error } {
+    let nals = split_hvcc(data, length_size, dec.config.limits)?
+    dec.decode_nals(nals, media.core.Timestamp {}, [])?
+}
+
+/// Decodes a pre-split list of `NalUnit`s and returns any frames emitted in POC display order.
+pub fn Decoder.decode_nals(
+    mut dec: Decoder,
+    nals: Vec<NalUnit>,
+    timing: media.core.Timestamp,
+    pkt_side_data: [media.core.SideData],
+) -> Vec<media.core.VideoFrame> fails { media.core.Error } {
+    if nals.len() > dec.config.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    check_side_data_batch_fit(dec.pending_side_data.view_of(), pkt_side_data, dec.config.limits)?
+    let out: Vec<media.core.VideoFrame> = []
+    let out_budget = dec.config.limits.max_output_bytes
+    for i in 0..pkt_side_data.len() {
+        dec.pending_side_data.push(media.core.SideData {
+            kind: pkt_side_data[i].kind
+            tag: pkt_side_data[i].tag.clone()
+            data: pkt_side_data[i].data.clone()
+        })
+    }
+    for i in 0..nals.len() {
+        dec_process_nal(mut dec, nals[i], timing, mut out, mut out_budget)?
+    }
+    out
+}
+
+/// Finalizes any in-progress picture and drains all remaining reordered frames in ascending POC order.
+pub fn Decoder.flush(mut dec: Decoder) -> Vec<media.core.VideoFrame> {
+    let out: Vec<media.core.VideoFrame> = []
+    let budget = std.u64.MAX
+    let r = try { dec_finish_picture(mut dec, mut out, mut budget)?; true }
+    let _ = r.is_ok()
+    dec_clear_current(mut dec)
+    let rf = try { dpb_flush_budgeted(mut dec.dpb, mut out, mut budget)?; true }
+    let _ = rf.is_ok()
+    out
+}
+
+priv fn dec_clear_current(mut dec: Decoder) {
+    dec.cur_pic = .None
+    dec.cur_fs = .None
+    dec.cur_hdr = .None
+    dec.cur_sps = .None
+    dec.cur_pps = .None
+    dec.cur_rps = .None
+    dec.cur_skip_rasl = false
+}
+
+priv fn dec_attach_suffix_sd(
+    mut dec: Decoder,
+    items: [media.core.SideData],
+) fails { media.core.Error } {
+    if dec.cur_pic is .Some(pic_ref) {
+        check_side_data_batch_fit(pic_ref.side_data.view_of(), items, dec.config.limits)?
+        let add_bytes = side_data_used_bytes(items, dec.config.limits.max_side_data_bytes)?
+        let next_mem = checked_add_u64(pic_ref.mem_bytes, add_bytes)?
+        media.core.check_byte_limit(next_mem, dec.config.limits.max_frame_bytes)?
+        let live_dpb = dpb_live_bytes(dec.dpb)
+        media.core.check_byte_limit(checked_add_u64(live_dpb, next_mem)?, dec.config.limits.max_output_bytes)?
+        let .Some(pic) = std.mem.take(mut dec.cur_pic) else { return }
+        pic.mem_bytes = next_mem
+        for i in 0..items.len() {
+            pic.side_data.push(media.core.SideData {
+                kind: items[i].kind
+                tag: items[i].tag.clone()
+                data: items[i].data.clone()
+            })
+        }
+        dec.cur_pic = .Some(move pic)
+    } else {
+        check_side_data_batch_fit(dec.pending_side_data.view_of(), items, dec.config.limits)?
+        for i in 0..items.len() {
+            dec.pending_side_data.push(media.core.SideData {
+                kind: items[i].kind
+                tag: items[i].tag.clone()
+                data: items[i].data.clone()
+            })
+        }
+    }
+}
+
+priv fn dec_attach_raw_sd(
+    mut dec: Decoder,
+    kind: media.core.SideDataKind,
+    tag: str,
+    payload: [u8],
+) fails { media.core.Error } {
+    let lim = dec.config.limits
+    let entry_bytes = checked_add_u64(payload.len(), tag.len())?
+    media.core.check_byte_limit(entry_bytes, lim.max_side_data_bytes)?
+    if dec.cur_pic is .Some(pic_ref) {
+        if pic_ref.side_data.len() >= lim.max_side_data_items {
+            fail .LimitExceeded
+        }
+        let used = side_data_used_bytes(pic_ref.side_data.view_of(), lim.max_side_data_bytes)?
+        media.core.check_byte_limit(checked_add_u64(used, entry_bytes)?, lim.max_side_data_bytes)?
+        let next_mem = checked_add_u64(pic_ref.mem_bytes, entry_bytes)?
+        media.core.check_byte_limit(next_mem, lim.max_frame_bytes)?
+        let live_dpb = dpb_live_bytes(dec.dpb)
+        media.core.check_byte_limit(checked_add_u64(live_dpb, next_mem)?, lim.max_output_bytes)?
+        let copied = nal_copy_slice(payload, 0, payload.len())
+        let .Some(pic) = std.mem.take(mut dec.cur_pic) else { return }
+        pic.mem_bytes = next_mem
+        pic.side_data.push(media.core.SideData { kind, tag: tag.clone(), data: move copied })
+        dec.cur_pic = .Some(move pic)
+    } else {
+        if dec.pending_side_data.len() >= lim.max_side_data_items {
+            fail .LimitExceeded
+        }
+        let used = side_data_used_bytes(dec.pending_side_data.view_of(), lim.max_side_data_bytes)?
+        media.core.check_byte_limit(checked_add_u64(used, entry_bytes)?, lim.max_side_data_bytes)?
+        let copied = nal_copy_slice(payload, 0, payload.len())
+        dec.pending_side_data.push(media.core.SideData { kind, tag: tag.clone(), data: move copied })
+    }
+}
+
+priv fn dec_sps_coding_changed(old_sps: Sps, new_sps: Sps) -> bool {
+    old_sps.pic_width_in_luma_samples != new_sps.pic_width_in_luma_samples
+        || old_sps.pic_height_in_luma_samples != new_sps.pic_height_in_luma_samples
+        || old_sps.chroma_format_idc != new_sps.chroma_format_idc
+        || old_sps.bit_depth_luma_minus8 != new_sps.bit_depth_luma_minus8
+        || old_sps.bit_depth_chroma_minus8 != new_sps.bit_depth_chroma_minus8
+        || old_sps.separate_colour_plane_flag != new_sps.separate_colour_plane_flag
+        || old_sps.log2_max_pic_order_cnt_lsb_minus4 != new_sps.log2_max_pic_order_cnt_lsb_minus4
+}
+
+priv fn dec_process_nal(
+    mut dec: Decoder,
+    nal: NalUnit,
+    timing: media.core.Timestamp,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) fails { media.core.Error } {
+    let ut = nal.unit_type
+    if ut > 63 || nal.layer_id > 63 || nal.temporal_id_plus1 == 0 || nal.temporal_id_plus1 > 7 {
+        fail .Malformed
+    }
+    media.core.check_byte_limit(nal.rbsp.len(), dec.config.limits.max_packet_bytes)?
+    // Dolby Vision RPU (`UNSPEC62`) and enhancement layer (`UNSPEC63`): preserve raw payload losslessly.
+    if ut == NAL_UNSPEC62 || ut == NAL_UNSPEC63 {
+        let kind: media.core.SideDataKind = if ut == NAL_UNSPEC62 { .DolbyVisionRpu } else { .DolbyVisionEnhancementLayer }
+        let tag = if ut == NAL_UNSPEC62 { "dovi_rpu" } else { "dovi_el" }
+        dec_attach_raw_sd(mut dec, kind, tag, nal.rbsp.view_of())?
+        return
+    }
+    if ut == NAL_VPS {
+        let v = parse_vps(nal.rbsp.view_of(), dec.config.limits)?
+        dec_finish_picture(mut dec, mut out, mut out_budget)?
+        let id = v.id.to_u64()
+        dec.vps[id] = .Some(move v)
+        return
+    }
+    if ut == NAL_SPS {
+        if nal.layer_id > 0 {
+            // Non-base MV-HEVC layer SPS; inter-layer decoding is unsupported (fail on VCL slice).
+            return
+        }
+        let s = parse_sps(nal.rbsp.view_of(), dec.config.limits)?
+        dec_finish_picture(mut dec, mut out, mut out_budget)?
+        let id = s.id
+        let changed = match dec.sps[id.to_u64()] {
+            .Some(prev) => dec_sps_coding_changed(prev, s)
+            .None => false
+        }
+        if changed {
+            for slot in mut dec.dpb.slots {
+                slot.ref_kind = REF_UNUSED
+            }
+            dpb_flush_budgeted(mut dec.dpb, mut out, mut out_budget)?
+            dec.poc_state.first_pic_in_seq = true
+        }
+        dec.sps[id.to_u64()] = .Some(move s)
+        dec.active_sps_id = .Some(id)
+        return
+    }
+    if ut == NAL_PPS {
+        if nal.layer_id > 0 {
+            return
+        }
+        let p = parse_pps(nal.rbsp.view_of(), dec.sps.view_of(), dec.config.limits)?
+        dec_finish_picture(mut dec, mut out, mut out_budget)?
+        let id = p.id.to_u64()
+        dec.pps[id] = .Some(move p)
+        return
+    }
+    if ut == NAL_PREFIX_SEI {
+        let info = parse_sei(nal.rbsp.view_of(), false, dec.sps.view_of(), dec.active_sps_id, dec.config.limits)?
+        check_side_data_batch_fit(dec.pending_side_data.view_of(), info.side_data.view_of(), dec.config.limits)?
+        dec_finish_picture(mut dec, mut out, mut out_budget)?
+        if info.alternative_transfer is .Some(tr) {
+            dec.pending_alt_transfer = .Some(tr)
+        }
+        if info.recovery_point is .Some(rp) {
+            dec.pending_recovery_point = .Some(rp)
+        }
+        for i in 0..info.side_data.len() {
+            dec.pending_side_data.push(media.core.SideData {
+                kind: info.side_data[i].kind
+                tag: info.side_data[i].tag.clone()
+                data: info.side_data[i].data.clone()
+            })
+        }
+        dec.last_sei = .Some(move info)
+        return
+    }
+    if ut == NAL_SUFFIX_SEI {
+        let info = parse_sei(nal.rbsp.view_of(), true, dec.sps.view_of(), dec.active_sps_id, dec.config.limits)?
+        dec_attach_suffix_sd(mut dec, info.side_data.view_of())?
+        dec.last_sei = .Some(move info)
+        return
+    }
+    if ut == NAL_AUD || ut == NAL_EOS || ut == NAL_EOB {
+        dec_finish_picture(mut dec, mut out, mut out_budget)?
+        if ut == NAL_EOS || ut == NAL_EOB {
+            dpb_flush_budgeted(mut dec.dpb, mut out, mut out_budget)?
+            dec.poc_state.first_pic_in_seq = true
+        }
+        return
+    }
+    if !is_vcl_nal(ut) {
+        return
+    }
+    // Honest boundary: non-zero `nuh_layer_id` (MV-HEVC enhancement / dependent views) is not decoded.
+    if nal.layer_id > 0 {
+        fail .Unsupported
+    }
+
+    let prev_indep: Option<SliceHeader> = match dec.cur_fs {
+        .Some(fs_ref) => fs_ref.last_indep_hdr.clone()
+        .None => .None
+    }
+    let parsed_res = try {
+        parse_slice_header(nal.rbsp.view_of(), ut, dec.sps.view_of(), dec.pps.view_of(), prev_indep, dec.config.limits)?
+    }
+    let parsed = match parsed_res {
+        .Ok(p) => p
+        .Err(e) => {
+            if dec.cur_pic.is_some() && !nal.rbsp.is_empty() && (nal.rbsp[0] & 0x80) == 0 {
+                dec_clear_current(mut dec)
+            }
+            fail e
+        }
+    }
+    let hdr = parsed.0
+    let sps = parsed.1
+    let pps = parsed.2
+
+    let need_new = hdr.first_slice_segment_in_pic_flag || dec.cur_pic.is_none()
+    if need_new {
+        if hdr.dependent_slice_segment_flag || !hdr.first_slice_segment_in_pic_flag {
+            if !hdr.first_slice_segment_in_pic_flag && dec.cur_pic.is_none() {
+                if dec.cur_skip_rasl && is_rasl_nal(ut) {
+                    return
+                }
+                fail .Malformed
+            }
+            fail .Malformed
+        }
+        // Validate unsupported tools and SPS/PPS footprint BEFORE mutating DPB, POC, or pending SEI.
+        let pending_sd_bytes = side_data_used_bytes(dec.pending_side_data.view_of(), dec.config.limits.max_side_data_bytes)?
+        let est_pic_bytes = pic_check_sps_pps_limits(sps, pps, pending_sd_bytes, dec.config.limits)?
+        let tm = build_tile_map(sps, pps)?
+
+        // Finish any prior picture and stage POC derivation on a copy before committing.
+        let staged_poc = dec.poc_state
+        let poc_res = poc_derive(mut staged_poc, ut, nal.temporal_id(), hdr.pic_order_cnt_lsb, sps.max_poc_lsb())
+        hdr.poc = poc_res.0
+        hdr.no_rasl_output_flag = poc_res.1
+
+        // Check DPB budget (post-finish and post-IRAP flush) before consuming pending side data.
+        dec_finish_picture(mut dec, mut out, mut out_budget)?
+        dpb_handle_irap_before_pic(mut dec.dpb, hdr, mut out, mut out_budget)?
+
+        // Discard undecodable RASL pictures associated with an IRAP that had `NoRaslOutputFlag == true`.
+        let is_rasl = is_rasl_nal(ut)
+        let skip_rasl = is_rasl && dec.poc_state.irap_no_rasl_output
+        if skip_rasl {
+            dec.poc_state = staged_poc
+            dec.cur_skip_rasl = true
+            dec.pending_side_data.clear()
+            dec.pending_alt_transfer = .None
+            dec.pending_recovery_point = .None
+            return
+        }
+        dec.cur_skip_rasl = false
+
+        // Snapshot `ref_kind` so a rejected oversized frame leaves prior DPB reference marks intact.
+        let old_len = dec.dpb.slots.len()
+        let old_kinds: [u8; 32] = [REF_UNUSED; 32]
+        for i in 0..old_len {
+            if i < 32 { old_kinds[i] = dec.dpb.slots[i].ref_kind }
+        }
+        let _ = dpb_apply_rps(mut dec.dpb, hdr, sps)
+        // If retained references alone already exceed `max_output_bytes`, restore `ref_kind` before bumping.
+        let kept_refs_bytes: u64 = 0
+        let refs_overflow = false
+        for i in 0..dec.dpb.slots.len() {
+            if dec.dpb.slots[i].ref_kind != REF_UNUSED {
+                match (try { checked_add_u64(kept_refs_bytes, dec.dpb.slots[i].mem_bytes)? }) {
+                    .Ok(v) => { kept_refs_bytes = v }
+                    .Err(_) => { refs_overflow = true }
+                }
+            }
+        }
+        let min_total_ok = !refs_overflow && match (try { checked_add_u64(kept_refs_bytes, est_pic_bytes)? }) {
+            .Ok(v) => v <= dec.config.limits.max_output_bytes
+            .Err(_) => false
+        }
+        if !min_total_ok {
+            if dec.dpb.slots.len() == old_len {
+                let k: u64 = 0
+                for slot in mut dec.dpb.slots {
+                    if k < 32 { slot.ref_kind = old_kinds[k] }
+                    k += 1
+                }
+            }
+            fail .LimitExceeded
+        }
+        // Prune/bump per Annex C.5.2.2, then collect final post-compaction slot indices.
+        dpb_bump_before_pic(mut dec.dpb, sps, mut out, mut out_budget)?
+        let rps = dpb_apply_rps(mut dec.dpb, hdr, sps)
+        let proj_dpb = dpb_live_bytes(dec.dpb)
+        let bud_ok = match (try { checked_add_u64(proj_dpb, est_pic_bytes)? }) {
+            .Ok(v) => v <= dec.config.limits.max_output_bytes
+            .Err(_) => false
+        }
+        if !bud_ok {
+            if dec.dpb.slots.len() == old_len {
+                let k: u64 = 0
+                for slot in mut dec.dpb.slots {
+                    if k < 32 { slot.ref_kind = old_kinds[k] }
+                    k += 1
+                }
+            }
+            fail .LimitExceeded
+        }
+
+        // Commit POC state and consume pending SEI/side data.
+        dec.poc_state = staged_poc
+        dec.active_sps_id = .Some(sps.id)
+        let color = sps.color_descriptor()
+        if dec.pending_alt_transfer is .Some(tr) {
+            color.transfer = tr
+            dec.pending_alt_transfer = .None
+        }
+        let sd = std.mem.take(mut dec.pending_side_data)
+        let is_recovery = dec.pending_recovery_point.is_some()
+        dec.pending_recovery_point = .None
+
+        let pid = dec.dpb.next_pic_id
+        dec.dpb.next_pic_id += 1
+        let seq = dec.dpb.next_seq_order
+        dec.dpb.next_seq_order += 1
+        let pic = pic_alloc(sps, pid, seq, timing, color, move sd, est_pic_bytes, proj_dpb, dec.config.limits)?
+        pic.poc = hdr.poc
+        pic.ref_kind = REF_SHORT_TERM
+        pic.needed_for_output = hdr.pic_output_flag && !skip_rasl
+        pic.is_rasl = is_rasl
+        pic.keyframe = is_irap_nal(ut) || is_recovery
+        pic.picture_type = match hdr.slice_type {
+            .I => .Intra
+            .P => .Predicted
+            .B => .Bipredicted
+        }
+        let fs = fs_alloc(sps, pps, move tm)
+        dec.cur_pic = .Some(move pic)
+        dec.cur_fs = .Some(move fs)
+        dec.cur_sps = .Some(sps.clone())
+        dec.cur_pps = .Some(pps.clone())
+        dec.cur_hdr = .Some(hdr.clone())
+        dec.cur_rps = .Some(move rps)
+    } else {
+        // Continuation slice must share PPS, SPS, and NAL unit type with the open picture (H.265 §7.4.7.1).
+        let .Some(prev) = dec.cur_hdr else { dec_clear_current(mut dec); fail .Malformed }
+        let .Some(cur_sps) = dec.cur_sps else { dec_clear_current(mut dec); fail .Malformed }
+        let .Some(cur_pps) = dec.cur_pps else { dec_clear_current(mut dec); fail .Malformed }
+        if pps.id != cur_pps.id || sps.id != cur_sps.id || hdr.unit_type != prev.unit_type {
+            dec_clear_current(mut dec)
+            fail .Malformed
+        }
+        hdr.poc = prev.poc
+        hdr.no_rasl_output_flag = prev.no_rasl_output_flag
+        sps = cur_sps.clone()
+        pps = cur_pps.clone()
+    }
+
+    // Enforce slice count limit before taking `cur_pic`/`cur_fs`.
+    if dec.cur_fs is .Some(f_ref) {
+        let max_slices = sps.pic_size_in_ctbs().to_u64() + 16
+        let cap = if max_slices < dec.config.limits.max_index_entries { max_slices } else { dec.config.limits.max_index_entries }
+        if f_ref.slices.len() >= 65_535 || f_ref.slices.len() >= cap {
+            dec_clear_current(mut dec)
+            fail .LimitExceeded
+        }
+    } else {
+        dec_clear_current(mut dec)
+        fail .Malformed
+    }
+
+    let .Some(pic) = std.mem.take(mut dec.cur_pic) else { dec_clear_current(mut dec); fail .Malformed }
+    let .Some(fs) = std.mem.take(mut dec.cur_fs) else { dec_clear_current(mut dec); fail .Malformed }
+    let sid = fs.slices.len().to_u16()
+    fs.slices.push(SliceFilterInfo {
+        deblock_disabled: hdr.deblocking_filter_disabled_flag
+        beta_offset_div2: hdr.beta_offset_div2
+        tc_offset_div2: hdr.tc_offset_div2
+        lf_across_slices: hdr.loop_filter_across_slices_enabled_flag
+        sao_luma: hdr.sao_luma_flag
+        sao_chroma: hdr.sao_chroma_flag
+    })
+    if hdr.slice_type is .B {
+        pic.picture_type = .Bipredicted
+    } else if (hdr.slice_type is .P) && !(pic.picture_type is .Bipredicted) {
+        pic.picture_type = .Predicted
+    }
+
+    let rps_ref = match dec.cur_rps {
+        .Some(r) => r
+        .None => RpsSlots {}
+    }
+    let lists = dpb_build_ref_lists(hdr, rps_ref)
+    let ref_l0 = lists.0
+    let ref_l1 = lists.1
+
+    let dec_res = try {
+        decode_slice_data(nal.rbsp.view_of(), hdr, sps, pps, dec.dpb, ref_l0.view_of(), ref_l1.view_of(), sid, mut pic, mut fs)?
+    }
+    match dec_res {
+        .Ok(_) => {
+            dec.cur_pic = .Some(move pic)
+            dec.cur_fs = .Some(move fs)
+        }
+        .Err(e) => {
+            dec_clear_current(mut dec)
+            fail e
+        }
+    }
+}
+
+priv fn dec_finish_picture(
+    mut dec: Decoder,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) fails { media.core.Error } {
+    dec.cur_skip_rasl = false
+    dec.cur_rps = .None
+    let .Some(pic) = std.mem.take(mut dec.cur_pic) else { return }
+    let .Some(fs) = std.mem.take(mut dec.cur_fs) else { dec_clear_current(mut dec); return }
+    let .Some(_hdr) = std.mem.take(mut dec.cur_hdr) else { dec_clear_current(mut dec); return }
+    let .Some(sps) = std.mem.take(mut dec.cur_sps) else { dec_clear_current(mut dec); return }
+    let .Some(pps) = std.mem.take(mut dec.cur_pps) else { dec_clear_current(mut dec); return }
+    deblock_frame(mut pic, fs, sps, pps)
+    sao_frame(mut pic, fs, sps, pps)
+    dpb_insert_picture(mut dec.dpb, move pic, sps, mut out, mut out_budget)?
+}
