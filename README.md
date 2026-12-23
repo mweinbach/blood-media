@@ -1,2 +1,63 @@
 # blood-media
 
+An all-in-one, **pure-Blood native** media toolkit — a clean-room, memory-safe, zero-C-FFI rewrite of FFmpeg's container, codec, HDR, spatial audio, filter, and pipeline stack.
+
+Build it as:
+- A single native **`blood-media` CLI** binary
+- A pure-Blood library (`media` or individual `media.*` packages, `caps: []`)
+- A C11 shared library (`--emit cdylib --emit-header`) or static archive (`--emit staticlib`) via `media.cabi`
+- A WebAssembly module (`--target wasm32-unknown-unknown --emit cdylib`) via `media.cabi` (requires Clang 19+ / `wasm-ld`; see [docs/PLATFORMS.md](docs/PLATFORMS.md))
+
+> **Status:** Early workspace scaffold (`0.1.0-dev`), prepared for parallel implementation by an agent swarm. Run `blood run blood_media.main -- summary` (or `blood-media summary`) for live, honest counts of planned vs. implemented formats.
+
+## Design goals
+
+- **Pure Blood & portable:** Zero `unsafe`, zero C/C++/Rust codec dependencies, `caps: []` across the entire media core. Runs identically across Linux, macOS, Windows (experimental in Blood 0.x), Apple mobile/spatial targets, Android, and WebAssembly.
+- **Every format, classic to 2026:** MP4/MOV/fMP4, Matroska/WebM, MPEG-TS/M2TS/PS, Ogg, WAV/RF64/BW64, AVI, AIFF/CAF, FLV/Enhanced RTMP, MXF, ASF, IAMF, FLAC/WavPack/DSF/DFF, HLS/DASH; video from raw/MPEG-1/2/4/ProRes/DNxHR/FFV1/VP8/VP9/H.264 to **HEVC (incl. MV-HEVC), VVC, AV1, and AV2 v1.0.0**; audio from PCM/DSD/FLAC/ALAC/MP3/Vorbis/AAC/xHE-AAC/Opus to **AC-3/E-AC-3/TrueHD/AC-4, DTS/DTS-HD MA, and MPEG-H 3D**; still/HDR images (PNG/APNG, JPEG/Ultra HDR, J2K/HTJ2K, JPEG XL, WebP, TIFF, OpenEXR, DPX, QOI, AVIF/AVIF2/HEIC); text & bitmap subtitles.
+- **First-class HDR:** Static HDR10 (ST 2086 + CLLI), HLG, **HDR10+ (ST 2094-40)** & HDR10+ Advanced, **Dolby Vision** (`dvcC`/`dvvC`/`dvwC`, profiles 5/7/8/9/10/20, RPU, MEL/FEL, DV2 signaling), **Eclipsa Video (SMPTE ST 2094-50:2026)**, SL-HDR (ST 2094-20), HDR Vivid (CUVA), **ISO/TS 21496-1 gain maps**, and AFGS1/H.274/AV1 film grain — carried end-to-end as `SideData` and never silently dropped.
+- **High-quality & spatial audio:** High-resolution PCM/DSD, polyphase Kaiser-windowed sinc resampling, noise-shaped dithering, ITU-R BS.1770 / EBU R128 loudness, **IAMF v1.1/v2.0 (Eclipsa Audio)**, **OAR v1.0**, Ambisonics (FOA/HOA), ADM/BWF & S-ADM, Atmos/JOC/TrueHD & DTS:X metadata/beds, VBAP/DBAP panning, and SOFA HRTF binaural rendering.
+- **Safe on untrusted input:** Explicit `media.core.Limits` on every parser/decoder, Blood checked arithmetic by default, and mandatory differential-oracle + fuzz testing.
+
+## Quick start
+
+Requires the latest [Blood](https://github.com/anomalyco/blood) toolchain and Clang 16+ (plus `lld` on Linux x86-64 for Blood `0.0.19` and `wasm-ld`; Clang 19+ is needed for `wasm32-unknown-unknown`).
+
+```sh
+# Check, test, and lint the workspace
+blood check
+blood test
+blood lint
+
+# Build the CLI binary
+blood build blood_media.main -o build/blood-media
+./build/blood-media summary
+./build/blood-media probe sample.mkv --json
+./build/blood-media formats --implemented
+./build/blood-media codecs video
+
+# Build the C11 shared library + generated header
+blood build media.cabi --emit cdylib \
+  --emit-header include/generated/blood_media.h \
+  -o build/libblood_media.so
+
+# Build a static archive (Linux ELF / Apple arm64)
+blood build media.cabi --emit staticlib -o build/libblood_media.a
+```
+
+## Documentation
+
+| Document | Purpose |
+|---|---|
+| [AGENTS.md](AGENTS.md) | Repository routing, invariants, and contributor quick reference |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Workspace DAG, capability boundaries, I/O effects, `SideData`, `Limits`, C-ABI |
+| [docs/FORMATS.md](docs/FORMATS.md) | Complete container, codec, HDR, spatial, image, subtitle, and filter roadmap |
+| [docs/HDR_AND_COLOR.md](docs/HDR_AND_COLOR.md) | HDR metadata, Dolby Vision, tone mapping, gain maps, and proprietary boundaries |
+| [docs/AUDIO_AND_SPATIAL.md](docs/AUDIO_AND_SPATIAL.md) | Resampling, loudness, IAMF/OAR, Ambisonics, ADM, Atmos/DTS:X, and binaural HRTF |
+| [docs/TESTING_AND_CONFORMANCE.md](docs/TESTING_AND_CONFORMANCE.md) | Differential oracle verification, fuzzing, `Limits`, and SIMD kernel parity |
+| [docs/SWARM_PLAYBOOK.md](docs/SWARM_PLAYBOOK.md) | Wave-by-wave swarm plan, worker slices, ownership rules, and brief templates |
+| [docs/PLATFORMS.md](docs/PLATFORMS.md) | Cross-compilation targets, toolchain notes, and C/WASM/Blood embedding |
+
+## Notice on pre-alpha Blood & licensing classes
+
+- Blood itself is pre-alpha (`0.x`) with no backward-compatibility guarantees before 1.0, and its built-in cryptography/TLS is unaudited (`std.crypto.md5` is used here strictly for non-security media integrity checks like `framemd5` and FLAC MD5).
+- Each format in `media.registry` and [docs/FORMATS.md](docs/FORMATS.md) carries an explicit `LicenseClass` (`open-royalty-free`, `open-standard`, `patent-encumbered`, `proprietary-spec`) so users know the exact specification and patent status of any codec they ship.
