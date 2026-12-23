@@ -1,0 +1,384 @@
+/// DTS-HD High Resolution Audio (`XBR` — Extended Bit Rate) parser and subband-residual decoder
+/// (ETSI TS 102 114 V1.6.1 §6.3, Tables 6-12..6-16).
+///
+/// Implemented clean-room from the public ETSI TS 102 114 specification with zero `unsafe`,
+/// zero C FFI, and `caps: []`. XBR carries up to 4 channel sets of residual subband samples
+/// (using the lossless quantization step-size table `STEP_SIZE_LOSSLESS_Q22` regardless of core
+/// `RATE`) that are summed into core, `X96` (bands 32..64), `XCH`, or `XXCH` subband buffers
+/// prior to sum/difference unmixing and QMF synthesis.
+namespace media.audio.dts
+
+/// Maximum channel sets per XBR frame (2-bit `nuNumChSetsInXBR - 1`).
+pub const XBR_MAX_CHANNEL_SETS: u64 = 4
+
+/// Maximum channels per XBR channel set (3-bit `nXBRCh - 1`).
+pub const XBR_MAX_CHSET_CHANNELS: u64 = 8
+
+/// Parsed XBR frame header and all channel-set sub-headers (Tables 6-12 & 6-13).
+@derive(Eq, Show)
+pub struct XbrHeader {
+    /// Header length in bytes from `SYNC_XBR` through `nCRC16HeaderXBR` inclusive (`7..=64`).
+    pub header_size: u8
+    /// Number of channel sets in this XBR frame (`1..=4`).
+    pub num_channel_sets: u8
+    /// Byte size of each channel set's payload (`1..=16384`).
+    pub channel_set_sizes: Vec<u16>
+    /// True when core/extension `TMODE` transient flags select pre/post scale factors in XBR.
+    pub tmode_flag: bool
+    /// Number of coded channels (`1..=8`) in each channel set.
+    pub channel_counts: Vec<u8>
+    /// Active subband counts `active_bands[cs][ch]` (`1..=64`, starting from subband 0).
+    pub active_bands: Vec<Vec<u8>>
+    /// Total XBR frame byte size (`header_size + sum(channel_set_sizes)`).
+    pub total_size: u64
+}
+
+/// Decodes one isolated XBR channel set's subframes (returning flat `[ch][sb * total_blocks + t]`)
+/// and adds them into `target_lo` (bands `0..32`) and optional `target_hi` (bands `32..64` for X96).
+priv struct XbrChannelSetSlice {
+    priv offset: u64
+    priv size: u64
+    priv num_channels: u8
+    priv active_bands: Vec<u8>
+    priv tmode_flag: bool
+}
+
+/// Parses and CRC-16-verifies an XBR frame header at `data[offset..]` (ETSI TS 102 114 §6.3.5–6.3.6).
+pub fn parse_xbr_header(
+    data: [u8],
+    offset: u64,
+    limits: media.core.Limits,
+) -> XbrHeader fails { media.core.Error } {
+    if offset > data.len() || data.len() - offset < 8 {
+        fail .Truncated
+    }
+    let avail = data.len() - offset
+    media.core.check_byte_limit(avail, limits.max_packet_bytes)?
+    if std.bytes.load_u32_be(data, offset) != SYNC_XBR {
+        fail .Malformed
+    }
+    let pos = media.bitstream.BitPos.at_byte(offset + 4)?
+    let header_size = read_u8_bits(data, mut pos, 6)? + 1
+    let hsz = header_size.to_u64()
+    if hsz < 7 {
+        fail .Malformed
+    }
+    if hsz > avail {
+        fail .Truncated
+    }
+    // Per §6.3.5, CRC-16 covers nHeaderSizeXBR (offset + 4) through ByteAlignHeaderXBR inclusive.
+    let stored_crc = std.bytes.load_u16_be(data, offset + hsz - 2)
+    if !crc16_verify(data, offset + 4, offset + hsz - 2, stored_crc) {
+        fail .ChecksumMismatch
+    }
+    let hdr_end_bit = (offset + hsz - 2) * 8
+    let num_channel_sets = read_u8_bits(data, mut pos, 2)? + 1
+    let ncs = num_channel_sets.to_u64()
+    if pos.bit_offset + ncs * 14 + 1 > hdr_end_bit {
+        fail .Malformed
+    }
+    let channel_set_sizes = Vec.with_capacity<u16>(ncs)
+    let total_size = hsz
+    for _ in 0..ncs {
+        let fsz = read_u16_bits(data, mut pos, 14)? + 1
+        total_size += fsz.to_u64()
+        channel_set_sizes.push(fsz)
+    }
+    let tmode_flag = read_bool_bit(data, mut pos)?
+    let channel_counts = Vec.with_capacity<u8>(ncs)
+    let active_bands = Vec.with_capacity<Vec<u8>>(ncs)
+    let total_ch: u64 = 0
+    for _ in 0..ncs {
+        if pos.bit_offset + 5 > hdr_end_bit {
+            fail .Malformed
+        }
+        let nch = read_u8_bits(data, mut pos, 3)? + 1
+        let bits_max_sb = read_u8_bits(data, mut pos, 2)? + 5
+        total_ch += nch.to_u64()
+        if total_ch > limits.max_channels.to_u64() {
+            fail .LimitExceeded
+        }
+        if pos.bit_offset + nch.to_u64() * bits_max_sb.to_u64() > hdr_end_bit {
+            fail .Malformed
+        }
+        let ab = Vec.with_capacity<u8>(nch.to_u64())
+        for _ in 0..nch.to_u64() {
+            let count = read_u16_bits(data, mut pos, bits_max_sb)? + 1
+            if count > 64 {
+                fail .Malformed
+            }
+            ab.push(count.to_u8())
+        }
+        channel_counts.push(nch)
+        active_bands.push(move ab)
+    }
+    if pos.bit_offset > hdr_end_bit {
+        fail .Malformed
+    }
+    if total_size > avail {
+        fail .Truncated
+    }
+    XbrHeader {
+        header_size
+        num_channel_sets
+        channel_set_sizes: move channel_set_sizes
+        tmode_flag
+        channel_counts: move channel_counts
+        active_bands: move active_bands
+        total_size
+    }
+}
+
+/// Returns the isolated byte range descriptor for XBR channel set `cs_index`.
+priv fn xbr_channel_set_slice(
+    xbr: XbrHeader,
+    xbr_offset: u64,
+    cs_index: u64,
+) -> Option<XbrChannelSetSlice> {
+    if cs_index >= xbr.num_channel_sets.to_u64() {
+        return .None
+    }
+    let off = xbr_offset + xbr.header_size.to_u64()
+    for i in 0..cs_index {
+        off += xbr.channel_set_sizes[i].to_u64()
+    }
+    let ab = Vec.with_capacity<u8>(xbr.active_bands[cs_index].len())
+    for k in 0..xbr.active_bands[cs_index].len() {
+        ab.push(xbr.active_bands[cs_index][k])
+    }
+    .Some(XbrChannelSetSlice {
+        offset: off
+        size: xbr.channel_set_sizes[cs_index].to_u64()
+        num_channels: xbr.channel_counts[cs_index]
+        active_bands: move ab
+        tmode_flag: xbr.tmode_flag
+    })
+}
+
+/// Reads `count` (`1..=8`) quantized XBR residual integers (block-coded `1..=7` or linear `8..=26`).
+priv fn read_xbr_quant_samples(
+    abits: u8,
+    count: u64,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    mut out: [i32; 8],
+) fails { media.core.Error } {
+    if abits == 0 {
+        for m in 0..count { out[m] = 0 }
+        return
+    }
+    if abits <= 7 {
+        let levels = BLOCK_CODE_LEVELS[(abits - 1).to_u64()]
+        let bits = BLOCK_CODE_BITS[(abits - 1).to_u64()]
+        let nblocks = (count + 3) / 4
+        let dst: u64 = 0
+        for _ in 0..nblocks {
+            let code = read_u32_bits(data, mut pos, bits)?
+            let quad = decode_block_code(code, levels)?
+            for k in 0..4u64 {
+                if dst < count {
+                    out[dst] = quad[k]
+                    dst += 1
+                }
+            }
+        }
+        return
+    }
+    let bw = abits - 3
+    for m in 0..count {
+        out[m] = read_i32_signed(data, mut pos, bw)?
+    }
+}
+
+/// Unpacks one XBR channel set across all `ssc_list.len()` subframes and adds its reconstructed
+/// residual subband samples into `target_lo[ch][sb * total_blocks + t]` (`sb < 32`) and, when
+/// `has_target_hi` is true, into `target_hi[ch][sb * total_blocks + t]` (`32 <= sb < 64`).
+///
+/// `shuff_is_7bit[ch]` selects `RMS_SCALE_7` (`SHUFF == 6`) vs `RMS_SCALE_6` (Table 6-14).
+/// `tmode_flat` stores `[sf * target_nch * 32 + ch * 32 + sb]` when `tmode_flag` is true.
+/// Updates `eff_active_lo[ch]` so QMF synthesis covers any upper subbands activated by XBR.
+priv fn apply_xbr_channel_set(
+    cs_slice: [u8],
+    tmode_flag: bool,
+    xbr_nch: u64,
+    active_bands: [u8],
+    shuff_is_7bit: [bool],
+    tmode_flat: [u8],
+    target_nch: u64,
+    ssc_list: [u8],
+    psc_list: [u8],
+    aspf: bool,
+    total_blocks: u64,
+    mut target_lo: Vec<Vec<f64>>,
+    has_target_hi: bool,
+    mut target_hi: Vec<Vec<f64>>,
+    mut eff_active_lo: Vec<u8>,
+) fails { media.core.Error } {
+    if xbr_nch > target_nch || xbr_nch > shuff_is_7bit.len() || xbr_nch > active_bands.len()
+        || xbr_nch > target_lo.len() || xbr_nch > eff_active_lo.len()
+        || (has_target_hi && xbr_nch > target_hi.len())
+    {
+        fail .Malformed
+    }
+    let max_allowed_sb: u64 = if has_target_hi { 64 } else { 32 }
+    for ch in 0..xbr_nch {
+        let ab = active_bands[ch].to_u64()
+        if ab == 0 || ab > max_allowed_sb {
+            fail .Malformed
+        }
+    }
+    let pos = media.bitstream.BitPos.new()
+    let inv_q22 = 1.0 / 4_194_304.0
+    let block_off: u64 = 0
+    for sf in 0..ssc_list.len() {
+        let ssc = ssc_list[sf].to_u64()
+        let psc = psc_list[sf].to_u64()
+        if psc > 7 {
+            fail .Malformed
+        }
+        let sf_blocks = ssc * 8 + psc
+        if block_off + sf_blocks > total_blocks {
+            fail .Malformed
+        }
+        // Table 6-14: nNumABITSbits[ch] = ExtractBits(2) + 2 (2..=5 bits).
+        let num_abits_bits = Vec.with_capacity<u8>(xbr_nch)
+        for _ in 0..xbr_nch {
+            num_abits_bits.push(read_u8_bits(cs_slice, mut pos, 2)? + 2)
+        }
+        // Unpack ABITSH.
+        let abitsh = Vec.with_capacity<u8>(xbr_nch * 64)
+        let scales_pre = Vec.with_capacity<u32>(xbr_nch * 64)
+        let scales_post = Vec.with_capacity<u32>(xbr_nch * 64)
+        for _ in 0..(xbr_nch * 64) {
+            abitsh.push(0)
+            scales_pre.push(0)
+            scales_post.push(0)
+        }
+        for ch in 0..xbr_nch {
+            let nb = active_bands[ch].to_u64()
+            let aw = num_abits_bits[ch]
+            for sb in 0..nb {
+                let ab = read_u8_bits(cs_slice, mut pos, aw)?
+                if ab.to_u64() >= STEP_SIZE_LOSSLESS_Q22.len() {
+                    fail .Malformed
+                }
+                abitsh[ch * 64 + sb] = ab
+                if ab > 0 && sb < 32 {
+                    let needed = (sb + 1).to_u8()
+                    if needed > eff_active_lo[ch] {
+                        eff_active_lo[ch] = needed
+                    }
+                }
+            }
+        }
+        // Unpack nNumScalesbits[ch] (3 bits; 0 is invalid per §6.3.7.1).
+        let num_scale_bits = Vec.with_capacity<u8>(xbr_nch)
+        for _ in 0..xbr_nch {
+            let sw = read_u8_bits(cs_slice, mut pos, 3)?
+            if sw == 0 {
+                fail .Malformed
+            }
+            num_scale_bits.push(sw)
+        }
+        // Unpack pre-transient and (when tmode_flag && TMODE > 0) post-transient scale factors.
+        let tm_sf_base = sf * target_nch * 32
+        for ch in 0..xbr_nch {
+            let nb = active_bands[ch].to_u64()
+            let sw = num_scale_bits[ch]
+            let is_7bit = shuff_is_7bit[ch]
+            for sb in 0..nb {
+                let cell = ch * 64 + sb
+                if abitsh[cell] > 0 {
+                    let idx_pre = read_u8_bits(cs_slice, mut pos, sw)?.to_i32()
+                    let sc_pre = lookup_rms_scale(idx_pre, is_7bit)?
+                    scales_pre[cell] = sc_pre
+                    let tm: u8 = if tmode_flag && sb < 32 && tm_sf_base + ch * 32 + sb < tmode_flat.len() {
+                        tmode_flat[tm_sf_base + ch * 32 + sb]
+                    } else {
+                        0
+                    }
+                    if tm > 0 {
+                        let idx_post = read_u8_bits(cs_slice, mut pos, sw)?.to_i32()
+                        scales_post[cell] = lookup_rms_scale(idx_post, is_7bit)?
+                    } else {
+                        scales_post[cell] = sc_pre
+                    }
+                }
+            }
+        }
+        // Table 6-15: unpack residual audio codes across normal subsubframes (8 samples each).
+        for ssf in 0..ssc {
+            let t_off = block_off + ssf * 8
+            for ch in 0..xbr_nch {
+                let nb = active_bands[ch].to_u64()
+                for sb in 0..nb {
+                    let cell = ch * 64 + sb
+                    let ab = abitsh[cell]
+                    if ab > 0 {
+                        let qvals: [i32; 8] = [0; 8]
+                        read_xbr_quant_samples(ab, 8, cs_slice, mut pos, mut qvals)?
+                        let tm: u64 = if tmode_flag && sb < 32 && tm_sf_base + ch * 32 + sb < tmode_flat.len() {
+                            tmode_flat[tm_sf_base + ch * 32 + sb].to_u64()
+                        } else {
+                            0
+                        }
+                        let sc = if tm > 0 && ssf >= tm { scales_post[cell] } else { scales_pre[cell] }
+                        let gain = STEP_SIZE_LOSSLESS_Q22[ab.to_u64()].to_f64() * inv_q22 * sc.to_f64()
+                        if sb < 32 {
+                            let sbase = sb * total_blocks + t_off
+                            for m in 0..8u64 {
+                                target_lo[ch][sbase + m] = target_lo[ch][sbase + m] + qvals[m].to_f64() * gain
+                            }
+                        } else {
+                            let sbase = sb * total_blocks + t_off
+                            for m in 0..8u64 {
+                                target_hi[ch][sbase + m] = target_hi[ch][sbase + m] + qvals[m].to_f64() * gain
+                            }
+                        }
+                    }
+                }
+            }
+            if ssf == ssc - 1 || aspf {
+                if read_u16_bits(cs_slice, mut pos, 16)? != SYNC_DSYNC {
+                    fail .Malformed
+                }
+            }
+        }
+        // Optional partial subsubframe (termination frames, psc in 1..=7).
+        if psc > 0 {
+            let t_off = block_off + ssc * 8
+            for ch in 0..xbr_nch {
+                let nb = active_bands[ch].to_u64()
+                for sb in 0..nb {
+                    let cell = ch * 64 + sb
+                    let ab = abitsh[cell]
+                    if ab > 0 {
+                        let qvals: [i32; 8] = [0; 8]
+                        read_xbr_quant_samples(ab, psc, cs_slice, mut pos, mut qvals)?
+                        let tm: u8 = if tmode_flag && sb < 32 && tm_sf_base + ch * 32 + sb < tmode_flat.len() {
+                            tmode_flat[tm_sf_base + ch * 32 + sb]
+                        } else {
+                            0
+                        }
+                        let sc = if tm > 0 { scales_post[cell] } else { scales_pre[cell] }
+                        let gain = STEP_SIZE_LOSSLESS_Q22[ab.to_u64()].to_f64() * inv_q22 * sc.to_f64()
+                        let sbase = sb * total_blocks + t_off
+                        if sb < 32 {
+                            for m in 0..psc {
+                                target_lo[ch][sbase + m] = target_lo[ch][sbase + m] + qvals[m].to_f64() * gain
+                            }
+                        } else {
+                            for m in 0..psc {
+                                target_hi[ch][sbase + m] = target_hi[ch][sbase + m] + qvals[m].to_f64() * gain
+                            }
+                        }
+                    }
+                }
+            }
+            if read_u16_bits(cs_slice, mut pos, 16)? != SYNC_DSYNC {
+                fail .Malformed
+            }
+        }
+        block_off += sf_blocks
+    }
+}
