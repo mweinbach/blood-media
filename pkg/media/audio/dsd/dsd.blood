@@ -1,0 +1,514 @@
+/// DSD64–DSD1024 (1-bit PDM) audio decoder supporting LSB-first (`DsdLsbf`, e.g. DSF) and
+/// MSB-first (`DsdMsbf`, e.g. DSDIFF/DFF and WavPack DSD) streams, either decimated to PCM
+/// (`F32p`, `F64p`, `S24`, `S32`, etc.) via `media.resample.DsdDecimator` or passed through
+/// as raw planar `SampleFormat.Dsd1p` frames.
+namespace media.audio
+
+/// Standard 44.1 kHz-family DSD64 1-bit sample rate (2.8224 MHz).
+pub const DSD64_SAMPLE_RATE: u32 = 2_822_400
+
+/// Standard 44.1 kHz-family DSD128 1-bit sample rate (5.6448 MHz).
+pub const DSD128_SAMPLE_RATE: u32 = 5_644_800
+
+/// Standard 44.1 kHz-family DSD256 1-bit sample rate (11.2896 MHz).
+pub const DSD256_SAMPLE_RATE: u32 = 11_289_600
+
+/// Standard 44.1 kHz-family DSD512 1-bit sample rate (22.5792 MHz).
+pub const DSD512_SAMPLE_RATE: u32 = 22_579_200
+
+/// Standard 44.1 kHz-family DSD1024 1-bit sample rate (45.1584 MHz).
+pub const DSD1024_SAMPLE_RATE: u32 = 45_158_400
+
+/// Upper 1-bit sample rate supported by `DsdDecoder` (48 kHz-family DSD1024 = 49.152 MHz).
+pub const DSD_MAX_SAMPLE_RATE: u32 = 49_152_000
+
+/// Channel byte packing inside an input DSD packet.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DsdPacketLayout {
+    /// Planar channel blocks `[ch0 (N bytes)][ch1 (N bytes)]...` (Sony DSF).
+    Planar
+    /// Byte-interleaved `[ch0_b0, ch1_b0, ch0_b1, ch1_b1, ...]` (DSDIFF/DFF, WavPack DSD).
+    ByteInterleaved
+}
+
+/// Output mode selected for `DsdDecoder`.
+@derive(Copy, Eq, Show)
+pub enum DsdOutputMode {
+    /// Decimate 1-bit DSD to PCM (e.g. `F32p`, `F64p`, `S24`, `S32`) using `DsdDecimator`.
+    Pcm {
+        /// Target PCM `SampleFormat` (must not be `Unknown` or `Dsd1p`).
+        format: media.core.SampleFormat = .F32p
+        /// Target PCM sample rate in Hz (e.g. `352_800`, `176_400`, `88_200`, `44_100`).
+        /// `0` selects `352_800` for 44.1 kHz-family DSD (or `384_000` for 48 kHz-family DSD,
+        /// clamped so the decimation ratio stays in `8..=1024`).
+        sample_rate: u32 = 0
+        /// Optional 4th-order Butterworth ultrasonic lowpass cutoff in Hz (`0` disables).
+        ultrasonic_cutoff_hz: u32 = 0
+    }
+    /// Emit raw planar `SampleFormat.Dsd1p` frames without decimation (bit order preserved).
+    Passthrough
+}
+
+/// Configuration for opening a `DsdDecoder`.
+///
+/// Note on `media.core.Limits.max_sample_rate`: `Limits.default().max_sample_rate` is
+/// `768_000` Hz (for PCM). In `DsdOutputMode.Pcm`, `limits.max_sample_rate` bounds the
+/// **output** PCM sample rate while the 1-bit DSD input rate is bounded by `DSD_MAX_SAMPLE_RATE`
+/// (49.152 MHz). In `DsdOutputMode.Passthrough`, the emitted `AudioFrame.sample_rate` is the
+/// 1-bit DSD rate, so `limits.max_sample_rate` must cover it (see `dsd_limits`).
+@derive(Copy, Eq, Show)
+pub struct DsdDecodeOptions {
+    pub packet_layout: DsdPacketLayout = .Planar
+    pub output: DsdOutputMode = DsdOutputMode.Pcm {}
+}
+
+/// Stateful DSD64–DSD1024 decoder backed by `media.resample.DsdDecimator`.
+pub struct DsdDecoder {
+    priv codec: media.core.CodecId
+    priv bit_order: media.resample.DsdBitOrder
+    priv packet_layout: DsdPacketLayout
+    priv dsd_sample_rate: u32
+    priv layout: media.core.ChannelLayout
+    priv channels: u16
+    priv output_format: media.core.SampleFormat
+    priv out_sample_rate: u32
+    priv decimation: u16
+    priv passthrough: bool
+    priv seen_input: bool = false
+    priv decimator: Vec<media.resample.DsdDecimator>
+    priv limits: media.core.Limits
+}
+
+/// Returns `base` with `max_sample_rate` raised to at least `DSD_MAX_SAMPLE_RATE` (49.152 MHz)
+/// so DSD64–DSD1024 1-bit rates pass `media.core.Limits` checks in passthrough and container APIs.
+pub fn dsd_limits(base: media.core.Limits) -> media.core.Limits {
+    let rate = if base.max_sample_rate < DSD_MAX_SAMPLE_RATE {
+        DSD_MAX_SAMPLE_RATE
+    } else {
+        base.max_sample_rate
+    }
+    media.core.Limits { max_sample_rate: rate, ..base.clone() }
+}
+
+/// Maps `CodecId.DsdLsbf` / `CodecId.DsdMsbf` to `media.resample.DsdBitOrder`.
+pub fn dsd_bit_order(codec: media.core.CodecId) -> media.resample.DsdBitOrder fails { media.core.Error } {
+    match codec {
+        .DsdLsbf => .LsbFirst
+        .DsdMsbf => .MsbFirst
+        _ => fail .Unsupported
+    }
+}
+
+/// Returns the valid DSD-to-PCM decimation factor (power of two in `8..=1024`) for `dsd_rate` -> `pcm_rate`.
+pub fn dsd_decimation_factor(dsd_rate: u32, pcm_rate: u32) -> u16 fails { media.core.Error } {
+    if dsd_rate == 0 || pcm_rate == 0 || dsd_rate < pcm_rate || (dsd_rate % pcm_rate) != 0 {
+        fail .InvalidArgument
+    }
+    let ratio = dsd_rate / pcm_rate
+    match ratio {
+        8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 => ratio.to_u16()
+        _ => fail .InvalidArgument
+    }
+}
+
+/// Reverses the bit order within every byte of `src` (converting between LSB-first and MSB-first DSD).
+pub fn dsd_reverse_bits(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    for i in 0u64..src.len() {
+        out.push_byte(adsd_rev_byte(src[i]))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Opens a `DsdDecoder` for `codec` (`DsdLsbf` or `DsdMsbf`) and `dsd_sample_rate` (1-bit Hz).
+pub fn DsdDecoder.new(
+    codec: media.core.CodecId,
+    dsd_sample_rate: u32,
+    layout: media.core.ChannelLayout,
+    options: DsdDecodeOptions,
+    config: DecodeConfig,
+) -> DsdDecoder fails { media.core.Error } {
+    let bit_order = dsd_bit_order(codec)?
+    if dsd_sample_rate == 0 || dsd_sample_rate > DSD_MAX_SAMPLE_RATE || (dsd_sample_rate % 8) != 0 {
+        fail .InvalidArgument
+    }
+    let ch_u32 = layout.channels_checked()
+    if ch_u32 == 0 {
+        fail .InvalidArgument
+    }
+    if ch_u32 > config.limits.max_channels.to_u32() {
+        fail .LimitExceeded
+    }
+    let channels = ch_u32.to_u16()
+
+    match options.output {
+        .Passthrough => {
+            if dsd_sample_rate > config.limits.max_sample_rate {
+                fail .LimitExceeded
+            }
+            DsdDecoder {
+                codec
+                bit_order
+                packet_layout: options.packet_layout
+                dsd_sample_rate
+                layout
+                channels
+                output_format: .Dsd1p
+                out_sample_rate: dsd_sample_rate
+                decimation: 1
+                passthrough: true
+                decimator: []
+                limits: config.limits.clone()
+            }
+        }
+        .Pcm { format, sample_rate, ultrasonic_cutoff_hz } => {
+            if format is .Unknown | .Dsd1p {
+                fail .Unsupported
+            }
+            let target_rate = if sample_rate != 0 {
+                sample_rate
+            } else {
+                adsd_default_pcm_rate(dsd_sample_rate, config.limits.max_sample_rate)?
+            }
+            if target_rate > config.limits.max_sample_rate {
+                fail .LimitExceeded
+            }
+            let decimation = dsd_decimation_factor(dsd_sample_rate, target_rate)?
+            let dec_cfg = media.resample.DsdConfig {
+                bit_order
+                decimation
+                channels
+                out_sample_rate: target_rate
+                ultrasonic_cutoff_hz
+            }
+            let decimator = media.resample.DsdDecimator.new(dec_cfg, config.limits)?
+            DsdDecoder {
+                codec
+                bit_order
+                packet_layout: options.packet_layout
+                dsd_sample_rate
+                layout
+                channels
+                output_format: format
+                out_sample_rate: target_rate
+                decimation
+                passthrough: false
+                decimator: [move decimator]
+                limits: config.limits.clone()
+            }
+        }
+    }
+}
+
+/// Opens a `DsdDecoder` from a `media.core.StreamInfo`.
+pub fn DsdDecoder.from_stream(
+    stream: media.core.StreamInfo,
+    options: DsdDecodeOptions,
+    config: DecodeConfig,
+) -> DsdDecoder fails { media.core.Error } {
+    if !(stream.kind is .Audio) {
+        fail .InvalidArgument
+    }
+    let .Audio(params) = stream.params else {
+        fail .InvalidArgument
+    }
+    DsdDecoder.new(stream.codec, params.sample_rate, params.layout, options, config)?
+}
+
+/// Returns the configured codec (`DsdLsbf` or `DsdMsbf`).
+pub fn DsdDecoder.codec(d: DsdDecoder) -> media.core.CodecId { d.codec }
+
+/// Returns the bit order of the input DSD stream.
+pub fn DsdDecoder.bit_order(d: DsdDecoder) -> media.resample.DsdBitOrder { d.bit_order }
+
+/// Returns the input 1-bit DSD sampling frequency in Hz.
+pub fn DsdDecoder.dsd_sample_rate(d: DsdDecoder) -> u32 { d.dsd_sample_rate }
+
+/// Returns the input DSD byte rate (`dsd_sample_rate / 8`) in bytes/second per channel.
+pub fn DsdDecoder.dsd_byte_rate(d: DsdDecoder) -> u32 { d.dsd_sample_rate / 8 }
+
+/// Returns the output frame sample rate in Hz (PCM rate when decimating, 1-bit DSD rate on passthrough).
+pub fn DsdDecoder.output_sample_rate(d: DsdDecoder) -> u32 { d.out_sample_rate }
+
+/// Returns the output `SampleFormat`.
+pub fn DsdDecoder.output_format(d: DsdDecoder) -> media.core.SampleFormat { d.output_format }
+
+/// Returns the decimation ratio (`1` for passthrough, `8..=1024` for PCM decimation).
+pub fn DsdDecoder.decimation(d: DsdDecoder) -> u16 { d.decimation }
+
+/// Returns the linear-phase FIR group delay in output PCM samples (`0` for passthrough).
+pub fn DsdDecoder.latency_samples(d: DsdDecoder) -> u64 {
+    if !d.decimator.is_empty() {
+        d.decimator[0].latency_samples()
+    } else {
+        0
+    }
+}
+
+/// Resets internal FIR filter delay lines to neutral silence without reallocating lookup tables.
+pub fn DsdDecoder.reset(mut d: DsdDecoder) {
+    if !d.decimator.is_empty() {
+        d.decimator[0].reset()
+    }
+    d.seen_input = false
+}
+
+/// Decodes raw DSD bytes (`Planar` or `ByteInterleaved` per `DsdDecodeOptions`) into an `AudioFrame`.
+pub fn DsdDecoder.decode_bytes(
+    mut d: DsdDecoder,
+    data: [u8],
+) -> media.core.AudioFrame fails { media.core.Error } {
+    adsd_decode_inner(mut d, data, media.core.Timestamp {}, [])?
+}
+
+/// Decodes one DSD `Packet` into an `AudioFrame`, preserving timing (rescaled to output rate
+/// when decimating) and `SideData`.
+pub fn DsdDecoder.decode_packet(
+    mut d: DsdDecoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let sd = adsd_clone_side_data(packet.side_data.view_of(), d.limits)?
+    let out_timing = if d.passthrough {
+        packet.timing
+    } else {
+        adsd_rescale_timing(packet.timing, d.out_sample_rate)
+    }
+    adsd_decode_inner(mut d, packet.data.view_of(), out_timing, move sd)?
+}
+
+/// Flushes the internal FIR decimator delay lines with neutral silence and returns the final
+/// PCM `AudioFrame`, or `.None` in passthrough mode or when no samples remain.
+pub fn DsdDecoder.flush(mut d: DsdDecoder) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    if d.decimator.is_empty() || !d.seen_input {
+        return .None
+    }
+    let out_bps = d.output_format.bytes_per_sample().to_u64()
+    let eff_bps = if out_bps > 8 { out_bps } else { 8 }
+    let est_samples = adsd_add_u64(adsd_mul_u64(d.decimator[0].latency_samples(), 2)?, 4)?
+    if est_samples > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let est_bytes = adsd_mul_u64(adsd_mul_u64(est_samples, d.channels.to_u64())?, eff_bps)?
+    media.core.check_byte_limit(est_bytes, adsd_frame_cap(d.limits))?
+    let planar: Vec<Vec<f64>> = []
+    let emitted = d.decimator[0].flush(mut planar)?
+    d.seen_input = false
+    if emitted == 0 {
+        return .None
+    }
+    let frame = media.resample.frame_from_planar(
+        planar,
+        d.out_sample_rate,
+        d.output_format,
+        d.layout,
+        .Little,
+        media.core.Timestamp { time_base: media.core.Rational { num: 1, den: d.out_sample_rate.to_i64() } },
+        [],
+        d.limits,
+    )?
+    .Some(move frame)
+}
+
+priv fn adsd_frame_cap(limits: media.core.Limits) -> u64 {
+    if limits.max_frame_bytes < limits.max_output_bytes {
+        limits.max_frame_bytes
+    } else {
+        limits.max_output_bytes
+    }
+}
+
+priv fn adsd_decode_inner(
+    mut d: DsdDecoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), d.limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let ch = d.channels.to_u64()
+    if (data.len() % ch) != 0 {
+        fail .Truncated
+    }
+    let bytes_per_ch = data.len() / ch
+    let cap = adsd_frame_cap(d.limits)
+    media.core.check_byte_limit(data.len(), cap)?
+
+    // Validate all output/intermediate bounds BEFORE allocating `planes` or mutating `decimator`.
+    let bits: u64 = 0
+    if d.passthrough {
+        bits = adsd_mul_u64(bytes_per_ch, 8)?
+        if bits > std.u32.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+    } else {
+        if d.decimator.is_empty() {
+            fail .InvalidArgument
+        }
+        let dec_bytes = (d.decimation / 8).to_u64()
+        let max_out_samples = adsd_add_u64(bytes_per_ch / dec_bytes, 2)?
+        if max_out_samples > std.u32.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+        let out_bps = d.output_format.bytes_per_sample().to_u64()
+        let eff_bps = if out_bps > 8 { out_bps } else { 8 }
+        let max_out_bytes = adsd_mul_u64(adsd_mul_u64(max_out_samples, ch)?, eff_bps)?
+        media.core.check_byte_limit(max_out_bytes, cap)?
+    }
+
+    let planes: Vec<Vec<u8>> = Vec.with_capacity(ch)
+    match d.packet_layout {
+        .Planar => {
+            for c in 0u64..ch {
+                let start = c * bytes_per_ch
+                let v = Vec.with_capacity_u8(bytes_per_ch)
+                v.push_bytes(data[start..(start + bytes_per_ch)])
+                planes.push(move v)
+            }
+        }
+        .ByteInterleaved => {
+            for c in 0u64..ch {
+                let buf = std.bytes.Bytes.with_capacity(bytes_per_ch)
+                for i in 0u64..bytes_per_ch {
+                    buf.push_byte(data[i * ch + c])
+                }
+                planes.push(std.bytes.Bytes.into_vec(move buf))
+            }
+        }
+    }
+
+    if d.passthrough {
+        return media.core.AudioFrame {
+            sample_rate: d.dsd_sample_rate
+            sample_count: bits.to_u32()
+            format: .Dsd1p
+            layout: d.layout
+            planes: move planes
+            timing
+            side_data: move side_data
+        }
+    }
+
+    let planar: Vec<Vec<f64>> = []
+    let emitted = d.decimator[0].process(planes, mut planar)?
+    d.seen_input = true
+    let _ = emitted
+    media.resample.frame_from_planar(
+        planar,
+        d.out_sample_rate,
+        d.output_format,
+        d.layout,
+        .Little,
+        timing,
+        move side_data,
+        d.limits,
+    )?
+}
+
+priv fn adsd_default_pcm_rate(dsd_rate: u32, max_rate: u32) -> u32 fails { media.core.Error } {
+    // Prefer DXD (352.8 kHz for 44.1k family, 384 kHz for 48k family), stepping down to respect limits.
+    let base_target: u32 = if (dsd_rate % 44_100) == 0 {
+        352_800
+    } else if (dsd_rate % 48_000) == 0 {
+        384_000
+    } else {
+        dsd_rate / 8
+    }
+    let ratio = dsd_rate / base_target
+    let factor: u32 = 8
+    while factor < 1024 && (factor < ratio || (dsd_rate / factor) > max_rate) {
+        factor *= 2
+    }
+    if (dsd_rate % factor) != 0 {
+        fail .InvalidArgument
+    }
+    let out = dsd_rate / factor
+    if out == 0 || out > max_rate {
+        fail .LimitExceeded
+    }
+    out
+}
+
+priv fn adsd_rescale_timing(t: media.core.Timestamp, out_rate: u32) -> media.core.Timestamp {
+    let dst_tb = media.core.Rational { num: 1, den: out_rate.to_i64() }
+    if !t.time_base.is_positive() {
+        return media.core.Timestamp { time_base: dst_tb }
+    }
+    let pts: Option<i64> = match t.pts {
+        .Some(v) => adsd_try_rescale(v, t.time_base, dst_tb)
+        .None => .None
+    }
+    let dts: Option<i64> = match t.dts {
+        .Some(v) => adsd_try_rescale(v, t.time_base, dst_tb)
+        .None => .None
+    }
+    let duration: Option<i64> = match t.duration {
+        .Some(v) => adsd_try_rescale(v, t.time_base, dst_tb)
+        .None => .None
+    }
+    media.core.Timestamp { pts, dts, duration, time_base: dst_tb }
+}
+
+priv fn adsd_try_rescale(v: i64, src: media.core.Rational, dst: media.core.Rational) -> Option<i64> {
+    try {
+        .Some(media.core.rescale_ts(v, src, dst, .NearHalfUp)?)
+    } catch {
+        media.core.Error.LimitExceeded | media.core.Error.InvalidArgument
+        | media.core.Error.Eof | media.core.Error.Again | media.core.Error.Truncated
+        | media.core.Error.Malformed | media.core.Error.Unsupported | media.core.Error.ChecksumMismatch
+        | media.core.Error.BufferTooSmall | media.core.Error.NotFound | media.core.Error.Io
+        | media.core.Error.Canceled => .None
+    }
+}
+
+priv fn adsd_rev_byte(b: u8) -> u8 {
+    let x = ((b & 0xF0) >> 4) | ((b & 0x0F) << 4)
+    let y = ((x & 0xCC) >> 2) | ((x & 0x33) << 2)
+    ((y & 0xAA) >> 1) | ((y & 0x55) << 1)
+}
+
+priv fn adsd_add_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn adsd_mul_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        fail .LimitExceeded
+    }
+    a * b
+}
+
+priv fn adsd_clone_side_data(
+    items: [media.core.SideData],
+    limits: media.core.Limits,
+) -> Vec<media.core.SideData> fails { media.core.Error } {
+    if items.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let max_b = limits.max_side_data_bytes
+    let total: u64 = 0
+    for i in 0u64..items.len() {
+        let tl = items[i].tag.len()
+        let dl = items[i].data.len()
+        if tl > max_b || dl > max_b - tl {
+            fail .LimitExceeded
+        }
+        let item_b = tl + dl
+        if total > max_b - item_b {
+            fail .LimitExceeded
+        }
+        total += item_b
+    }
+    let out: Vec<media.core.SideData> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}

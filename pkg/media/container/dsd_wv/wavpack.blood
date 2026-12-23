@@ -1,0 +1,808 @@
+/// WavPack `.wv` container demuxer, muxer, block header parser, and `.wvc` pairing helpers.
+///
+/// Walks 32-byte `wvpk` block headers, groups multichannel `INITIAL_BLOCK`..`FINAL_BLOCK`
+/// sequences into single multi-channel `Packet`s, extracts `ID_MD5_CHECKSUM` (`0x26`),
+/// `ID_CHANNEL_INFO` (`0x0D`), `ID_SAMPLE_RATE` (`0x27`), and `ID_DSD_BLOCK` (`0x0E`) rate
+/// shifts, parses trailing APEv2 (`ApeTag.parse_footer`) and ID3v1 (`Id3Tag.parse_v1`) tags,
+/// and supports O(log n) `SeekTable` seeking.
+namespace media.container
+
+/// Exact length of a WavPack `wvpk` block header in bytes.
+pub const WVC_HEADER_LEN: u64 = 32
+
+priv const DSDWV_WV_FLAG_MONO: u32 = 0x0000_0004
+priv const DSDWV_WV_FLAG_HYBRID: u32 = 0x0000_0008
+priv const DSDWV_WV_FLAG_FLOAT: u32 = 0x0000_0080
+priv const DSDWV_WV_FLAG_INITIAL: u32 = 0x0000_0800
+priv const DSDWV_WV_FLAG_FINAL: u32 = 0x0000_1000
+priv const DSDWV_WV_FLAG_HAS_CSUM: u32 = 0x1000_0000
+priv const DSDWV_WV_FLAG_DSD: u32 = 0x8000_0000
+
+priv const DSDWV_WV_RATES: [u32; 16] = [
+    6_000, 8_000, 9_600, 11_025, 12_000, 16_000, 22_050, 24_000,
+    32_000, 44_100, 48_000, 64_000, 88_200, 96_000, 192_000, 0,
+]
+
+/// Opaque `SideData` tag used to preserve WavPack 16-byte `ID_MD5_CHECKSUM` digests.
+priv const DSDWV_WV_MD5_TAG: str = "wavpack.md5"
+
+/// Parsed 32-byte WavPack `wvpk` block header (40 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct WavPackBlockHeader {
+    pub ck_size: u32
+    pub version: u16
+    pub has_total_samples: bool
+    pub total_samples: u64
+    pub block_index: u64
+    pub block_samples: u32
+    pub flags: u32
+    pub crc: u32
+}
+
+/// Parses a 32-byte `wvpk` header starting at `at` in `data`.
+pub fn WavPackBlockHeader.parse_at(data: [u8], at: u64) -> WavPackBlockHeader fails { media.core.Error } {
+    if data.len() < at || data.len() - at < WVC_HEADER_LEN {
+        fail .Truncated
+    }
+    if !dsdwv_match_at(data, at, b"wvpk") {
+        fail .Malformed
+    }
+    let ck_size = std.bytes.load_u32_le(data, at + 4)
+    if ck_size < 24 || (ck_size & 1) != 0 {
+        fail .Malformed
+    }
+    let version = std.bytes.load_u16_le(data, at + 8)
+    if version < 0x0402 || version > 0x0410 {
+        fail .Unsupported
+    }
+    let bi_u8 = data[at + 10].to_u64()
+    let ts_u8 = data[at + 11].to_u64()
+    let ts_lo = std.bytes.load_u32_le(data, at + 12)
+    let (has_total, total) = if ts_lo == 0xFFFF_FFFF {
+        (false, 0u64)
+    } else {
+        (true, ts_lo.to_u64() + (ts_u8 << 32) - ts_u8)
+    }
+    WavPackBlockHeader {
+        ck_size
+        version
+        has_total_samples: has_total
+        total_samples: total
+        block_index: std.bytes.load_u32_le(data, at + 16).to_u64() | (bi_u8 << 32)
+        block_samples: std.bytes.load_u32_le(data, at + 20)
+        flags: std.bytes.load_u32_le(data, at + 24)
+        crc: std.bytes.load_u32_le(data, at + 28)
+    }
+}
+
+/// Total encoded byte length of this block (`ck_size + 8`).
+pub fn WavPackBlockHeader.total_bytes(h: WavPackBlockHeader) -> u64 { h.ck_size.to_u64() + 8 }
+
+/// Bytes per sample (`1..=4`).
+pub fn WavPackBlockHeader.bytes_per_sample(h: WavPackBlockHeader) -> u8 { ((h.flags & 3) + 1).to_u8() }
+
+/// Output channels carried by this block (`1` for mono, `2` for stereo/false stereo).
+pub fn WavPackBlockHeader.channels(h: WavPackBlockHeader) -> u16 {
+    if (h.flags & DSDWV_WV_FLAG_MONO) != 0 { 1 } else { 2 }
+}
+
+/// Base sample rate from the 4-bit header table (`0` = custom via `ID_SAMPLE_RATE`).
+pub fn WavPackBlockHeader.base_sample_rate(h: WavPackBlockHeader) -> u32 {
+    DSDWV_WV_RATES[((h.flags >> 23) & 0x0F).to_u64()]
+}
+
+/// True when `DSD_FLAG` is set.
+pub fn WavPackBlockHeader.is_dsd(h: WavPackBlockHeader) -> bool { (h.flags & DSDWV_WV_FLAG_DSD) != 0 }
+
+/// True when `FLOAT_DATA` is set.
+pub fn WavPackBlockHeader.is_float(h: WavPackBlockHeader) -> bool { (h.flags & DSDWV_WV_FLAG_FLOAT) != 0 }
+
+/// True when `HYBRID_FLAG` is set.
+pub fn WavPackBlockHeader.is_hybrid(h: WavPackBlockHeader) -> bool { (h.flags & DSDWV_WV_FLAG_HYBRID) != 0 }
+
+/// Indexed grouped packet span (one `INITIAL_BLOCK`..`FINAL_BLOCK` sequence, 32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct DsdwvWvGroup {
+    priv offset: u64
+    priv size: u64
+    priv block_index: u64
+    priv block_samples: u32
+}
+
+/// Pure in-memory WavPack `.wv` demuxer implementing `MemoryDemuxer` and `Demuxer`.
+pub struct WavPackDemuxer {
+    priv data: Vec<u8>
+    priv info: Info
+    priv options: DemuxOptions
+    priv first_header: WavPackBlockHeader
+    priv sample_rate: u32
+    priv is_dsd: bool
+    priv dsd_bit_rate: u32
+    priv md5: Option<[u8; 16]>
+    priv groups: Vec<DsdwvWvGroup>
+    priv seek_table: SeekTable
+    priv cur_group: u64
+}
+
+/// Returns the first audio block's parsed `WavPackBlockHeader`.
+pub fn WavPackDemuxer.first_header(d: WavPackDemuxer) -> WavPackBlockHeader { d.first_header }
+
+/// Returns the optional 16-byte `ID_MD5_CHECKSUM` extracted from the stream.
+pub fn WavPackDemuxer.md5(d: WavPackDemuxer) -> Option<[u8; 16]> { d.md5 }
+
+/// True when the stream carries DSD-in-WavPack audio.
+pub fn WavPackDemuxer.is_dsd(d: WavPackDemuxer) -> bool { d.is_dsd }
+
+/// Effective 1-bit DSD sampling frequency in Hz (`0` for PCM streams).
+pub fn WavPackDemuxer.dsd_bit_rate(d: WavPackDemuxer) -> u32 { d.dsd_bit_rate }
+
+/// Borrows the constructed `SeekTable`.
+pub fn WavPackDemuxer.seek_table(d: WavPackDemuxer) -> view SeekTable { d.seek_table }
+
+impl MemoryDemuxer for WavPackDemuxer {
+    fn from_bytes(data: [u8], options: DemuxOptions) -> WavPackDemuxer fails { media.core.Error } {
+        if data.is_empty() {
+            fail .Truncated
+        }
+        media.core.check_byte_limit(data.len(), options.limits.max_output_bytes)?
+        if data.len() < WVC_HEADER_LEN {
+            fail .Truncated
+        }
+
+        let info = Info.new(.WavPack, "wv", "audio/x-wavpack")
+        info.seekable = true
+
+        // Strip trailing ID3v1 (last 128B) and preceding APEv1/APEv2 tag per WavPack 5 spec §4.0.
+        let audio_end = data.len()
+        let id3v1_tags: Vec<media.core.Tag> = []
+        if audio_end >= 128 && dsdwv_match_at(data, audio_end - 128, b"TAG") {
+            let parsed_v1: Option<Id3Tag> = try {
+                .Some(Id3Tag.parse_v1(data[(audio_end - 128)..audio_end])?)
+            } catch {
+                media.core.Error.Truncated | media.core.Error.Malformed | media.core.Error.Unsupported
+                | media.core.Error.Eof | media.core.Error.Again | media.core.Error.ChecksumMismatch
+                | media.core.Error.InvalidArgument | media.core.Error.LimitExceeded | media.core.Error.BufferTooSmall
+                | media.core.Error.NotFound | media.core.Error.Io | media.core.Error.Canceled => .None
+            }
+            if parsed_v1 is .Some(t1) {
+                id3v1_tags = move t1.tags
+                audio_end -= 128
+            }
+        }
+        if audio_end >= 32 && dsdwv_match_at(data, audio_end - 32, b"APETAGEX") {
+            let ape = ApeTag.parse_footer(data[0..audio_end], options.limits)?
+            audio_end -= ape.total_bytes
+            if options.read_tags {
+                for i in 0u64..ape.tags.len() {
+                    dsdwv_push_tag_checked(mut info.tags, ape.tags[i].key, ape.tags[i].value.clone(), options.limits)?
+                }
+            }
+        }
+        if options.read_tags && !id3v1_tags.is_empty() {
+            for i in 0u64..id3v1_tags.len() {
+                if find_tag_ci(info.tags, id3v1_tags[i].key) is .None {
+                    dsdwv_push_tag_checked(mut info.tags, id3v1_tags[i].key, id3v1_tags[i].value.clone(), options.limits)?
+                }
+            }
+        }
+
+        let groups: Vec<DsdwvWvGroup> = []
+        let seek_table = dsdwv_seek_table(options.limits)
+        let saw_audio = false
+        let first_hdr = WavPackBlockHeader {
+            ck_size: 0
+            version: 0
+            has_total_samples: false
+            total_samples: 0
+            block_index: 0
+            block_samples: 0
+            flags: 0
+            crc: 0
+        }
+        let channels: u32 = 0
+        let channel_mask: u64 = 0
+        let have_ch_info = false
+        let base_rate: u32 = 0
+        let custom_rate: u32 = 0
+        let dsd_shifter: u8 = 0
+        let is_dsd = false
+        let md5: Option<[u8; 16]> = .None
+        let counted_samples: u64 = 0
+
+        let pos: u64 = 0
+        while pos < audio_end {
+            let hdr = WavPackBlockHeader.parse_at(data, pos)?
+            let btot = hdr.total_bytes()
+            if audio_end - pos < btot {
+                fail .Truncated
+            }
+            let meta = dsdwv_wv_scan_subblocks(data[pos..(pos + btot)])?
+            if meta.0 is .Some(dig) {
+                md5 = .Some(dig)
+            }
+            if hdr.block_samples == 0 {
+                pos += btot
+                continue
+            }
+            if hdr.block_samples > 131_072 {
+                fail .Malformed
+            }
+            let g_start = pos
+            let g_samples = hdr.block_samples
+            let g_index = hdr.block_index
+            let g_ch: u32 = hdr.channels().to_u32()
+            if g_ch > options.limits.max_channels.to_u32() {
+                fail .LimitExceeded
+            }
+            media.core.check_byte_limit(btot, options.limits.max_packet_bytes)?
+            let has_seq = (hdr.flags & (DSDWV_WV_FLAG_INITIAL | DSDWV_WV_FLAG_FINAL)) != 0
+            if has_seq && (hdr.flags & DSDWV_WV_FLAG_INITIAL) == 0 {
+                fail .Malformed
+            }
+            let g_done = !has_seq || (hdr.flags & DSDWV_WV_FLAG_FINAL) != 0
+            if !saw_audio {
+                if meta.1 > 0 {
+                    have_ch_info = true
+                    channel_mask = meta.2
+                }
+                if meta.3 != 0 {
+                    custom_rate = meta.3
+                }
+                if meta.4 > 0 {
+                    dsd_shifter = meta.4
+                }
+            }
+            pos += btot
+            while !g_done {
+                if pos >= audio_end {
+                    fail .Truncated
+                }
+                let nh = WavPackBlockHeader.parse_at(data, pos)?
+                let ntot = nh.total_bytes()
+                if audio_end - pos < ntot {
+                    fail .Truncated
+                }
+                if nh.block_samples != g_samples || nh.block_index != g_index {
+                    fail .Malformed
+                }
+                let nmeta = dsdwv_wv_scan_subblocks(data[pos..(pos + ntot)])?
+                if nmeta.0 is .Some(dig) {
+                    md5 = .Some(dig)
+                }
+                g_ch += nh.channels().to_u32()
+                if g_ch > options.limits.max_channels.to_u32() {
+                    fail .LimitExceeded
+                }
+                pos += ntot
+                media.core.check_byte_limit(pos - g_start, options.limits.max_packet_bytes)?
+                if (nh.flags & DSDWV_WV_FLAG_FINAL) != 0 {
+                    g_done = true
+                }
+            }
+            let g_size = pos - g_start
+            media.core.check_byte_limit(g_size, options.limits.max_packet_bytes)?
+            if !saw_audio {
+                saw_audio = true
+                first_hdr = hdr
+                channels = g_ch
+                base_rate = hdr.base_sample_rate()
+                is_dsd = hdr.is_dsd()
+                if have_ch_info && meta.1 != g_ch {
+                    fail .Malformed
+                }
+            } else if g_ch != channels {
+                fail .Malformed
+            }
+            if groups.len() >= options.limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            groups.push(DsdwvWvGroup {
+                offset: g_start
+                size: g_size
+                block_index: g_index
+                block_samples: g_samples
+            })
+            if options.build_index && g_index <= DSDWV_MAX_I64_U64 && g_size <= DSDWV_MAX_U32_U64 {
+                let pts_i = g_index.to_i64()
+                seek_table.push(SeekEntry {
+                    stream_index: 0
+                    pts: pts_i
+                    dts: pts_i
+                    pos: g_start
+                    size: g_size.to_u32()
+                    is_keyframe: true
+                })?
+            }
+            counted_samples += g_samples.to_u64()
+        }
+
+        if !saw_audio {
+            fail .Malformed
+        }
+        let raw_rate = if base_rate != 0 { base_rate } else { custom_rate }
+        if raw_rate == 0 {
+            fail .Malformed
+        }
+        let eff_rate = if is_dsd {
+            let shifted = raw_rate.to_u64() << dsd_shifter
+            if shifted == 0 || shifted > DSDWV_MAX_U32_U64 { fail .Malformed }
+            shifted.to_u32()
+        } else {
+            raw_rate
+        }
+        if eff_rate > options.limits.max_sample_rate {
+            fail .LimitExceeded
+        }
+        let dsd_bit_rate = if is_dsd {
+            let br = eff_rate.to_u64() * 8
+            if br > DSDWV_MAX_U32_U64 { 0u32 } else { br.to_u32() }
+        } else {
+            0u32
+        }
+        seek_table.sort()
+
+        let ch_u16 = channels.to_u16()
+        let layout = dsdwv_wv_layout(ch_u16, channel_mask)
+        let bps = if is_dsd { 1u8 } else { first_hdr.bytes_per_sample() }
+        let sfmt: media.core.SampleFormat = if is_dsd {
+            .Dsd1p
+        } else if first_hdr.is_float() {
+            .F32
+        } else {
+            match bps {
+                1 => .U8
+                2 => .S16
+                3 => .S24
+                _ => .S32
+            }
+        }
+        let total_samples = if first_hdr.has_total_samples && first_hdr.block_index == 0 {
+            first_hdr.total_samples
+        } else {
+            counted_samples
+        }
+        let tb = media.core.Rational { num: 1, den: eff_rate.to_i64() }
+        let sb = StreamBuilder.new(0, .Audio, .WavPack)
+            .with_time_base(tb)
+            .with_audio(media.core.AudioParams {
+                sample_rate: eff_rate
+                format: sfmt
+                layout
+                bits_per_coded_sample: (bps.to_u16()) * 8
+            })
+        let sb2 = if first_hdr.block_index <= DSDWV_MAX_I64_U64 {
+            sb.with_start_time(first_hdr.block_index.to_i64())
+        } else {
+            sb
+        }
+        let sb3 = if total_samples <= DSDWV_MAX_I64_U64 {
+            sb2.with_duration(total_samples.to_i64())
+        } else {
+            sb2
+        }
+        let sb4 = if md5 is .Some(dig) {
+            let mv = Vec.with_capacity_u8(16)
+            for i in 0u64..16 { mv.push(dig[i]) }
+            sb3.with_side_data(media.core.SideData { kind: .Opaque, tag: DSDWV_WV_MD5_TAG, data: move mv })
+        } else {
+            sb3
+        }
+        info.streams.push(sb4.finish_checked(options.limits)?)
+        info.duration_us = dsdwv_rescale_us(total_samples, tb)
+        if first_hdr.block_index <= DSDWV_MAX_I64_U64 {
+            info.start_time_us = dsdwv_rescale_us(first_hdr.block_index, tb)
+        }
+        if info.duration_us is .Some(du) && du > 0 {
+            let bits = dsdwv_mul_u64(audio_end, 8)?
+            if bits <= std.u64.MAX / 1_000_000 {
+                info.bit_rate = .Some((bits * 1_000_000) / du.to_u64())
+            }
+        }
+
+        let owned = Vec.with_capacity_u8(data.len())
+        owned.push_bytes(data)
+        WavPackDemuxer {
+            data: move owned
+            info: move info
+            options: options.clone()
+            first_header: first_hdr
+            sample_rate: eff_rate
+            is_dsd
+            dsd_bit_rate
+            md5
+            groups: move groups
+            seek_table: move seek_table
+            cur_group: 0
+        }
+    }
+}
+
+impl Demuxer for WavPackDemuxer {
+    fn info(d: WavPackDemuxer) -> view Info { d.info }
+
+    fn read_packet(mut d: WavPackDemuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+        if d.cur_group >= d.groups.len() {
+            return .None
+        }
+        let g = d.groups[d.cur_group]
+        let payload = dsdwv_copy_slice(d.data.view_of(), g.offset, g.size, d.options.limits.max_packet_bytes)?
+        d.cur_group += 1
+        let tb = media.core.Rational { num: 1, den: d.sample_rate.to_i64() }
+        let pts_opt: Option<i64> = if g.block_index <= DSDWV_MAX_I64_U64 { .Some(g.block_index.to_i64()) } else { .None }
+        .Some(media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp {
+                pts: pts_opt
+                dts: pts_opt
+                duration: .Some(g.block_samples.to_i64())
+                time_base: tb
+            }
+            pos: .Some(g.offset)
+            keyframe: true
+            data: move payload
+            side_data: []
+        })
+    }
+
+    fn seek(mut d: WavPackDemuxer, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error } {
+        dsdwv_validate_seek(stream_index, timestamp, flags)?
+        if d.seek_table.is_empty() {
+            fail .Unsupported
+        }
+        let tb = media.core.Rational { num: 1, den: d.sample_rate.to_i64() }
+        let found = if flags.byte_offset {
+            d.seek_table.find_by_pos(.Some(0), timestamp.to_u64(), flags)
+        } else {
+            let target = dsdwv_seek_target_pts(stream_index, timestamp, tb, flags)?
+            d.seek_table.find_by_pts(0, target, flags)?
+        }
+        let .Some(entry) = found else {
+            fail .NotFound
+        }
+        let lo: u64 = 0
+        let hi: u64 = d.groups.len()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let off = d.groups[mid].offset
+            if off == entry.pos {
+                d.cur_group = mid
+                return
+            } else if off < entry.pos {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        fail .NotFound
+    }
+}
+
+priv const DSDWV_WV_MAX_TOTAL_SAMPLES: u64 = 0xFFu64 * 0xFFFF_FFFFu64
+
+/// Pure in-memory WavPack `.wv` muxer implementing `MemoryMuxer` and `Muxer`.
+/// Writes complete `wvpk` block packets verbatim, preserves optional `wavpack.md5` side data
+/// into a trailing 0-sample `ID_MD5_CHECKSUM` block, and emits an APEv2 tag trailer when tags exist.
+pub struct WavPackMuxer {
+    priv options: MuxOptions
+    priv out: std.bytes.Bytes
+    priv header_written: bool = false
+    priv finalized: bool = false
+    priv total_samples: u64 = 0
+    priv md5: Option<[u8; 16]> = .None
+    priv tags: Vec<media.core.Tag>
+}
+
+impl MemoryMuxer for WavPackMuxer {
+    fn from_options(options: MuxOptions) -> WavPackMuxer fails { media.core.Error } {
+        WavPackMuxer {
+            options: options.clone()
+            out: std.bytes.Bytes.new()
+            tags: []
+        }
+    }
+    fn as_bytes(m: WavPackMuxer) -> [u8] { m.out }
+    fn into_bytes(move m: WavPackMuxer) -> Vec<u8> { std.bytes.Bytes.into_vec(move m.out) }
+}
+
+impl Muxer for WavPackMuxer {
+    fn write_header(mut m: WavPackMuxer, info: Info) fails { media.core.Error } {
+        if m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_info(info, m.options.limits)?
+        if info.streams.len() != 1 {
+            fail .Unsupported
+        }
+        let s = info.streams[0]
+        if !(s.kind is .Audio) || !(s.codec is .WavPack) {
+            fail .Unsupported
+        }
+        if m.options.strict_side_data && !info.side_data.is_empty() {
+            fail .Unsupported
+        }
+        let parsed_md5: Option<[u8; 16]> = .None
+        for i in 0u64..s.side_data.len() {
+            let sd = s.side_data[i]
+            let is_wv_md5 = (sd.kind is .Opaque) && sd.tag == DSDWV_WV_MD5_TAG
+            if is_wv_md5 && sd.data.len() == 16 && (parsed_md5 is .None) {
+                let dig: [u8; 16] = [0; 16]
+                for k in 0u64..16 { dig[k] = sd.data[k] }
+                parsed_md5 = .Some(dig)
+            } else if m.options.strict_side_data {
+                fail .Unsupported
+            }
+        }
+        m.md5 = parsed_md5
+        if m.options.write_tags {
+            m.tags = info.tags.clone()
+        }
+        m.header_written = true
+    }
+
+    fn write_packet(mut m: WavPackMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_packet(packet, 1, m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        // Validate that packet consists of one or more complete `wvpk` blocks.
+        let bytes = packet.data.view_of()
+        if bytes.len() < WVC_HEADER_LEN {
+            fail .Malformed
+        }
+        let p: u64 = 0
+        let first_samples: u32 = 0
+        let first = true
+        while p < bytes.len() {
+            let h = WavPackBlockHeader.parse_at(bytes, p)?
+            let tot = h.total_bytes()
+            if bytes.len() - p < tot {
+                fail .Truncated
+            }
+            if first {
+                first_samples = h.block_samples
+                first = false
+            }
+            p += tot
+        }
+        let next_total = dsdwv_add_u64(m.total_samples, first_samples.to_u64())?
+        if next_total > DSDWV_WV_MAX_TOTAL_SAMPLES {
+            fail .LimitExceeded
+        }
+        dsdwv_check_out_space(m.out, bytes.len(), m.options.limits.max_output_bytes)?
+        m.out.push_bytes(bytes)
+        m.total_samples = next_total
+    }
+
+    fn flush(mut m: WavPackMuxer) fails { media.core.Error } {
+        if m.finalized {
+            fail .InvalidArgument
+        }
+    }
+
+    fn write_trailer(mut m: WavPackMuxer) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        let trailer = std.bytes.Bytes.new()
+        if m.md5 is .Some(dig) {
+            let blk = dsdwv_wv_make_md5_block(m.total_samples, dig)
+            dsdwv_check_out_space(m.out, blk.len(), m.options.limits.max_output_bytes)?
+            trailer.push_bytes(blk.view_of())
+        }
+        if m.options.write_tags && !m.tags.is_empty() {
+            let ape_lim = dsdwv_remaining_out_limits(m.options.limits, m.out.len(), trailer.len())?
+            ApeTag.write_apev2(m.tags, mut trailer, ape_lim)?
+        }
+        dsdwv_check_out_space(m.out, trailer.len(), m.options.limits.max_output_bytes)?
+        m.out.push_bytes(trailer.view_of())
+        m.finalized = true
+    }
+}
+
+/// Splits a `.wvc` correction stream into grouped multichannel packets matching `.wv` grouping.
+pub fn wvc_split_packets(wvc_data: [u8], limits: media.core.Limits) -> Vec<Vec<u8>> fails { media.core.Error } {
+    media.core.check_byte_limit(wvc_data.len(), limits.max_output_bytes)?
+    let out: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    while pos < wvc_data.len() {
+        let h = WavPackBlockHeader.parse_at(wvc_data, pos)?
+        let tot = h.total_bytes()
+        if wvc_data.len() - pos < tot {
+            fail .Truncated
+        }
+        if h.block_samples == 0 {
+            pos += tot
+            continue
+        }
+        let g_start = pos
+        let g_idx = h.block_index
+        let g_ns = h.block_samples
+        let has_seq = (h.flags & (DSDWV_WV_FLAG_INITIAL | DSDWV_WV_FLAG_FINAL)) != 0
+        if has_seq && (h.flags & DSDWV_WV_FLAG_INITIAL) == 0 {
+            fail .Malformed
+        }
+        let done = !has_seq || (h.flags & DSDWV_WV_FLAG_FINAL) != 0
+        pos += tot
+        while !done {
+            if pos >= wvc_data.len() { fail .Truncated }
+            let nh = WavPackBlockHeader.parse_at(wvc_data, pos)?
+            let ntot = nh.total_bytes()
+            if wvc_data.len() - pos < ntot { fail .Truncated }
+            if nh.block_index != g_idx || nh.block_samples != g_ns { fail .Malformed }
+            pos += ntot
+            if (nh.flags & DSDWV_WV_FLAG_FINAL) != 0 { done = true }
+        }
+        if out.len() >= limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        out.push(dsdwv_copy_slice(wvc_data, g_start, pos - g_start, limits.max_packet_bytes)?)
+    }
+    out
+}
+
+/// Finds the grouped `.wvc` correction packet matching `(block_index, block_samples)`, if present.
+pub fn wvc_find_matching_block(
+    wvc_data: [u8],
+    block_index: u64,
+    block_samples: u32,
+    limits: media.core.Limits,
+) -> Option<Vec<u8>> fails { media.core.Error } {
+    let pos: u64 = 0
+    while pos < wvc_data.len() {
+        let h = WavPackBlockHeader.parse_at(wvc_data, pos)?
+        let tot = h.total_bytes()
+        if wvc_data.len() - pos < tot {
+            fail .Truncated
+        }
+        let g_start = pos
+        let has_seq = (h.flags & (DSDWV_WV_FLAG_INITIAL | DSDWV_WV_FLAG_FINAL)) != 0
+        if h.block_samples > 0 && has_seq && (h.flags & DSDWV_WV_FLAG_INITIAL) == 0 {
+            fail .Malformed
+        }
+        let done = h.block_samples == 0 || !has_seq || (h.flags & DSDWV_WV_FLAG_FINAL) != 0
+        pos += tot
+        while !done {
+            if pos >= wvc_data.len() { fail .Truncated }
+            let nh = WavPackBlockHeader.parse_at(wvc_data, pos)?
+            let ntot = nh.total_bytes()
+            if wvc_data.len() - pos < ntot { fail .Truncated }
+            if nh.block_index != h.block_index || nh.block_samples != h.block_samples { fail .Malformed }
+            pos += ntot
+            if (nh.flags & DSDWV_WV_FLAG_FINAL) != 0 { done = true }
+        }
+        if h.block_samples == block_samples && h.block_index == block_index {
+            return .Some(dsdwv_copy_slice(wvc_data, g_start, pos - g_start, limits.max_packet_bytes)?)
+        }
+    }
+    .None
+}
+
+/// Scans metadata sub-blocks of one `wvpk` block for MD5, channel info, custom sample rate, and DSD rate shift.
+/// Returns `(md5, ch_info_count, ch_mask, custom_rate, dsd_shifter)`.
+priv fn dsdwv_wv_scan_subblocks(block: [u8]) -> (Option<[u8; 16]>, u32, u64, u32, u8) fails { media.core.Error } {
+    let md5: Option<[u8; 16]> = .None
+    let ch_count: u32 = 0
+    let ch_mask: u64 = 0
+    let custom_sr: u32 = 0
+    let dsd_shift: u8 = 0
+    let p: u64 = WVC_HEADER_LEN
+    let end = block.len()
+    while p < end {
+        if end - p < 2 { fail .Truncated }
+        let idb = block[p]
+        let id = idb & 0x3F
+        let odd = (idb & 0x40) != 0
+        let large = (idb & 0x80) != 0
+        let (hlen, words) = if large {
+            if end - p < 4 { fail .Truncated }
+            (4u64, std.bytes.load_u24_le(block, p + 1).to_u64())
+        } else {
+            (2u64, block[p + 1].to_u64())
+        }
+        let padded = words * 2
+        if odd && padded == 0 { fail .Malformed }
+        if end - p - hlen < padded { fail .Truncated }
+        let alen = if odd { padded - 1 } else { padded }
+        let ps = p + hlen
+        if id == 0x26 && alen == 16 {
+            let dig: [u8; 16] = [0; 16]
+            for i in 0u64..16 { dig[i] = block[ps + i] }
+            md5 = .Some(dig)
+        } else if id == 0x0D && alen >= 1 && alen <= 6 {
+            let ch = block[ps].to_u32()
+            let mask: u64 = 0
+            for i in 1u64..alen {
+                mask = mask | (block[ps + i].to_u64() << ((i - 1) * 8))
+            }
+            if alen == 6 {
+                ch_count = ch | ((block[ps + 3].to_u32() & 0xF0) << 4)
+                ch_mask = mask & 0x00FF_FFFF
+            } else {
+                ch_count = ch
+                ch_mask = mask
+            }
+        } else if id == 0x27 {
+            if alen == 3 {
+                custom_sr = std.bytes.load_u24_le(block, ps)
+            } else if alen == 4 {
+                custom_sr = std.bytes.load_u32_le(block, ps)
+            }
+        } else if id == 0x0E && alen >= 1 {
+            let sh = block[ps]
+            if sh > 31 { fail .Malformed }
+            dsd_shift = sh
+        }
+        p = ps + padded
+    }
+    (md5, ch_count, ch_mask, custom_sr, dsd_shift)
+}
+
+@overflow(wrap)
+priv fn dsdwv_wv_make_md5_block(total_samples: u64, dig: [u8; 16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(56)
+    out.push_bytes(b"wvpk")
+    out.push_u32_le(48) // 24 + 18 (ID_MD5_CHECKSUM) + 6 (ID_BLOCK_CHECKSUM)
+    out.push_u16_le(0x0410)
+    out.push_byte(0)
+    if total_samples > DSDWV_WV_MAX_TOTAL_SAMPLES {
+        out.push_byte(0xFF)
+        out.push_u32_le(0xFFFF_FFFF)
+    } else {
+        let tmp = total_samples + (total_samples / 0xFFFF_FFFFu64)
+        out.push_byte(((tmp >> 32) & 0xFF).to_u8())
+        out.push_u32_le((tmp & 0xFFFF_FFFFu64).to_u32())
+    }
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(DSDWV_WV_FLAG_HAS_CSUM)
+    out.push_u32_le(0)
+    out.push_byte(0x26)
+    out.push_byte(8)
+    for i in 0u64..16 {
+        out.push_byte(dig[i])
+    }
+    let c: u32 = 0xFFFF_FFFF
+    let view = out.view_of()
+    let i: u64 = 0
+    while i + 1 < view.len() {
+        c = c * 3 + std.bytes.load_u16_le(view, i).to_u32()
+        i += 2
+    }
+    out.push_byte(0x2F)
+    out.push_byte(2)
+    out.push_u32_le(c)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn dsdwv_wv_layout(channels: u16, mask: u64) -> media.core.ChannelLayout {
+    if channels == 1 {
+        .Mono
+    } else if channels == 2 && (mask == 0 || mask == 0x03) {
+        .Stereo
+    } else if channels == 3 && mask == 0x07 {
+        .Surround30
+    } else if channels == 3 && mask == 0x0B {
+        .Surround21
+    } else if channels == 4 && mask == 0x33 {
+        .Quad
+    } else if channels == 4 && mask == 0x107 {
+        .Surround40
+    } else if channels == 5 && (mask == 0x37 || mask == 0x607) {
+        .Surround50
+    } else if channels == 6 && mask == 0x3F {
+        .Surround51
+    } else if channels == 6 && mask == 0x60F {
+        .Surround51Side
+    } else if channels == 7 && mask == 0x70F {
+        .Surround61
+    } else if channels == 8 && mask == 0x63F {
+        .Surround71
+    } else if mask != 0 {
+        media.core.ChannelLayout.Mask { channels, mask }
+    } else {
+        media.core.ChannelLayout.Unspecified { channels }
+    }
+}

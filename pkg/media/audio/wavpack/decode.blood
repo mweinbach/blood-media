@@ -1,0 +1,1406 @@
+/// Bit-exact WavPack 4/5 audio decoder supporting:
+/// - 8/16/24/32-bit integer PCM (including `ID_INT32_INFO` shift/zeros/ones/dups and `WVX`)
+/// - 32-bit IEEE-754 float (including `ID_FLOAT_INFO`, `WVX`, `-0.0`, subnormals, Inf/NaN)
+/// - Mono, stereo, false stereo, joint stereo, cross-channel decorrelation, and multichannel sequences
+/// - All decorrelation terms (`18`, `17`, `1..8`, `-1`, `-2`, `-3`)
+/// - Hybrid lossy decoding and optional `.wvc` correction-block merging (incl. noise shaping)
+/// - DSD-in-WavPack (`ID_DSD_BLOCK` encodings `0`, `1`, and `3`)
+/// - Exact 32-bit running sample CRC, `WVX` `crc2`, and WavPack 5 `ID_BLOCK_CHECKSUM` (`0x2F`)
+namespace media.audio
+
+/// One WavPack decorrelation filter pass (not `Copy`; 80 bytes).
+priv struct AwvpDecorrPass {
+    priv term: i32
+    priv delta: i32
+    priv weight_a: i32 = 0
+    priv weight_b: i32 = 0
+    priv samples_a: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    priv samples_b: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Optional noise-shaping state extracted from `ID_SHAPING_WEIGHTS` (`0x07`).
+@derive(Copy, Eq, Show)
+priv struct AwvpShaping {
+    priv serr0: i32 = 0
+    priv serr1: i32 = 0
+    priv acc0: i32 = 0
+    priv acc1: i32 = 0
+    priv del0: i32 = 0
+    priv del1: i32 = 0
+    priv present: bool = false
+}
+
+/// Decoded single WavPack block sequence (one or more channel-blocks merged into one frame).
+pub struct WavPackDecodedFrame {
+    pub header: WavPackHeader
+    pub sample_rate: u32
+    pub channels: u16
+    pub channel_mask: u64
+    pub bytes_per_sample: u8
+    pub is_float: bool
+    pub is_dsd: bool
+    pub dsd_rate_shifter: u8
+    pub dsd_bit_rate: u32
+    pub sample_count: u32
+    pub bytes_consumed: u64
+    pub wvc_bytes_consumed: u64
+    pub frame: media.core.AudioFrame
+}
+
+/// Decoded full `.wv` stream result (concatenated raw PCM/DSD bytes plus optional MD5).
+pub struct WavPackDecodedStream {
+    pub sample_rate: u32
+    pub channels: u16
+    pub channel_mask: u64
+    pub bytes_per_sample: u8
+    pub is_float: bool
+    pub is_dsd: bool
+    pub total_samples: u64
+    pub format: media.core.SampleFormat
+    pub has_md5: bool
+    pub md5: [u8; 16]
+    pub data: Vec<u8>
+}
+
+/// Configurable WavPack 4/5 decoder.
+pub struct WavPackDecoder {
+    priv limits: media.core.Limits
+    priv verify_block_checksum: bool = true
+    priv verify_crc: bool = true
+}
+
+/// Creates a `WavPackDecoder` using `config.limits` with CRC and block-checksum checks enabled.
+pub fn WavPackDecoder.new(config: DecodeConfig) -> WavPackDecoder {
+    WavPackDecoder { limits: config.limits.clone() }
+}
+
+/// Toggles verification of WavPack 5 `ID_BLOCK_CHECKSUM` (`0x2F`) sub-blocks.
+/// Disable when decoding header-reconstructed blocks (e.g. from Matroska).
+pub fn WavPackDecoder.with_verify_block_checksum(move d: WavPackDecoder, verify: bool) -> WavPackDecoder {
+    WavPackDecoder { verify_block_checksum: verify, ..d }
+}
+
+/// Toggles verification of per-block 32-bit sample CRC and `WVX` `crc2`.
+pub fn WavPackDecoder.with_verify_crc(move d: WavPackDecoder, verify: bool) -> WavPackDecoder {
+    WavPackDecoder { verify_crc: verify, ..d }
+}
+
+/// Decodes one WavPack frame (a single mono/stereo block or an `INITIAL_BLOCK`..`FINAL_BLOCK`
+/// multichannel sequence) starting at byte 0 of `data`.
+pub fn WavPackDecoder.decode_bytes(
+    d: WavPackDecoder,
+    data: [u8],
+) -> WavPackDecodedFrame fails { media.core.Error } {
+    d.decode_sequence_at(data, 0, [], 0, media.core.Timestamp {}, [])?
+}
+
+/// Decodes one WavPack frame paired with its matching `.wvc` correction frame for lossless
+/// hybrid reconstruction. Pass an empty `wvc_data` slice for lossy hybrid decoding.
+pub fn WavPackDecoder.decode_with_correction(
+    d: WavPackDecoder,
+    data: [u8],
+    wvc_data: [u8],
+) -> WavPackDecodedFrame fails { media.core.Error } {
+    d.decode_sequence_at(data, 0, wvc_data, 0, media.core.Timestamp {}, [])?
+}
+
+/// Decodes one `media.core.Packet` into an `AudioFrame`, preserving timing and `SideData`.
+pub fn WavPackDecoder.decode_packet(
+    d: WavPackDecoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let sd = awvp_clone_side_data(packet.side_data.view_of(), d.limits)?
+    let decoded = d.decode_sequence_at(packet.data.view_of(), 0, [], 0, packet.timing, move sd)?
+    decoded.frame
+}
+
+/// Decodes one `Packet` paired with a `.wvc` correction packet into an `AudioFrame`.
+pub fn WavPackDecoder.decode_packet_with_correction(
+    d: WavPackDecoder,
+    packet: media.core.Packet,
+    wvc_data: [u8],
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let sd = awvp_clone_side_data(packet.side_data.view_of(), d.limits)?
+    let decoded = d.decode_sequence_at(packet.data.view_of(), 0, wvc_data, 0, packet.timing, move sd)?
+    decoded.frame
+}
+
+/// Decodes one WavPack block sequence starting at `at` in `data` (and `wvc_at` in `wvc_data` when non-empty).
+pub fn WavPackDecoder.decode_sequence_at(
+    d: WavPackDecoder,
+    data: [u8],
+    at: u64,
+    wvc_data: [u8],
+    wvc_at: u64,
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+) -> WavPackDecodedFrame fails { media.core.Error } {
+    if at >= data.len() {
+        fail .Truncated
+    }
+    let use_wvc = !wvc_data.is_empty() && wvc_at < wvc_data.len()
+
+    let first_hdr = WavPackHeader.parse_at(data, at)?
+    if first_hdr.block_samples == 0 || first_hdr.block_samples > AWVP_MAX_BLOCK_SAMPLES {
+        fail .Malformed
+    }
+    let has_seq_flags = first_hdr.is_initial() || first_hdr.is_final()
+    if has_seq_flags && !first_hdr.is_initial() {
+        fail .Malformed
+    }
+    let is_single = !has_seq_flags || first_hdr.is_final()
+    let ns = first_hdr.block_samples
+    let is_dsd = first_hdr.is_dsd()
+    let is_float = first_hdr.is_float()
+    let bps = if is_dsd { 1u8 } else { first_hdr.bytes_per_sample() }
+    if is_float && bps != 4 {
+        fail .Malformed
+    }
+
+    let pos = at
+    let wpos = wvc_at
+    let block_ch_counts: Vec<u16> = []
+    let block_pcm: Vec<Vec<u8>> = []
+    let total_channels: u32 = 0
+    let ch_info = AwvpChannelInfo {}
+    let sample_rate = first_hdr.base_sample_rate()
+    let dsd_shifter: u8 = 0
+    let done = false
+
+    let frame_cap = awvp_frame_cap(d.limits)
+    while !done {
+        let hdr = WavPackHeader.parse_at(data, pos)?
+        if pos > at && hdr.is_initial() {
+            fail .Malformed
+        }
+        if hdr.block_samples != ns || hdr.block_index != first_hdr.block_index {
+            fail .Malformed
+        }
+        if hdr.is_dsd() != is_dsd || hdr.is_float() != is_float {
+            fail .Malformed
+        }
+        if !is_dsd && hdr.bytes_per_sample() != bps {
+            fail .Malformed
+        }
+        let b_ch = hdr.block_channels()
+        total_channels += b_ch.to_u32()
+        if total_channels > d.limits.max_channels.to_u32() {
+            fail .LimitExceeded
+        }
+        let cum_bytes = awvp_mul_u64(awvp_mul_u64(ns.to_u64(), total_channels.to_u64())?, bps.to_u64())?
+        media.core.check_byte_limit(cum_bytes, frame_cap)?
+        let (has_c, c_end) = if use_wvc {
+            if wpos >= wvc_data.len() {
+                fail .Truncated
+            }
+            let chdr = WavPackHeader.parse_at(wvc_data, wpos)?
+            let ctot = chdr.total_bytes()
+            if wvc_data.len() - wpos < ctot {
+                fail .Truncated
+            }
+            media.core.check_byte_limit(awvp_add_u64(wpos - wvc_at, ctot)?, d.limits.max_packet_bytes)?
+            if chdr.block_samples != ns || chdr.block_index != hdr.block_index
+                || chdr.block_channels() != b_ch || chdr.is_final() != hdr.is_final()
+                || chdr.is_initial() != hdr.is_initial() {
+                fail .Malformed
+            }
+            (true, wpos + ctot)
+        } else {
+            (false, wpos)
+        }
+        let btot = hdr.total_bytes()
+        if data.len() - pos < btot {
+            fail .Truncated
+        }
+        media.core.check_byte_limit(awvp_add_u64(pos - at, btot)?, d.limits.max_packet_bytes)?
+        let wvc_slice: [u8] = if has_c { wvc_data[wpos..c_end] } else { [] }
+        let single = awvp_decode_single_block(d, data[pos..(pos + btot)], hdr, wvc_slice)?
+        if single.1.present && !ch_info.present {
+            ch_info = single.1
+        }
+        if single.2 != 0 && sample_rate == 0 {
+            sample_rate = single.2
+        }
+        if single.3 > 0 && dsd_shifter == 0 {
+            dsd_shifter = single.3
+        }
+        block_ch_counts.push(b_ch)
+        block_pcm.push(move single.0)
+        pos += btot
+        if has_c {
+            wpos = c_end
+        }
+        if is_single || hdr.is_final() {
+            done = true
+        } else if pos >= data.len() {
+            fail .Truncated
+        }
+    }
+
+    if ch_info.present && ch_info.channels != 0 && ch_info.channels != total_channels {
+        fail .Malformed
+    }
+    if sample_rate == 0 {
+        fail .Malformed
+    }
+    let eff_rate = if is_dsd {
+        let shifted = sample_rate.to_u64() << dsd_shifter
+        if shifted == 0 || shifted > std.u32.MAX.to_u64() {
+            fail .Malformed
+        }
+        shifted.to_u32()
+    } else {
+        sample_rate
+    }
+    if eff_rate > d.limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    let dsd_bit_rate = if is_dsd {
+        let br = eff_rate.to_u64() * 8u64
+        if br > std.u32.MAX.to_u64() { 0u32 } else { br.to_u32() }
+    } else {
+        0u32
+    }
+
+    let ch_u16 = total_channels.to_u16()
+    let ch_mask = if ch_info.present { ch_info.channel_mask } else { 0u64 }
+    let layout = awvp_channel_layout(ch_u16, ch_mask)
+    let format = awvp_sample_format(bps, is_float, is_dsd)?
+
+    let frame = if is_dsd {
+        // Emit one MSB-first DSD plane per channel (block_samples bytes per plane).
+        let planes: Vec<Vec<u8>> = Vec.with_capacity(total_channels.to_u64())
+        let ns_u64 = ns.to_u64()
+        for bi in 0u64..block_pcm.len() {
+            let bch = block_ch_counts[bi].to_u64()
+            let src = block_pcm[bi].view_of()
+            for c in 0u64..bch {
+                let pbuf = std.bytes.Bytes.with_capacity(ns_u64)
+                for i in 0u64..ns_u64 {
+                    pbuf.push_byte(src[i * bch + c])
+                }
+                planes.push(std.bytes.Bytes.into_vec(move pbuf))
+            }
+        }
+        media.core.AudioFrame {
+            sample_rate: eff_rate
+            sample_count: ns
+            format: .Dsd1p
+            layout
+            planes: move planes
+            timing
+            side_data: move side_data
+        }
+    } else {
+        let w = bps.to_u64()
+        let ns_u64 = ns.to_u64()
+        let total_bytes = awvp_mul_u64(awvp_mul_u64(ns_u64, total_channels.to_u64())?, w)?
+        media.core.check_byte_limit(total_bytes, frame_cap)?
+        let interleaved = if block_pcm.len() == 1 {
+            block_pcm.pop() ?? []
+        } else {
+            let out = std.bytes.Bytes.with_capacity(total_bytes)
+            for i in 0u64..ns_u64 {
+                for bi in 0u64..block_pcm.len() {
+                    let stride = block_ch_counts[bi].to_u64() * w
+                    let off = i * stride
+                    out.push_bytes(block_pcm[bi].view_of()[off..(off + stride)])
+                }
+            }
+            std.bytes.Bytes.into_vec(move out)
+        }
+        media.core.AudioFrame {
+            sample_rate: eff_rate
+            sample_count: ns
+            format
+            layout
+            planes: [move interleaved]
+            timing
+            side_data: move side_data
+        }
+    }
+
+    WavPackDecodedFrame {
+        header: first_hdr
+        sample_rate: eff_rate
+        channels: ch_u16
+        channel_mask: ch_mask
+        bytes_per_sample: bps
+        is_float
+        is_dsd
+        dsd_rate_shifter: dsd_shifter
+        dsd_bit_rate
+        sample_count: ns
+        bytes_consumed: pos - at
+        wvc_bytes_consumed: wpos - wvc_at
+        frame: move frame
+    }
+}
+
+/// Decodes a complete `.wv` byte stream (optionally paired with a complete `.wvc` stream),
+/// skipping metadata-only (`block_samples == 0`) blocks, ignoring trailing APEv2/ID3v1 tags,
+/// and verifying `ID_MD5_CHECKSUM` (`0x26`) for PCM streams when present (and either lossless
+/// or paired with `.wvc`).
+pub fn WavPackDecoder.decode_stream(
+    d: WavPackDecoder,
+    data: [u8],
+    wvc_data: [u8],
+) -> WavPackDecodedStream fails { media.core.Error } {
+    if data.is_empty() {
+        fail .Truncated
+    }
+    media.core.check_byte_limit(data.len(), d.limits.max_output_bytes)?
+    if !wvc_data.is_empty() {
+        media.core.check_byte_limit(wvc_data.len(), d.limits.max_output_bytes)?
+    }
+    let audio_end = awvp_strip_trailing_tags_end(data)
+    let wvc_end = if wvc_data.is_empty() { 0u64 } else { awvp_strip_trailing_tags_end(wvc_data) }
+    let wvc_view = wvc_data[0..wvc_end]
+
+    let pos: u64 = 0
+    let wpos: u64 = 0
+    let saw_audio = false
+    let is_hybrid_no_wvc = false
+    let sample_rate: u32 = 0
+    let channels: u16 = 0
+    let channel_mask: u64 = 0
+    let bps: u8 = 0
+    let is_float = false
+    let is_dsd = false
+    let format: media.core.SampleFormat = .Unknown
+    let total_samples: u64 = 0
+    let has_md5 = false
+    let md5: [u8; 16] = [0; 16]
+    let out = std.bytes.Bytes.new()
+
+    while pos < audio_end {
+        let hdr = WavPackHeader.parse_at(data, pos)?
+        let btot = hdr.total_bytes()
+        if audio_end - pos < btot {
+            fail .Truncated
+        }
+        if hdr.block_samples == 0 {
+            if awvp_scan_meta_block(d, data[pos..(pos + btot)])? is .Some(digest) {
+                has_md5 = true
+                md5 = digest
+            }
+            pos += btot
+            continue
+        }
+        if !wvc_view.is_empty() && hdr.is_hybrid() && wpos >= wvc_view.len() {
+            fail .Truncated
+        }
+        let seq = d.decode_sequence_at(data[0..audio_end], pos, wvc_view, wpos, media.core.Timestamp {}, [])?
+        if awvp_scan_md5_only(data[pos..(pos + seq.bytes_consumed)])? is .Some(digest) {
+            has_md5 = true
+            md5 = digest
+        }
+        if !saw_audio {
+            saw_audio = true
+            sample_rate = seq.sample_rate
+            channels = seq.channels
+            channel_mask = seq.channel_mask
+            bps = seq.bytes_per_sample
+            is_float = seq.is_float
+            is_dsd = seq.is_dsd
+            format = seq.frame.format
+        } else if seq.sample_rate != sample_rate || seq.channels != channels || seq.bytes_per_sample != bps
+            || seq.is_float != is_float || seq.is_dsd != is_dsd {
+            fail .Malformed
+        }
+        if seq.header.is_hybrid() && seq.wvc_bytes_consumed == 0 {
+            is_hybrid_no_wvc = true
+        }
+        if is_dsd {
+            let ns = seq.sample_count.to_u64()
+            let ch = seq.channels.to_u64()
+            let add = awvp_mul_u64(ns, ch)?
+            media.core.check_byte_limit(awvp_add_u64(out.len(), add)?, d.limits.max_output_bytes)?
+            for i in 0u64..ns {
+                for c in 0u64..ch {
+                    out.push_byte(seq.frame.planes[c][i])
+                }
+            }
+        } else {
+            let bytes = seq.frame.planes[0].view_of()
+            media.core.check_byte_limit(awvp_add_u64(out.len(), bytes.len())?, d.limits.max_output_bytes)?
+            out.push_bytes(bytes)
+        }
+        total_samples += seq.sample_count.to_u64()
+        pos += seq.bytes_consumed
+        wpos += seq.wvc_bytes_consumed
+    }
+
+    if !saw_audio {
+        fail .Malformed
+    }
+    let out_vec = std.bytes.Bytes.into_vec(move out)
+    if has_md5 && d.verify_crc && !is_dsd && !is_hybrid_no_wvc {
+        let got = std.crypto.md5(out_vec.view_of())
+        for i in 0u64..16 {
+            if got[i] != md5[i] {
+                fail .ChecksumMismatch
+            }
+        }
+    }
+    WavPackDecodedStream {
+        sample_rate
+        channels
+        channel_mask
+        bytes_per_sample: bps
+        is_float
+        is_dsd
+        total_samples
+        format
+        has_md5
+        md5
+        data: move out_vec
+    }
+}
+
+// --- Single-block decoder ---
+
+/// Decodes one `wvpk` block (1 or 2 output channels).
+/// Returns `(interleaved_bytes, channel_info, custom_sample_rate, dsd_rate_shifter)`.
+priv fn awvp_decode_single_block(
+    d: WavPackDecoder,
+    block: [u8],
+    hdr: WavPackHeader,
+    wvc_block: [u8],
+) -> (Vec<u8>, AwvpChannelInfo, u32, u8) fails { media.core.Error } {
+    let mono_data = hdr.is_mono_data()
+    let false_stereo = hdr.is_false_stereo()
+    let hybrid = hdr.is_hybrid()
+    let joint = (hdr.flags & WAVPACK_FLAG_JOINT_STEREO) != 0
+    let hybrid_shape = (hdr.flags & WAVPACK_FLAG_HYBRID_SHAPE) != 0
+    let new_shape = (hdr.flags & WAVPACK_FLAG_NEW_SHAPING) != 0
+    let hybrid_bitrate = (hdr.flags & WAVPACK_FLAG_HYBRID_BITRATE) != 0
+    let hybrid_balance = (hdr.flags & WAVPACK_FLAG_HYBRID_BALANCE) != 0
+    let is_float = hdr.is_float()
+    let is_int32 = (hdr.flags & WAVPACK_FLAG_INT32_DATA) != 0
+    let is_dsd = hdr.is_dsd()
+    let left_shift = ((hdr.flags >> 13) & 0x1F).to_u8()
+    let bps = hdr.bytes_per_sample()
+
+    let terms_span: Option<AwvpSubSpan> = .None
+    let weights_span: Option<AwvpSubSpan> = .None
+    let samples_span: Option<AwvpSubSpan> = .None
+    let entropy_span: Option<AwvpSubSpan> = .None
+    let hybrid_span: Option<AwvpSubSpan> = .None
+    let shaping_span: Option<AwvpSubSpan> = .None
+    let wv_span: Option<AwvpSubSpan> = .None
+    let wvx_span: Option<AwvpSubSpan> = .None
+    let dsd_span: Option<AwvpSubSpan> = .None
+    let float_info = AwvpFloatInfo {}
+    let int32_info = AwvpInt32Info {}
+    let ch_info = AwvpChannelInfo {}
+    let custom_sr: u32 = 0
+
+    let p: u64 = WAVPACK_HEADER_LEN
+    let end = block.len()
+    while p < end {
+        let sp = awvp_read_subblock(block, p, end)?
+        let pay = block[sp.payload_start..(sp.payload_start + sp.payload_len)]
+        if sp.id == AWVP_ID_DECORR_TERMS {
+            terms_span = .Some(sp)
+        } else if sp.id == AWVP_ID_DECORR_WEIGHTS {
+            weights_span = .Some(sp)
+        } else if sp.id == AWVP_ID_DECORR_SAMPLES {
+            samples_span = .Some(sp)
+        } else if sp.id == AWVP_ID_ENTROPY_VARS {
+            entropy_span = .Some(sp)
+        } else if sp.id == AWVP_ID_HYBRID_PROFILE {
+            hybrid_span = .Some(sp)
+        } else if sp.id == AWVP_ID_SHAPING_WEIGHTS {
+            shaping_span = .Some(sp)
+        } else if sp.id == AWVP_ID_FLOAT_INFO {
+            if pay.len() < 4 { fail .Truncated }
+            float_info = AwvpFloatInfo {
+                flags: pay[0]
+                shift: pay[1]
+                max_exp: pay[2]
+                norm_exp: pay[3]
+                present: true
+            }
+        } else if sp.id == AWVP_ID_INT32_INFO {
+            if pay.len() < 4 { fail .Truncated }
+            int32_info = AwvpInt32Info {
+                sent_bits: pay[0]
+                zeros: pay[1]
+                ones: pay[2]
+                dups: pay[3]
+                present: true
+            }
+        } else if sp.id == AWVP_ID_WV_BITSTREAM {
+            wv_span = .Some(sp)
+        } else if sp.id == AWVP_ID_WVX_BITSTREAM {
+            wvx_span = .Some(sp)
+        } else if sp.id == AWVP_ID_CHANNEL_INFO {
+            ch_info = awvp_parse_channel_info(pay)?
+        } else if sp.id == AWVP_ID_DSD_BLOCK {
+            dsd_span = .Some(sp)
+        } else if sp.id == AWVP_ID_SAMPLE_RATE {
+            if pay.len() == 3 {
+                custom_sr = std.bytes.load_u24_le(pay, 0)
+            } else if pay.len() == 4 {
+                custom_sr = std.bytes.load_u32_le(pay, 0)
+            } else if pay.len() > 0 {
+                fail .Malformed
+            }
+        } else if sp.id == AWVP_ID_BLOCK_CHECKSUM {
+            if d.verify_block_checksum {
+                awvp_verify_block_checksum(block, 0, sp)?
+            }
+        } else if sp.id == AWVP_ID_DUMMY || (sp.id & AWVP_ID_OPTIONAL) != 0 {
+            // Optional/padding metadata sub-block; safely ignored.
+        } else {
+            fail .Unsupported
+        }
+        p = sp.next_pos
+    }
+
+    // Parse optional `.wvc` correction block.
+    let has_wvc = !wvc_block.is_empty() && hybrid
+    let wvc_crc: u32 = 0
+    let wvc_span: Option<AwvpSubSpan> = .None
+    let wvc_wvx_span: Option<AwvpSubSpan> = .None
+    let wvc_shaping_span: Option<AwvpSubSpan> = .None
+    if has_wvc {
+        let chdr = WavPackHeader.parse_at(wvc_block, 0)?
+        wvc_crc = chdr.crc
+        let cp: u64 = WAVPACK_HEADER_LEN
+        let cend = wvc_block.len()
+        while cp < cend {
+            let sp = awvp_read_subblock(wvc_block, cp, cend)?
+            if sp.id == AWVP_ID_WVC_BITSTREAM {
+                wvc_span = .Some(sp)
+            } else if sp.id == AWVP_ID_WVX_BITSTREAM {
+                wvc_wvx_span = .Some(sp)
+            } else if sp.id == AWVP_ID_SHAPING_WEIGHTS {
+                wvc_shaping_span = .Some(sp)
+            } else if sp.id == AWVP_ID_BLOCK_CHECKSUM {
+                if d.verify_block_checksum {
+                    awvp_verify_block_checksum(wvc_block, 0, sp)?
+                }
+            }
+            cp = sp.next_pos
+        }
+    }
+
+    let ns = hdr.block_samples
+    let ns_u64 = ns.to_u64()
+
+    // DSD-in-WavPack path (`ID_DSD_BLOCK`).
+    if is_dsd {
+        let .Some(dsp) = dsd_span else {
+            fail .Malformed
+        }
+        let dpay = block[dsp.payload_start..(dsp.payload_start + dsp.payload_len)]
+        let (shifter, raw_dsd, crc) = awvp_decode_dsd_block(dpay, ns, mono_data, d.limits)?
+        if d.verify_crc && crc != hdr.crc {
+            fail .ChecksumMismatch
+        }
+        let final_dsd = if false_stereo {
+            let need = awvp_mul_u64(ns_u64, 2)?
+            media.core.check_byte_limit(need, awvp_frame_cap(d.limits))?
+            let out = std.bytes.Bytes.with_capacity(need)
+            for i in 0u64..ns_u64 {
+                let b = raw_dsd[i]
+                out.push_byte(b)
+                out.push_byte(b)
+            }
+            std.bytes.Bytes.into_vec(move out)
+        } else {
+            move raw_dsd
+        }
+        return (move final_dsd, ch_info, custom_sr, shifter)
+    }
+
+    // Parse decorrelation passes, weights, and sample histories.
+    let passes = awvp_parse_decorr(block, terms_span, weights_span, samples_span, mono_data)?
+
+    // Initialize entropy state.
+    let ent = awvp_entropy_new()
+    if entropy_span is .Some(esp) {
+        awvp_read_entropy_vars(mut ent, block[esp.payload_start..(esp.payload_start + esp.payload_len)], mono_data)?
+    }
+    if hybrid {
+        let .Some(hsp) = hybrid_span else {
+            fail .Malformed
+        }
+        awvp_read_hybrid_profile(
+            mut ent,
+            block[hsp.payload_start..(hsp.payload_start + hsp.payload_len)],
+            mono_data,
+            hybrid_bitrate,
+            hybrid_balance,
+        )?
+    }
+    let shaping = if wvc_shaping_span is .Some(ssp) {
+        awvp_parse_shaping(wvc_block[ssp.payload_start..(ssp.payload_start + ssp.payload_len)], mono_data)?
+    } else if shaping_span is .Some(ssp) {
+        awvp_parse_shaping(block[ssp.payload_start..(ssp.payload_start + ssp.payload_len)], mono_data)?
+    } else {
+        AwvpShaping {}
+    }
+
+    let .Some(wvsp) = wv_span else {
+        fail .Malformed
+    }
+    if wvsp.payload_len == 0 {
+        fail .Truncated
+    }
+    let br = awvp_br_new(wvsp.payload_start, wvsp.payload_start + wvsp.payload_len)
+    let active_wvc = has_wvc && (wvc_span is .Some(_))
+    let br_c = if wvc_span is .Some(csp) {
+        awvp_br_new(csp.payload_start, csp.payload_start + csp.payload_len)
+    } else {
+        awvp_br_new(0, 0)
+    }
+
+    let frame_cap = awvp_frame_cap(d.limits)
+    let coded_ch: u64 = if mono_data { 1 } else { 2 }
+    let n_vals = awvp_mul_u64(ns_u64, coded_ch)?
+    media.core.check_byte_limit(awvp_mul_u64(n_vals, 4)?, frame_cap)?
+
+    let samples: Vec<i32> = Vec.filled(n_vals, 0)
+    let corr: Vec<i32> = if active_wvc { Vec.filled(n_vals, 0) } else { [] }
+
+    if !hybrid {
+        for i in 0u64..ns_u64 {
+            if mono_data {
+                samples[i] = awvp_get_word_lossless(mut ent, mut br, block, 0, true)?
+            } else {
+                samples[i * 2] = awvp_get_word_lossless(mut ent, mut br, block, 0, false)?
+                samples[i * 2 + 1] = awvp_get_word_lossless(mut ent, mut br, block, 1, false)?
+            }
+        }
+    } else {
+        for i in 0u64..ns_u64 {
+            awvp_update_error_limit(mut ent, mono_data, hybrid_bitrate, hybrid_balance)
+            if mono_data {
+                let (lv, ev) = awvp_get_word_hybrid(mut ent, mut br, block, active_wvc, mut br_c, wvc_block, 0, true, hybrid_bitrate)?
+                samples[i] = lv
+                if active_wvc {
+                    corr[i] = awvp_wrap_sub(ev, lv)
+                }
+            } else {
+                let (l0, e0) = awvp_get_word_hybrid(mut ent, mut br, block, active_wvc, mut br_c, wvc_block, 0, false, hybrid_bitrate)?
+                let (l1, e1) = awvp_get_word_hybrid(mut ent, mut br, block, active_wvc, mut br_c, wvc_block, 1, false, hybrid_bitrate)?
+                samples[i * 2] = l0
+                samples[i * 2 + 1] = l1
+                if active_wvc {
+                    corr[i * 2] = awvp_wrap_sub(e0, l0)
+                    corr[i * 2 + 1] = awvp_wrap_sub(e1, l1)
+                }
+            }
+        }
+    }
+
+    // Inverse decorrelation passes (reverse order of ID_DECORR_TERMS).
+    let pi = passes.len()
+    while pi > 0 {
+        pi -= 1
+        awvp_decorr_inverse(mut passes[pi], mut samples, ns_u64, mono_data)
+    }
+
+    // Undo joint stereo and optionally merge `.wvc` correction + noise shaping (in L/R domain).
+    if active_wvc {
+        if d.verify_crc {
+            // Also check the base `.wv` lossy CRC after joint-stereo undo.
+            let lossy_crc = awvp_compute_samples_crc(samples.view_of(), ns_u64, mono_data, joint)
+            if lossy_crc != hdr.crc {
+                fail .ChecksumMismatch
+            }
+        }
+        awvp_apply_wvc_and_joint(mut samples, corr.view_of(), ns_u64, mono_data, joint, hybrid_shape, new_shape, mut shaping)
+        if d.verify_crc {
+            let exact_crc = awvp_compute_samples_crc(samples.view_of(), ns_u64, mono_data, false)
+            if exact_crc != wvc_crc {
+                fail .ChecksumMismatch
+            }
+        }
+    } else {
+        if !mono_data && joint {
+            awvp_undo_joint_stereo(mut samples, ns_u64)
+        }
+        if d.verify_crc {
+            let got_crc = awvp_compute_samples_crc(samples.view_of(), ns_u64, mono_data, false)
+            if got_crc != hdr.crc {
+                fail .ChecksumMismatch
+            }
+        }
+    }
+
+    // Apply int32 / shift / IEEE-754 float post-processing (with optional ID_WVX_BITSTREAM).
+    let (use_wvx_from_wvc, wvx_sp_opt) = if active_wvc && (wvc_wvx_span is .Some(_)) {
+        (true, wvc_wvx_span)
+    } else {
+        (false, wvx_span)
+    }
+    let wvx_src: [u8] = if use_wvx_from_wvc { wvc_block } else { block }
+
+    if is_float {
+        if !float_info.present {
+            fail .Malformed
+        }
+        awvp_apply_float(mut samples, float_info, wvx_sp_opt, wvx_src, d.verify_crc)?
+    } else if is_int32 {
+        if !int32_info.present {
+            fail .Malformed
+        }
+        awvp_apply_int32(mut samples, int32_info, wvx_sp_opt, wvx_src, d.verify_crc)?
+    } else if left_shift > 0 {
+        if left_shift > 31 {
+            fail .Malformed
+        }
+        awvp_shift_left_all(mut samples, left_shift)
+    }
+
+    // Pack output bytes (duplicating channel 0 for false stereo).
+    let out_ch: u64 = if false_stereo { 2 } else { coded_ch }
+    let w = bps.to_u64()
+    let out_bytes = awvp_mul_u64(awvp_mul_u64(ns_u64, out_ch)?, w)?
+    media.core.check_byte_limit(out_bytes, frame_cap)?
+    let out = std.bytes.Bytes.with_capacity(out_bytes)
+    for i in 0u64..ns_u64 {
+        if false_stereo {
+            let v = samples[i]
+            awvp_push_packed_sample(mut out, v, bps, is_float)
+            awvp_push_packed_sample(mut out, v, bps, is_float)
+        } else if mono_data {
+            awvp_push_packed_sample(mut out, samples[i], bps, is_float)
+        } else {
+            awvp_push_packed_sample(mut out, samples[i * 2], bps, is_float)
+            awvp_push_packed_sample(mut out, samples[i * 2 + 1], bps, is_float)
+        }
+    }
+    (std.bytes.Bytes.into_vec(move out), ch_info, custom_sr, 0u8)
+}
+
+priv fn awvp_parse_decorr(
+    block: [u8],
+    terms_span: Option<AwvpSubSpan>,
+    weights_span: Option<AwvpSubSpan>,
+    samples_span: Option<AwvpSubSpan>,
+    mono: bool,
+) -> Vec<AwvpDecorrPass> fails { media.core.Error } {
+    let passes: Vec<AwvpDecorrPass> = []
+    let .Some(tsp) = terms_span else {
+        return passes
+    }
+    if tsp.payload_len > AWVP_MAX_NTERMS {
+        fail .Malformed
+    }
+    for i in 0u64..tsp.payload_len {
+        let b = block[tsp.payload_start + i]
+        let term = (b & 0x1F).to_i32() - 5
+        let delta = ((b >> 5) & 0x07).to_i32()
+        let valid_pos = (term >= 1 && term <= 8) || term == 17 || term == 18
+        let valid_neg = !mono && (term == -1 || term == -2 || term == -3)
+        if !valid_pos && !valid_neg {
+            fail .Malformed
+        }
+        passes.push(AwvpDecorrPass { term, delta })
+    }
+    if weights_span is .Some(wsp) {
+        let wi: u64 = 0
+        let wlen = wsp.payload_len
+        for i in 0u64..passes.len() {
+            if wi < wlen {
+                passes[i].weight_a = awvp_restore_weight(awvp_u8_to_i8(block[wsp.payload_start + wi]))
+                wi += 1
+            }
+            if !mono && wi < wlen {
+                passes[i].weight_b = awvp_restore_weight(awvp_u8_to_i8(block[wsp.payload_start + wi]))
+                wi += 1
+            }
+        }
+    }
+    if samples_span is .Some(ssp) {
+        let si: u64 = 0
+        let slen = ssp.payload_len
+        for i in 0u64..passes.len() {
+            if si >= slen {
+                break
+            }
+            let t = passes[i].term
+            if t > 8 {
+                if si + 2 <= slen {
+                    passes[i].samples_a[0] = awvp_exp2s(std.bytes.load_i16_le(block, ssp.payload_start + si).to_i32())
+                    si += 2
+                }
+                if si + 2 <= slen {
+                    passes[i].samples_a[1] = awvp_exp2s(std.bytes.load_i16_le(block, ssp.payload_start + si).to_i32())
+                    si += 2
+                }
+                if !mono {
+                    if si + 2 <= slen {
+                        passes[i].samples_b[0] = awvp_exp2s(std.bytes.load_i16_le(block, ssp.payload_start + si).to_i32())
+                        si += 2
+                    }
+                    if si + 2 <= slen {
+                        passes[i].samples_b[1] = awvp_exp2s(std.bytes.load_i16_le(block, ssp.payload_start + si).to_i32())
+                        si += 2
+                    }
+                }
+            } else if t < 0 {
+                if si + 2 <= slen {
+                    passes[i].samples_a[0] = awvp_exp2s(std.bytes.load_i16_le(block, ssp.payload_start + si).to_i32())
+                    si += 2
+                }
+                if si + 2 <= slen {
+                    passes[i].samples_b[0] = awvp_exp2s(std.bytes.load_i16_le(block, ssp.payload_start + si).to_i32())
+                    si += 2
+                }
+            } else {
+                let tu = t.to_u64()
+                for j in 0u64..tu {
+                    if si + 2 <= slen {
+                        passes[i].samples_a[j] = awvp_exp2s(std.bytes.load_i16_le(block, ssp.payload_start + si).to_i32())
+                        si += 2
+                    }
+                    if !mono && si + 2 <= slen {
+                        passes[i].samples_b[j] = awvp_exp2s(std.bytes.load_i16_le(block, ssp.payload_start + si).to_i32())
+                        si += 2
+                    }
+                }
+            }
+        }
+    }
+    passes
+}
+
+priv fn awvp_parse_shaping(payload: [u8], mono: bool) -> AwvpShaping fails { media.core.Error } {
+    let sh = AwvpShaping { present: true }
+    let ch: u64 = if mono { 1 } else { 2 }
+    if payload.len() >= ch * 4 {
+        sh.serr0 = awvp_exp2s(std.bytes.load_i16_le(payload, 0).to_i32())
+        sh.acc0 = awvp_exp2s(std.bytes.load_i16_le(payload, 2).to_i32())
+        let off: u64 = 4
+        if !mono {
+            sh.serr1 = awvp_exp2s(std.bytes.load_i16_le(payload, 4).to_i32())
+            sh.acc1 = awvp_exp2s(std.bytes.load_i16_le(payload, 6).to_i32())
+            off = 8
+        }
+        if payload.len() - off >= ch * 2 {
+            sh.del0 = awvp_exp2s(std.bytes.load_i16_le(payload, off).to_i32())
+            if !mono {
+                sh.del1 = awvp_exp2s(std.bytes.load_i16_le(payload, off + 2).to_i32())
+            }
+        }
+    } else if payload.len() >= ch * 2 {
+        sh.acc0 = awvp_restore_weight(awvp_u8_to_i8(payload[0])) << 16
+        if !mono {
+            sh.acc1 = awvp_restore_weight(awvp_u8_to_i8(payload[1])) << 16
+        }
+    } else if !payload.is_empty() {
+        fail .Malformed
+    }
+    sh
+}
+
+priv fn awvp_u8_to_i8(b: u8) -> i8 {
+    let v = if b >= 128 { b.to_i32() - 256 } else { b.to_i32() }
+    v.to_i8()
+}
+
+@overflow(wrap)
+priv fn awvp_wrap_add(a: i32, b: i32) -> i32 { a + b }
+
+@overflow(wrap)
+priv fn awvp_wrap_sub(a: i32, b: i32) -> i32 { a - b }
+
+@overflow(wrap)
+priv fn awvp_shift_left_all(mut samples: Vec<i32>, shift: u8) {
+    let s = shift.to_i32()
+    for elem in mut samples {
+        elem = elem << s
+    }
+}
+
+@overflow(wrap)
+priv fn awvp_decorr_inverse(mut pass: AwvpDecorrPass, mut buf: Vec<i32>, ns: u64, mono: bool) {
+    let t = pass.term
+    let dl = pass.delta
+    let wa = pass.weight_a
+    let wb = pass.weight_b
+    if mono {
+        if t == 17 {
+            for i in 0u64..ns {
+                let s = 2 * pass.samples_a[0] - pass.samples_a[1]
+                pass.samples_a[1] = pass.samples_a[0]
+                let r = buf[i]
+                let o = awvp_apply_weight(wa, s) + r
+                wa = awvp_update_weight(wa, dl, s, r)
+                pass.samples_a[0] = o
+                buf[i] = o
+            }
+        } else if t == 18 {
+            for i in 0u64..ns {
+                let s = (3 * pass.samples_a[0] - pass.samples_a[1]) >> 1
+                pass.samples_a[1] = pass.samples_a[0]
+                let r = buf[i]
+                let o = awvp_apply_weight(wa, s) + r
+                wa = awvp_update_weight(wa, dl, s, r)
+                pass.samples_a[0] = o
+                buf[i] = o
+            }
+        } else {
+            let m: u64 = 0
+            let k: u64 = t.to_u64() & 7
+            for i in 0u64..ns {
+                let s = pass.samples_a[m]
+                let r = buf[i]
+                let o = awvp_apply_weight(wa, s) + r
+                wa = awvp_update_weight(wa, dl, s, r)
+                pass.samples_a[k] = o
+                buf[i] = o
+                m = (m + 1) & 7
+                k = (k + 1) & 7
+            }
+        }
+    } else if t == 17 {
+        for i in 0u64..ns {
+            let s0 = 2 * pass.samples_a[0] - pass.samples_a[1]
+            pass.samples_a[1] = pass.samples_a[0]
+            let r0 = buf[i * 2]
+            let o0 = awvp_apply_weight(wa, s0) + r0
+            wa = awvp_update_weight(wa, dl, s0, r0)
+            pass.samples_a[0] = o0
+            buf[i * 2] = o0
+
+            let s1 = 2 * pass.samples_b[0] - pass.samples_b[1]
+            pass.samples_b[1] = pass.samples_b[0]
+            let r1 = buf[i * 2 + 1]
+            let o1 = awvp_apply_weight(wb, s1) + r1
+            wb = awvp_update_weight(wb, dl, s1, r1)
+            pass.samples_b[0] = o1
+            buf[i * 2 + 1] = o1
+        }
+    } else if t == 18 {
+        for i in 0u64..ns {
+            let s0 = (3 * pass.samples_a[0] - pass.samples_a[1]) >> 1
+            pass.samples_a[1] = pass.samples_a[0]
+            let r0 = buf[i * 2]
+            let o0 = awvp_apply_weight(wa, s0) + r0
+            wa = awvp_update_weight(wa, dl, s0, r0)
+            pass.samples_a[0] = o0
+            buf[i * 2] = o0
+
+            let s1 = (3 * pass.samples_b[0] - pass.samples_b[1]) >> 1
+            pass.samples_b[1] = pass.samples_b[0]
+            let r1 = buf[i * 2 + 1]
+            let o1 = awvp_apply_weight(wb, s1) + r1
+            wb = awvp_update_weight(wb, dl, s1, r1)
+            pass.samples_b[0] = o1
+            buf[i * 2 + 1] = o1
+        }
+    } else if t > 0 {
+        let m: u64 = 0
+        let k: u64 = t.to_u64() & 7
+        for i in 0u64..ns {
+            let s0 = pass.samples_a[m]
+            let r0 = buf[i * 2]
+            let o0 = awvp_apply_weight(wa, s0) + r0
+            wa = awvp_update_weight(wa, dl, s0, r0)
+            pass.samples_a[k] = o0
+            buf[i * 2] = o0
+
+            let s1 = pass.samples_b[m]
+            let r1 = buf[i * 2 + 1]
+            let o1 = awvp_apply_weight(wb, s1) + r1
+            wb = awvp_update_weight(wb, dl, s1, r1)
+            pass.samples_b[k] = o1
+            buf[i * 2 + 1] = o1
+            m = (m + 1) & 7
+            k = (k + 1) & 7
+        }
+    } else if t == -1 {
+        for i in 0u64..ns {
+            let ra = buf[i * 2]
+            let oa = awvp_apply_weight(wa, pass.samples_a[0]) + ra
+            wa = awvp_update_weight_clip(wa, dl, pass.samples_a[0], ra)
+            let rb = buf[i * 2 + 1]
+            let ob = awvp_apply_weight(wb, oa) + rb
+            wb = awvp_update_weight_clip(wb, dl, oa, rb)
+            pass.samples_a[0] = ob
+            buf[i * 2] = oa
+            buf[i * 2 + 1] = ob
+        }
+    } else if t == -2 {
+        for i in 0u64..ns {
+            let rb = buf[i * 2 + 1]
+            let ob = awvp_apply_weight(wb, pass.samples_b[0]) + rb
+            wb = awvp_update_weight_clip(wb, dl, pass.samples_b[0], rb)
+            let ra = buf[i * 2]
+            let oa = awvp_apply_weight(wa, ob) + ra
+            wa = awvp_update_weight_clip(wa, dl, ob, ra)
+            pass.samples_b[0] = oa
+            buf[i * 2] = oa
+            buf[i * 2 + 1] = ob
+        }
+    } else if t == -3 {
+        for i in 0u64..ns {
+            let ra = buf[i * 2]
+            let oa = awvp_apply_weight(wa, pass.samples_a[0]) + ra
+            wa = awvp_update_weight_clip(wa, dl, pass.samples_a[0], ra)
+            let rb = buf[i * 2 + 1]
+            let ob = awvp_apply_weight(wb, pass.samples_b[0]) + rb
+            wb = awvp_update_weight_clip(wb, dl, pass.samples_b[0], rb)
+            pass.samples_a[0] = ob
+            pass.samples_b[0] = oa
+            buf[i * 2] = oa
+            buf[i * 2 + 1] = ob
+        }
+    }
+    pass.weight_a = wa
+    pass.weight_b = wb
+}
+
+@overflow(wrap)
+priv fn awvp_undo_joint_stereo(mut buf: Vec<i32>, ns: u64) {
+    for i in 0u64..ns {
+        let mid = buf[i * 2]
+        let side = buf[i * 2 + 1]
+        let right = side - (mid >> 1)
+        let left = mid + right
+        buf[i * 2] = left
+        buf[i * 2 + 1] = right
+    }
+}
+
+@overflow(wrap)
+priv fn awvp_shape_sample(
+    lossy_v: i32,
+    shaped_v: i32,
+    new_shape: bool,
+    mut acc: i32,
+    del: i32,
+    mut err: i32,
+) -> i32 {
+    let corr_v = shaped_v - lossy_v
+    acc += del
+    let sw = acc >> 16
+    let temp = -awvp_apply_weight(sw, err)
+    if new_shape && sw < 0 && temp != 0 {
+        if temp == err {
+            temp = if temp < 0 { temp + 1 } else { temp - 1 }
+        }
+        err = temp - corr_v
+    } else {
+        err = -corr_v
+    }
+    shaped_v - temp
+}
+
+@overflow(wrap)
+priv fn awvp_apply_wvc_and_joint(
+    mut samples: Vec<i32>,
+    corr: [i32],
+    ns: u64,
+    mono: bool,
+    joint: bool,
+    hybrid_shape: bool,
+    new_shape: bool,
+    mut sh: AwvpShaping,
+) {
+    if mono {
+        for i in 0u64..ns {
+            let lv = samples[i]
+            let sv = lv + corr[i]
+            if hybrid_shape && sh.present {
+                samples[i] = awvp_shape_sample(lv, sv, new_shape, mut sh.acc0, sh.del0, mut sh.serr0)
+            } else {
+                samples[i] = sv
+            }
+        }
+    } else {
+        for i in 0u64..ns {
+            let lm = samples[i * 2]
+            let ls = samples[i * 2 + 1]
+            let sm = lm + corr[i * 2]
+            let ss = ls + corr[i * 2 + 1]
+            let (ll, lr, sl, sr) = if joint {
+                let l_r = ls - (lm >> 1)
+                let l_l = lm + l_r
+                let s_r = ss - (sm >> 1)
+                let s_l = sm + s_r
+                (l_l, l_r, s_l, s_r)
+            } else {
+                (lm, ls, sm, ss)
+            }
+            if hybrid_shape && sh.present {
+                samples[i * 2] = awvp_shape_sample(ll, sl, new_shape, mut sh.acc0, sh.del0, mut sh.serr0)
+                samples[i * 2 + 1] = awvp_shape_sample(lr, sr, new_shape, mut sh.acc1, sh.del1, mut sh.serr1)
+            } else {
+                samples[i * 2] = sl
+                samples[i * 2 + 1] = sr
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn awvp_compute_samples_crc(samples: [i32], ns: u64, mono: bool, undo_joint: bool) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    if mono {
+        for i in 0u64..ns {
+            crc = awvp_crc_step(crc, samples[i].cast_unsigned())
+        }
+    } else if undo_joint {
+        for i in 0u64..ns {
+            let mid = samples[i * 2]
+            let side = samples[i * 2 + 1]
+            let right = side - (mid >> 1)
+            let left = mid + right
+            crc = awvp_crc_step(crc, left.cast_unsigned())
+            crc = awvp_crc_step(crc, right.cast_unsigned())
+        }
+    } else {
+        for i in 0u64..(ns * 2) {
+            crc = awvp_crc_step(crc, samples[i].cast_unsigned())
+        }
+    }
+    crc
+}
+
+@overflow(wrap)
+priv fn awvp_apply_int32(
+    mut samples: Vec<i32>,
+    info: AwvpInt32Info,
+    wvx_span: Option<AwvpSubSpan>,
+    wvx_src: [u8],
+    verify_crc: bool,
+) fails { media.core.Error } {
+    if info.sent_bits > 31 || info.zeros > 31 || info.ones > 31 || info.dups > 31 {
+        fail .Malformed
+    }
+    let has_wvx = info.sent_bits > 0
+    let (br, want_crc2) = if has_wvx {
+        let .Some(sp) = wvx_span else {
+            fail .Malformed
+        }
+        let b = awvp_br_new(sp.payload_start, sp.payload_start + sp.payload_len)
+        let c2 = awvp_br_bits(mut b, wvx_src, 32)?
+        (b, c2)
+    } else {
+        (awvp_br_new(0, 0), 0u32)
+    }
+    let crc2: u32 = 0xFFFF_FFFF
+    let sb = info.sent_bits.to_u32()
+    let sb_i = info.sent_bits.to_i32()
+    for i in 0u64..samples.len() {
+        let s = samples[i]
+        if has_wvx {
+            let extra = awvp_br_bits(mut br, wvx_src, sb)?
+            s = (s << sb_i) | extra.cast_signed()
+        }
+        if info.zeros > 0 {
+            s = s << info.zeros.to_i32()
+        } else if info.ones > 0 {
+            s = ((s + 1) << info.ones.to_i32()) - 1
+        } else if info.dups > 0 {
+            let lsb = s & 1
+            s = ((s + lsb) << info.dups.to_i32()) - lsb
+        }
+        samples[i] = s
+        if has_wvx {
+            crc2 = awvp_crc2_int32_step(crc2, s.cast_unsigned())
+        }
+    }
+    if has_wvx && verify_crc && crc2 != want_crc2 {
+        fail .ChecksumMismatch
+    }
+}
+
+@overflow(wrap)
+priv fn awvp_apply_float(
+    mut samples: Vec<i32>,
+    info: AwvpFloatInfo,
+    wvx_span: Option<AwvpSubSpan>,
+    wvx_src: [u8],
+    verify_crc: bool,
+) fails { media.core.Error } {
+    if info.shift > 31 {
+        fail .Malformed
+    }
+    let has_wvx = wvx_span is .Some(_)
+    let (br, want_crc2) = if wvx_span is .Some(sp) {
+        let b = awvp_br_new(sp.payload_start, sp.payload_start + sp.payload_len)
+        let c2 = awvp_br_bits(mut b, wvx_src, 32)?
+        (b, c2)
+    } else {
+        (awvp_br_new(0, 0), 0u32)
+    }
+    let ff = info.flags
+    let fsh = info.shift.to_u32()
+    let max_exp = info.max_exp.to_u32()
+    let crc2: u32 = 0xFFFF_FFFF
+    for i in 0u64..samples.len() {
+        let raw = samples[i]
+        let bits: u32 = if raw == 0 {
+            if has_wvx && (ff & AWVP_FLOAT_ZEROS_SENT) != 0 && awvp_br_bit(mut br, wvx_src)? == 1 {
+                let mant = awvp_br_bits(mut br, wvx_src, 23)?
+                let exp = awvp_br_bits(mut br, wvx_src, 8)?
+                let sign = awvp_br_bit(mut br, wvx_src)?
+                (sign << 31) | (exp << 23) | mant
+            } else if has_wvx && (ff & AWVP_FLOAT_NEG_ZEROS) != 0 && awvp_br_bit(mut br, wvx_src)? == 1 {
+                0x8000_0000
+            } else {
+                0
+            }
+        } else {
+            let (sign, mag_raw): (u32, u32) = if raw < 0 {
+                (1, (0u32 - raw.cast_unsigned()))
+            } else {
+                (0, raw.cast_unsigned())
+            }
+            let val: u64 = mag_raw.to_u64() << fsh
+            if val == 0x0100_0000u64 && (ff & AWVP_FLOAT_EXCEPTIONS) != 0 && has_wvx {
+                let is_nan = awvp_br_bit(mut br, wvx_src)? == 1
+                let mant = if is_nan { awvp_br_bits(mut br, wvx_src, 23)? } else { 0u32 }
+                (sign << 31) | (255u32 << 23) | mant
+            } else if val >= 0x0100_0000u64 {
+                let v = val
+                let exp = max_exp
+                while v >= 0x0100_0000u64 && exp < 255 {
+                    v = v >> 1
+                    exp += 1
+                }
+                if exp >= 255 {
+                    (sign << 31) | (255u32 << 23)
+                } else {
+                    (sign << 31) | (exp << 23) | (v.to_u32() & 0x007F_FFFF)
+                }
+            } else {
+                let v = val.to_u32()
+                let sc: u32 = 0
+                while v != 0 && (v & 0x0080_0000) == 0 {
+                    v = v << 1
+                    sc += 1
+                }
+                if sc > max_exp {
+                    fail .Malformed
+                }
+                let exp = max_exp - sc
+                if sc > 0 {
+                    if has_wvx && (ff & AWVP_FLOAT_SHIFT_SENT) != 0 {
+                        v = v | awvp_br_bits(mut br, wvx_src, sc)?
+                    } else if (ff & AWVP_FLOAT_SHIFT_ONES) != 0 {
+                        v = v | ((1u32 << sc) - 1)
+                    } else if (ff & AWVP_FLOAT_SHIFT_SAME) != 0 && (v & (1u32 << sc)) != 0 {
+                        v = v | ((1u32 << sc) - 1)
+                    }
+                }
+                (sign << 31) | ((exp & 0xFF) << 23) | (v & 0x007F_FFFF)
+            }
+        }
+        samples[i] = bits.cast_signed()
+        if has_wvx {
+            crc2 = awvp_crc2_float_step(crc2, bits)
+        }
+    }
+    if has_wvx && verify_crc && crc2 != want_crc2 {
+        fail .ChecksumMismatch
+    }
+}
+
+priv fn awvp_sample_format(bps: u8, is_float: bool, is_dsd: bool) -> media.core.SampleFormat fails { media.core.Error } {
+    if is_dsd {
+        return .Dsd1p
+    }
+    if is_float {
+        if bps == 4 { return .F32 }
+        fail .Malformed
+    }
+    match bps {
+        1 => .U8
+        2 => .S16
+        3 => .S24
+        4 => .S32
+        _ => fail .Malformed
+    }
+}
+
+@overflow(wrap)
+priv fn awvp_push_packed_sample(mut out: std.bytes.Bytes, v: i32, bps: u8, is_float: bool) {
+    let u = v.cast_unsigned()
+    if is_float || bps == 4 {
+        out.push_u32_le(u)
+    } else if bps == 3 {
+        out.push_u24_le(u & 0x00FF_FFFF)
+    } else if bps == 2 {
+        out.push_u16_le((u & 0xFFFF).to_u16())
+    } else {
+        out.push_byte(((v + 128) & 0xFF).to_u8())
+    }
+}
+
+priv fn awvp_scan_meta_block(d: WavPackDecoder, block: [u8]) -> Option<[u8; 16]> fails { media.core.Error } {
+    let p: u64 = WAVPACK_HEADER_LEN
+    let end = block.len()
+    let found: Option<[u8; 16]> = .None
+    while p < end {
+        let sp = awvp_read_subblock(block, p, end)?
+        if sp.id == AWVP_ID_MD5_CHECKSUM && sp.payload_len == 16 {
+            let dig: [u8; 16] = [0; 16]
+            for i in 0u64..16 {
+                dig[i] = block[sp.payload_start + i]
+            }
+            found = .Some(dig)
+        } else if sp.id == AWVP_ID_BLOCK_CHECKSUM && d.verify_block_checksum {
+            awvp_verify_block_checksum(block, 0, sp)?
+        }
+        p = sp.next_pos
+    }
+    found
+}
+
+priv fn awvp_scan_md5_only(seq: [u8]) -> Option<[u8; 16]> fails { media.core.Error } {
+    let pos: u64 = 0
+    while pos + WAVPACK_HEADER_LEN <= seq.len() {
+        let hdr = WavPackHeader.parse_at(seq, pos)?
+        let bend = pos + hdr.total_bytes()
+        if bend > seq.len() {
+            fail .Truncated
+        }
+        let p = pos + WAVPACK_HEADER_LEN
+        while p < bend {
+            let sp = awvp_read_subblock(seq, p, bend)?
+            if sp.id == AWVP_ID_MD5_CHECKSUM && sp.payload_len == 16 {
+                let dig: [u8; 16] = [0; 16]
+                for i in 0u64..16 {
+                    dig[i] = seq[sp.payload_start + i]
+                }
+                return .Some(dig)
+            }
+            p = sp.next_pos
+        }
+        pos = bend
+    }
+    .None
+}
+
+/// Strips trailing ID3v1 (128 bytes) and/or APEv1/APEv2 footer from `data` and returns the audio end offset.
+priv fn awvp_strip_trailing_tags_end(data: [u8]) -> u64 {
+    let end = data.len()
+    if end >= 128 && data[end - 128] == 'T' && data[end - 127] == 'A' && data[end - 126] == 'G' {
+        end -= 128
+    }
+    if end >= 32
+        && data[end - 32] == 'A' && data[end - 31] == 'P' && data[end - 30] == 'E' && data[end - 29] == 'T'
+        && data[end - 28] == 'A' && data[end - 27] == 'G' && data[end - 26] == 'E' && data[end - 25] == 'X' {
+        let ver = std.bytes.load_u32_le(data, end - 24)
+        let tag_sz = std.bytes.load_u32_le(data, end - 20).to_u64()
+        let flags = std.bytes.load_u32_le(data, end - 12)
+        if (ver == 1000 || ver == 2000) && tag_sz >= 32 && (flags & 0x2000_0000) == 0 {
+            let has_hdr = ver == 2000 && (flags & 0x8000_0000) != 0
+            let total = if has_hdr { tag_sz + 32 } else { tag_sz }
+            if total <= end {
+                end -= total
+            }
+        }
+    }
+    end
+}

@@ -1,0 +1,903 @@
+/// Bit-exact lossless WavPack 5 encoder supporting 8/16/24/32-bit integer PCM and 32-bit
+/// IEEE-754 float (including `-0.0`, subnormals, Inf, and NaN), mono/stereo/multichannel,
+/// false-stereo & mid-side joint-stereo coding, fast/default/high decorrelation profiles,
+/// custom sample rates (`ID_SAMPLE_RATE`), `ID_MD5_CHECKSUM`, and WavPack 5 `ID_BLOCK_CHECKSUM`.
+namespace media.audio
+
+/// Configuration for `WavPackEncoder` (32 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct WavPackEncodeOptions {
+    pub sample_rate: u32 = 44_100
+    pub format: media.core.SampleFormat = .S16
+    pub layout: media.core.ChannelLayout = .Stereo
+    /// Compression effort (`0` = fast, `1..=5` = default, `6..=8` = high).
+    pub compression_level: u8 = 5
+    /// Enable mid-side joint stereo on stereo channel pairs.
+    pub joint_stereo: bool = true
+    /// Maximum samples per channel encoded in each WavPack block (`1..=131_072`).
+    pub block_samples: u32 = 24_576
+    /// Append a 4-byte WavPack 5 `ID_BLOCK_CHECKSUM` (`0x2F`) to every emitted block.
+    pub write_block_checksum: bool = true
+    /// Append a trailing 0-sample `ID_MD5_CHECKSUM` (`0x26`) block in `encode_stream`.
+    pub write_md5: bool = true
+}
+
+/// Default lossless WavPack 5 encoder options (44.1 kHz, `S16`, stereo, level 5).
+pub fn WavPackEncodeOptions.default() -> WavPackEncodeOptions {
+    WavPackEncodeOptions {}
+}
+
+/// Stateless/streaming lossless WavPack 5 encoder.
+pub struct WavPackEncoder {
+    priv opts: WavPackEncodeOptions
+    priv channels: u16
+    priv channel_mask: u32
+    priv bytes_per_sample: u8
+    priv is_float: bool
+    priv next_block_index: u64
+    priv limits: media.core.Limits
+}
+
+/// One channel-grouping descriptor (mono or stereo pair) inside a multichannel sequence.
+@derive(Copy, Eq, Show)
+priv struct AwvpChanGroup {
+    priv ch0: u64
+    priv ch1: u64
+    priv is_stereo: bool
+}
+
+/// Creates a `WavPackEncoder` from `WavPackEncodeOptions`, validating against `limits`.
+pub fn WavPackEncoder.new(
+    options: WavPackEncodeOptions,
+    limits: media.core.Limits,
+) -> WavPackEncoder fails { media.core.Error } {
+    if options.sample_rate == 0 {
+        fail .InvalidArgument
+    }
+    if options.sample_rate > limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    if options.block_samples == 0 || options.block_samples > AWVP_MAX_BLOCK_SAMPLES {
+        fail .InvalidArgument
+    }
+    let ch_u32 = options.layout.channels_checked()
+    if ch_u32 == 0 {
+        fail .InvalidArgument
+    }
+    if ch_u32 > limits.max_channels.to_u32() || ch_u32 > 255 {
+        fail .LimitExceeded
+    }
+    let (bps, is_float) = awvp_encode_format_info(options.format)?
+    let channels = ch_u32.to_u16()
+    let channel_mask = awvp_default_channel_mask(options.layout, channels)
+    WavPackEncoder {
+        opts: options
+        channels
+        channel_mask
+        bytes_per_sample: bps
+        is_float
+        next_block_index: 0
+        limits: limits.clone()
+    }
+}
+
+/// Creates a `WavPackEncoder` from a shared `EncodeConfig`.
+pub fn WavPackEncoder.from_config(
+    config: EncodeConfig,
+    limits: media.core.Limits,
+) -> WavPackEncoder fails { media.core.Error } {
+    WavPackEncoder.new(
+        WavPackEncodeOptions {
+            sample_rate: config.sample_rate
+            format: config.format
+            layout: config.layout
+            compression_level: config.compression_level
+        },
+        limits,
+    )?
+}
+
+/// Resets the running `block_index` counter to `0`.
+pub fn WavPackEncoder.reset(mut e: WavPackEncoder) {
+    e.next_block_index = 0
+}
+
+/// Encodes interleaved raw LE PCM (`U8`, `S16`, `S24`, `S32`, or `F32`) as a single WavPack
+/// block (or multichannel sequence) at `block_index` (must have `1..=131_072` samples/channel).
+pub fn WavPackEncoder.encode_block(
+    e: WavPackEncoder,
+    pcm_le: [u8],
+    block_index: u64,
+    total_samples: Option<u64>,
+) -> Vec<u8> fails { media.core.Error } {
+    let ch = e.channels.to_u64()
+    let w = e.bytes_per_sample.to_u64()
+    let frame_bytes = ch * w
+    if pcm_le.is_empty() || (pcm_le.len() % frame_bytes) != 0 {
+        fail .InvalidArgument
+    }
+    let ns_u64 = pcm_le.len() / frame_bytes
+    if ns_u64 == 0 || ns_u64 > AWVP_MAX_BLOCK_SAMPLES.to_u64() {
+        fail .InvalidArgument
+    }
+    if block_index > AWVP_MAX_BLOCK_INDEX {
+        fail .LimitExceeded
+    }
+    let (has_total, total_val) = match total_samples {
+        .Some(t) => {
+            if t > AWVP_MAX_TOTAL_SAMPLES {
+                fail .LimitExceeded
+            }
+            (true, t)
+        }
+        .None => (false, 0u64)
+    }
+    media.core.check_byte_limit(pcm_le.len(), e.limits.max_frame_bytes)?
+
+    let groups = awvp_build_channel_groups(e.channels, e.channel_mask)
+    let pkt_cap = awvp_min_u64(e.limits.max_packet_bytes, e.limits.max_output_bytes)
+    let est = awvp_add_u64(pcm_le.len(), awvp_mul_u64(128, groups.len())?)?
+    let init_cap = if est < pkt_cap { est } else { pkt_cap }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+
+    for gi in 0u64..groups.len() {
+        let g = groups[gi]
+        let is_initial = gi == 0
+        let is_final = gi + 1 == groups.len()
+        let write_ch_info = is_initial && e.channels > 2
+        if out.len() >= pkt_cap {
+            fail .LimitExceeded
+        }
+        awvp_encode_one_block(
+            e,
+            pcm_le,
+            ns_u64.to_u32(),
+            g,
+            block_index,
+            has_total,
+            total_val,
+            is_initial,
+            is_final,
+            write_ch_info,
+            pkt_cap - out.len(),
+            mut out,
+        )?
+        media.core.check_byte_limit(out.len(), pkt_cap)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes one `AudioFrame` (interleaved or planar `U8`/`S16`/`S24`/`S32`/`F32`) into a `Packet`,
+/// advancing `e`'s `block_index` and preserving `timing` and `side_data`.
+pub fn WavPackEncoder.encode_frame(
+    mut e: WavPackEncoder,
+    stream_index: u32,
+    frame: media.core.AudioFrame,
+) -> media.core.Packet fails { media.core.Error } {
+    if frame.layout.channels_checked() != e.channels.to_u32() || frame.sample_count == 0 {
+        fail .InvalidArgument
+    }
+    let (fbps, ffloat) = awvp_encode_format_info(frame.format)?
+    if fbps != e.bytes_per_sample || ffloat != e.is_float {
+        fail .InvalidArgument
+    }
+    let idx = e.next_block_index
+    let next_idx = awvp_add_u64(idx, frame.sample_count.to_u64())?
+    if idx > AWVP_MAX_BLOCK_INDEX || next_idx > AWVP_MAX_BLOCK_INDEX + 1 {
+        fail .LimitExceeded
+    }
+    let sd = awvp_clone_side_data(frame.side_data.view_of(), e.limits)?
+    let interleaved = awvp_frame_to_interleaved(frame, e.channels.to_u64(), e.bytes_per_sample.to_u64(), e.limits)?
+    let encoded = e.encode_block(interleaved.view_of(), idx, .None)?
+    e.next_block_index = next_idx
+    media.core.Packet {
+        stream_index
+        timing: frame.timing
+        keyframe: true
+        data: move encoded
+        side_data: move sd
+    }
+}
+
+/// Encodes a complete interleaved LE PCM buffer into a self-contained `.wv` stream, splitting
+/// into `opts.block_samples` blocks and optionally appending an `ID_MD5_CHECKSUM` metadata block.
+pub fn WavPackEncoder.encode_stream(
+    e: WavPackEncoder,
+    pcm_le: [u8],
+) -> Vec<u8> fails { media.core.Error } {
+    let ch = e.channels.to_u64()
+    let w = e.bytes_per_sample.to_u64()
+    let frame_bytes = ch * w
+    if pcm_le.is_empty() || (pcm_le.len() % frame_bytes) != 0 {
+        fail .InvalidArgument
+    }
+    let total_samples = pcm_le.len() / frame_bytes
+    if total_samples > AWVP_MAX_TOTAL_SAMPLES {
+        fail .LimitExceeded
+    }
+    let max_blk = e.opts.block_samples.to_u64()
+    let est = awvp_add_u64(pcm_le.len(), 256)?
+    let init_cap = if est < e.limits.max_output_bytes { est } else { e.limits.max_output_bytes }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    let off: u64 = 0
+    while off < total_samples {
+        let take = if total_samples - off < max_blk { total_samples - off } else { max_blk }
+        let bstart = off * frame_bytes
+        let bend = (off + take) * frame_bytes
+        let blk = e.encode_block(pcm_le[bstart..bend], off, .Some(total_samples))?
+        media.core.check_byte_limit(awvp_add_u64(out.len(), blk.len())?, e.limits.max_output_bytes)?
+        out.push_bytes(blk.view_of())
+        off += take
+    }
+    if e.opts.write_md5 {
+        let digest = std.crypto.md5(pcm_le)
+        let meta = awvp_build_md5_block(total_samples, digest, e.opts.write_block_checksum)?
+        media.core.check_byte_limit(awvp_add_u64(out.len(), meta.len())?, e.limits.max_output_bytes)?
+        out.push_bytes(meta.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Internal encoder helpers ---
+
+priv fn awvp_encode_format_info(fmt: media.core.SampleFormat) -> (u8, bool) fails { media.core.Error } {
+    match fmt {
+        .U8 | .U8p => (1, false)
+        .S16 | .S16p => (2, false)
+        .S24 | .S24p => (3, false)
+        .S32 | .S32p => (4, false)
+        .F32 | .F32p => (4, true)
+        _ => fail .Unsupported
+    }
+}
+
+priv fn awvp_frame_to_interleaved(
+    frame: media.core.AudioFrame,
+    ch: u64,
+    w: u64,
+    limits: media.core.Limits,
+) -> Vec<u8> fails { media.core.Error } {
+    let ns = frame.sample_count.to_u64()
+    let total = awvp_mul_u64(awvp_mul_u64(ns, ch)?, w)?
+    media.core.check_byte_limit(total, limits.max_frame_bytes)?
+    if !frame.format.is_planar() {
+        if frame.planes.len() != 1 {
+            fail .InvalidArgument
+        }
+        if frame.planes[0].len() < total {
+            fail .Truncated
+        }
+        let out = Vec.with_capacity_u8(total)
+        out.push_bytes(frame.planes[0].view_of()[0..total])
+        return out
+    }
+    if frame.planes.len() != ch {
+        fail .InvalidArgument
+    }
+    let plane_need = awvp_mul_u64(ns, w)?
+    for c in 0u64..ch {
+        if frame.planes[c].len() < plane_need {
+            fail .Truncated
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for i in 0u64..ns {
+        let off = i * w
+        for c in 0u64..ch {
+            out.push_bytes(frame.planes[c].view_of()[off..(off + w)])
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn awvp_build_channel_groups(channels: u16, mask: u32) -> Vec<AwvpChanGroup> {
+    let out: Vec<AwvpChanGroup> = []
+    if channels == 1 {
+        out.push(AwvpChanGroup { ch0: 0, ch1: 0, is_stereo: false })
+        return out
+    }
+    if channels == 2 {
+        out.push(AwvpChanGroup { ch0: 0, ch1: 1, is_stereo: true })
+        return out
+    }
+    // Pair standard adjacent stereo speakers (FL/FR, BL/BR, FLC/FRC, SL/SR, TFL/TFR, TBL/TBR).
+    let pair_starts: [u32; 6] = [0, 4, 6, 9, 12, 15]
+    let bits: Vec<u32> = []
+    for b in 0u32..32 {
+        if (mask & (1u32 << b)) != 0 {
+            bits.push(b)
+        }
+    }
+    let ch = channels.to_u64()
+    let i: u64 = 0
+    while i < ch {
+        let paired = if i + 1 < ch && i + 1 < bits.len() {
+            let b0 = bits[i]
+            let b1 = bits[i + 1]
+            let ok = false
+            for k in 0u64..6 {
+                if b0 == pair_starts[k] && b1 == b0 + 1 {
+                    ok = true
+                }
+            }
+            ok
+        } else {
+            false
+        }
+        if paired {
+            out.push(AwvpChanGroup { ch0: i, ch1: i + 1, is_stereo: true })
+            i += 2
+        } else {
+            out.push(AwvpChanGroup { ch0: i, ch1: i, is_stereo: false })
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn awvp_build_md5_block(total_samples: u64, digest: [u8; 16], write_csum: bool) -> Vec<u8> fails { media.core.Error } {
+    let body = std.bytes.Bytes.with_capacity(32)
+    let dv = Vec.with_capacity_u8(16)
+    for i in 0u64..16 {
+        dv.push(digest[i])
+    }
+    awvp_write_subblock(mut body, AWVP_ID_MD5_CHECKSUM, dv.view_of())?
+    let csum_extra: u64 = if write_csum { 6 } else { 0 }
+    let ck_size = (24 + body.len() + csum_extra).to_u32()
+    let flags = if write_csum { WAVPACK_FLAG_HAS_CHECKSUM } else { 0u32 }
+    let hdr = WavPackHeader {
+        ck_size
+        version: WAVPACK_MAX_VERSION
+        has_total_samples: true
+        total_samples
+        block_index: 0
+        block_samples: 0
+        flags
+        crc: 0
+    }
+    let out = std.bytes.Bytes.with_capacity(32 + body.len() + csum_extra)
+    hdr.write(mut out)
+    out.push_bytes(body.view_of())
+    if write_csum {
+        let c = awvp_block_checksum_u32(out.view_of(), 0, out.len())
+        let cb = std.bytes.Bytes.with_capacity(4)
+        cb.push_u32_le(c)
+        awvp_write_subblock(mut out, AWVP_ID_BLOCK_CHECKSUM, cb.view_of())?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@overflow(wrap)
+priv fn awvp_encode_one_block(
+    e: WavPackEncoder,
+    pcm_le: [u8],
+    ns: u32,
+    group: AwvpChanGroup,
+    block_index: u64,
+    has_total: bool,
+    total_samples: u64,
+    is_initial: bool,
+    is_final: bool,
+    write_ch_info: bool,
+    rem_budget: u64,
+    mut out: std.bytes.Bytes,
+) fails { media.core.Error } {
+    if rem_budget < WAVPACK_HEADER_LEN {
+        fail .LimitExceeded
+    }
+    let ns_u64 = ns.to_u64()
+    let total_ch = e.channels.to_u64()
+    let w = e.bytes_per_sample.to_u64()
+    let frame_bytes = total_ch * w
+
+    // Extract raw samples (for stereo, detect identical channels for false stereo).
+    let raw_ch: u64 = if group.is_stereo { 2 } else { 1 }
+    let raw_vals: Vec<u32> = Vec.with_capacity(ns_u64 * raw_ch)
+    let all_equal = group.is_stereo
+    for i in 0u64..ns_u64 {
+        let off0 = i * frame_bytes + group.ch0 * w
+        let v0 = awvp_load_packed_u32(pcm_le, off0, e.bytes_per_sample, e.is_float)
+        raw_vals.push(v0)
+        if group.is_stereo {
+            let off1 = i * frame_bytes + group.ch1 * w
+            let v1 = awvp_load_packed_u32(pcm_le, off1, e.bytes_per_sample, e.is_float)
+            if v1 != v0 {
+                all_equal = false
+            }
+            raw_vals.push(v1)
+        }
+    }
+
+    let false_stereo = group.is_stereo && all_equal
+    let mono_data = !group.is_stereo || false_stereo
+    let coded_ch: u64 = if mono_data { 1 } else { 2 }
+    let n_coded = ns_u64 * coded_ch
+    let coded_raw: Vec<u32> = if false_stereo {
+        let v: Vec<u32> = Vec.with_capacity(ns_u64)
+        for i in 0u64..ns_u64 {
+            v.push(raw_vals[i * 2])
+        }
+        move v
+    } else {
+        move raw_vals
+    }
+
+    let samples: Vec<i32> = Vec.filled(n_coded, 0)
+    let has_int32 = false
+    let int32_sent: u8 = 0
+    let int32_zeros: u8 = 0
+    let has_float = false
+    let float_flags: u8 = 0
+    let float_max_exp: u8 = 127
+    let wvx_bytes: Vec<u8> = []
+    let has_wvx = false
+
+    if e.is_float {
+        has_float = true
+        let fres = awvp_prepare_float(coded_raw.view_of(), mut samples)
+        float_flags = fres.0
+        float_max_exp = fres.1
+        has_wvx = fres.2
+        wvx_bytes = move fres.3
+    } else if e.bytes_per_sample == 4 {
+        let or_all: u32 = 0
+        for i in 0u64..n_coded {
+            or_all = or_all | coded_raw[i]
+        }
+        let tz: u8 = if or_all == 0 {
+            0
+        } else {
+            let t: u8 = 0
+            let x = or_all
+            while (x & 1) == 0 && t < 31 {
+                t += 1
+                x = x >> 1
+            }
+            t
+        }
+        let eff_bits = 32 - tz
+        if eff_bits <= 24 {
+            if tz > 0 {
+                has_int32 = true
+                int32_zeros = tz
+            }
+            for i in 0u64..n_coded {
+                samples[i] = coded_raw[i].cast_signed() >> tz.to_i32()
+            }
+        } else {
+            has_int32 = true
+            int32_sent = eff_bits - 24
+            int32_zeros = tz
+            has_wvx = true
+            let wvx_bw = awvp_bw_new(n_coded + 8)
+            let crc2: u32 = 0xFFFF_FFFF
+            for i in 0u64..n_coded {
+                crc2 = awvp_crc2_int32_step(crc2, coded_raw[i])
+            }
+            awvp_bw_bits(mut wvx_bw, crc2, 32)
+            let sb = int32_sent.to_u32()
+            let sb_i = int32_sent.to_i32()
+            let tz_i = tz.to_i32()
+            let sb_mask = (1u32 << sb) - 1
+            for i in 0u64..n_coded {
+                let s = coded_raw[i].cast_signed() >> tz_i
+                let extra = s.cast_unsigned() & sb_mask
+                awvp_bw_bits(mut wvx_bw, extra, sb)
+                samples[i] = s >> sb_i
+            }
+            wvx_bytes = awvp_bw_finish(move wvx_bw)
+        }
+    } else {
+        for i in 0u64..n_coded {
+            samples[i] = coded_raw[i].cast_signed()
+        }
+    }
+
+    // Compute exact sample CRC before joint stereo and decorrelation.
+    let crc = awvp_compute_samples_crc(samples.view_of(), ns_u64, mono_data, false)
+
+    // Compute maximum magnitude in bits for header `MAG_MASK`.
+    let max_or: u32 = 0
+    for i in 0u64..n_coded {
+        let s = samples[i]
+        let mag = if s < 0 { 0u32 - s.cast_unsigned() } else { s.cast_unsigned() }
+        max_or = max_or | mag
+    }
+    let mag_bits = awvp_count_bits(max_or)
+    let mag_field = if mag_bits >= 30 { 30u32 } else { mag_bits }
+
+    // Mid-side joint stereo on true stereo blocks.
+    let use_joint = !mono_data && e.opts.joint_stereo
+    if use_joint {
+        for i in 0u64..ns_u64 {
+            let left = samples[i * 2]
+            let right = samples[i * 2 + 1]
+            let mid = left - right
+            let side = right + (mid >> 1)
+            samples[i * 2] = mid
+            samples[i * 2 + 1] = side
+        }
+    }
+
+    // Forward decorrelation passes (skip on tiny blocks <= 4 samples).
+    let terms = awvp_select_terms(e.opts.compression_level, mono_data, ns_u64)
+    let has_cross = false
+    for ti in 0u64..terms.len() {
+        if terms[ti] < 0 {
+            has_cross = true
+        }
+        awvp_decorr_forward(terms[ti], 2, mut samples, ns_u64, mono_data)
+    }
+
+    // Estimate initial medians per channel (keep 0 when all residuals are zero so zero-run triggers).
+    let log_med0: [u16; 3] = [0, 0, 0]
+    let log_med1: [u16; 3] = [0, 0, 0]
+    let init_med0: [u32; 3] = [0, 0, 0]
+    let init_med1: [u32; 3] = [0, 0, 0]
+    let sum0: u64 = 0
+    let sum1: u64 = 0
+    for i in 0u64..ns_u64 {
+        let a = samples[if mono_data { i } else { i * 2 }]
+        sum0 += (if a < 0 { 0u32 - a.cast_unsigned() } else { a.cast_unsigned() }).to_u64()
+        if !mono_data {
+            let b = samples[i * 2 + 1]
+            sum1 += (if b < 0 { 0u32 - b.cast_unsigned() } else { b.cast_unsigned() }).to_u64()
+        }
+    }
+    if sum0 > 0 || sum1 > 0 {
+        let avg0 = if sum0 / ns_u64 == 0 { 1u64 } else { sum0 / ns_u64 }
+        let m0 = if avg0 * 16 > 0x0FFF_FFFFu64 { 0x0FFF_FFFFu32 } else { (avg0 * 16).to_u32() }
+        log_med0[0] = awvp_log2(m0).to_u16()
+        log_med0[1] = awvp_log2(if m0 >= 2 { m0 / 2 } else { 1 }).to_u16()
+        log_med0[2] = awvp_log2(if m0 >= 4 { m0 / 4 } else { 1 }).to_u16()
+        for k in 0u64..3 { init_med0[k] = awvp_exp2s(log_med0[k].to_i32()).cast_unsigned() }
+        if !mono_data {
+            let avg1 = if sum1 / ns_u64 == 0 { 1u64 } else { sum1 / ns_u64 }
+            let m1 = if avg1 * 16 > 0x0FFF_FFFFu64 { 0x0FFF_FFFFu32 } else { (avg1 * 16).to_u32() }
+            log_med1[0] = awvp_log2(m1).to_u16()
+            log_med1[1] = awvp_log2(if m1 >= 2 { m1 / 2 } else { 1 }).to_u16()
+            log_med1[2] = awvp_log2(if m1 >= 4 { m1 / 4 } else { 1 }).to_u16()
+            for k in 0u64..3 { init_med1[k] = awvp_exp2s(log_med1[k].to_i32()).cast_unsigned() }
+        }
+    }
+
+    // Entropy-encode residuals starting from the encoded initial medians.
+    let wv_bytes = awvp_encode_words_lossless(samples.view_of(), mono_data, init_med0, init_med1)
+
+    // Assemble metadata sub-blocks (emit ID_DECORR_WEIGHTS and ID_DECORR_SAMPLES whenever terms exist).
+    let raw_body_est = awvp_add_u64(awvp_add_u64(wv_bytes.len(), wvx_bytes.len())?, 64)?
+    if wv_bytes.len() > rem_budget || wvx_bytes.len() > rem_budget - wv_bytes.len() {
+        fail .LimitExceeded
+    }
+    let body = std.bytes.Bytes.with_capacity(awvp_min_u64(raw_body_est, rem_budget))
+    if !terms.is_empty() {
+        let tb = Vec.with_capacity_u8(terms.len())
+        for ti in 0u64..terms.len() {
+            let encoded_t = ((terms[ti] + 5) & 0x1F) | (2 << 5)
+            tb.push(encoded_t.to_u8())
+        }
+        awvp_write_subblock(mut body, AWVP_ID_DECORR_TERMS, tb.view_of())?
+        awvp_write_subblock(mut body, AWVP_ID_DECORR_WEIGHTS, [])?
+        awvp_write_subblock(mut body, AWVP_ID_DECORR_SAMPLES, [])?
+    }
+    let ent_buf = std.bytes.Bytes.with_capacity(if mono_data { 6 } else { 12 })
+    for k in 0u64..3 { ent_buf.push_u16_le(log_med0[k]) }
+    if !mono_data {
+        for k in 0u64..3 { ent_buf.push_u16_le(log_med1[k]) }
+    }
+    awvp_write_subblock(mut body, AWVP_ID_ENTROPY_VARS, ent_buf.view_of())?
+
+    if has_float {
+        let fi: [u8; 4] = [float_flags, 0, float_max_exp, 127]
+        awvp_write_subblock(mut body, AWVP_ID_FLOAT_INFO, fi)?
+    }
+    if has_int32 {
+        let ii: [u8; 4] = [int32_sent, int32_zeros, 0, 0]
+        awvp_write_subblock(mut body, AWVP_ID_INT32_INFO, ii)?
+    }
+    if write_ch_info {
+        let ci = std.bytes.Bytes.with_capacity(5)
+        ci.push_byte(e.channels.to_u8())
+        if e.channel_mask <= 0xFF {
+            ci.push_byte(e.channel_mask.to_u8())
+        } else if e.channel_mask <= 0xFFFF {
+            ci.push_u16_le(e.channel_mask.to_u16())
+        } else if e.channel_mask <= 0x00FF_FFFF {
+            ci.push_u24_le(e.channel_mask)
+        } else {
+            ci.push_u32_le(e.channel_mask)
+        }
+        awvp_write_subblock(mut body, AWVP_ID_CHANNEL_INFO, ci.view_of())?
+    }
+    let sr_idx = awvp_srate_index(e.opts.sample_rate)
+    if sr_idx == 15 {
+        let srb = std.bytes.Bytes.with_capacity(4)
+        if e.opts.sample_rate <= 0x00FF_FFFF {
+            srb.push_u24_le(e.opts.sample_rate)
+        } else {
+            srb.push_u32_le(e.opts.sample_rate)
+        }
+        awvp_write_subblock(mut body, AWVP_ID_SAMPLE_RATE, srb.view_of())?
+    }
+    awvp_write_subblock(mut body, AWVP_ID_WV_BITSTREAM, wv_bytes.view_of())?
+    if has_wvx {
+        awvp_write_subblock(mut body, AWVP_ID_WVX_BITSTREAM, wvx_bytes.view_of())?
+    }
+
+    let flags: u32 = (e.bytes_per_sample - 1).to_u32()
+        | (if !group.is_stereo { WAVPACK_FLAG_MONO } else { 0u32 })
+        | (if use_joint { WAVPACK_FLAG_JOINT_STEREO } else { 0u32 })
+        | (if has_cross { WAVPACK_FLAG_CROSS_DECORR } else { 0u32 })
+        | (if has_float { WAVPACK_FLAG_FLOAT_DATA } else { 0u32 })
+        | (if has_int32 { WAVPACK_FLAG_INT32_DATA } else { 0u32 })
+        | (if is_initial { WAVPACK_FLAG_INITIAL_BLOCK } else { 0u32 })
+        | (if is_final { WAVPACK_FLAG_FINAL_BLOCK } else { 0u32 })
+        | ((mag_field & 0x1F) << 18)
+        | ((sr_idx & 0x0F) << 23)
+        | (if e.opts.write_block_checksum { WAVPACK_FLAG_HAS_CHECKSUM } else { 0u32 })
+        | (if false_stereo { WAVPACK_FLAG_FALSE_STEREO } else { 0u32 })
+
+    let csum_extra: u64 = if e.opts.write_block_checksum { 6 } else { 0 }
+    let ck_size_u64 = 24 + body.len() + csum_extra
+    if ck_size_u64 > std.u32.MAX.to_u64() || awvp_add_u64(ck_size_u64, 8)? > rem_budget {
+        fail .LimitExceeded
+    }
+    let hdr = WavPackHeader {
+        ck_size: ck_size_u64.to_u32()
+        version: WAVPACK_MAX_VERSION
+        has_total_samples: has_total
+        total_samples
+        block_index
+        block_samples: ns
+        flags
+        crc
+    }
+    let blk_start = out.len()
+    hdr.write(mut out)
+    out.push_bytes(body.view_of())
+    if e.opts.write_block_checksum {
+        let c = awvp_block_checksum_u32(out.view_of(), blk_start, out.len())
+        let cb = std.bytes.Bytes.with_capacity(4)
+        cb.push_u32_le(c)
+        awvp_write_subblock(mut out, AWVP_ID_BLOCK_CHECKSUM, cb.view_of())?
+    }
+}
+
+priv fn awvp_select_terms(level: u8, mono: bool, ns: u64) -> Vec<i32> {
+    if ns <= 4 {
+        return []
+    }
+    if level == 0 {
+        return [18, 17]
+    }
+    if level <= 5 {
+        return [18, 18, 2, 17, 3]
+    }
+    if mono {
+        [18, 18, 18, 1, 2, 3, 5, 1, 17, 4]
+    } else {
+        [18, 18, 18, -2, 2, 3, 5, -1, 17, 4]
+    }
+}
+
+@overflow(wrap)
+priv fn awvp_decorr_forward(term: i32, delta: i32, mut buf: Vec<i32>, ns: u64, mono: bool) {
+    let wa: i32 = 0
+    let wb: i32 = 0
+    let sa: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let sb: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    if mono {
+        if term == 17 {
+            for i in 0u64..ns {
+                let s = 2 * sa[0] - sa[1]
+                sa[1] = sa[0]
+                let inp = buf[i]
+                let res = inp - awvp_apply_weight(wa, s)
+                wa = awvp_update_weight(wa, delta, s, res)
+                sa[0] = inp
+                buf[i] = res
+            }
+        } else if term == 18 {
+            for i in 0u64..ns {
+                let s = (3 * sa[0] - sa[1]) >> 1
+                sa[1] = sa[0]
+                let inp = buf[i]
+                let res = inp - awvp_apply_weight(wa, s)
+                wa = awvp_update_weight(wa, delta, s, res)
+                sa[0] = inp
+                buf[i] = res
+            }
+        } else {
+            let m: u64 = 0
+            let k: u64 = term.to_u64() & 7
+            for i in 0u64..ns {
+                let s = sa[m]
+                let inp = buf[i]
+                let res = inp - awvp_apply_weight(wa, s)
+                wa = awvp_update_weight(wa, delta, s, res)
+                sa[k] = inp
+                buf[i] = res
+                m = (m + 1) & 7
+                k = (k + 1) & 7
+            }
+        }
+    } else if term == 17 {
+        for i in 0u64..ns {
+            let s0 = 2 * sa[0] - sa[1]
+            sa[1] = sa[0]
+            let in0 = buf[i * 2]
+            let r0 = in0 - awvp_apply_weight(wa, s0)
+            wa = awvp_update_weight(wa, delta, s0, r0)
+            sa[0] = in0
+            buf[i * 2] = r0
+
+            let s1 = 2 * sb[0] - sb[1]
+            sb[1] = sb[0]
+            let in1 = buf[i * 2 + 1]
+            let r1 = in1 - awvp_apply_weight(wb, s1)
+            wb = awvp_update_weight(wb, delta, s1, r1)
+            sb[0] = in1
+            buf[i * 2 + 1] = r1
+        }
+    } else if term == 18 {
+        for i in 0u64..ns {
+            let s0 = (3 * sa[0] - sa[1]) >> 1
+            sa[1] = sa[0]
+            let in0 = buf[i * 2]
+            let r0 = in0 - awvp_apply_weight(wa, s0)
+            wa = awvp_update_weight(wa, delta, s0, r0)
+            sa[0] = in0
+            buf[i * 2] = r0
+
+            let s1 = (3 * sb[0] - sb[1]) >> 1
+            sb[1] = sb[0]
+            let in1 = buf[i * 2 + 1]
+            let r1 = in1 - awvp_apply_weight(wb, s1)
+            wb = awvp_update_weight(wb, delta, s1, r1)
+            sb[0] = in1
+            buf[i * 2 + 1] = r1
+        }
+    } else if term > 0 {
+        let m: u64 = 0
+        let k: u64 = term.to_u64() & 7
+        for i in 0u64..ns {
+            let s0 = sa[m]
+            let in0 = buf[i * 2]
+            let r0 = in0 - awvp_apply_weight(wa, s0)
+            wa = awvp_update_weight(wa, delta, s0, r0)
+            sa[k] = in0
+            buf[i * 2] = r0
+
+            let s1 = sb[m]
+            let in1 = buf[i * 2 + 1]
+            let r1 = in1 - awvp_apply_weight(wb, s1)
+            wb = awvp_update_weight(wb, delta, s1, r1)
+            sb[k] = in1
+            buf[i * 2 + 1] = r1
+            m = (m + 1) & 7
+            k = (k + 1) & 7
+        }
+    } else if term == -1 {
+        for i in 0u64..ns {
+            let in_a = buf[i * 2]
+            let in_b = buf[i * 2 + 1]
+            let ra = in_a - awvp_apply_weight(wa, sa[0])
+            wa = awvp_update_weight_clip(wa, delta, sa[0], ra)
+            let rb = in_b - awvp_apply_weight(wb, in_a)
+            wb = awvp_update_weight_clip(wb, delta, in_a, rb)
+            sa[0] = in_b
+            buf[i * 2] = ra
+            buf[i * 2 + 1] = rb
+        }
+    } else if term == -2 {
+        for i in 0u64..ns {
+            let in_a = buf[i * 2]
+            let in_b = buf[i * 2 + 1]
+            let rb = in_b - awvp_apply_weight(wb, sb[0])
+            wb = awvp_update_weight_clip(wb, delta, sb[0], rb)
+            let ra = in_a - awvp_apply_weight(wa, in_b)
+            wa = awvp_update_weight_clip(wa, delta, in_b, ra)
+            sb[0] = in_a
+            buf[i * 2] = ra
+            buf[i * 2 + 1] = rb
+        }
+    }
+}
+
+/// Converts IEEE-754 `f32` bit patterns into 24-bit integer mantissas plus optional `WVX` extra bits.
+/// Returns `(float_flags, max_exp, has_wvx, wvx_bytes)`.
+@overflow(wrap)
+priv fn awvp_prepare_float(raw_bits: [u32], mut out_int: Vec<i32>) -> (u8, u8, bool, Vec<u8>) {
+    let n = raw_bits.len()
+    let max_exp: u32 = 0
+    for i in 0u64..n {
+        let exp = (raw_bits[i] >> 23) & 0xFF
+        if exp > max_exp && exp < 255 {
+            max_exp = exp
+        }
+    }
+    if max_exp == 0 {
+        max_exp = 127
+    }
+    let flags: u8 = 0
+    let crc2: u32 = 0xFFFF_FFFF
+    for i in 0u64..n {
+        let b = raw_bits[i]
+        crc2 = awvp_crc2_float_step(crc2, b)
+        let sign = (b >> 31) & 1
+        let exp = (b >> 23) & 0xFF
+        let mant = b & 0x007F_FFFF
+        if exp == 0 && mant == 0 {
+            if sign == 1 {
+                flags = flags | AWVP_FLOAT_NEG_ZEROS
+            }
+            out_int[i] = 0
+        } else if exp == 255 {
+            flags = flags | AWVP_FLOAT_EXCEPTIONS
+            out_int[i] = if sign == 1 { -0x0100_0000 } else { 0x0100_0000 }
+        } else if exp == 0 || max_exp - exp >= 24 {
+            flags = flags | AWVP_FLOAT_ZEROS_SENT
+            out_int[i] = 0
+        } else {
+            let shift = max_exp - exp
+            let full = 0x0080_0000u32 | mant
+            let mag = (full >> shift).cast_signed()
+            out_int[i] = if sign == 1 { -mag } else { mag }
+            if shift > 0 {
+                flags = flags | AWVP_FLOAT_SHIFT_SENT
+            }
+        }
+    }
+    if flags == 0 {
+        return (0, max_exp.to_u8(), false, [])
+    }
+    let bw = awvp_bw_new(n + 8)
+    awvp_bw_bits(mut bw, crc2, 32)
+    for i in 0u64..n {
+        let b = raw_bits[i]
+        let sign = (b >> 31) & 1
+        let exp = (b >> 23) & 0xFF
+        let mant = b & 0x007F_FFFF
+        if exp == 0 && mant == 0 {
+            if (flags & AWVP_FLOAT_ZEROS_SENT) != 0 {
+                awvp_bw_bit(mut bw, 0)
+            }
+            if (flags & AWVP_FLOAT_NEG_ZEROS) != 0 {
+                awvp_bw_bit(mut bw, sign)
+            }
+        } else if exp == 255 {
+            if mant == 0 {
+                awvp_bw_bit(mut bw, 0)
+            } else {
+                awvp_bw_bit(mut bw, 1)
+                awvp_bw_bits(mut bw, mant, 23)
+            }
+        } else if exp == 0 || max_exp - exp >= 24 {
+            awvp_bw_bit(mut bw, 1)
+            awvp_bw_bits(mut bw, mant, 23)
+            awvp_bw_bits(mut bw, exp, 8)
+            awvp_bw_bit(mut bw, sign)
+        } else {
+            let shift = max_exp - exp
+            if shift > 0 && (flags & AWVP_FLOAT_SHIFT_SENT) != 0 {
+                let dropped = mant & ((1u32 << shift) - 1)
+                awvp_bw_bits(mut bw, dropped, shift)
+            }
+        }
+    }
+    (flags, max_exp.to_u8(), true, awvp_bw_finish(move bw))
+}
+
+@overflow(wrap)
+priv fn awvp_load_packed_u32(data: [u8], off: u64, bps: u8, is_float: bool) -> u32 {
+    if is_float || bps == 4 {
+        std.bytes.load_u32_le(data, off)
+    } else if bps == 3 {
+        let raw = std.bytes.load_u24_le(data, off)
+        if (raw & 0x0080_0000) != 0 { raw | 0xFF00_0000 } else { raw }
+    } else if bps == 2 {
+        std.bytes.load_i16_le(data, off).to_i32().cast_unsigned()
+    } else {
+        (data[off].to_i32() - 128).cast_unsigned()
+    }
+}
