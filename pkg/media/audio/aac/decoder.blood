@@ -1,0 +1,1722 @@
+/// Stateful AAC-LC bitstream decoder (ISO/IEC 13818-7 & ISO/IEC 14496-3 Subpart 4).
+///
+/// Decodes `raw_data_block()`, ADTS frames (7-byte and 9-byte CRC, 1..=4 blocks), and
+/// LOAS/LATM packets into planar `F32p` `media.core.AudioFrame`s with gapless `initial_padding`
+/// trimming and preserved `ID_FIL` / `ID_DSE` / `SideData` payloads.
+namespace media.audio.aac
+
+priv const ID_SCE: u8 = 0
+priv const ID_CPE: u8 = 1
+priv const ID_CCE: u8 = 2
+priv const ID_LFE: u8 = 3
+priv const ID_DSE: u8 = 4
+priv const ID_PCE: u8 = 5
+priv const ID_FIL: u8 = 6
+priv const ID_END: u8 = 7
+
+/// Configuration options for opening an AAC-LC `Decoder`.
+@derive(Eq, Show)
+pub struct DecodeOptions {
+    pub limits: media.core.Limits = media.core.Limits {}
+    /// Leading PCM samples to discard across the initial decoded frame(s) for gapless playback.
+    pub initial_padding: u32 = 0
+    /// When `true`, explicitly signaled HE-AAC (SBR/PS) streams decode their AAC-LC core cleanly
+    /// and surface raw `ID_FIL` SBR payloads; when `false`, they fail with `.Unsupported`.
+    pub allow_he_aac_core: bool = false
+    /// Preserved from `media.audio.DecodeConfig` (DRC companding is surfaced via `FillPayload` in Wave 2).
+    pub apply_drc: bool = false
+    /// Preserves incoming packet `SideData` on emitted `AudioFrame`s.
+    pub preserve_spatial_side_data: bool = true
+}
+
+/// Returns default `DecodeOptions`.
+pub fn DecodeOptions.default() -> DecodeOptions { DecodeOptions {} }
+
+/// Converts a shared `media.audio.DecodeConfig` into `DecodeOptions`.
+pub fn DecodeOptions.from_audio_config(config: media.audio.DecodeConfig, initial_padding: u32) -> DecodeOptions {
+    DecodeOptions {
+        limits: media.core.Limits { ..config.limits }
+        initial_padding
+        apply_drc: config.apply_drc
+        preserve_spatial_side_data: config.preserve_spatial_side_data
+    }
+}
+
+/// Identifies the source bitstream element for one decoded channel slot.
+@derive(Copy, Eq, Show)
+priv struct ElementKey {
+    priv kind: u8
+    priv tag: u8
+    priv sub_index: u8
+}
+
+/// Decoded non-CCE channel pending TNS, CCE coupling, and filterbank synthesis.
+priv struct DecodedChannel {
+    priv key: ElementKey
+    priv stream: ChannelStream
+}
+
+/// Per-frame output mapping slot carrying persistent overlap-add state for an element key.
+priv struct KeyedState {
+    priv key: ElementKey
+    priv state: ChannelState
+}
+
+/// Stateful AAC-LC core decoder.
+pub struct Decoder {
+    priv config: AudioSpecificConfig
+    priv options: DecodeOptions
+    priv table_index: u8
+    priv frame_len: u64
+    priv books: Codebooks
+    priv filterbank: Filterbank
+    priv states: Vec<KeyedState>
+    priv cce_states: Vec<KeyedState>
+    priv rng_state: u32
+    priv remaining_padding: u32
+    priv has_explicit_sbr: bool
+    priv has_explicit_ps: bool
+    priv has_implicit_sbr: bool
+    priv last_fills: Vec<FillPayload>
+    priv last_dse: Vec<DataStreamPayload>
+    priv latm: LatmParser
+}
+
+/// Returns a deterministic clone of a `SideData` item.
+priv fn clone_side_data(item: media.core.SideData) -> media.core.SideData {
+    let data: Vec<u8> = Vec.with_capacity(item.data.len())
+    for i in 0..item.data.len() {
+        data.push(item.data[i])
+    }
+    media.core.SideData {
+        kind: item.kind
+        tag: item.tag.clone()
+        data: move data
+    }
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> i64 fails { media.core.Error } {
+    if b > 0 && a > std.i64.MAX - b {
+        fail .LimitExceeded
+    }
+    if b < 0 && a < std.i64.MIN - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn checked_add_u64(a: u64, b: u64, limit: u64) -> u64 fails { media.core.Error } {
+    if b > limit || a > limit - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+/// Advances `pts`/`dts` in `timing` by `samples` at `sample_rate`, failing `.LimitExceeded` on overflow.
+priv fn advance_timing(
+    timing: media.core.Timestamp,
+    samples: u64,
+    sample_rate: u32,
+) -> media.core.Timestamp fails { media.core.Error } {
+    if samples == 0 || sample_rate == 0 || !timing.time_base.is_positive() {
+        return timing
+    }
+    if samples > std.i64.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let sr_tb = media.core.Rational { num: 1, den: sample_rate.to_i64() }
+    let delta = media.core.rescale_ts(samples.to_i64(), sr_tb, timing.time_base, .NearHalfUp)?
+    let out = timing
+    if out.pts is .Some(p) {
+        out.pts = .Some(checked_add_i64(p, delta)?)
+    }
+    if out.dts is .Some(d) {
+        out.dts = .Some(checked_add_i64(d, delta)?)
+    }
+    out
+}
+
+/// Validates incoming `SideData` against `max_side_data_items` and cumulative `max_side_data_bytes`
+/// without silently dropping items, returning total payload bytes.
+priv fn validate_side_data(
+    items: [media.core.SideData],
+    limits: media.core.Limits,
+) -> u64 fails { media.core.Error } {
+    if items.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let total: u64 = 0
+    for i in 0..items.len() {
+        total = checked_add_u64(total, items[i].data.len(), limits.max_side_data_bytes)?
+    }
+    total
+}
+
+priv fn clone_side_data_checked(
+    items: [media.core.SideData],
+    limits: media.core.Limits,
+) -> Vec<media.core.SideData> fails { media.core.Error } {
+    let _ = validate_side_data(items, limits)?
+    let out: Vec<media.core.SideData> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(clone_side_data(items[i]))
+    }
+    out
+}
+
+priv fn check_channel_budget(
+    current: u64,
+    add: u64,
+    frame_len: u64,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    let next = checked_add_u64(current, add, limits.max_channels.to_u64())?
+    let frame_bytes = next * frame_len * 4u64
+    media.core.check_byte_limit(frame_bytes, limits.max_frame_bytes)?
+}
+
+priv fn clone_decode_options(options: DecodeOptions) -> DecodeOptions {
+    DecodeOptions {
+        limits: media.core.Limits { ..options.limits }
+        initial_padding: options.initial_padding
+        allow_he_aac_core: options.allow_he_aac_core
+        apply_drc: options.apply_drc
+        preserve_spatial_side_data: options.preserve_spatial_side_data
+    }
+}
+
+/// Validates that `config` is supported by this AAC-LC core decoder and within `options.limits`.
+priv fn validate_decoder_config(
+    config: AudioSpecificConfig,
+    options: DecodeOptions,
+) -> u8 fails { media.core.Error } {
+    if config.sample_rate == 0 {
+        fail .Malformed
+    }
+    if config.sample_rate > options.limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    let ch_count = config.channel_count()
+    if ch_count > options.limits.max_channels {
+        fail .LimitExceeded
+    }
+    if config.object_type != AOT_LC {
+        fail .Unsupported
+    }
+    if config.depends_on_core_coder || config.extension_flag {
+        fail .Unsupported
+    }
+    if config.is_he_aac() && !options.allow_he_aac_core {
+        fail .Unsupported
+    }
+    let frame_len = config.frame_length().to_u64()
+    if ch_count > 0 {
+        let frame_bytes = ch_count.to_u64() * frame_len * 4u64
+        media.core.check_byte_limit(frame_bytes, options.limits.max_frame_bytes)?
+    }
+    rate_to_table_index(config.sample_rate)?
+}
+
+/// Creates a new AAC-LC `Decoder` configured by `config` and `options`.
+pub fn Decoder.new(
+    config: AudioSpecificConfig,
+    options: DecodeOptions,
+) -> Decoder fails { media.core.Error } {
+    let table_index = validate_decoder_config(config, options)?
+    let frame_len = config.frame_length().to_u64()
+    let books = build_codebooks()?
+    let filterbank = filterbank_new(config.frame_length_960, options.limits)?
+    let has_explicit_sbr = config.sbr_present == 1
+    let has_explicit_ps = config.ps_present == 1
+    let rem_pad = options.initial_padding
+    let latm_limits = media.core.Limits { ..options.limits }
+    Decoder {
+        config: config.clone_config()
+        options: clone_decode_options(options)
+        table_index
+        frame_len
+        books: move books
+        filterbank: move filterbank
+        states: []
+        cce_states: []
+        rng_state: 0x1F2E_3D4Cu32
+        remaining_padding: rem_pad
+        has_explicit_sbr
+        has_explicit_ps
+        has_implicit_sbr: false
+        last_fills: []
+        last_dse: []
+        latm: LatmParser.new(latm_limits)
+    }
+}
+
+/// Parses an `AudioSpecificConfig` buffer and opens a `Decoder`.
+pub fn Decoder.from_asc_bytes(
+    asc_bytes: [u8],
+    options: DecodeOptions,
+) -> Decoder fails { media.core.Error } {
+    let cfg = AudioSpecificConfig.parse(asc_bytes, options.limits)?
+    Decoder.new(cfg, options)?
+}
+
+/// Returns a copy of the active `AudioSpecificConfig`.
+pub fn Decoder.config(dec: Decoder) -> AudioSpecificConfig {
+    dec.config.clone_config()
+}
+
+/// Returns the active output channel layout.
+pub fn Decoder.channel_layout(dec: Decoder) -> media.core.ChannelLayout {
+    dec.config.channel_layout()
+}
+
+/// Returns `true` if explicit SBR signaling was present in the `AudioSpecificConfig`.
+pub fn Decoder.explicit_sbr(dec: Decoder) -> bool {
+    dec.has_explicit_sbr
+}
+
+/// Returns `true` if explicit PS signaling was present in the `AudioSpecificConfig`.
+pub fn Decoder.explicit_ps(dec: Decoder) -> bool {
+    dec.has_explicit_ps
+}
+
+/// Returns `true` if an `EXT_SBR_DATA` / `EXT_SBR_DATA_CRC` fill payload was observed.
+pub fn Decoder.implicit_sbr(dec: Decoder) -> bool {
+    dec.has_implicit_sbr
+}
+
+/// Returns the `ID_FIL` extension payloads captured from the most recently decoded frame.
+pub fn Decoder.last_fill_payloads(dec: Decoder) -> [FillPayload] {
+    dec.last_fills
+}
+
+/// Returns the `ID_DSE` data stream payloads captured from the most recently decoded frame.
+pub fn Decoder.last_data_stream_payloads(dec: Decoder) -> [DataStreamPayload] {
+    dec.last_dse
+}
+
+/// Resets overlap-add buffers, window shape history, PNS PRNG state, and gapless padding counter.
+pub fn Decoder.reset(mut dec: Decoder) {
+    for entry in mut dec.states {
+        channel_state_reset(mut entry.state)
+    }
+    for entry in mut dec.cce_states {
+        channel_state_reset(mut entry.state)
+    }
+    dec.rng_state = 0x1F2E_3D4Cu32
+    dec.remaining_padding = dec.options.initial_padding
+    dec.last_fills.clear()
+    dec.last_dse.clear()
+    dec.latm.reset()
+}
+
+/// Reconfigures `dec` when a new `AudioSpecificConfig` arrives (e.g. from LATM or ADTS).
+priv fn reconfigure_decoder(mut dec: Decoder, move new_config: AudioSpecificConfig) fails { media.core.Error } {
+    let table_index = validate_decoder_config(new_config, dec.options)?
+    let new_frame_len = new_config.frame_length().to_u64()
+    if new_frame_len != dec.frame_len {
+        dec.filterbank = filterbank_new(new_config.frame_length_960, dec.options.limits)?
+        dec.frame_len = new_frame_len
+        dec.states.clear()
+        dec.cce_states.clear()
+    } else if new_config.channel_config != dec.config.channel_config {
+        dec.states.clear()
+        dec.cce_states.clear()
+    }
+    dec.table_index = table_index
+    dec.has_explicit_sbr = new_config.sbr_present == 1
+    dec.has_explicit_ps = new_config.ps_present == 1
+    dec.config = move new_config
+}
+
+priv fn parse_ics_info(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    table_index: u8,
+    frame_len_960: bool,
+) -> IcsInfo fails { media.core.Error } {
+    let _reserved = read_bits_bounded(data, mut pos, end_bit, 1)?
+    let seq_raw = read_bits_bounded(data, mut pos, end_bit, 2)?.to_u8()
+    let sequence: WindowSequence = match seq_raw {
+        0 => .OnlyLong
+        1 => .LongStart
+        2 => .EightShort
+        _ => .LongStop
+    }
+    let shape: WindowShape = if read_bits_bounded(data, mut pos, end_bit, 1)? == 1 {
+        .Kbd
+    } else {
+        .Sine
+    }
+    let is_short = sequence is .EightShort
+    let offs = swb_offsets(table_index, is_short, frame_len_960)
+    let num_swb = (offs.len() - 1).to_u8()
+
+    let max_sfb: u8 = 0
+    let num_windows: u8 = 1
+    let num_window_groups: u8 = 1
+    let group_lengths: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+
+    if is_short {
+        max_sfb = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+        if max_sfb > num_swb {
+            fail .Malformed
+        }
+        let grouping = read_bits_bounded(data, mut pos, end_bit, 7)?.to_u8()
+        num_windows = 8
+        for i in 0u8..7u8 {
+            let bit = (grouping >> (6u8 - i)) & 1u8
+            if bit == 0 {
+                num_window_groups += 1
+                group_lengths[(num_window_groups - 1).to_u64()] = 1
+            } else {
+                group_lengths[(num_window_groups - 1).to_u64()] += 1
+            }
+        }
+    } else {
+        max_sfb = read_bits_bounded(data, mut pos, end_bit, 6)?.to_u8()
+        if max_sfb > num_swb {
+            fail .Malformed
+        }
+        let predictor_present = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        if predictor_present {
+            // Intra-channel prediction (AAC-Main) and LTP (AOT 4) are outside AAC-LC.
+            fail .Unsupported
+        }
+    }
+
+    IcsInfo {
+        sequence
+        shape
+        max_sfb
+        num_swb
+        num_windows
+        num_window_groups
+        group_lengths
+        swb_offsets: move offs
+    }
+}
+
+priv fn parse_section_data(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    ics: IcsInfo,
+    allow_intensity: bool,
+    mut sfb_cb: [u8],
+) fails { media.core.Error } {
+    let is_short = ics.sequence is .EightShort
+    let len_bits: u8 = if is_short { 3 } else { 5 }
+    let esc_val: u64 = if is_short { 7 } else { 31 }
+    let max_sfb = ics.max_sfb.to_u64()
+
+    for g in 0..ics.num_window_groups.to_u64() {
+        let k: u64 = 0
+        while k < max_sfb {
+            let cb = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+            if cb == 12 {
+                fail .Malformed
+            }
+            if !allow_intensity && (cb == HCB_INTENSITY || cb == HCB_INTENSITY2) {
+                fail .Malformed
+            }
+            let sect_len: u64 = 0
+            loop {
+                let incr = read_bits_bounded(data, mut pos, end_bit, len_bits)?
+                sect_len += incr
+                if sect_len > max_sfb - k {
+                    fail .Malformed
+                }
+                if incr != esc_val {
+                    break
+                }
+            }
+            if sect_len == 0 {
+                fail .Malformed
+            }
+            for sfb in k..(k + sect_len) {
+                sfb_cb[g * MAX_SWB + sfb] = cb
+            }
+            k += sect_len
+        }
+    }
+}
+
+/// Decodes one `HuffmanTable` symbol while enforcing `end_bit` (for unaligned multi-block buffers).
+priv fn decode_sf_delta_bounded(
+    books: Codebooks,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+) -> i32 fails { media.core.Error } {
+    let byte_bound = (end_bit + 7u64) >> 3
+    let slice = data[0..byte_bound]
+    let cur = pos
+    let delta = decode_sf_delta(books, slice, mut cur)?
+    if cur.bit_offset > end_bit {
+        fail .Truncated
+    }
+    pos = cur
+    delta
+}
+
+priv fn decode_spec_tuple_bounded(
+    books: Codebooks,
+    cb: u8,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    mut out: [i32],
+    at: u64,
+) fails { media.core.Error } {
+    let byte_bound = (end_bit + 7u64) >> 3
+    let slice = data[0..byte_bound]
+    let cur = pos
+    decode_spec_tuple(books, cb, slice, mut cur, mut out, at)?
+    if cur.bit_offset > end_bit {
+        fail .Truncated
+    }
+    pos = cur
+}
+
+priv fn parse_scale_factors(
+    books: Codebooks,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    ics: IcsInfo,
+    global_gain: u8,
+    sfb_cb: [u8],
+    mut sf: [i16],
+    mut is_pos: [i16],
+    mut noise_nrg: [i16],
+) fails { media.core.Error } {
+    let last_sf = global_gain.to_i32()
+    let last_is: i32 = 0
+    let last_noise = global_gain.to_i32() - 90 - 256
+    let noise_pcm_flag = true
+
+    for g in 0..ics.num_window_groups.to_u64() {
+        for sfb in 0..ics.max_sfb.to_u64() {
+            let slot = g * MAX_SWB + sfb
+            let cb = sfb_cb[slot]
+            if cb == HCB_ZERO {
+                continue
+            }
+            if cb == HCB_INTENSITY || cb == HCB_INTENSITY2 {
+                let d = decode_sf_delta_bounded(books, data, mut pos, end_bit)?
+                last_is += d
+                if last_is < -512 || last_is > 512 {
+                    fail .Malformed
+                }
+                is_pos[slot] = last_is.to_i16()
+            } else if cb == HCB_NOISE {
+                let d = if noise_pcm_flag {
+                    noise_pcm_flag = false
+                    read_bits_bounded(data, mut pos, end_bit, 9)?.to_i32()
+                } else {
+                    decode_sf_delta_bounded(books, data, mut pos, end_bit)?
+                }
+                last_noise += d
+                if last_noise < -512 || last_noise > 512 {
+                    fail .Malformed
+                }
+                noise_nrg[slot] = last_noise.to_i16()
+            } else {
+                let d = decode_sf_delta_bounded(books, data, mut pos, end_bit)?
+                last_sf += d
+                if last_sf < 0 || last_sf > 255 {
+                    fail .Malformed
+                }
+                sf[slot] = last_sf.to_i16()
+            }
+        }
+    }
+}
+
+priv fn parse_pulse_data(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    ics: IcsInfo,
+) -> PulseData fails { media.core.Error } {
+    if ics.sequence is .EightShort {
+        fail .Malformed
+    }
+    let count = read_bits_bounded(data, mut pos, end_bit, 2)?.to_u8() + 1
+    let start_sfb = read_bits_bounded(data, mut pos, end_bit, 6)?.to_u8()
+    let offsets: [u8; 4] = [0, 0, 0, 0]
+    let amps: [u8; 4] = [0, 0, 0, 0]
+    for i in 0..count.to_u64() {
+        offsets[i] = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u8()
+        amps[i] = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+    }
+    PulseData { present: true, count, start_sfb, offsets, amps }
+}
+
+priv fn parse_tns_data(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    ics: IcsInfo,
+) -> TnsData fails { media.core.Error } {
+    let is_short = ics.sequence is .EightShort
+    let n_filt_bits: u8 = if is_short { 1 } else { 2 }
+    let len_bits: u8 = if is_short { 4 } else { 6 }
+    let order_bits: u8 = if is_short { 3 } else { 5 }
+    let max_allowed: u8 = if is_short { TNS_MAX_ORDER_SHORT } else { TNS_MAX_ORDER_LONG_LC }
+
+    let starts: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let counts: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let filters: Vec<TnsFilter> = []
+
+    for w in 0..ics.num_windows.to_u64() {
+        let n_filt = read_bits_bounded(data, mut pos, end_bit, n_filt_bits)?.to_u8()
+        starts[w] = filters.len().to_u8()
+        counts[w] = n_filt
+        let coef_res_bits: u8 = if n_filt > 0 {
+            if read_bits_bounded(data, mut pos, end_bit, 1)? == 1 { 4 } else { 3 }
+        } else {
+            3
+        }
+        for _ in 0..n_filt.to_u64() {
+            let length = read_bits_bounded(data, mut pos, end_bit, len_bits)?.to_u8()
+            let order = read_bits_bounded(data, mut pos, end_bit, order_bits)?.to_u8()
+            let direction_down = false
+            let coef_compress: u8 = 0
+            let coefs: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            if order > 0 {
+                if order > max_allowed {
+                    fail .Malformed
+                }
+                direction_down = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+                coef_compress = read_bits_bounded(data, mut pos, end_bit, 1)?.to_u8()
+                let tx_bits = coef_res_bits - coef_compress
+                for i in 0..order.to_u64() {
+                    coefs[i] = read_bits_bounded(data, mut pos, end_bit, tx_bits)?.to_u8()
+                }
+            }
+            filters.push(TnsFilter {
+                length
+                order
+                direction_down
+                coef_compress
+                coef_res_bits
+                coefs
+            })
+        }
+    }
+    TnsData {
+        present: true
+        window_filter_start: starts
+        window_filter_count: counts
+        filters: move filters
+    }
+}
+
+priv fn parse_spectral_data(
+    books: Codebooks,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    ics: IcsInfo,
+    sfb_cb: [u8],
+    frame_len: u64,
+    mut quant: [i32],
+) fails { media.core.Error } {
+    let win_len = frame_len / ics.num_windows.to_u64()
+    let win_base: u64 = 0
+    for g in 0..ics.num_window_groups.to_u64() {
+        let g_len = ics.group_lengths[g].to_u64()
+        for sfb in 0..ics.max_sfb.to_u64() {
+            let cb = sfb_cb[g * MAX_SWB + sfb]
+            if cb == HCB_ZERO || cb == HCB_NOISE || cb == HCB_INTENSITY || cb == HCB_INTENSITY2 {
+                continue
+            }
+            let start = ics.swb_offsets[sfb].to_u64()
+            let stop = ics.swb_offsets[sfb + 1].to_u64()
+            let step: u64 = if cb < HCB_FIRST_PAIR { 4 } else { 2 }
+            for b in 0..g_len {
+                let row = (win_base + b) * win_len
+                let k = start
+                while k < stop {
+                    decode_spec_tuple_bounded(books, cb, data, mut pos, end_bit, mut quant, row + k)?
+                    k += step
+                }
+            }
+        }
+        win_base += g_len
+    }
+}
+
+priv fn parse_individual_channel_stream(
+    books: Codebooks,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    table_index: u8,
+    frame_len: u64,
+    move common_ics: Option<IcsInfo>,
+    allow_intensity: bool,
+) -> ChannelStream fails { media.core.Error } {
+    let global_gain = read_bits_bounded(data, mut pos, end_bit, 8)?.to_u8()
+    let ics = match move common_ics {
+        .Some(existing) => move existing
+        .None => parse_ics_info(data, mut pos, end_bit, table_index, frame_len == 960)?
+    }
+    let sfb_cb = zeros_u8(MAX_SFB_SLOTS)
+    let sf = zeros_i16(MAX_SFB_SLOTS)
+    let is_pos = zeros_i16(MAX_SFB_SLOTS)
+    let noise_nrg = zeros_i16(MAX_SFB_SLOTS)
+
+    let cb_mut = sfb_cb.slice_mut(0, MAX_SFB_SLOTS)
+    parse_section_data(data, mut pos, end_bit, ics, allow_intensity, mut cb_mut)?
+
+    let sf_mut = sf.slice_mut(0, MAX_SFB_SLOTS)
+    let is_mut = is_pos.slice_mut(0, MAX_SFB_SLOTS)
+    let ns_mut = noise_nrg.slice_mut(0, MAX_SFB_SLOTS)
+    parse_scale_factors(books, data, mut pos, end_bit, ics, global_gain, sfb_cb, mut sf_mut, mut is_mut, mut ns_mut)?
+
+    let pulse = if read_bits_bounded(data, mut pos, end_bit, 1)? == 1 {
+        parse_pulse_data(data, mut pos, end_bit, ics)?
+    } else {
+        PulseData {}
+    }
+    let tns = if read_bits_bounded(data, mut pos, end_bit, 1)? == 1 {
+        parse_tns_data(data, mut pos, end_bit, ics)?
+    } else {
+        TnsData { filters: [] }
+    }
+    let gain_control_present = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    if gain_control_present {
+        // Gain control is AAC-SSR only.
+        fail .Unsupported
+    }
+
+    let quant = zeros_i32(frame_len)
+    let q_mut = quant.slice_mut(0, frame_len)
+    parse_spectral_data(books, data, mut pos, end_bit, ics, sfb_cb, frame_len, mut q_mut)?
+    apply_pulse(mut q_mut, ics, pulse)?
+
+    let ch = ChannelStream {
+        ics: move ics
+        sfb_cb: move sfb_cb
+        sf: move sf
+        is_pos: move is_pos
+        noise_nrg: move noise_nrg
+        pulse
+        tns: move tns
+        quant: move quant
+        spec: zeros_f64(frame_len)
+    }
+    dequant_and_scale(books, mut ch, frame_len)
+    ch
+}
+
+priv fn parse_cce_element(
+    books: Codebooks,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    table_index: u8,
+    frame_len: u64,
+    mut rng_state: u32,
+) -> CceElement fails { media.core.Error } {
+    let tag = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+    let ind_sw = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    let num_coupled = read_bits_bounded(data, mut pos, end_bit, 3)? + 1
+    let num_gain_lists: u64 = 0
+    let targets: Vec<CceTarget> = Vec.with_capacity(num_coupled)
+    for _ in 0..num_coupled {
+        num_gain_lists += 1
+        let is_cpe = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        let target_tag = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+        let cc_l = false
+        let cc_r = false
+        if is_cpe {
+            cc_l = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+            cc_r = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+            if cc_l && cc_r {
+                num_gain_lists += 1
+            }
+        }
+        targets.push(CceTarget { is_cpe, tag: target_tag, cc_l, cc_r })
+    }
+    let domain_after_tns = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    if ind_sw && !domain_after_tns {
+        fail .Malformed
+    }
+    let gain_element_sign = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    let gain_element_scale = read_bits_bounded(data, mut pos, end_bit, 2)?.to_u8()
+    let scale_exp: f64 = match gain_element_scale {
+        0 => 0.125
+        1 => 0.25
+        2 => 0.5
+        _ => 1.0
+    }
+
+    let stream = parse_individual_channel_stream(books, data, mut pos, end_bit, table_index, frame_len, .None, false)?
+    apply_pns_single(mut stream, frame_len, mut rng_state)
+    let tns_ord = if stream.ics.sequence is .EightShort { TNS_MAX_ORDER_SHORT } else { TNS_MAX_ORDER_LONG_LC }
+    apply_tns(mut stream, table_index, tns_ord, frame_len)?
+
+    let gain_lists: Vec<CceGainList> = Vec.with_capacity(num_gain_lists)
+    // Gain list 0 is implicit unity (1.0).
+    gain_lists.push(CceGainList { common: true, common_gain: 1.0, gains: [] })
+    for _ in 1..num_gain_lists {
+        let cge = if ind_sw { true } else { read_bits_bounded(data, mut pos, end_bit, 1)? == 1 }
+        if cge {
+            let delta = decode_sf_delta_bounded(books, data, mut pos, end_bit)?
+            let clamped = std.f64.clamp(-scale_exp * delta.to_f64(), -128.0, 128.0)
+            let g_val = std.f64.exp2(clamped)
+            gain_lists.push(CceGainList { common: true, common_gain: g_val, gains: [] })
+        } else {
+            let gains = zeros_f64(MAX_SFB_SLOTS)
+            let acc: i32 = 0
+            for g in 0..stream.ics.num_window_groups.to_u64() {
+                for sfb in 0..stream.ics.max_sfb.to_u64() {
+                    let slot = g * MAX_SWB + sfb
+                    if stream.sfb_cb[slot] == HCB_ZERO {
+                        continue
+                    }
+                    let d = decode_sf_delta_bounded(books, data, mut pos, end_bit)?
+                    let sign: f64 = 1.0
+                    if gain_element_sign {
+                        if (d & 1) != 0 {
+                            sign = -1.0
+                        }
+                        acc += d >> 1
+                    } else {
+                        acc += d
+                    }
+                    let clamped_exp = std.f64.clamp(-scale_exp * acc.to_f64(), -128.0, 128.0)
+                    gains[slot] = sign * std.f64.exp2(clamped_exp)
+                }
+            }
+            gain_lists.push(CceGainList { common: false, common_gain: 1.0, gains: move gains })
+        }
+    }
+
+    CceElement {
+        tag
+        ind_sw
+        domain_after_tns
+        targets: move targets
+        stream: move stream
+        gain_lists: move gain_lists
+    }
+}
+
+priv fn classify_extension_type(ext_type: u8) -> FillKind {
+    match ext_type {
+        0 => .Fill
+        1 => .FillData
+        2 => .DataElement
+        11 => .DynamicRange
+        12 => .SacData
+        13 => .SbrData
+        14 => .SbrDataCrc
+        _ => .Other { extension_type: ext_type }
+    }
+}
+
+/// Computes exact consumed byte count of `dynamic_range_info()` (ISO/IEC 14496-3 Table 4.52).
+priv fn skip_dynamic_range_info(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    max_bytes: u64,
+) -> u64 fails { media.core.Error } {
+    let n: u64 = 1
+    let drc_bands: u64 = 1
+    if read_bits_bounded(data, mut pos, end_bit, 1)? == 1 {
+        let _ = read_bits_bounded(data, mut pos, end_bit, 8)?
+        n += 1
+    }
+    if read_bits_bounded(data, mut pos, end_bit, 1)? == 1 {
+        loop {
+            let _ = read_bits_bounded(data, mut pos, end_bit, 7)?
+            n += 1
+            if n > max_bytes {
+                fail .Malformed
+            }
+            let more = read_bits_bounded(data, mut pos, end_bit, 1)?
+            if more == 0 {
+                break
+            }
+        }
+    }
+    if read_bits_bounded(data, mut pos, end_bit, 1)? == 1 {
+        let incr = read_bits_bounded(data, mut pos, end_bit, 4)?
+        let _ = read_bits_bounded(data, mut pos, end_bit, 4)?
+        n += 1
+        drc_bands += incr
+        if n + drc_bands > max_bytes {
+            fail .Malformed
+        }
+        for _ in 0..drc_bands {
+            let _ = read_bits_bounded(data, mut pos, end_bit, 8)?
+            n += 1
+        }
+    }
+    if read_bits_bounded(data, mut pos, end_bit, 1)? == 1 {
+        let _ = read_bits_bounded(data, mut pos, end_bit, 8)?
+        n += 1
+    }
+    if n + drc_bands > max_bytes {
+        fail .Malformed
+    }
+    for _ in 0..drc_bands {
+        let _ = read_bits_bounded(data, mut pos, end_bit, 8)?
+        n += 1
+    }
+    n
+}
+
+priv fn parse_fill_element(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    limits: media.core.Limits,
+    mut fills: Vec<FillPayload>,
+    dse_count: u64,
+    mut aux_bytes: u64,
+    mut saw_sbr: bool,
+) fails { media.core.Error } {
+    let cnt = read_bits_bounded(data, mut pos, end_bit, 4)?
+    if cnt == 15 {
+        let esc = read_bits_bounded(data, mut pos, end_bit, 8)?
+        cnt = 15 + esc - 1
+    }
+    media.core.check_byte_limit(cnt, limits.max_side_data_bytes)?
+    if pos.bit_offset > end_bit || end_bit - pos.bit_offset < cnt * 8 {
+        fail .Truncated
+    }
+    let rem = cnt
+    while rem > 0 {
+        let start = pos
+        let fil_end_bit = start.bit_offset + rem * 8
+        let ext_type = read_bits_bounded(data, mut pos, fil_end_bit, 4)?.to_u8()
+        let kind = classify_extension_type(ext_type)
+        if ext_type == 13 || ext_type == 14 {
+            saw_sbr = true
+        }
+        let used = if ext_type == 11 {
+            try { skip_dynamic_range_info(data, mut pos, fil_end_bit, rem)? } catch {
+                media.core.Error.Truncated => fail .Malformed
+                media.core.Error.Malformed => fail .Malformed
+                media.core.Error.LimitExceeded => fail .LimitExceeded
+                media.core.Error.Eof | media.core.Error.Again | media.core.Error.Unsupported
+                | media.core.Error.ChecksumMismatch | media.core.Error.InvalidArgument
+                | media.core.Error.BufferTooSmall | media.core.Error.NotFound
+                | media.core.Error.Io | media.core.Error.Canceled => fail .Malformed
+            }
+        } else {
+            let skip_bits = (rem - 1) * 8 + 4
+            pos.bit_offset += skip_bits
+            rem
+        }
+        if fills.len() + dse_count >= limits.max_side_data_items {
+            fail .LimitExceeded
+        }
+        aux_bytes = checked_add_u64(aux_bytes, used, limits.max_side_data_bytes)?
+        let raw = copy_bits_packed(data, start, fil_end_bit, used * 8, limits.max_side_data_bytes)?
+        fills.push(FillPayload { kind, data: move raw })
+        rem -= used
+    }
+}
+
+priv fn find_or_create_state(
+    mut states: Vec<KeyedState>,
+    key: ElementKey,
+    frame_len: u64,
+) -> u64 {
+    for i in 0..states.len() {
+        if states[i].key == key {
+            return i
+        }
+    }
+    let idx = states.len()
+    states.push(KeyedState { key, state: channel_state_new(frame_len) })
+    idx
+}
+
+priv fn find_channel_index(channels: [DecodedChannel], key: ElementKey) -> Option<u64> {
+    for i in 0..channels.len() {
+        if channels[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Applies all dependently switched CCEs matching `after_tns` to decoded channels.
+priv fn apply_all_cce_spectral(
+    cces: [CceElement],
+    mut channels: Vec<DecodedChannel>,
+    after_tns: bool,
+    frame_len: u64,
+) {
+    for ci in 0..cces.len() {
+        let cce = cces[ci]
+        if cce.ind_sw || cce.domain_after_tns != after_tns {
+            continue
+        }
+        let list_idx: u64 = 0
+        for ti in 0..cce.targets.len() {
+            let tgt = cce.targets[ti]
+            if !tgt.is_cpe {
+                let k = ElementKey { kind: ID_SCE, tag: tgt.tag, sub_index: 0 }
+                if find_channel_index(channels, k) is .Some(ch_i) {
+                    let sp = channels[ch_i].stream.spec.slice_mut(0, frame_len)
+                    apply_cce_spectral(cce, cce.gain_lists[list_idx], mut sp, frame_len)
+                }
+                list_idx += 1
+            } else if !tgt.cc_l && !tgt.cc_r {
+                let kl = ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 0 }
+                let kr = ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 1 }
+                if find_channel_index(channels, kl) is .Some(ch_i) {
+                    let sp = channels[ch_i].stream.spec.slice_mut(0, frame_len)
+                    apply_cce_spectral(cce, cce.gain_lists[list_idx], mut sp, frame_len)
+                }
+                if find_channel_index(channels, kr) is .Some(ch_i) {
+                    let sp = channels[ch_i].stream.spec.slice_mut(0, frame_len)
+                    apply_cce_spectral(cce, cce.gain_lists[list_idx], mut sp, frame_len)
+                }
+                list_idx += 1
+            } else {
+                if tgt.cc_l {
+                    let kl = ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 0 }
+                    if find_channel_index(channels, kl) is .Some(ch_i) {
+                        let sp = channels[ch_i].stream.spec.slice_mut(0, frame_len)
+                        apply_cce_spectral(cce, cce.gain_lists[list_idx], mut sp, frame_len)
+                    }
+                    list_idx += 1
+                }
+                if tgt.cc_r {
+                    let kr = ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 1 }
+                    if find_channel_index(channels, kr) is .Some(ch_i) {
+                        let sp = channels[ch_i].stream.spec.slice_mut(0, frame_len)
+                        apply_cce_spectral(cce, cce.gain_lists[list_idx], mut sp, frame_len)
+                    }
+                    list_idx += 1
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_pce_group(
+    elems: [PceChannelElement],
+    channels: [DecodedChannel],
+    mut used: Vec<bool>,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..elems.len() {
+        let el = elems[i]
+        if el.is_cpe {
+            if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: el.tag, sub_index: 0 }) is .Some(idx) {
+                if !used[idx] { used[idx] = true; out.push(idx) }
+            }
+            if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: el.tag, sub_index: 1 }) is .Some(idx) {
+                if !used[idx] { used[idx] = true; out.push(idx) }
+            }
+        } else {
+            if find_channel_index(channels, ElementKey { kind: ID_SCE, tag: el.tag, sub_index: 0 }) is .Some(idx) {
+                if !used[idx] { used[idx] = true; out.push(idx) }
+            }
+        }
+    }
+    out
+}
+
+/// Computes the canonical output channel permutation (indices into `channels`) and layout.
+/// Uses SMPTE/WAV/`media.spatial` speaker order for `channelConfiguration` 1..=7 and matching PCEs.
+priv fn build_channel_order(
+    channel_config: u8,
+    pce_opt: Option<ProgramConfig>,
+    channels: [DecodedChannel],
+) -> (Vec<u64>, media.core.ChannelLayout) {
+    let n = channels.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    if channel_config == 0 {
+        if pce_opt is .Some(pce) {
+            let used: Vec<bool> = Vec.with_capacity(n)
+            for _ in 0..n { used.push(false) }
+            let front_idx = collect_pce_group(pce.front, channels, mut used)
+            let side_idx = collect_pce_group(pce.side, channels, mut used)
+            let back_idx = collect_pce_group(pce.back, channels, mut used)
+            let lfe_idx: Vec<u64> = []
+            for i in 0..pce.lfe.len() {
+                if find_channel_index(channels, ElementKey { kind: ID_LFE, tag: pce.lfe[i], sub_index: 0 }) is .Some(idx) {
+                    if !used[idx] { used[idx] = true; lfe_idx.push(idx) }
+                }
+            }
+            let total = front_idx.len() + side_idx.len() + back_idx.len() + lfe_idx.len()
+            if total == n && n > 0 && total == pce.total_channels().to_u64() {
+                let nf = front_idx.len()
+                let ns = side_idx.len()
+                let nb = back_idx.len()
+                let nl = lfe_idx.len()
+                let center_first = !pce.front.is_empty() && !pce.front[0].is_cpe
+                if nf == 1 && ns == 0 && nb == 0 && nl == 0 {
+                    order.push(front_idx[0])
+                    return (move order, .Mono)
+                }
+                if nf == 2 && ns == 0 && nb == 0 && nl == 0 {
+                    order.push(front_idx[0]); order.push(front_idx[1])
+                    return (move order, .Stereo)
+                }
+                if nf == 2 && ns == 0 && nb == 0 && nl == 1 {
+                    order.push(front_idx[0]); order.push(front_idx[1]); order.push(lfe_idx[0])
+                    return (move order, .Surround21)
+                }
+                if nf == 2 && ns == 0 && nb == 2 && nl == 0 {
+                    order.push(front_idx[0]); order.push(front_idx[1]); order.push(back_idx[0]); order.push(back_idx[1])
+                    return (move order, .Quad)
+                }
+                if nf == 3 && center_first {
+                    let fl = front_idx[1]; let fr = front_idx[2]; let fc = front_idx[0]
+                    if ns == 0 && nb == 0 && nl == 0 {
+                        order.push(fl); order.push(fr); order.push(fc)
+                        return (move order, .Surround30)
+                    }
+                    if ns == 0 && nb == 0 && nl == 1 {
+                        order.push(fl); order.push(fr); order.push(fc); order.push(lfe_idx[0])
+                        return (move order, .Surround31)
+                    }
+                    if ns == 0 && nb == 1 && nl == 0 {
+                        order.push(fl); order.push(fr); order.push(fc); order.push(back_idx[0])
+                        return (move order, .Surround40)
+                    }
+                    if ns == 0 && nb == 2 && nl == 0 {
+                        order.push(fl); order.push(fr); order.push(fc); order.push(back_idx[0]); order.push(back_idx[1])
+                        return (move order, .Surround50)
+                    }
+                    if ns == 0 && nb == 2 && nl == 1 {
+                        order.push(fl); order.push(fr); order.push(fc); order.push(lfe_idx[0]); order.push(back_idx[0]); order.push(back_idx[1])
+                        return (move order, .Surround51)
+                    }
+                    if ns == 2 && nb == 0 && nl == 1 {
+                        order.push(fl); order.push(fr); order.push(fc); order.push(lfe_idx[0]); order.push(side_idx[0]); order.push(side_idx[1])
+                        return (move order, .Surround51Side)
+                    }
+                    if ns == 2 && nb == 1 && nl == 1 {
+                        order.push(fl); order.push(fr); order.push(fc); order.push(lfe_idx[0]); order.push(back_idx[0]); order.push(side_idx[0]); order.push(side_idx[1])
+                        return (move order, .Surround61)
+                    }
+                    if ns == 2 && nb == 2 && nl == 1 {
+                        order.push(fl); order.push(fr); order.push(fc); order.push(lfe_idx[0]); order.push(back_idx[0]); order.push(back_idx[1]); order.push(side_idx[0]); order.push(side_idx[1])
+                        return (move order, .Surround71)
+                    }
+                }
+                if nf == 5 && center_first && ns == 0 && nb == 2 && nl == 1 {
+                    order.push(front_idx[3]); order.push(front_idx[4]); order.push(front_idx[0]); order.push(lfe_idx[0])
+                    order.push(back_idx[0]); order.push(back_idx[1]); order.push(front_idx[1]); order.push(front_idx[2])
+                    return (move order, .Surround71Wide)
+                }
+                for idx in front_idx { order.push(idx) }
+                for idx in side_idx { order.push(idx) }
+                for idx in back_idx { order.push(idx) }
+                for idx in lfe_idx { order.push(idx) }
+                return (move order, .Unspecified { channels: n.to_u16() })
+            }
+        }
+    }
+    match channel_config {
+        1 if n == 1 => {
+            order.push(0)
+            return (move order, .Mono)
+        }
+        2 if n == 2 => {
+            order.push(0); order.push(1)
+            return (move order, .Stereo)
+        }
+        3 if n == 3 => {
+            // AAC [C, L, R] -> [FL, FR, FC]
+            order.push(1); order.push(2); order.push(0)
+            return (move order, .Surround30)
+        }
+        4 if n == 4 => {
+            // AAC [C, L, R, Cs] -> [FL, FR, FC, BC]
+            order.push(1); order.push(2); order.push(0); order.push(3)
+            return (move order, .Surround40)
+        }
+        5 if n == 5 => {
+            // AAC [C, L, R, Ls, Rs] -> [FL, FR, FC, BL, BR]
+            order.push(1); order.push(2); order.push(0); order.push(3); order.push(4)
+            return (move order, .Surround50)
+        }
+        6 if n == 6 => {
+            // AAC [C, L, R, Ls, Rs, LFE] -> [FL, FR, FC, LFE, BL, BR]
+            order.push(1); order.push(2); order.push(0); order.push(5); order.push(3); order.push(4)
+            return (move order, .Surround51)
+        }
+        7 if n == 8 => {
+            // AAC [C, L, R, Ls, Rs, Lsr, Rsr, LFE] -> [FL, FR, FC, LFE, BL, BR, SL, SR]
+            // (matches ISO/IEC 14496-3:2009 + FFmpeg 7.1 mapping).
+            order.push(1); order.push(2); order.push(0); order.push(7)
+            order.push(5); order.push(6); order.push(3); order.push(4)
+            return (move order, .Surround71)
+        }
+        _ => {}
+    }
+    for i in 0..n {
+        order.push(i)
+    }
+    let layout: media.core.ChannelLayout = match n {
+        1 => .Mono
+        2 => .Stereo
+        _ => .Unspecified { channels: n.to_u16() }
+    }
+    (move order, layout)
+}
+
+/// Decodes one `raw_data_block()` from `data` starting at `pos` without crossing `end_bit`.
+/// Returns `Option<AudioFrame>` (`.None` if the entire frame is consumed by `initial_padding`).
+priv fn decode_raw_block_at(
+    mut dec: Decoder,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    timing: media.core.Timestamp,
+    incoming_side_data: [media.core.SideData],
+    mut out_bytes: u64,
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    let incoming_sd_bytes = if dec.options.preserve_spatial_side_data {
+        validate_side_data(incoming_side_data, dec.options.limits)?
+    } else {
+        0
+    }
+    let origin_bit = pos.bit_offset
+    let fills: Vec<FillPayload> = []
+    let dse_list: Vec<DataStreamPayload> = []
+    let aux_bytes: u64 = 0
+    let pending_pce: Option<ProgramConfig> = .None
+    let eff_table_index = dec.table_index
+    let eff_sample_rate = dec.config.sample_rate
+    let eff_sr_index = dec.config.sample_rate_index
+    let local_rng = dec.rng_state
+
+    let channels: Vec<DecodedChannel> = []
+    let cces: Vec<CceElement> = []
+    let saw_sbr = false
+    let elements_seen: u64 = 0
+
+    loop {
+        elements_seen += 1
+        if elements_seen > 1024 {
+            fail .LimitExceeded
+        }
+        let id = read_bits_bounded(data, mut pos, end_bit, 3)?.to_u8()
+        if id == ID_END {
+            break
+        }
+        match id {
+            0 => {
+                check_channel_budget(channels.len(), 1, dec.frame_len, dec.options.limits)?
+                let tag = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+                let stream = parse_individual_channel_stream(
+                    dec.books, data, mut pos, end_bit, eff_table_index, dec.frame_len, .None, false,
+                )?
+                apply_pns_single(mut stream, dec.frame_len, mut local_rng)
+                channels.push(DecodedChannel {
+                    key: ElementKey { kind: ID_SCE, tag, sub_index: 0 }
+                    stream: move stream
+                })
+            }
+            1 => {
+                check_channel_budget(channels.len(), 2, dec.frame_len, dec.options.limits)?
+                let tag = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+                let common_window = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+                let ms_mask_present: u8 = 0
+                let ms_used: Vec<bool> = []
+                let left_common: Option<IcsInfo> = .None
+                let right_common: Option<IcsInfo> = .None
+                if common_window {
+                    let ics = parse_ics_info(data, mut pos, end_bit, eff_table_index, dec.frame_len == 960)?
+                    ms_mask_present = read_bits_bounded(data, mut pos, end_bit, 2)?.to_u8()
+                    if ms_mask_present == 3 {
+                        fail .Malformed
+                    }
+                    if ms_mask_present == 1 {
+                        ms_used = Vec.with_capacity(MAX_SFB_SLOTS)
+                        for _ in 0..MAX_SFB_SLOTS { ms_used.push(false) }
+                        for g in 0..ics.num_window_groups.to_u64() {
+                            for sfb in 0..ics.max_sfb.to_u64() {
+                                ms_used[g * MAX_SWB + sfb] = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+                            }
+                        }
+                    }
+                    right_common = .Some(clone_ics_info(ics))
+                    left_common = .Some(move ics)
+                }
+                let left = parse_individual_channel_stream(
+                    dec.books, data, mut pos, end_bit, eff_table_index, dec.frame_len, move left_common, false,
+                )?
+                let right = parse_individual_channel_stream(
+                    dec.books, data, mut pos, end_bit, eff_table_index, dec.frame_len, move right_common, common_window,
+                )?
+                if common_window {
+                    apply_ms_stereo(mut left, mut right, ms_mask_present, ms_used, dec.frame_len)
+                    apply_intensity_stereo(left, mut right, ms_mask_present, ms_used, dec.frame_len)
+                }
+                apply_pns_pair(mut left, mut right, common_window, ms_mask_present, ms_used, dec.frame_len, mut local_rng)
+                channels.push(DecodedChannel {
+                    key: ElementKey { kind: ID_CPE, tag, sub_index: 0 }
+                    stream: move left
+                })
+                channels.push(DecodedChannel {
+                    key: ElementKey { kind: ID_CPE, tag, sub_index: 1 }
+                    stream: move right
+                })
+            }
+            2 => {
+                if cces.len() >= 16 {
+                    fail .LimitExceeded
+                }
+                let cce = parse_cce_element(
+                    dec.books, data, mut pos, end_bit, eff_table_index, dec.frame_len, mut local_rng,
+                )?
+                cces.push(move cce)
+            }
+            3 => {
+                check_channel_budget(channels.len(), 1, dec.frame_len, dec.options.limits)?
+                let tag = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+                let stream = parse_individual_channel_stream(
+                    dec.books, data, mut pos, end_bit, eff_table_index, dec.frame_len, .None, false,
+                )?
+                apply_pns_single(mut stream, dec.frame_len, mut local_rng)
+                channels.push(DecodedChannel {
+                    key: ElementKey { kind: ID_LFE, tag, sub_index: 0 }
+                    stream: move stream
+                })
+            }
+            4 => {
+                let tag = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+                let align_flag = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+                let cnt = read_bits_bounded(data, mut pos, end_bit, 8)?
+                if cnt == 255 {
+                    cnt += read_bits_bounded(data, mut pos, end_bit, 8)?
+                }
+                if align_flag {
+                    align_relative(mut pos, origin_bit, end_bit)?
+                }
+                if fills.len() + dse_list.len() >= dec.options.limits.max_side_data_items {
+                    fail .LimitExceeded
+                }
+                aux_bytes = checked_add_u64(aux_bytes, cnt, dec.options.limits.max_side_data_bytes)?
+                let payload = copy_bits_packed(data, pos, end_bit, cnt * 8, dec.options.limits.max_side_data_bytes)?
+                pos.bit_offset += cnt * 8
+                dse_list.push(DataStreamPayload { tag, byte_aligned: align_flag, data: move payload })
+            }
+            5 => {
+                let pce = ProgramConfig.parse_at(data, mut pos, origin_bit, end_bit, dec.options.limits)?
+                if dec.config.channel_config == 0 {
+                    if pce.object_type != AOT_LC - 1 {
+                        fail .Unsupported
+                    }
+                    let sr = SAMPLE_RATES[pce.sample_rate_index.to_u64()]
+                    if sr > dec.options.limits.max_sample_rate {
+                        fail .LimitExceeded
+                    }
+                    eff_sr_index = pce.sample_rate_index
+                    eff_sample_rate = sr
+                    eff_table_index = rate_to_table_index(sr)?
+                    pending_pce = .Some(move pce)
+                }
+            }
+            6 => {
+                parse_fill_element(data, mut pos, end_bit, dec.options.limits, mut fills, dse_list.len(), mut aux_bytes, mut saw_sbr)?
+            }
+            _ => fail .Malformed
+        }
+    }
+    align_relative(mut pos, origin_bit, end_bit)?
+
+    if saw_sbr && !dec.options.allow_he_aac_core {
+        fail .Unsupported
+    }
+    if channels.is_empty() {
+        fail .Malformed
+    }
+    let total_frame_bytes = channels.len() * dec.frame_len * 4u64
+    media.core.check_byte_limit(total_frame_bytes, dec.options.limits.max_frame_bytes)?
+
+    // Compute gapless trim, checked timing, and cumulative output budget before mutating state.
+    let skip: u64 = 0
+    if dec.remaining_padding > 0 {
+        let want = dec.remaining_padding.to_u64()
+        skip = if want < dec.frame_len { want } else { dec.frame_len }
+    }
+    let out_count = dec.frame_len - skip
+    let out_timing = timing
+    if out_count > 0 && skip > 0 && out_timing.time_base.is_positive() {
+        let sr_tb = media.core.Rational { num: 1, den: eff_sample_rate.to_i64() }
+        let delta = media.core.rescale_ts(skip.to_i64(), sr_tb, out_timing.time_base, .NearHalfUp)?
+        if out_timing.pts is .Some(p) {
+            out_timing.pts = .Some(checked_add_i64(p, delta)?)
+        }
+        if out_timing.duration is .Some(d) {
+            out_timing.duration = .Some(if d > delta { d - delta } else { 0 })
+        }
+    }
+    let next_out_bytes = out_bytes
+    if out_count > 0 {
+        let emitted_pcm = channels.len() * out_count * 4u64
+        next_out_bytes = checked_add_u64(next_out_bytes, emitted_pcm, dec.options.limits.max_output_bytes)?
+        next_out_bytes = checked_add_u64(next_out_bytes, incoming_sd_bytes, dec.options.limits.max_output_bytes)?
+    }
+
+    // Dependent CCE coupling before TNS (cc_domain == 0).
+    if !cces.is_empty() {
+        apply_all_cce_spectral(cces, mut channels, false, dec.frame_len)
+    }
+
+    // Per-channel TNS synthesis.
+    for i in 0..channels.len() {
+        let is_short = channels[i].stream.ics.sequence is .EightShort
+        let max_ord = if is_short { TNS_MAX_ORDER_SHORT } else { TNS_MAX_ORDER_LONG_LC }
+        apply_tns(mut channels[i].stream, eff_table_index, max_ord, dec.frame_len)?
+    }
+
+    // Dependent CCE coupling after TNS (cc_domain == 1).
+    if !cces.is_empty() {
+        apply_all_cce_spectral(cces, mut channels, true, dec.frame_len)
+    }
+
+    // Commit staged frame metadata now that parsing, limits, timing, and TNS succeeded.
+    if saw_sbr {
+        dec.has_implicit_sbr = true
+    }
+    if move pending_pce is .Some(pce) {
+        dec.config.sample_rate_index = eff_sr_index
+        dec.config.sample_rate = eff_sample_rate
+        dec.table_index = eff_table_index
+        dec.config.program_config = .Some(move pce)
+    }
+    dec.rng_state = local_rng
+    dec.last_fills = move fills
+    dec.last_dse = move dse_list
+
+    // IMDCT + windowing + overlap-add for each decoded channel.
+    let pcm: Vec<Vec<f64>> = Vec.with_capacity(channels.len())
+    for i in 0..channels.len() {
+        let st_idx = find_or_create_state(mut dec.states, channels[i].key, dec.frame_len)
+        let samples = filterbank_synthesize(
+            dec.filterbank,
+            channels[i].stream.spec,
+            channels[i].stream.ics.sequence,
+            channels[i].stream.ics.shape,
+            mut dec.states[st_idx].state,
+        )?
+        pcm.push(move samples)
+    }
+
+    // Independently switched CCE time-domain coupling.
+    for ci in 0..cces.len() {
+        let cce = cces[ci]
+        if !cce.ind_sw {
+            continue
+        }
+        let cce_key = ElementKey { kind: ID_CCE, tag: cce.tag, sub_index: 0 }
+        let st_idx = find_or_create_state(mut dec.cce_states, cce_key, dec.frame_len)
+        let cce_td = filterbank_synthesize(
+            dec.filterbank,
+            cce.stream.spec,
+            cce.stream.ics.sequence,
+            cce.stream.ics.shape,
+            mut dec.cce_states[st_idx].state,
+        )?
+        let list_idx: u64 = 0
+        for ti in 0..cce.targets.len() {
+            let tgt = cce.targets[ti]
+            let g_val = cce.gain_lists[list_idx].common_gain
+            if !tgt.is_cpe {
+                if find_channel_index(channels, ElementKey { kind: ID_SCE, tag: tgt.tag, sub_index: 0 }) is .Some(ch_i) {
+                    for k in 0..dec.frame_len { pcm[ch_i][k] += g_val * cce_td[k] }
+                }
+                list_idx += 1
+            } else if !tgt.cc_l && !tgt.cc_r {
+                if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 0 }) is .Some(ch_i) {
+                    for k in 0..dec.frame_len { pcm[ch_i][k] += g_val * cce_td[k] }
+                }
+                if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 1 }) is .Some(ch_i) {
+                    for k in 0..dec.frame_len { pcm[ch_i][k] += g_val * cce_td[k] }
+                }
+                list_idx += 1
+            } else {
+                if tgt.cc_l {
+                    let gl = cce.gain_lists[list_idx].common_gain
+                    if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 0 }) is .Some(ch_i) {
+                        for k in 0..dec.frame_len { pcm[ch_i][k] += gl * cce_td[k] }
+                    }
+                    list_idx += 1
+                }
+                if tgt.cc_r {
+                    let gr = cce.gain_lists[list_idx].common_gain
+                    if find_channel_index(channels, ElementKey { kind: ID_CPE, tag: tgt.tag, sub_index: 1 }) is .Some(ch_i) {
+                        for k in 0..dec.frame_len { pcm[ch_i][k] += gr * cce_td[k] }
+                    }
+                    list_idx += 1
+                }
+            }
+        }
+    }
+
+    dec.remaining_padding -= skip.to_u32()
+    out_bytes = next_out_bytes
+    if out_count == 0 {
+        return .None
+    }
+
+    let ordered = build_channel_order(dec.config.channel_config, dec.config.program_config, channels)
+    let planes: Vec<Vec<u8>> = Vec.with_capacity(ordered.0.len())
+    for i in 0..ordered.0.len() {
+        let ch_i = ordered.0[i]
+        planes.push(encode_f32_plane(pcm[ch_i], skip, out_count))
+    }
+
+    let side_data: Vec<media.core.SideData> = if dec.options.preserve_spatial_side_data {
+        clone_side_data_checked(incoming_side_data, dec.options.limits)?
+    } else {
+        []
+    }
+
+    .Some(media.core.AudioFrame {
+        sample_rate: dec.config.sample_rate
+        sample_count: out_count.to_u32()
+        format: .F32p
+        layout: ordered.1
+        planes: move planes
+        timing: out_timing
+        side_data: move side_data
+    })
+}
+
+/// Decodes a single raw AAC-LC `raw_data_block()` access unit into `F32p` PCM.
+/// Returns `.None` if all samples in the frame were discarded by `initial_padding`.
+pub fn Decoder.decode_raw_block(
+    mut dec: Decoder,
+    data: [u8],
+) -> Option<media.core.AudioFrame> fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), dec.options.limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let pos = media.bitstream.BitPos.new()
+    let empty_sd: Vec<media.core.SideData> = []
+    let out_bytes: u64 = 0
+    decode_raw_block_at(mut dec, data, mut pos, data.len() * 8u64, media.core.Timestamp {}, empty_sd, mut out_bytes)?
+}
+
+/// Decodes a raw AAC-LC `media.core.Packet`, preserving its timing and `SideData`.
+pub fn Decoder.decode_raw_packet(
+    mut dec: Decoder,
+    packet: media.core.Packet,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    media.core.check_byte_limit(packet.data.len(), dec.options.limits.max_packet_bytes)?
+    if packet.data.is_empty() {
+        fail .Truncated
+    }
+    let pos = media.bitstream.BitPos.new()
+    let out: Vec<media.core.AudioFrame> = []
+    let out_bytes: u64 = 0
+    if decode_raw_block_at(mut dec, packet.data, mut pos, packet.data.len() * 8u64, packet.timing, packet.side_data, mut out_bytes)? is .Some(frame) {
+        out.push(move frame)
+    }
+    out
+}
+
+priv fn decode_adts_frame_budgeted(
+    mut dec: Decoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    incoming_side_data: [media.core.SideData],
+    mut out_bytes: u64,
+) -> (Vec<media.core.AudioFrame>, u64, u64) fails { media.core.Error } {
+    if dec.options.preserve_spatial_side_data {
+        let _ = validate_side_data(incoming_side_data, dec.options.limits)?
+    }
+    let header = AdtsHeader.parse(data, dec.options.limits)?
+    let total = header.frame_length.to_u64()
+    if data.len() < total {
+        fail .Truncated
+    }
+    if header.raw_data_blocks > 1 && !header.protection_absent {
+        verify_adts_header_crc(header, data)?
+    }
+    let hdr_asc = header.to_asc()
+    if hdr_asc.object_type != AOT_LC {
+        fail .Unsupported
+    }
+    if hdr_asc.sample_rate != dec.config.sample_rate
+        || hdr_asc.channel_config != dec.config.channel_config
+        || dec.config.frame_length_960 {
+        reconfigure_decoder(mut dec, move hdr_asc)?
+    }
+
+    let hdr_len = header.header_length().to_u64()
+    let pos = media.bitstream.BitPos.at_byte(hdr_len)?
+    let end_bit = total * 8u64
+    let frames: Vec<media.core.AudioFrame> = []
+    let block_timing = timing
+    let decoded_samples: u64 = 0
+    for blk in 0..header.raw_data_blocks.to_u64() {
+        if blk > 0 {
+            block_timing = advance_timing(block_timing, dec.frame_len, dec.config.sample_rate)?
+        }
+        if decode_raw_block_at(mut dec, data, mut pos, end_bit, block_timing, incoming_side_data, mut out_bytes)? is .Some(frame) {
+            frames.push(move frame)
+        }
+        decoded_samples += dec.frame_len
+        if !header.protection_absent && header.raw_data_blocks > 1 {
+            // Skip per-block 16-bit `adts_raw_data_block_error_check()`.
+            let _ = read_bits_bounded(data, mut pos, end_bit, 16)?
+        }
+    }
+    (move frames, total, decoded_samples)
+}
+
+/// Decodes one complete ADTS frame (1..=4 `raw_data_block`s) starting at `data[0]`.
+/// Returns `(frames, bytes_consumed)`.
+pub fn Decoder.decode_adts_frame(
+    mut dec: Decoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    incoming_side_data: [media.core.SideData],
+) -> (Vec<media.core.AudioFrame>, u64) fails { media.core.Error } {
+    let out_bytes: u64 = 0
+    let res = decode_adts_frame_budgeted(mut dec, data, timing, incoming_side_data, mut out_bytes)?
+    (move res.0, res.1)
+}
+
+/// Decodes one or more concatenated ADTS frames contained in `packet`.
+pub fn Decoder.decode_adts_packet(
+    mut dec: Decoder,
+    packet: media.core.Packet,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    media.core.check_byte_limit(packet.data.len(), dec.options.limits.max_packet_bytes)?
+    if packet.data.is_empty() {
+        fail .Truncated
+    }
+    let out: Vec<media.core.AudioFrame> = []
+    let out_bytes: u64 = 0
+    let cur_timing = packet.timing
+    let pending_step: u64 = 0
+    let pending_sr: u32 = 0
+    let offset: u64 = 0
+    while offset < packet.data.len() {
+        if pending_step > 0 {
+            cur_timing = advance_timing(cur_timing, pending_step, pending_sr)?
+            pending_step = 0
+        }
+        let res = decode_adts_frame_budgeted(mut dec, packet.data[offset..packet.data.len()], cur_timing, packet.side_data, mut out_bytes)?
+        for f in move res.0 {
+            out.push(move f)
+        }
+        pending_step = res.2
+        pending_sr = dec.config.sample_rate
+        offset += res.1
+    }
+    out
+}
+
+/// Decodes the primary `(program=0, layer=0)` payloads of a single parsed `LatmFrame` into `out`,
+/// advancing `cur_timing` monotonically and enforcing `limits.max_output_bytes`.
+priv fn decode_latm_payloads_into(
+    mut dec: Decoder,
+    move payloads: Vec<LatmPayload>,
+    incoming_side_data: [media.core.SideData],
+    mut cur_timing: media.core.Timestamp,
+    mut pending_step: u64,
+    mut pending_sr: u32,
+    mut out: Vec<media.core.AudioFrame>,
+    mut out_bytes: u64,
+) fails { media.core.Error } {
+    for item in move payloads {
+        if item.program != 0 || item.layer != 0 {
+            continue
+        }
+        if !item.payload.is_empty() {
+            if pending_step > 0 {
+                cur_timing = advance_timing(cur_timing, pending_step, pending_sr)?
+                pending_step = 0
+            }
+            let pos = media.bitstream.BitPos.new()
+            if decode_raw_block_at(mut dec, item.payload, mut pos, item.payload.len() * 8u64, cur_timing, incoming_side_data, mut out_bytes)? is .Some(decoded) {
+                out.push(move decoded)
+            }
+            pending_step = dec.frame_len
+            pending_sr = dec.config.sample_rate
+        }
+    }
+}
+
+/// Decodes concatenated LOAS `AudioSyncStream` frames (starting at `start_offset`) or a single
+/// unframed LATM `AudioMuxElement`, reconfiguring atomically before committing `StreamMuxConfig`.
+priv fn decode_latm_stream_into(
+    mut dec: Decoder,
+    data: [u8],
+    start_offset: u64,
+    loas: bool,
+    mux_config_present: bool,
+    incoming_side_data: [media.core.SideData],
+    mut cur_timing: media.core.Timestamp,
+    mut pending_step: u64,
+    mut pending_sr: u32,
+    mut out: Vec<media.core.AudioFrame>,
+    mut out_bytes: u64,
+) fails { media.core.Error } {
+    let offset = start_offset
+    while offset < data.len() {
+        let slice = data[offset..data.len()]
+        let parsed = if loas {
+            parse_sync_stream_staged(dec.latm, slice)?
+        } else {
+            parse_mux_range_staged(dec.latm, slice, 0u64, slice.len() * 8u64, mux_config_present)?
+        }
+        let frame = move parsed.0
+        let staged = move parsed.1
+        if staged is .Some(new_mux) {
+            if mux_primary_config(new_mux) is .Some(primary) {
+                reconfigure_decoder(mut dec, move primary)?
+            }
+        }
+        latm_commit_mux(mut dec.latm, move staged)
+        decode_latm_payloads_into(
+            mut dec, move frame.payloads, incoming_side_data,
+            mut cur_timing, mut pending_step, mut pending_sr,
+            mut out, mut out_bytes,
+        )?
+        if !loas || frame.bytes_consumed == 0 {
+            break
+        }
+        offset += frame.bytes_consumed
+    }
+}
+
+/// Decodes one or more concatenated LOAS `AudioSyncStream` frames (when starting with `0x2B7`)
+/// or one raw LATM `AudioMuxElement` packet, updating the decoder atomically when `StreamMuxConfig` changes.
+pub fn Decoder.decode_latm_packet(
+    mut dec: Decoder,
+    packet: media.core.Packet,
+    mux_config_present: bool,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    media.core.check_byte_limit(packet.data.len(), dec.options.limits.max_packet_bytes)?
+    if packet.data.is_empty() {
+        fail .Truncated
+    }
+    let out: Vec<media.core.AudioFrame> = []
+    let out_bytes: u64 = 0
+    let cur_timing = packet.timing
+    let pending_step: u64 = 0
+    let pending_sr: u32 = 0
+    let loas = is_loas_sync(packet.data)
+    decode_latm_stream_into(
+        mut dec, packet.data, 0u64, loas, mux_config_present, packet.side_data,
+        mut cur_timing, mut pending_step, mut pending_sr,
+        mut out, mut out_bytes,
+    )?
+    out
+}
