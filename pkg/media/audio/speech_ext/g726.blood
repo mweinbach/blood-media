@@ -1,0 +1,781 @@
+/// ITU-T G.726 ADPCM encoder and decoder (16/24/32/40 kbps; 2/3/4/5 bits/sample).
+///
+/// Supports both MSB-first (`g726`) and LSB-first (`g726le`) bit packing, mono and multi-channel
+/// interleaved sample coding (one independent ADPCM predictor/quantizer state per channel).
+/// Uses the fixed-point 11-bit floating-point predictor (`FMULT`), dual-speed step-size adaptation,
+/// tone detector, and transition reset verified bit-exact against `ffmpeg 6.1.1` `g726`/`g726le`
+/// across all four code sizes (including the FFmpeg-compatible 2^-8 zero-predictor leak at 40 kbps,
+/// truncating `sample / 4` encoder scaling, and 16-bit wrapping output shift `sr << 2`).
+namespace media.audio
+
+/// Bit-packing order for ITU-T G.726 codewords within each byte.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum G726BitOrder {
+    /// MSB-first packing (`g726`, RFC 3551 `G726-*`, WAV/AU).
+    MsbFirst
+    /// LSB-first packing (`g726le`, RFC 3551 `AAL2-G726-*`).
+    LsbFirst
+}
+
+/// Configuration for [`G726Decoder`] and [`G726Encoder`].
+@derive(Eq, Show)
+pub struct G726Config {
+    /// Sampling rate in Hz (typically `8_000`).
+    pub sample_rate: u32 = 8_000
+    /// Channel layout (must be non-empty and within `limits.max_channels`).
+    pub layout: media.core.ChannelLayout = .Mono
+    /// Bits per coded sample: `2` (16 kbps), `3` (24 kbps), `4` (32 kbps), or `5` (40 kbps at 8 kHz).
+    pub code_size: u8 = 4
+    /// Bit packing order (`MsbFirst` for `g726`, `LsbFirst` for `g726le`).
+    pub bit_order: G726BitOrder = .MsbFirst
+    /// Zero-trust resource limits enforced before allocations.
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Per-channel ITU-T G.726 11-bit floating-point sample/difference value (`<= 4` bytes).
+@derive(Copy, Eq, Show)
+priv struct G726Float11 {
+    priv sign: u8
+    priv exp: u8
+    priv mant: u8
+}
+
+/// Per-channel ITU-T G.726 adaptive predictor and quantizer state.
+priv struct G726ChannelState {
+    priv yl: i32
+    priv yu: i32
+    priv dms: i32
+    priv dml: i32
+    priv ap: i32
+    priv a0: i32
+    priv a1: i32
+    priv b: [i32; 6]
+    priv pk0: u8
+    priv pk1: u8
+    priv dq: [G726Float11; 6]
+    priv sr0: G726Float11
+    priv sr1: G726Float11
+    priv td: u8
+}
+
+/// Stateful ITU-T G.726 / G.726LE decoder producing interleaved signed 16-bit PCM (`.S16`).
+/// State is updated atomically only when a packet decodes completely within `Limits`.
+pub struct G726Decoder {
+    priv sample_rate: u32
+    priv layout: media.core.ChannelLayout
+    priv channels: u16
+    priv code_size: u8
+    priv bit_order: G726BitOrder
+    priv limits: media.core.Limits
+    priv states: Vec<G726ChannelState>
+    priv emitted_bytes: u64
+}
+
+/// Stateful ITU-T G.726 / G.726LE encoder accepting interleaved signed 16-bit PCM (`.S16`).
+/// State is updated atomically only when encoding succeeds within `Limits`.
+pub struct G726Encoder {
+    priv sample_rate: u32
+    priv layout: media.core.ChannelLayout
+    priv channels: u16
+    priv code_size: u8
+    priv bit_order: G726BitOrder
+    priv limits: media.core.Limits
+    priv states: Vec<G726ChannelState>
+    priv emitted_bytes: u64
+}
+
+// ITU-T G.726 inverse quantizer log-magnitude reconstruction tables (`dqlnt`),
+// scale-factor multipliers (`wit = W(I) << 5`), adaptation-speed weights (`fit = F(I) << 9`),
+// and forward quantizer decision thresholds (`qtab`).
+
+priv const G726_DQLNT_2: [i32; 4] = [116, 365, 365, 116]
+priv const G726_WIT_2: [i32; 4] = [-704, 14_048, 14_048, -704]
+priv const G726_FIT_2: [i32; 4] = [0, 3_584, 3_584, 0]
+priv const G726_QTAB_2: [i32; 1] = [261]
+
+priv const G726_DQLNT_3: [i32; 8] = [-2_048, 135, 273, 373, 373, 273, 135, -2_048]
+priv const G726_WIT_3: [i32; 8] = [-128, 960, 4_384, 18_624, 18_624, 4_384, 960, -128]
+priv const G726_FIT_3: [i32; 8] = [0, 512, 1_024, 3_584, 3_584, 1_024, 512, 0]
+priv const G726_QTAB_3: [i32; 3] = [8, 218, 331]
+
+priv const G726_DQLNT_4: [i32; 16] = [
+    -2_048, 4, 135, 213, 273, 323, 373, 425,
+    425, 373, 323, 273, 213, 135, 4, -2_048,
+]
+priv const G726_WIT_4: [i32; 16] = [
+    -384, 576, 1_312, 2_048, 3_584, 6_336, 11_360, 35_904,
+    35_904, 11_360, 6_336, 3_584, 2_048, 1_312, 576, -384,
+]
+priv const G726_FIT_4: [i32; 16] = [
+    0, 0, 0, 512, 512, 512, 1_536, 3_584,
+    3_584, 1_536, 512, 512, 512, 0, 0, 0,
+]
+priv const G726_QTAB_4: [i32; 7] = [-124, 80, 178, 246, 300, 349, 400]
+
+priv const G726_DQLNT_5: [i32; 32] = [
+    -2_048, -66, 28, 104, 169, 224, 274, 318, 358, 395, 429, 459, 488, 514, 539, 566,
+    566, 539, 514, 488, 459, 429, 395, 358, 318, 274, 224, 169, 104, 28, -66, -2_048,
+]
+priv const G726_WIT_5: [i32; 32] = [
+    448, 448, 768, 1_248, 1_280, 1_312, 1_856, 3_200,
+    4_512, 5_728, 7_008, 8_960, 11_456, 14_080, 16_928, 22_272,
+    22_272, 16_928, 14_080, 11_456, 8_960, 7_008, 5_728, 4_512,
+    3_200, 1_856, 1_312, 1_280, 1_248, 768, 448, 448,
+]
+priv const G726_FIT_5: [i32; 32] = [
+    0, 0, 0, 0, 0, 512, 512, 512, 512, 512, 1_024, 1_536, 2_048, 2_560, 3_072, 3_072,
+    3_072, 3_072, 2_560, 2_048, 1_536, 1_024, 512, 512, 512, 512, 512, 0, 0, 0, 0, 0,
+]
+priv const G726_QTAB_5: [i32; 15] = [
+    -121, -15, 68, 139, 198, 250, 298, 339, 378, 413, 445, 475, 502, 528, 553,
+]
+
+/// Creates a new [`G726Decoder`] after validating `config` against `config.limits`.
+pub fn G726Decoder.new(config: G726Config) -> G726Decoder fails { media.core.Error } {
+    let ch = g726_validate_config(config)?
+    let states = g726_alloc_states(ch.to_u64())
+    G726Decoder {
+        sample_rate: config.sample_rate
+        layout: config.layout
+        channels: ch
+        code_size: config.code_size
+        bit_order: config.bit_order
+        limits: config.limits.clone()
+        states: move states
+        emitted_bytes: 0
+    }
+}
+
+/// Resets per-channel predictor/quantizer state and cumulative emitted-byte accounting.
+pub fn G726Decoder.reset(mut dec: G726Decoder) {
+    for st in mut dec.states {
+        st = g726_state_new()
+    }
+    dec.emitted_bytes = 0
+}
+
+/// Returns the configured code size in bits per sample (`2..=5`).
+pub fn G726Decoder.code_size(dec: G726Decoder) -> u8 { dec.code_size }
+
+/// Returns the configured bit packing order.
+pub fn G726Decoder.bit_order(dec: G726Decoder) -> G726BitOrder { dec.bit_order }
+
+/// Returns the configured sampling rate in Hz.
+pub fn G726Decoder.sample_rate(dec: G726Decoder) -> u32 { dec.sample_rate }
+
+/// Decodes raw G.726 bytes into an interleaved `.S16` [`media.core.AudioFrame`].
+/// `data.len() * 8` must contain at least one complete multi-channel frame of `channels * code_size`
+/// bits (trailing partial-sample bits beyond a byte boundary are rejected as `.Truncated`).
+pub fn G726Decoder.decode_bytes(
+    mut dec: G726Decoder,
+    data: [u8],
+) -> media.core.AudioFrame fails { media.core.Error } {
+    g726_decode_inner(mut dec, data, media.core.Timestamp {}, [], 0)?
+}
+
+/// Decodes a [`media.core.Packet`] containing G.726 bytes, preserving timing and `SideData`.
+pub fn G726Decoder.decode_packet(
+    mut dec: G726Decoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let sd_bytes = g726_measure_side_data(packet.side_data.view_of(), dec.limits)?
+    let frame = g726_decode_inner(mut dec, packet.data.view_of(), packet.timing, [], sd_bytes)?
+    let sd = g726_copy_side_data(packet.side_data.view_of())
+    media.core.AudioFrame { side_data: move sd, ..frame }
+}
+
+priv fn g726_decode_inner(
+    mut dec: G726Decoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+    sd_bytes: u64,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), dec.limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let total_bits = g726_mul_u64(data.len(), 8)?
+    let ch = dec.channels.to_u64()
+    let cs = dec.code_size
+    let bits_per_frame = g726_mul_u64(ch, cs.to_u64())?
+    if total_bits < bits_per_frame || (total_bits % bits_per_frame) >= 8 {
+        fail .Truncated
+    }
+    let sample_count = total_bits / bits_per_frame
+    if sample_count > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let out_bytes = g726_mul_u64(g726_mul_u64(sample_count, ch)?, 2)?
+    media.core.check_byte_limit(out_bytes, dec.limits.max_frame_bytes)?
+    let next_emitted = g726_add_u64(g726_add_u64(dec.emitted_bytes, out_bytes)?, sd_bytes)?
+    media.core.check_byte_limit(next_emitted, dec.limits.max_output_bytes)?
+
+    let staged = g726_clone_states(dec.states.view_of())
+    let out = std.bytes.Bytes.with_capacity(out_bytes)
+    let pos = media.bitstream.BitPos.new()
+    for _ in 0u64..sample_count {
+        for c in 0u64..ch {
+            let code = match dec.bit_order {
+                .MsbFirst => media.bitstream.read_bits_be(data, mut pos, cs)?.to_u32()
+                .LsbFirst => media.bitstream.read_bits_le(data, mut pos, cs)?.to_u32()
+            }
+            let st = g726_state_copy(staged[c])
+            let sample = g726_step_decode(mut st, cs, code)
+            staged[c] = move st
+            out.push_u16_le(g726_i16_bits(sample))
+        }
+    }
+    dec.states = move staged
+    dec.emitted_bytes = next_emitted
+    media.core.AudioFrame {
+        sample_rate: dec.sample_rate
+        sample_count: sample_count.to_u32()
+        format: .S16
+        layout: dec.layout
+        planes: [std.bytes.Bytes.into_vec(move out)]
+        timing
+        side_data: move side_data
+    }
+}
+
+/// Creates a new [`G726Encoder`] after validating `config` against `config.limits`.
+pub fn G726Encoder.new(config: G726Config) -> G726Encoder fails { media.core.Error } {
+    let ch = g726_validate_config(config)?
+    let states = g726_alloc_states(ch.to_u64())
+    G726Encoder {
+        sample_rate: config.sample_rate
+        layout: config.layout
+        channels: ch
+        code_size: config.code_size
+        bit_order: config.bit_order
+        limits: config.limits.clone()
+        states: move states
+        emitted_bytes: 0
+    }
+}
+
+/// Resets per-channel encoder state and cumulative emitted-byte accounting.
+pub fn G726Encoder.reset(mut enc: G726Encoder) {
+    for st in mut enc.states {
+        st = g726_state_new()
+    }
+    enc.emitted_bytes = 0
+}
+
+/// Encodes interleaved little-endian `.S16` PCM bytes into packed G.726 bytes.
+pub fn G726Encoder.encode_s16le(
+    mut enc: G726Encoder,
+    pcm_s16le: [u8],
+) -> Vec<u8> fails { media.core.Error } {
+    media.core.check_byte_limit(pcm_s16le.len(), enc.limits.max_frame_bytes)?
+    if pcm_s16le.is_empty() {
+        fail .InvalidArgument
+    }
+    let ch = enc.channels.to_u64()
+    let stride = g726_mul_u64(ch, 2)?
+    if (pcm_s16le.len() % stride) != 0 {
+        fail .InvalidArgument
+    }
+    let sample_count = pcm_s16le.len() / stride
+    let cs = enc.code_size
+    let total_bits = g726_mul_u64(g726_mul_u64(sample_count, ch)?, cs.to_u64())?
+    let out_bytes = g726_add_u64(total_bits, 7)? / 8
+    media.core.check_byte_limit(out_bytes, enc.limits.max_packet_bytes)?
+    let next_emitted = g726_add_u64(enc.emitted_bytes, out_bytes)?
+    media.core.check_byte_limit(next_emitted, enc.limits.max_output_bytes)?
+
+    let staged = g726_clone_states(enc.states.view_of())
+    let encoded: Vec<u8> = match enc.bit_order {
+        .MsbFirst => {
+            let bw = media.bitstream.BitWriter.new()
+            for s in 0u64..sample_count {
+                for c in 0u64..ch {
+                    let off = (s * ch + c) * 2
+                    let sample = std.bytes.load_i16_le(pcm_s16le, off)
+                    let st = g726_state_copy(staged[c])
+                    let code = g726_step_encode(mut st, cs, sample)
+                    staged[c] = move st
+                    bw.write_bits_be(code.to_u64(), cs)?
+                }
+            }
+            bw.into_bytes()
+        }
+        .LsbFirst => {
+            let bw = media.bitstream.LsbBitWriter.new()
+            for s in 0u64..sample_count {
+                for c in 0u64..ch {
+                    let off = (s * ch + c) * 2
+                    let sample = std.bytes.load_i16_le(pcm_s16le, off)
+                    let st = g726_state_copy(staged[c])
+                    let code = g726_step_encode(mut st, cs, sample)
+                    staged[c] = move st
+                    bw.write_bits_le(code.to_u64(), cs)?
+                }
+            }
+            bw.into_bytes()
+        }
+    }
+    enc.states = move staged
+    enc.emitted_bytes = next_emitted
+    encoded
+}
+
+/// Encodes an interleaved `.S16` [`media.core.AudioFrame`] into a [`media.core.Packet`],
+/// preserving timing and `SideData`.
+pub fn G726Encoder.encode_frame(
+    mut enc: G726Encoder,
+    frame: media.core.AudioFrame,
+) -> media.core.Packet fails { media.core.Error } {
+    if frame.format != .S16 || frame.planes.len() != 1 || frame.sample_rate != enc.sample_rate {
+        fail .InvalidArgument
+    }
+    if frame.layout.channels_checked() != enc.channels.to_u32() {
+        fail .InvalidArgument
+    }
+    let expect = g726_mul_u64(g726_mul_u64(frame.sample_count.to_u64(), enc.channels.to_u64())?, 2)?
+    if frame.planes[0].len() != expect {
+        fail .InvalidArgument
+    }
+    let sd_bytes = g726_measure_side_data(frame.side_data.view_of(), enc.limits)?
+    let total_bits = g726_mul_u64(g726_mul_u64(frame.sample_count.to_u64(), enc.channels.to_u64())?, enc.code_size.to_u64())?
+    let out_bytes = g726_add_u64(total_bits, 7)? / 8
+    let total_emitted = g726_add_u64(g726_add_u64(enc.emitted_bytes, out_bytes)?, sd_bytes)?
+    media.core.check_byte_limit(total_emitted, enc.limits.max_output_bytes)?
+    let data = enc.encode_s16le(frame.planes[0].view_of())?
+    let sd = g726_copy_side_data(frame.side_data.view_of())
+    enc.emitted_bytes = total_emitted
+    media.core.Packet {
+        stream_index: 0
+        timing: frame.timing
+        keyframe: true
+        data: move data
+        side_data: move sd
+    }
+}
+
+/// Computes the G.726 bitrate in bits per second for `sample_rate` and `code_size` (`2..=5`).
+pub fn g726_bitrate_bps(sample_rate: u32, code_size: u8) -> u64 fails { media.core.Error } {
+    if sample_rate == 0 || code_size < 2 || code_size > 5 {
+        fail .InvalidArgument
+    }
+    sample_rate.to_u64() * code_size.to_u64()
+}
+
+/// Maps a standard mono G.726 bitrate at `8_000` Hz (`16_000`, `24_000`, `32_000`, `40_000`)
+/// to its `code_size` (`2..=5`).
+pub fn g726_code_size_for_bitrate(bitrate_bps: u32) -> u8 fails { media.core.Error } {
+    match bitrate_bps {
+        16_000 => 2
+        24_000 => 3
+        32_000 => 4
+        40_000 => 5
+        _ => fail .InvalidArgument
+    }
+}
+
+priv fn g726_validate_config(config: G726Config) -> u16 fails { media.core.Error } {
+    if config.sample_rate == 0 || config.code_size < 2 || config.code_size > 5 {
+        fail .InvalidArgument
+    }
+    if config.sample_rate > config.limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    let ch = config.layout.channels_checked()
+    if ch == 0 {
+        fail .InvalidArgument
+    }
+    if ch > config.limits.max_channels.to_u32() {
+        fail .LimitExceeded
+    }
+    ch.to_u16()
+}
+
+priv fn g726_fl_zero() -> G726Float11 {
+    G726Float11 { sign: 0, exp: 0, mant: 32 }
+}
+
+priv fn g726_state_new() -> G726ChannelState {
+    let z = g726_fl_zero()
+    G726ChannelState {
+        yl: 34_816
+        yu: 544
+        dms: 0
+        dml: 0
+        ap: 0
+        a0: 0
+        a1: 0
+        b: [0, 0, 0, 0, 0, 0]
+        pk0: 0
+        pk1: 0
+        dq: [z, z, z, z, z, z]
+        sr0: z
+        sr1: z
+        td: 0
+    }
+}
+
+priv fn g726_state_copy(s: G726ChannelState) -> G726ChannelState {
+    G726ChannelState {
+        yl: s.yl
+        yu: s.yu
+        dms: s.dms
+        dml: s.dml
+        ap: s.ap
+        a0: s.a0
+        a1: s.a1
+        b: [s.b[0], s.b[1], s.b[2], s.b[3], s.b[4], s.b[5]]
+        pk0: s.pk0
+        pk1: s.pk1
+        dq: [s.dq[0], s.dq[1], s.dq[2], s.dq[3], s.dq[4], s.dq[5]]
+        sr0: s.sr0
+        sr1: s.sr1
+        td: s.td
+    }
+}
+
+priv fn g726_alloc_states(n: u64) -> Vec<G726ChannelState> {
+    let out = Vec.with_capacity<G726ChannelState>(n)
+    for _ in 0u64..n {
+        out.push(g726_state_new())
+    }
+    out
+}
+
+priv fn g726_clone_states(src: [G726ChannelState]) -> Vec<G726ChannelState> {
+    let out = Vec.with_capacity<G726ChannelState>(src.len())
+    for i in 0u64..src.len() {
+        out.push(g726_state_copy(src[i]))
+    }
+    out
+}
+
+priv fn g726_bit_len(v: u32) -> u8 {
+    let x = v
+    let n: u8 = 0
+    while x != 0 {
+        x = x >> 1
+        n += 1
+    }
+    n
+}
+
+priv fn g726_i2f(x: i32) -> G726Float11 {
+    let sign: u8 = if x < 0 { 1 } else { 0 }
+    let mag = (if x < 0 { -x } else { x }).to_u32() & 0x7FFF
+    if mag == 0 {
+        return G726Float11 { sign, exp: 0, mant: 32 }
+    }
+    let exp = g726_bit_len(mag)
+    let mant = ((mag << 6) >> exp.to_u32()).to_u8()
+    G726Float11 { sign, exp, mant }
+}
+
+priv fn g726_mult(f1: G726Float11, f2: G726Float11) -> i32 {
+    let exp = f1.exp.to_i32() + f2.exp.to_i32()
+    let prod = (f1.mant.to_u32() * f2.mant.to_u32() + 0x30) >> 4
+    let mag = if exp > 19 {
+        let sh = (exp - 19).to_u32()
+        if sh >= 15 { 0 } else { (prod << sh) & 0x7FFF }
+    } else {
+        let sh = (19 - exp).to_u32()
+        if sh >= 16 { 0 } else { prod >> sh }
+    }
+    let res = mag.to_i32()
+    if (f1.sign ^ f2.sign) != 0 { -res } else { res }
+}
+
+priv fn g726_dqlnt(cs: u8, idx: u64) -> i32 {
+    match cs {
+        2 => G726_DQLNT_2[idx]
+        3 => G726_DQLNT_3[idx]
+        4 => G726_DQLNT_4[idx]
+        _ => G726_DQLNT_5[idx]
+    }
+}
+
+priv fn g726_wit(cs: u8, idx: u64) -> i32 {
+    match cs {
+        2 => G726_WIT_2[idx]
+        3 => G726_WIT_3[idx]
+        4 => G726_WIT_4[idx]
+        _ => G726_WIT_5[idx]
+    }
+}
+
+priv fn g726_fit(cs: u8, idx: u64) -> i32 {
+    match cs {
+        2 => G726_FIT_2[idx]
+        3 => G726_FIT_3[idx]
+        4 => G726_FIT_4[idx]
+        _ => G726_FIT_5[idx]
+    }
+}
+
+priv fn g726_qtab_len(cs: u8) -> u64 {
+    match cs {
+        2 => 1
+        3 => 3
+        4 => 7
+        _ => 15
+    }
+}
+
+priv fn g726_qtab_at(cs: u8, idx: u64) -> i32 {
+    match cs {
+        2 => G726_QTAB_2[idx]
+        3 => G726_QTAB_3[idx]
+        4 => G726_QTAB_4[idx]
+        _ => G726_QTAB_5[idx]
+    }
+}
+
+priv fn g726_predict(st: G726ChannelState) -> (i32, i32, i32) {
+    let sezi: i32 = 0
+    for i in 0u64..6 {
+        sezi += g726_mult(g726_i2f(st.b[i] >> 2), st.dq[i])
+    }
+    let sez = sezi >> 1
+    let sei = sezi
+        + g726_mult(g726_i2f(st.a1 >> 2), st.sr1)
+        + g726_mult(g726_i2f(st.a0 >> 2), st.sr0)
+    let se = sei >> 1
+    let al = if st.ap >= 256 { 64 } else { st.ap >> 2 }
+    let y = (al * (st.yu - (st.yl >> 6)) + st.yl) >> 6
+    (se, sez, y)
+}
+
+priv fn g726_quantize(cs: u8, d: i32, y: i32) -> u32 {
+    let dqm = (if d < 0 { -d } else { d }).to_u32()
+    let exp: u32 = if dqm == 0 { 0 } else { (g726_bit_len(dqm) - 1).to_u32() }
+    let mant: u32 = if dqm == 0 { 0 } else { ((dqm << 7) >> exp) & 0x7F }
+    let dln = ((exp << 7) + mant).to_i32() - (y >> 2)
+    let sz = g726_qtab_len(cs)
+    let i: u64 = 0
+    while i < sz && dln >= g726_qtab_at(cs, i) {
+        i += 1
+    }
+    let iu = i.to_u32()
+    let szu = sz.to_u32()
+    if d < 0 {
+        (szu << 1) + 1 - iu
+    } else if iu == 0 && cs != 2 {
+        (szu << 1) + 1
+    } else {
+        iu
+    }
+}
+
+priv fn g726_reconstruct_mag(cs: u8, code: u64, y: i32) -> i32 {
+    let dql = g726_dqlnt(cs, code) + (y >> 2)
+    if dql < 0 {
+        return 0
+    }
+    let dex = ((dql >> 7) & 15).to_u32()
+    let dqt = (128 + (dql & 127)).to_u32()
+    let dq = if dex <= 14 {
+        (dqt << 7) >> (14 - dex)
+    } else {
+        (dqt << 7) << (dex - 14)
+    }
+    dq.to_i32()
+}
+
+priv fn g726_update(
+    mut st: G726ChannelState,
+    cs: u8,
+    code: u64,
+    sign: u8,
+    y: i32,
+    dqmag: i32,
+    sr: i32,
+    dqsez: i32,
+) {
+    let pk0: u8 = if dqsez < 0 { 1 } else { 0 }
+    let ylint = (st.yl >> 15).to_u32()
+    let ylfrac = ((st.yl >> 10) & 0x1F).to_u32()
+    let thr2: i32 = if ylint > 9 {
+        31 << 9
+    } else {
+        ((32 + ylfrac) << ylint).to_i32()
+    }
+    let dqthr = (thr2 + (thr2 >> 1)) >> 1
+    let tr = st.td == 1 && dqmag > dqthr
+
+    let wi = g726_wit(cs, code)
+    let next_yu = y + ((wi - y) >> 5)
+    st.yu = if next_yu < 544 {
+        544
+    } else if next_yu > 5_120 {
+        5_120
+    } else {
+        next_yu
+    }
+    st.yl += st.yu + ((-st.yl) >> 6)
+
+    let a2p: i32 = 0
+    if tr {
+        st.a0 = 0
+        st.a1 = 0
+        for i in 0u64..6 {
+            st.b[i] = 0
+        }
+    } else {
+        let pks1 = pk0 ^ st.pk0
+        a2p = st.a1 - (st.a1 >> 7)
+        if dqsez != 0 {
+            let fa1 = if pks1 != 0 { st.a0 } else { -st.a0 }
+            if fa1 < -8_191 {
+                a2p -= 0x100
+            } else if fa1 > 8_191 {
+                a2p += 0xFF
+            } else {
+                a2p += fa1 >> 5
+            }
+            if (pk0 ^ st.pk1) != 0 {
+                a2p -= 0x80
+            } else {
+                a2p += 0x80
+            }
+            if a2p < -12_288 {
+                a2p = -12_288
+            } else if a2p > 12_288 {
+                a2p = 12_288
+            }
+        }
+        st.a1 = a2p
+        st.a0 -= st.a0 >> 8
+        if dqsez != 0 {
+            if pks1 == 0 {
+                st.a0 += 192
+            } else {
+                st.a0 -= 192
+            }
+        }
+        let a1ul = 15_360 - a2p
+        if st.a0 < -a1ul {
+            st.a0 = -a1ul
+        } else if st.a0 > a1ul {
+            st.a0 = a1ul
+        }
+        for i in 0u64..6 {
+            st.b[i] -= st.b[i] >> 8
+            if dqmag != 0 {
+                if sign == st.dq[i].sign {
+                    st.b[i] += 128
+                } else {
+                    st.b[i] -= 128
+                }
+            }
+        }
+    }
+
+    st.dq[5] = st.dq[4]
+    st.dq[4] = st.dq[3]
+    st.dq[3] = st.dq[2]
+    st.dq[2] = st.dq[1]
+    st.dq[1] = st.dq[0]
+    let dq_fl = g726_i2f(dqmag)
+    st.dq[0] = G726Float11 { sign, exp: dq_fl.exp, mant: dq_fl.mant }
+
+    st.sr1 = st.sr0
+    st.sr0 = g726_i2f(sr)
+
+    st.pk1 = st.pk0
+    st.pk0 = pk0
+    st.td = if !tr && a2p < -11_776 { 1 } else { 0 }
+
+    let fi = g726_fit(cs, code)
+    st.dms += (fi - st.dms) >> 5
+    st.dml += ((fi << 2) - st.dml) >> 7
+    let diff = (st.dms << 2) - st.dml
+    let abs_diff = if diff < 0 { -diff } else { diff }
+    if tr {
+        st.ap = 256
+    } else if y < 1_536 || st.td == 1 || abs_diff >= (st.dml >> 3) {
+        st.ap += (0x200 - st.ap) >> 4
+    } else {
+        st.ap += (-st.ap) >> 4
+    }
+}
+
+priv fn g726_step_decode(mut st: G726ChannelState, cs: u8, raw_code: u32) -> i16 {
+    let mask = (1u32 << cs.to_u32()) - 1u32
+    let code = (raw_code & mask).to_u64()
+    let sign_bit = 1u64 << (cs - 1).to_u64()
+    let sign: u8 = if (code & sign_bit) != 0 { 1 } else { 0 }
+    let (se, sez, y) = g726_predict(st)
+    let dqmag = g726_reconstruct_mag(cs, code, y)
+    let sr = if sign != 0 { se - dqmag } else { se + dqmag }
+    let dqsez = sr - se + sez
+    g726_update(mut st, cs, code, sign, y, dqmag, sr, dqsez)
+    g726_wrap_s16_shl2(sr)
+}
+
+priv fn g726_step_encode(mut st: G726ChannelState, cs: u8, sample: i16) -> u32 {
+    let (se, sez, y) = g726_predict(st)
+    let sl = sample.to_i32() / 4
+    let d = sl - se
+    let code_u32 = g726_quantize(cs, d, y)
+    let code = code_u32.to_u64()
+    let sign_bit = 1u64 << (cs - 1).to_u64()
+    let sign: u8 = if (code & sign_bit) != 0 { 1 } else { 0 }
+    let dqmag = g726_reconstruct_mag(cs, code, y)
+    let sr = if sign != 0 { se - dqmag } else { se + dqmag }
+    let dqsez = sr - se + sez
+    g726_update(mut st, cs, code, sign, y, dqmag, sr, dqsez)
+    code_u32
+}
+
+@overflow(wrap)
+priv fn g726_wrap_s16_shl2(sr: i32) -> i16 {
+    (sr << 2).to_i16()
+}
+
+priv fn g726_i16_bits(v: i16) -> u16 {
+    v.to_u16()
+}
+
+priv fn g726_add_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn g726_mul_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        fail .LimitExceeded
+    }
+    a * b
+}
+
+priv fn g726_measure_side_data(
+    items: [media.core.SideData],
+    limits: media.core.Limits,
+) -> u64 fails { media.core.Error } {
+    if items.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let max_b = limits.max_side_data_bytes
+    let total: u64 = 0
+    for i in 0u64..items.len() {
+        let entry = g726_add_u64(items[i].tag.len(), items[i].data.len())?
+        total = g726_add_u64(total, entry)?
+        if total > max_b {
+            fail .LimitExceeded
+        }
+    }
+    total
+}
+
+priv fn g726_copy_side_data(items: [media.core.SideData]) -> Vec<media.core.SideData> {
+    let out = Vec.with_capacity<media.core.SideData>(items.len())
+    for i in 0u64..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}

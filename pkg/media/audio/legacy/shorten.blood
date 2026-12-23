@@ -1,0 +1,767 @@
+/// Shorten lossless audio decoder (`ajkg`, versions 0..=3).
+///
+/// Clean-room implementation of Tony Robinson's Shorten bitstream specification:
+/// - Header parsing (`ajkg` magic, version 0..=3, file types `S8`/`U8`/`S16BE`/`U16BE`/`S16LE`/
+///   `U16LE`/`ULAW`/`ALAW`, channels, block size, `maxnlpc`, `nmean`, `nskip`).
+/// - Golomb-Rice coding (`uvar`, signed `var`, and `ulong` = `uvar(uvar(2))`).
+/// - All normative commands: `DIFF0..=DIFF3`, `QUIT`, `BLOCKSIZE`, `BITSHIFT`, `QLPC`,
+///   `ZERO`, and `VERBATIM` (RIFF/AIFF header & trailer chunks preserved as `SideData`, with
+///   RIFF `fmt ` sampling rate parsed when present).
+/// - Verified bit-exact against `ffmpeg 6.1.1 -f shn`.
+namespace media.audio
+
+/// 4-byte Shorten stream magic (`"ajkg"` in ASCII, big-endian).
+pub const SHN_MAGIC: u32 = 0x616A_6B67
+
+/// Default block size for Shorten version 0 streams.
+pub const SHN_DEFAULT_BLOCK_SIZE: u32 = 256
+
+/// Default `nmean` window for Shorten version 0..=1 streams.
+pub const SHN_DEFAULT_NMEAN: u32 = 0
+
+/// Default `maxnlpc` order when version 0..=1 omits it.
+pub const SHN_DEFAULT_MAX_NLPC: u32 = 0
+
+/// Maximum Shorten bitstream version supported.
+pub const SHN_MAX_VERSION: u8 = 3
+
+/// Side-data tag attached to preserved `VERBATIM` header/trailer chunks.
+pub const SHN_SIDE_DATA_VERBATIM_TAG: str = "shorten:verbatim"
+
+priv const SHN_FN_DIFF0: u64 = 0
+priv const SHN_FN_DIFF1: u64 = 1
+priv const SHN_FN_DIFF2: u64 = 2
+priv const SHN_FN_DIFF3: u64 = 3
+priv const SHN_FN_QUIT: u64 = 4
+priv const SHN_FN_BLOCKSIZE: u64 = 5
+priv const SHN_FN_BITSHIFT: u64 = 6
+priv const SHN_FN_QLPC: u64 = 7
+priv const SHN_FN_ZERO: u64 = 8
+priv const SHN_FN_VERBATIM: u64 = 9
+
+priv const SHN_LPCQUANT: u32 = 5
+priv const SHN_LPCQOFFSET: i64 = 32
+priv const SHN_MAX_BLOCK_SIZE: u64 = 65_536
+priv const SHN_MAX_NLPC_CAP: u64 = 1_024
+priv const SHN_MAX_NMEAN_CAP: u64 = 1_024
+priv const SHN_MAX_UNARY: u64 = 1_048_576
+priv const SHN_MAX_VERBATIM_LEN: u64 = 1_048_576
+
+/// Shorten declared raw sample file type.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ShortenFileType {
+    /// Signed 8-bit PCM (code 1).
+    S8
+    /// Unsigned 8-bit PCM (code 2).
+    U8
+    /// Signed 16-bit big-endian PCM (code 3).
+    S16Be
+    /// Unsigned 16-bit big-endian PCM (code 4).
+    U16Be
+    /// Signed 16-bit little-endian PCM (code 5).
+    S16Le
+    /// Unsigned 16-bit little-endian PCM (code 6).
+    U16Le
+    /// ITU-T G.711 mu-law (code 7).
+    Mulaw
+    /// ITU-T G.711 A-law (code 0 or 10).
+    Alaw
+}
+
+/// Parsed Shorten stream header (`<= 64` bytes).
+@derive(Copy, Eq, Show)
+pub struct ShortenHeader {
+    /// Format version (`0..=3`).
+    pub version: u8
+    /// Declared sample representation.
+    pub file_type: ShortenFileType
+    /// Number of channels (`1..=limits.max_channels`).
+    pub channels: u16
+    /// Initial per-channel block size in samples.
+    pub block_size: u32
+    /// Maximum QLPC predictor order declared in the header.
+    pub max_nlpc: u32
+    /// Number of prior block means averaged for `DIFF0` / `QLPC` DC offset.
+    pub nmean: u32
+    /// Count of initial skipped bytes recorded in the header.
+    pub nskip: u32
+}
+
+/// Configuration for [`ShortenDecoder`].
+@derive(Eq, Show)
+pub struct ShortenConfig {
+    /// Fallback sampling rate in Hz used when no RIFF `fmt ` verbatim chunk specifies one.
+    pub default_sample_rate: u32 = 44_100
+    /// Preserve `VERBATIM` chunks (such as RIFF WAV headers/trailers) as `SideData`.
+    pub preserve_verbatim: bool = true
+    /// Zero-trust resource limits enforced before allocations.
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Stateless/reusable Shorten stream decoder.
+pub struct ShortenDecoder {
+    priv default_sample_rate: u32
+    priv preserve_verbatim: bool
+    priv limits: media.core.Limits
+}
+
+/// Probes whether `data` starts with the Shorten `"ajkg"` magic and a valid version byte (`0..=3`).
+pub fn shn_probe(data: [u8]) -> bool {
+    data.len() >= 5 && std.bytes.load_u32_be(data, 0) == SHN_MAGIC && data[4] <= SHN_MAX_VERSION
+}
+
+/// Parses a Shorten stream header starting at byte 0 of `data`, returning `(header, bit_pos)`.
+pub fn shn_parse_header(
+    data: [u8],
+    limits: media.core.Limits,
+) -> (ShortenHeader, media.bitstream.BitPos) fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    let _ = shn_mul_u64(data.len(), 8)?
+    if data.len() < 5 {
+        fail .Truncated
+    }
+    if std.bytes.load_u32_be(data, 0) != SHN_MAGIC {
+        fail .Malformed
+    }
+    let version = data[4]
+    if version > SHN_MAX_VERSION {
+        fail .Unsupported
+    }
+    let pos = media.bitstream.BitPos.at_byte(5)?
+    let raw_type = if version == 0 {
+        shn_read_uvar(data, mut pos, 4)?
+    } else {
+        shn_read_ulong(data, mut pos)?
+    }
+    let file_type = shn_file_type_from_code(raw_type)?
+    let raw_ch = if version == 0 {
+        shn_read_uvar(data, mut pos, 0)?
+    } else {
+        shn_read_ulong(data, mut pos)?
+    }
+    if raw_ch == 0 {
+        fail .Malformed
+    }
+    if raw_ch > limits.max_channels.to_u64() {
+        fail .LimitExceeded
+    }
+    let channels = raw_ch.to_u16()
+    let block_size = SHN_DEFAULT_BLOCK_SIZE
+    let max_nlpc = SHN_DEFAULT_MAX_NLPC
+    let nmean = SHN_DEFAULT_NMEAN
+    let nskip: u32 = 0
+    if version > 0 {
+        let bs = shn_read_ulong(data, mut pos)?
+        if bs == 0 {
+            fail .Malformed
+        }
+        if bs > SHN_MAX_BLOCK_SIZE {
+            fail .LimitExceeded
+        }
+        block_size = bs.to_u32()
+        let mn = shn_read_ulong(data, mut pos)?
+        if mn > SHN_MAX_NLPC_CAP {
+            fail .LimitExceeded
+        }
+        max_nlpc = mn.to_u32()
+        let nm = shn_read_ulong(data, mut pos)?
+        if nm > SHN_MAX_NMEAN_CAP {
+            fail .LimitExceeded
+        }
+        nmean = nm.to_u32()
+        let ns = shn_read_ulong(data, mut pos)?
+        if ns > limits.max_packet_bytes || ns > std.u32.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+        let skip_k: u8 = if version >= 2 { 8 } else { 7 }
+        for _ in 0u64..ns {
+            let _ = shn_read_uvar(data, mut pos, skip_k)?
+        }
+        nskip = ns.to_u32()
+    }
+    let hdr = ShortenHeader { version, file_type, channels, block_size, max_nlpc, nmean, nskip }
+    (hdr, pos)
+}
+
+/// Creates a new [`ShortenDecoder`] after validating `config`.
+pub fn ShortenDecoder.new(config: ShortenConfig) -> ShortenDecoder fails { media.core.Error } {
+    if config.default_sample_rate == 0 {
+        fail .InvalidArgument
+    }
+    if config.default_sample_rate > config.limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    ShortenDecoder {
+        default_sample_rate: config.default_sample_rate
+        preserve_verbatim: config.preserve_verbatim
+        limits: config.limits.clone()
+    }
+}
+
+/// Decodes a complete Shorten stream (`.shn`) into an interleaved [`media.core.AudioFrame`].
+/// `S8`/`U8` emit `.U8` (signed 8-bit shifted by `+128` to match `.U8` storage);
+/// `S16Be`/`U16Be`/`S16Le`/`U16Le`/`Mulaw`/`Alaw` emit `.S16` (little-endian).
+pub fn ShortenDecoder.decode_stream(
+    dec: ShortenDecoder,
+    data: [u8],
+) -> media.core.AudioFrame fails { media.core.Error } {
+    shn_decode_inner(dec, data, media.core.Timestamp {}, 0, 0)?
+}
+
+/// Decodes a [`media.core.Packet`] carrying a complete Shorten stream, preserving incoming
+/// `SideData` and appending any `VERBATIM` chunks when `preserve_verbatim` is enabled.
+pub fn ShortenDecoder.decode_packet(
+    dec: ShortenDecoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let in_sd_bytes = shn_side_data_bytes(packet.side_data.view_of(), dec.limits)?
+    let in_sd_items = packet.side_data.len()
+    let frame = shn_decode_inner(dec, packet.data.view_of(), packet.timing, in_sd_items, in_sd_bytes)?
+    let merged = shn_copy_side_data_prefix(packet.side_data.view_of(), move frame.side_data)
+    media.core.AudioFrame { side_data: move merged, ..frame }
+}
+
+priv fn shn_decode_inner(
+    dec: ShortenDecoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    in_sd_items: u64,
+    in_sd_bytes: u64,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let limits = dec.limits
+    let (hdr, pos) = shn_parse_header(data, limits)?
+    let ch = hdr.channels.to_u64()
+    let nwrap: u64 = if hdr.max_nlpc.to_u64() > 3 { hdr.max_nlpc.to_u64() } else { 3 }
+    let nmean = hdr.nmean.to_u64()
+    let block_size = hdr.block_size.to_u64()
+    let out_fmt = shn_output_format(hdr.file_type)
+    let bps = out_fmt.bytes_per_sample().to_u64()
+    let out_cap = if limits.max_frame_bytes < limits.max_output_bytes {
+        limits.max_frame_bytes
+    } else {
+        limits.max_output_bytes
+    }
+
+    // Per-channel history buffers (`nwrap + block_size`), offset windows (`nmean`), and output.
+    let peak_decoded_cap = shn_add_u64(nwrap, block_size)?
+    let hist_bytes = shn_mul_u64(shn_mul_u64(ch, peak_decoded_cap)?, 4)?
+    let off_bytes = shn_mul_u64(shn_mul_u64(ch, nmean)?, 4)?
+    let rdy_bytes = shn_mul_u64(shn_mul_u64(ch, block_size)?, 4)?
+    let cur_scratch = shn_add_u64(shn_add_u64(hist_bytes, off_bytes)?, rdy_bytes)?
+    media.core.check_byte_limit(cur_scratch, out_cap)?
+    media.core.check_byte_limit(shn_add_u64(cur_scratch, in_sd_bytes)?, limits.max_output_bytes)?
+    let decoded = Vec.with_capacity<Vec<i32>>(ch)
+    let offsets = Vec.with_capacity<Vec<i32>>(ch)
+    let ready = Vec.with_capacity<Vec<i32>>(ch)
+    for _ in 0u64..ch {
+        decoded.push(Vec.filled<i32>(peak_decoded_cap, 0))
+        offsets.push(Vec.filled<i32>(nmean, 0))
+        ready.push([])
+    }
+
+    let side_data: Vec<media.core.SideData> = []
+    let sample_rate = dec.default_sample_rate
+    let bitshift: u32 = 0
+    let cur_ch: u64 = 0
+    let total_samples: u64 = 0
+    let total_bytes: u64 = 0
+    let used_sd_bytes = in_sd_bytes
+    let out_bytes = std.bytes.Bytes.new()
+    let commands: u64 = 0
+    let max_commands = shn_add_u64(shn_mul_u64(data.len(), 2)?, 16)?
+    let saw_quit = false
+    let data_bytes_limit: Option<u64> = .None
+    let saw_first_audio = false
+
+    while commands < max_commands {
+        commands += 1
+        let cmd = shn_read_uvar(data, mut pos, 2)?
+        if cmd == SHN_FN_QUIT {
+            saw_quit = true
+            break
+        }
+        if cmd == SHN_FN_VERBATIM {
+            let ck_len = shn_read_uvar(data, mut pos, 5)?
+            if ck_len > SHN_MAX_VERBATIM_LEN || ck_len > limits.max_side_data_bytes {
+                fail .LimitExceeded
+            }
+            if pos.remaining_bits(data) < shn_mul_u64(ck_len, 9)? {
+                fail .Truncated
+            }
+            if dec.preserve_verbatim {
+                let sd_count = shn_add_u64(in_sd_items, side_data.len())?
+                used_sd_bytes = shn_check_sd_add(
+                    sd_count, used_sd_bytes, ck_len, SHN_SIDE_DATA_VERBATIM_TAG.len(), limits,
+                )?
+                let live = shn_add_u64(shn_add_u64(total_bytes, used_sd_bytes)?, cur_scratch)?
+                media.core.check_byte_limit(live, limits.max_output_bytes)?
+            } else {
+                let tmp = shn_add_u64(shn_add_u64(shn_add_u64(total_bytes, used_sd_bytes)?, cur_scratch)?, ck_len)?
+                media.core.check_byte_limit(tmp, limits.max_output_bytes)?
+            }
+            let chunk = Vec.with_capacity<u8>(ck_len)
+            for _ in 0u64..ck_len {
+                let bv = shn_read_uvar(data, mut pos, 8)?
+                if bv > 255 {
+                    fail .Malformed
+                }
+                chunk.push(bv.to_u8())
+            }
+            if !saw_first_audio {
+                let (wav_sr, wav_data) = shn_parse_riff_header(chunk.view_of())
+                if wav_sr is .Some(sr) {
+                    if sr == 0 {
+                        fail .Malformed
+                    }
+                    if sr > limits.max_sample_rate {
+                        fail .LimitExceeded
+                    }
+                    sample_rate = sr
+                }
+                if wav_data is .Some(db) {
+                    data_bytes_limit = .Some(db)
+                }
+            }
+            if dec.preserve_verbatim {
+                side_data.push(media.core.SideData {
+                    kind: .Opaque
+                    tag: SHN_SIDE_DATA_VERBATIM_TAG.clone()
+                    data: move chunk
+                })
+            }
+            continue
+        }
+        if cmd == SHN_FN_BITSHIFT {
+            let bs = shn_read_uvar(data, mut pos, 2)?
+            if bs > 31 {
+                fail .Malformed
+            }
+            bitshift = bs.to_u32()
+            continue
+        }
+        if cmd == SHN_FN_BLOCKSIZE {
+            if cur_ch != 0 {
+                fail .Malformed
+            }
+            let next_bs = if hdr.version == 0 {
+                shn_read_uvar(data, mut pos, 8)?
+            } else {
+                shn_read_ulong(data, mut pos)?
+            }
+            if next_bs == 0 {
+                fail .Malformed
+            }
+            if next_bs > SHN_MAX_BLOCK_SIZE {
+                fail .LimitExceeded
+            }
+            let new_cap = shn_add_u64(nwrap, next_bs)?
+            let next_peak = if new_cap > peak_decoded_cap { new_cap } else { peak_decoded_cap }
+            let new_hbytes = shn_mul_u64(shn_mul_u64(ch, next_peak)?, 4)?
+            let new_rbytes = shn_mul_u64(shn_mul_u64(ch, next_bs)?, 4)?
+            let new_scratch = shn_add_u64(shn_add_u64(new_hbytes, off_bytes)?, new_rbytes)?
+            media.core.check_byte_limit(new_scratch, out_cap)?
+            let live = shn_add_u64(shn_add_u64(total_bytes, used_sd_bytes)?, new_scratch)?
+            media.core.check_byte_limit(live, limits.max_output_bytes)?
+            if new_cap > peak_decoded_cap {
+                for c in 0u64..ch {
+                    while decoded[c].len() < new_cap {
+                        decoded[c].push(0)
+                    }
+                }
+                peak_decoded_cap = new_cap
+            }
+            cur_scratch = new_scratch
+            block_size = next_bs
+            continue
+        }
+        if cmd != SHN_FN_DIFF0 && cmd != SHN_FN_DIFF1 && cmd != SHN_FN_DIFF2
+            && cmd != SHN_FN_DIFF3 && cmd != SHN_FN_QLPC && cmd != SHN_FN_ZERO
+        {
+            fail .Malformed
+        }
+
+        saw_first_audio = true
+        let coffset_raw: i32 = if nmean > 0 {
+            let sum_o: i64 = 0
+            for j in 0u64..nmean {
+                sum_o += offsets[cur_ch][j].to_i64()
+            }
+            let nm_i = nmean.to_i64()
+            ((sum_o + (nm_i / 2)) / nm_i).to_i32()
+        } else {
+            0
+        }
+        let coffset = coffset_raw >> bitshift.to_i32()
+
+        if cmd == SHN_FN_ZERO {
+            for i in 0u64..block_size {
+                decoded[cur_ch][nwrap + i] = 0
+            }
+        } else {
+            let energy = shn_read_uvar(data, mut pos, 3)?
+            if energy > 31 {
+                fail .Malformed
+            }
+            let k = energy.to_u8()
+            if cmd == SHN_FN_DIFF0 {
+                for i in 0u64..block_size {
+                    let r = shn_read_var(data, mut pos, k)?
+                    decoded[cur_ch][nwrap + i] = shn_wrap_add_i32(r, coffset)
+                }
+            } else if cmd == SHN_FN_DIFF1 {
+                for i in 0u64..block_size {
+                    let r = shn_read_var(data, mut pos, k)?
+                    let p1 = decoded[cur_ch][nwrap + i - 1]
+                    decoded[cur_ch][nwrap + i] = shn_wrap_add_i32(r, p1)
+                }
+            } else if cmd == SHN_FN_DIFF2 {
+                for i in 0u64..block_size {
+                    let r = shn_read_var(data, mut pos, k)?
+                    let p1 = decoded[cur_ch][nwrap + i - 1].to_i64()
+                    let p2 = decoded[cur_ch][nwrap + i - 2].to_i64()
+                    decoded[cur_ch][nwrap + i] = shn_wrap_i64_to_i32(r.to_i64() + 2 * p1 - p2)
+                }
+            } else if cmd == SHN_FN_DIFF3 {
+                for i in 0u64..block_size {
+                    let r = shn_read_var(data, mut pos, k)?
+                    let p1 = decoded[cur_ch][nwrap + i - 1].to_i64()
+                    let p2 = decoded[cur_ch][nwrap + i - 2].to_i64()
+                    let p3 = decoded[cur_ch][nwrap + i - 3].to_i64()
+                    decoded[cur_ch][nwrap + i] = shn_wrap_i64_to_i32(r.to_i64() + 3 * (p1 - p2) + p3)
+                }
+            } else {
+                // SHN_FN_QLPC
+                let nlpc = shn_read_uvar(data, mut pos, 2)?
+                if nlpc > hdr.max_nlpc.to_u64() || nlpc > nwrap {
+                    fail .Malformed
+                }
+                if pos.remaining_bits(data) < shn_mul_u64(nlpc, 7)? {
+                    fail .Truncated
+                }
+                let lpc = Vec.with_capacity<i64>(nlpc)
+                for _ in 0u64..nlpc {
+                    lpc.push(shn_read_var(data, mut pos, SHN_LPCQUANT.to_u8())?.to_i64())
+                }
+                if coffset != 0 {
+                    for j in 0u64..nlpc {
+                        let idx = nwrap - nlpc + j
+                        decoded[cur_ch][idx] = shn_wrap_sub_i32(decoded[cur_ch][idx], coffset)
+                    }
+                }
+                for i in 0u64..block_size {
+                    let r = shn_read_var(data, mut pos, k)?.to_i64()
+                    let acc: i64 = if nlpc > 0 { SHN_LPCQOFFSET } else { 0 }
+                    for j in 0u64..nlpc {
+                        let prod = lpc[j] * decoded[cur_ch][nwrap + i - 1 - j].to_i64()
+                        acc = shn_wrap_add_i64(acc, prod)
+                    }
+                    decoded[cur_ch][nwrap + i] = shn_wrap_i64_to_i32(shn_wrap_add_i64(r, acc >> SHN_LPCQUANT.to_i64()))
+                }
+                if coffset != 0 {
+                    for i in 0u64..block_size {
+                        decoded[cur_ch][nwrap + i] = shn_wrap_add_i32(decoded[cur_ch][nwrap + i], coffset)
+                    }
+                }
+            }
+        }
+
+        // Update nmean circular offset window using shifted samples (matching Shorten / FFmpeg).
+        if nmean > 0 && hdr.version > 0 {
+            let sum_m: i64 = 0
+            for i in 0u64..block_size {
+                let s = shn_wrap_shl_i32(decoded[cur_ch][nwrap + i], bitshift)
+                sum_m += s.to_i64()
+            }
+            for j in 1u64..nmean {
+                offsets[cur_ch][j - 1] = offsets[cur_ch][j]
+            }
+            let bs_i = block_size.to_i64()
+            offsets[cur_ch][nmean - 1] = ((sum_m + (bs_i / 2)) / bs_i).to_i32()
+        }
+
+        // Store bit-shifted output samples for this channel until all channels of the block arrive.
+        let ch_blk = Vec.with_capacity<i32>(block_size)
+        for i in 0u64..block_size {
+            ch_blk.push(shn_wrap_shl_i32(decoded[cur_ch][nwrap + i], bitshift))
+        }
+        ready[cur_ch] = move ch_blk
+
+        // Slide tail `nwrap` unshifted samples into wrap-around prefix.
+        let tail = Vec.with_capacity<i32>(nwrap)
+        for j in 0u64..nwrap {
+            tail.push(decoded[cur_ch][block_size + j])
+        }
+        for j in 0u64..nwrap {
+            decoded[cur_ch][j] = tail[j]
+        }
+
+        cur_ch += 1
+        if cur_ch == ch {
+            cur_ch = 0
+            let next_samples = shn_add_u64(total_samples, block_size)?
+            if next_samples > std.u32.MAX.to_u64() {
+                fail .LimitExceeded
+            }
+            let blk_bytes = shn_mul_u64(shn_mul_u64(block_size, ch)?, bps)?
+            let next_bytes = shn_add_u64(total_bytes, blk_bytes)?
+            media.core.check_byte_limit(next_bytes, out_cap)?
+            let live = shn_add_u64(shn_add_u64(next_bytes, used_sd_bytes)?, cur_scratch)?
+            media.core.check_byte_limit(live, limits.max_output_bytes)?
+            for i in 0u64..block_size {
+                for c in 0u64..ch {
+                    shn_emit_sample(mut out_bytes, hdr.file_type, ready[c][i])
+                }
+            }
+            total_samples = next_samples
+            total_bytes = next_bytes
+        }
+    }
+
+    if !saw_quit || cur_ch != 0 {
+        fail .Truncated
+    }
+
+    // Ignore trailing RIFF limit check unless caller wants raw; note Shorten emits whole blocks
+    // (we keep exact decoded block samples, capped by valid RIFF data size only if smaller? No:
+    // Shorten's QUIT terminates audio blocks; trim only if WAV data chunk specifies exact shorter count).
+    let raw_bytes = std.bytes.Bytes.into_vec(move out_bytes)
+    if data_bytes_limit is .Some(wav_data_bytes) {
+        let src_bps = shn_source_bytes_per_sample(hdr.file_type)
+        let frame_src = shn_mul_u64(ch, src_bps)?
+        if frame_src > 0 && (wav_data_bytes % frame_src) == 0 {
+            let wav_samples = wav_data_bytes / frame_src
+            if wav_samples < total_samples {
+                let keep_bytes = shn_mul_u64(shn_mul_u64(wav_samples, ch)?, bps)?
+                raw_bytes = raw_bytes.slice(0, keep_bytes)
+                total_samples = wav_samples
+            }
+        }
+    }
+
+    media.core.AudioFrame {
+        sample_rate
+        sample_count: total_samples.to_u32()
+        format: out_fmt
+        layout: shn_layout_for_channels(hdr.channels)
+        planes: [move raw_bytes]
+        timing
+        side_data: move side_data
+    }
+}
+
+priv fn shn_file_type_from_code(code: u64) -> ShortenFileType fails { media.core.Error } {
+    match code {
+        0 => .Alaw
+        1 => .S8
+        2 => .U8
+        3 => .S16Be
+        4 => .U16Be
+        5 => .S16Le
+        6 => .U16Le
+        7 => .Mulaw
+        10 => .Alaw
+        _ => fail .Unsupported
+    }
+}
+
+priv fn shn_output_format(ft: ShortenFileType) -> media.core.SampleFormat {
+    match ft {
+        .S8 | .U8 => .U8
+        .S16Be | .U16Be | .S16Le | .U16Le | .Mulaw | .Alaw => .S16
+    }
+}
+
+priv fn shn_source_bytes_per_sample(ft: ShortenFileType) -> u64 {
+    match ft {
+        .S8 | .U8 | .Mulaw | .Alaw => 1
+        .S16Be | .U16Be | .S16Le | .U16Le => 2
+    }
+}
+
+priv fn shn_emit_sample(mut out: std.bytes.Bytes, ft: ShortenFileType, sample: i32) {
+    match ft {
+        .S8 | .U8 => out.push_byte(shn_wrap_i32_to_u8(shn_wrap_add_i32(sample, 128)))
+        .S16Be | .S16Le => out.push_u16_le(shn_wrap_i32_to_u16(sample))
+        .U16Be | .U16Le => out.push_u16_le(shn_wrap_i32_to_u16(shn_wrap_add_i32(sample, 32_768)))
+        .Mulaw => {
+            let pcm = g711_mulaw_decode(shn_wrap_i32_to_u8(sample ^ 0xFF))
+            out.push_u16_le(shn_wrap_i16_to_u16(pcm))
+        }
+        .Alaw => {
+            let pcm = g711_alaw_decode(shn_wrap_i32_to_u8(sample))
+            out.push_u16_le(shn_wrap_i16_to_u16(pcm))
+        }
+    }
+}
+
+priv fn shn_layout_for_channels(ch: u16) -> media.core.ChannelLayout {
+    match ch {
+        1 => .Mono
+        2 => .Stereo
+        _ => .Unspecified { channels: ch }
+    }
+}
+
+priv fn shn_parse_riff_header(chunk: [u8]) -> (Option<u32>, Option<u64>) {
+    if chunk.len() < 12 || std.bytes.load_u32_be(chunk, 0) != 0x5249_4646u32
+        || std.bytes.load_u32_be(chunk, 8) != 0x5741_5645u32
+    {
+        return (.None, .None)
+    }
+    let sr: Option<u32> = .None
+    let data_sz: Option<u64> = .None
+    let at: u64 = 12
+    while at + 8 <= chunk.len() {
+        let id = std.bytes.load_u32_be(chunk, at)
+        let sz = std.bytes.load_u32_le(chunk, at + 4).to_u64()
+        let body = at + 8
+        if id == 0x666D_7420u32 && sz >= 16 && body <= chunk.len() && chunk.len() - body >= 16 {
+            sr = .Some(std.bytes.load_u32_le(chunk, body + 4))
+        } else if id == 0x6461_7461u32 {
+            if sz != 0xFFFF_FFFFu64 {
+                data_sz = .Some(sz)
+            }
+            break
+        }
+        let step = sz + (sz & 1u64)
+        if body > chunk.len() || chunk.len() - body < step {
+            break
+        }
+        at = body + step
+    }
+    (sr, data_sz)
+}
+
+priv fn shn_read_uvar(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    k: u8,
+) -> u64 fails { media.core.Error } {
+    if k > 63 {
+        fail .Malformed
+    }
+    let q: u64 = 0
+    while true {
+        let bit = media.bitstream.read_bits_be(data, mut pos, 1)?
+        if bit != 0 {
+            break
+        }
+        q += 1
+        if q > SHN_MAX_UNARY {
+            fail .LimitExceeded
+        }
+    }
+    let rem = if k == 0 { 0u64 } else { media.bitstream.read_bits_be(data, mut pos, k)? }
+    let shift = k.to_u64()
+    if q > (std.u64.MAX >> shift) {
+        fail .LimitExceeded
+    }
+    (q << shift) | rem
+}
+
+priv fn shn_read_var(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    k: u8,
+) -> i32 fails { media.core.Error } {
+    if k > 31 {
+        fail .Malformed
+    }
+    let u = shn_read_uvar(data, mut pos, k + 1)?
+    let mag = u >> 1
+    if (u & 1u64) != 0 {
+        if mag > 2_147_483_647u64 {
+            fail .Malformed
+        }
+        -(mag.to_i32()) - 1
+    } else {
+        if mag > 2_147_483_647u64 {
+            fail .Malformed
+        }
+        mag.to_i32()
+    }
+}
+
+priv fn shn_read_ulong(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+) -> u64 fails { media.core.Error } {
+    let nbits = shn_read_uvar(data, mut pos, 2)?
+    if nbits > 32 {
+        fail .LimitExceeded
+    }
+    let val = shn_read_uvar(data, mut pos, nbits.to_u8())?
+    if val > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    val
+}
+
+@overflow(wrap)
+priv fn shn_wrap_add_i32(a: i32, b: i32) -> i32 { a + b }
+@overflow(wrap)
+priv fn shn_wrap_add_i64(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn shn_wrap_sub_i32(a: i32, b: i32) -> i32 { a - b }
+@overflow(wrap)
+priv fn shn_wrap_shl_i32(a: i32, s: u32) -> i32 { if s >= 32 { 0 } else { a << s.to_i32() } }
+priv fn shn_wrap_i64_to_i32(v: i64) -> i32 { v.to_i32() }
+priv fn shn_wrap_i32_to_u8(v: i32) -> u8 { v.to_u8() }
+priv fn shn_wrap_i32_to_u16(v: i32) -> u16 { v.to_u16() }
+priv fn shn_wrap_i16_to_u16(v: i16) -> u16 { v.to_u16() }
+
+priv fn shn_add_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b { fail .LimitExceeded }
+    a + b
+}
+
+priv fn shn_mul_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a == 0 || b == 0 { return 0 }
+    if a > std.u64.MAX / b { fail .LimitExceeded }
+    a * b
+}
+
+priv fn shn_side_data_bytes(
+    items: [media.core.SideData],
+    limits: media.core.Limits,
+) -> u64 fails { media.core.Error } {
+    if items.len() > limits.max_side_data_items { fail .LimitExceeded }
+    let total: u64 = 0
+    for i in 0u64..items.len() {
+        let entry = shn_add_u64(items[i].tag.len(), items[i].data.len())?
+        total = shn_add_u64(total, entry)?
+        if total > limits.max_side_data_bytes { fail .LimitExceeded }
+    }
+    total
+}
+
+priv fn shn_check_sd_add(
+    cur_items: u64,
+    cur_bytes: u64,
+    data_len: u64,
+    tag_len: u64,
+    limits: media.core.Limits,
+) -> u64 fails { media.core.Error } {
+    if cur_items >= limits.max_side_data_items { fail .LimitExceeded }
+    let entry = shn_add_u64(data_len, tag_len)?
+    let next = shn_add_u64(cur_bytes, entry)?
+    if next > limits.max_side_data_bytes { fail .LimitExceeded }
+    next
+}
+
+priv fn shn_copy_side_data_prefix(
+    prefix: [media.core.SideData],
+    move suffix: Vec<media.core.SideData>,
+) -> Vec<media.core.SideData> {
+    if prefix.is_empty() {
+        return suffix
+    }
+    let out = Vec.with_capacity<media.core.SideData>(prefix.len() + suffix.len())
+    for i in 0u64..prefix.len() {
+        out.push(prefix[i].clone())
+    }
+    for i in 0u64..suffix.len() {
+        out.push(suffix[i].clone())
+    }
+    out
+}

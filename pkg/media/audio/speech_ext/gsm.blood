@@ -1,0 +1,551 @@
+/// ETSI GSM 06.10 Full Rate (RPE-LTP) fixed-point speech decoder (EN 300 961).
+///
+/// Supports both:
+/// - **Raw GSM (`gsm`)**: 33-byte MSB-first frames prefixed by the 4-bit sync nibble `0xD`
+///   (`160` mono samples at `8_000` Hz per frame).
+/// - **Microsoft WAV GSM (`gsm_ms`, format tag `0x0031`)**: 65-byte LSB-first dual-frame packets
+///   (`320` mono samples at `8_000` Hz per packet, two 260-bit frames with no magic nibble).
+///
+/// All arithmetic uses the exact 16-bit saturating primitives defined in ETSI GSM 06.10 §5.1–§5.3
+/// and matches `libgsm`/`libgsm_ms` bit-exact (also matching FFmpeg 6.1.1's native `gsm` on
+/// standard streams; FFmpeg 6.1.1's native `gsm` diverges on the `xmaxc == 63, temp2 == 0` edge).
+namespace media.audio
+
+/// Nominal GSM 06.10 sampling rate in Hz.
+pub const GSM_SAMPLE_RATE: u32 = 8_000
+
+/// Decoded samples per single GSM 06.10 20 ms frame.
+pub const GSM_FRAME_SAMPLES: u64 = 160
+
+/// Encoded byte length of one raw GSM 06.10 frame (`0xD` sync nibble + 260 payload bits).
+pub const GSM_RAW_FRAME_BYTES: u64 = 33
+
+/// Leading 4-bit magic sync nibble on raw 33-byte GSM 06.10 frames.
+pub const GSM_RAW_MAGIC: u8 = 0x0D
+
+/// Encoded byte length of one Microsoft WAV `gsm_ms` dual-frame block (`2 * 260` LSB-first bits).
+pub const GSM_MS_BLOCK_BYTES: u64 = 65
+
+/// Decoded samples per Microsoft WAV `gsm_ms` 65-byte dual-frame block.
+pub const GSM_MS_BLOCK_SAMPLES: u64 = 320
+
+/// GSM 06.10 bitstream framing variant.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GsmVariant {
+    /// Standard 33-byte MSB-first frames with leading `0xD` sync nibble.
+    Raw
+    /// Microsoft WAV 65-byte LSB-first dual frames (two 260-bit frames per block).
+    Microsoft
+}
+
+/// Configuration for [`GsmDecoder`].
+@derive(Eq, Show)
+pub struct GsmConfig {
+    /// Framing variant (`Raw` 33-byte or `Microsoft` 65-byte).
+    pub variant: GsmVariant = .Raw
+    /// Zero-trust resource limits enforced before allocations.
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Unpacked GSM 06.10 RPE-LTP parameters for one 40-sample subframe.
+priv struct GsmSubframe {
+    priv nc: i32
+    priv bc: i32
+    priv mc: i32
+    priv xmaxc: i32
+    priv xmc: [i32; 13]
+}
+
+/// Unpacked GSM 06.10 frame parameters (`LARc[0..8]` plus four subframes).
+priv struct GsmFrameParams {
+    priv larc: [i32; 8]
+    priv sf: [GsmSubframe; 4]
+}
+
+/// Stateful ETSI GSM 06.10 decoder. State is updated atomically only when a packet succeeds.
+pub struct GsmDecoder {
+    priv variant: GsmVariant
+    priv limits: media.core.Limits
+    priv dp0: Vec<i32>
+    priv v: [i32; 9]
+    priv larpp_a: [i32; 8]
+    priv larpp_b: [i32; 8]
+    priv larpp_sel: u8
+    priv nrp: i32
+    priv msr: i32
+    priv emitted_bytes: u64
+}
+
+// ETSI GSM 06.10 Table 5.1, Table 5.2, and Table 5.5 normative fixed-point constants.
+priv const GSM_MIC: [i32; 8] = [-32, -32, -16, -16, -8, -8, -4, -4]
+priv const GSM_B: [i32; 8] = [0, 0, 2_048, -2_560, 94, -1_792, -341, -1_144]
+priv const GSM_INVA: [i32; 8] = [13_107, 13_107, 13_107, 13_107, 19_223, 17_476, 31_454, 29_708]
+priv const GSM_QLB: [i32; 4] = [3_277, 11_469, 21_299, 32_767]
+priv const GSM_FAC: [i32; 8] = [18_431, 20_479, 22_527, 24_575, 26_623, 28_671, 30_719, 32_767]
+priv const GSM_LARC_BITS: [u8; 8] = [6, 6, 5, 5, 4, 4, 3, 3]
+priv const GSM_MIN_WORD: i32 = -32_768
+priv const GSM_MAX_WORD: i32 = 32_767
+
+/// Creates a new [`GsmDecoder`] after validating `config.limits` against 8 kHz mono output.
+pub fn GsmDecoder.new(config: GsmConfig) -> GsmDecoder fails { media.core.Error } {
+    if GSM_SAMPLE_RATE > config.limits.max_sample_rate || 1 > config.limits.max_channels {
+        fail .LimitExceeded
+    }
+    GsmDecoder {
+        variant: config.variant
+        limits: config.limits.clone()
+        dp0: Vec.filled<i32>(160, 0)
+        v: [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        larpp_a: [0, 0, 0, 0, 0, 0, 0, 0]
+        larpp_b: [0, 0, 0, 0, 0, 0, 0, 0]
+        larpp_sel: 0
+        nrp: 40
+        msr: 0
+        emitted_bytes: 0
+    }
+}
+
+/// Resets LTP/STP synthesis filter histories and cumulative emitted-byte accounting.
+pub fn GsmDecoder.reset(mut dec: GsmDecoder) {
+    for elem in mut dec.dp0 {
+        elem = 0
+    }
+    dec.v = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    dec.larpp_a = [0, 0, 0, 0, 0, 0, 0, 0]
+    dec.larpp_b = [0, 0, 0, 0, 0, 0, 0, 0]
+    dec.larpp_sel = 0
+    dec.nrp = 40
+    dec.msr = 0
+    dec.emitted_bytes = 0
+}
+
+/// Returns the configured framing variant.
+pub fn GsmDecoder.variant(dec: GsmDecoder) -> GsmVariant { dec.variant }
+
+/// Returns the fixed sample rate (`8_000` Hz).
+pub fn GsmDecoder.sample_rate(_dec: GsmDecoder) -> u32 { GSM_SAMPLE_RATE }
+
+/// Decodes one or more complete GSM 06.10 frames (33-byte `Raw` or 65-byte `Microsoft` blocks)
+/// into mono signed 16-bit PCM (`.S16`).
+pub fn GsmDecoder.decode_bytes(
+    mut dec: GsmDecoder,
+    data: [u8],
+) -> media.core.AudioFrame fails { media.core.Error } {
+    gsm_decode_inner(mut dec, data, media.core.Timestamp {}, [], 0)?
+}
+
+/// Decodes a [`media.core.Packet`] of GSM 06.10 frames, preserving timing and `SideData`.
+pub fn GsmDecoder.decode_packet(
+    mut dec: GsmDecoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let sd_bytes = gsm_measure_side_data(packet.side_data.view_of(), dec.limits)?
+    let frame = gsm_decode_inner(mut dec, packet.data.view_of(), packet.timing, [], sd_bytes)?
+    let sd = gsm_copy_side_data(packet.side_data.view_of())
+    media.core.AudioFrame { side_data: move sd, ..frame }
+}
+
+priv fn gsm_decode_inner(
+    mut dec: GsmDecoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+    sd_bytes: u64,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), dec.limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let unit_bytes = match dec.variant {
+        .Raw => GSM_RAW_FRAME_BYTES
+        .Microsoft => GSM_MS_BLOCK_BYTES
+    }
+    let unit_samples = match dec.variant {
+        .Raw => GSM_FRAME_SAMPLES
+        .Microsoft => GSM_MS_BLOCK_SAMPLES
+    }
+    if (data.len() % unit_bytes) != 0 {
+        fail .Truncated
+    }
+    let units = data.len() / unit_bytes
+    let total_samples = gsm_mul_u64(units, unit_samples)?
+    if total_samples > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let out_bytes = gsm_mul_u64(total_samples, 2)?
+    media.core.check_byte_limit(out_bytes, dec.limits.max_frame_bytes)?
+    let next_emitted = gsm_add_u64(gsm_add_u64(dec.emitted_bytes, out_bytes)?, sd_bytes)?
+    media.core.check_byte_limit(next_emitted, dec.limits.max_output_bytes)?
+
+    // Validate sync nibbles for all raw frames before mutating state.
+    if dec.variant is .Raw {
+        for u in 0u64..units {
+            if (data[u * GSM_RAW_FRAME_BYTES] >> 4) != GSM_RAW_MAGIC {
+                fail .Malformed
+            }
+        }
+    }
+
+    let staged = GsmDecoder {
+        variant: dec.variant
+        limits: dec.limits.clone()
+        dp0: dec.dp0.clone()
+        v: [dec.v[0], dec.v[1], dec.v[2], dec.v[3], dec.v[4], dec.v[5], dec.v[6], dec.v[7], dec.v[8]]
+        larpp_a: gsm_copy8(dec.larpp_a)
+        larpp_b: gsm_copy8(dec.larpp_b)
+        larpp_sel: dec.larpp_sel
+        nrp: dec.nrp
+        msr: dec.msr
+        emitted_bytes: dec.emitted_bytes
+    }
+
+    let out = std.bytes.Bytes.with_capacity(out_bytes)
+    let pcm_buf = Vec.filled<i32>(160, 0)
+    match dec.variant {
+        .Raw => {
+            for u in 0u64..units {
+                let off = u * GSM_RAW_FRAME_BYTES
+                let params = gsm_unpack_raw(data[off..(off + GSM_RAW_FRAME_BYTES)])?
+                gsm_synth_frame(mut staged, params, mut pcm_buf)
+                for k in 0u64..160 {
+                    out.push_u16_le(gsm_i32_to_u16_bits(pcm_buf[k]))
+                }
+            }
+        }
+        .Microsoft => {
+            for u in 0u64..units {
+                let off = u * GSM_MS_BLOCK_BYTES
+                let blk = data[off..(off + GSM_MS_BLOCK_BYTES)]
+                let pos = media.bitstream.BitPos.new()
+                for _ in 0u64..2 {
+                    let params = gsm_unpack_lsb(blk, mut pos)?
+                    gsm_synth_frame(mut staged, params, mut pcm_buf)
+                    for k in 0u64..160 {
+                        out.push_u16_le(gsm_i32_to_u16_bits(pcm_buf[k]))
+                    }
+                }
+            }
+        }
+    }
+
+    dec.dp0 = move staged.dp0
+    dec.v = staged.v
+    dec.larpp_a = staged.larpp_a
+    dec.larpp_b = staged.larpp_b
+    dec.larpp_sel = staged.larpp_sel
+    dec.nrp = staged.nrp
+    dec.msr = staged.msr
+    dec.emitted_bytes = next_emitted
+
+    media.core.AudioFrame {
+        sample_rate: GSM_SAMPLE_RATE
+        sample_count: total_samples.to_u32()
+        format: .S16
+        layout: .Mono
+        planes: [std.bytes.Bytes.into_vec(move out)]
+        timing
+        side_data: move side_data
+    }
+}
+
+priv fn gsm_empty_sf() -> GsmSubframe {
+    GsmSubframe { nc: 0, bc: 0, mc: 0, xmaxc: 0, xmc: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+priv fn gsm_unpack_raw(frame: [u8]) -> GsmFrameParams fails { media.core.Error } {
+    if frame.len() < GSM_RAW_FRAME_BYTES {
+        fail .Truncated
+    }
+    let pos = media.bitstream.BitPos.new()
+    let magic = media.bitstream.read_bits_be(frame, mut pos, 4)?.to_u8()
+    if magic != GSM_RAW_MAGIC {
+        fail .Malformed
+    }
+    let larc: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u64..8 {
+        larc[i] = media.bitstream.read_bits_be(frame, mut pos, GSM_LARC_BITS[i])?.to_i32()
+    }
+    let sf0 = gsm_empty_sf()
+    let sf1 = gsm_empty_sf()
+    let sf2 = gsm_empty_sf()
+    let sf3 = gsm_empty_sf()
+    let sfs: [GsmSubframe; 4] = [sf0, sf1, sf2, sf3]
+    for s in 0u64..4 {
+        let nc = media.bitstream.read_bits_be(frame, mut pos, 7)?.to_i32()
+        let bc = media.bitstream.read_bits_be(frame, mut pos, 2)?.to_i32()
+        let mc = media.bitstream.read_bits_be(frame, mut pos, 2)?.to_i32()
+        let xmaxc = media.bitstream.read_bits_be(frame, mut pos, 6)?.to_i32()
+        let xmc: [i32; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0u64..13 {
+            xmc[i] = media.bitstream.read_bits_be(frame, mut pos, 3)?.to_i32()
+        }
+        sfs[s] = GsmSubframe { nc, bc, mc, xmaxc, xmc }
+    }
+    GsmFrameParams { larc, sf: sfs }
+}
+
+priv fn gsm_unpack_lsb(
+    blk: [u8],
+    mut pos: media.bitstream.BitPos,
+) -> GsmFrameParams fails { media.core.Error } {
+    let larc: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u64..8 {
+        larc[i] = media.bitstream.read_bits_le(blk, mut pos, GSM_LARC_BITS[i])?.to_i32()
+    }
+    let sfs: [GsmSubframe; 4] = [gsm_empty_sf(), gsm_empty_sf(), gsm_empty_sf(), gsm_empty_sf()]
+    for s in 0u64..4 {
+        let nc = media.bitstream.read_bits_le(blk, mut pos, 7)?.to_i32()
+        let bc = media.bitstream.read_bits_le(blk, mut pos, 2)?.to_i32()
+        let mc = media.bitstream.read_bits_le(blk, mut pos, 2)?.to_i32()
+        let xmaxc = media.bitstream.read_bits_le(blk, mut pos, 6)?.to_i32()
+        let xmc: [i32; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0u64..13 {
+            xmc[i] = media.bitstream.read_bits_le(blk, mut pos, 3)?.to_i32()
+        }
+        sfs[s] = GsmSubframe { nc, bc, mc, xmaxc, xmc }
+    }
+    GsmFrameParams { larc, sf: sfs }
+}
+
+priv fn gsm_synth_frame(mut st: GsmDecoder, params: GsmFrameParams, mut out: Vec<i32>) {
+    let wt = Vec.filled<i32>(160, 0)
+    let erp = Vec.filled<i32>(40, 0)
+    for s in 0u64..4 {
+        // §5.2.9 APCM inverse quantization
+        let xmaxc = params.sf[s].xmaxc
+        let exp: i32 = if xmaxc > 15 { (xmaxc >> 3) - 1 } else { 0 }
+        let mant = xmaxc - (exp << 3)
+        if mant == 0 {
+            exp = -4
+            mant = 7
+        } else {
+            while mant <= 7 {
+                mant = (mant << 1) | 1
+                exp -= 1
+            }
+            mant -= 8
+        }
+        let temp1 = GSM_FAC[mant.to_u64()]
+        let temp2 = 6 - exp
+        let temp3 = if temp2 >= 1 { gsm_asl(1, temp2 - 1) } else { 0 }
+        for k in 0u64..40 {
+            erp[k] = 0
+        }
+        let mc = params.sf[s].mc.to_u64()
+        for i in 0u64..13 {
+            let t = ((params.sf[s].xmc[i] << 1) - 7) << 12
+            let t1 = gsm_mult_r(temp1, t)
+            let t2 = gsm_add(t1, temp3)
+            erp[mc + 3 * i] = gsm_asr(t2, temp2)
+        }
+
+        // §5.3.2 Long-term synthesis filtering (dp0[0..120] holds history drp[-120..-1])
+        let nc = params.sf[s].nc
+        let nr = if nc < 40 || nc > 120 { st.nrp } else { nc }
+        st.nrp = nr
+        let brp = GSM_QLB[params.sf[s].bc.to_u64()]
+        let nr_u = nr.to_u64()
+        for k in 0u64..40 {
+            let drpp = gsm_mult_r(brp, st.dp0[120 + k - nr_u])
+            let val = gsm_add(erp[k], drpp)
+            st.dp0[120 + k] = val
+            wt[s * 40 + k] = val
+        }
+        for k in 0u64..120 {
+            st.dp0[k] = st.dp0[k + 40]
+        }
+    }
+
+    // §5.2.8 Decoding of coded log-area ratios
+    let larpp_cur: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u64..8 {
+        let t1 = gsm_asl(gsm_add(params.larc[i], GSM_MIC[i]), 10)
+        let t2 = gsm_sub(t1, gsm_asl(GSM_B[i], 1))
+        let t3 = gsm_mult_r(GSM_INVA[i], t2)
+        larpp_cur[i] = gsm_add(t3, t3)
+    }
+    let larpp_prev = if st.larpp_sel == 0 {
+        st.larpp_a = gsm_copy8(larpp_cur)
+        st.larpp_sel = 1
+        gsm_copy8(st.larpp_b)
+    } else {
+        st.larpp_b = gsm_copy8(larpp_cur)
+        st.larpp_sel = 0
+        gsm_copy8(st.larpp_a)
+    }
+
+    // §5.3.3–§5.3.4 LAR interpolation and short-term synthesis (4 segments: 13, 14, 13, 120)
+    let larp: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u64..8 {
+        larp[i] = gsm_add(gsm_add(larpp_prev[i] >> 2, larpp_cur[i] >> 2), larpp_prev[i] >> 1)
+    }
+    gsm_stp_segment(mut st.v, gsm_lar_to_rp(larp), wt.view_of(), 0, 13, mut out)
+
+    for i in 0u64..8 {
+        larp[i] = gsm_add(larpp_prev[i] >> 1, larpp_cur[i] >> 1)
+    }
+    gsm_stp_segment(mut st.v, gsm_lar_to_rp(larp), wt.view_of(), 13, 14, mut out)
+
+    for i in 0u64..8 {
+        larp[i] = gsm_add(gsm_add(larpp_prev[i] >> 2, larpp_cur[i] >> 2), larpp_cur[i] >> 1)
+    }
+    gsm_stp_segment(mut st.v, gsm_lar_to_rp(larp), wt.view_of(), 27, 13, mut out)
+
+    gsm_stp_segment(mut st.v, gsm_lar_to_rp(larpp_cur), wt.view_of(), 40, 120, mut out)
+
+    // §5.3.5 De-emphasis filtering, upscaling, and truncation of 3 LSBs
+    for k in 0u64..160 {
+        let t = gsm_add(out[k], gsm_mult_r(st.msr, 28_180))
+        st.msr = t
+        out[k] = gsm_add(t, t) & (-8)
+    }
+}
+
+priv fn gsm_lar_to_rp(larp: [i32; 8]) -> [i32; 8] {
+    let rp: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u64..8 {
+        let t = gsm_abs(larp[i])
+        let mag = if t < 11_059 {
+            t << 1
+        } else if t < 20_070 {
+            t + 11_059
+        } else {
+            gsm_add(t >> 2, 26_112)
+        }
+        rp[i] = if larp[i] < 0 { -mag } else { mag }
+    }
+    rp
+}
+
+priv fn gsm_stp_segment(
+    mut v: [i32; 9],
+    rp: [i32; 8],
+    wt: [i32],
+    start: u64,
+    count: u64,
+    mut out: Vec<i32>,
+) {
+    for k in start..(start + count) {
+        let sri = wt[k]
+        for rev in 0u64..8 {
+            let i = 7 - rev
+            let r = rp[i]
+            let vi = v[i]
+            sri = gsm_sub(sri, gsm_mult_r(r, vi))
+            v[i + 1] = gsm_add(vi, gsm_mult_r(r, sri))
+        }
+        v[0] = sri
+        out[k] = sri
+    }
+}
+
+priv fn gsm_sat(x: i32) -> i32 {
+    if x > GSM_MAX_WORD {
+        GSM_MAX_WORD
+    } else if x < GSM_MIN_WORD {
+        GSM_MIN_WORD
+    } else {
+        x
+    }
+}
+
+priv fn gsm_add(a: i32, b: i32) -> i32 { gsm_sat(a + b) }
+priv fn gsm_sub(a: i32, b: i32) -> i32 { gsm_sat(a - b) }
+
+priv fn gsm_mult_r(a: i32, b: i32) -> i32 {
+    if a == GSM_MIN_WORD && b == GSM_MIN_WORD {
+        GSM_MAX_WORD
+    } else {
+        (a * b + 16_384) >> 15
+    }
+}
+
+priv fn gsm_abs(a: i32) -> i32 {
+    if a == GSM_MIN_WORD {
+        GSM_MAX_WORD
+    } else if a < 0 {
+        -a
+    } else {
+        a
+    }
+}
+
+priv fn gsm_wrap_i16(x: i32) -> i32 {
+    x.to_i16().to_i32()
+}
+
+priv fn gsm_asl(a: i32, n: i32) -> i32 {
+    if n >= 16 {
+        0
+    } else if n <= -16 {
+        if a < 0 { -1 } else { 0 }
+    } else if n < 0 {
+        a >> (-n)
+    } else {
+        gsm_wrap_i16(a << n)
+    }
+}
+
+priv fn gsm_asr(a: i32, n: i32) -> i32 {
+    if n >= 16 {
+        if a < 0 { -1 } else { 0 }
+    } else if n <= -16 {
+        0
+    } else if n < 0 {
+        gsm_wrap_i16(a << (-n))
+    } else {
+        a >> n
+    }
+}
+
+priv fn gsm_i32_to_u16_bits(v: i32) -> u16 {
+    v.to_u16()
+}
+
+priv fn gsm_copy8(a: [i32; 8]) -> [i32; 8] {
+    [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]
+}
+
+priv fn gsm_add_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn gsm_mul_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        fail .LimitExceeded
+    }
+    a * b
+}
+
+priv fn gsm_measure_side_data(
+    items: [media.core.SideData],
+    limits: media.core.Limits,
+) -> u64 fails { media.core.Error } {
+    if items.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let max_b = limits.max_side_data_bytes
+    let total: u64 = 0
+    for i in 0u64..items.len() {
+        let entry = gsm_add_u64(items[i].tag.len(), items[i].data.len())?
+        total = gsm_add_u64(total, entry)?
+        if total > max_b {
+            fail .LimitExceeded
+        }
+    }
+    total
+}
+
+priv fn gsm_copy_side_data(items: [media.core.SideData]) -> Vec<media.core.SideData> {
+    let out = Vec.with_capacity<media.core.SideData>(items.len())
+    for i in 0u64..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
