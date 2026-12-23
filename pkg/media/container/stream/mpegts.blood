@@ -1,0 +1,480 @@
+/// True bounded-RAM streaming MPEG-TS (188-byte) and BDAV M2TS (192-byte) demuxer and muxer
+/// over `media.io.{Source,Sink}` (`caps: []`, zero `unsafe`).
+namespace media.container
+
+/// Bounded-RAM streaming MPEG-TS / M2TS demuxer backed by `media.io.Source`.
+pub struct StreamMpegTsDemuxer {
+    priv options: DemuxOptions
+    priv reader: media.io.BufferedReader
+    priv format: MpegTsPacketFormat
+    priv start_offset: u64
+    priv meta: Info
+    priv pes_states: Vec<TsPesState>
+    priv ready: std.VecDeque<media.core.Packet>
+    /// Initial probe bytes retained on non-seekable sources so PES packets inside the PAT/PMT
+    /// probe window are replayed without losing data.
+    priv probe_replay: Vec<u8>
+    priv probe_cursor: u64 = 0
+    priv eof_flushed: bool = false
+    priv continuity_error_count: u64 = 0
+    priv duplicate_packet_count: u64 = 0
+    priv transport_error_count: u64 = 0
+    priv pcr_seen_count: u64 = 0
+    priv latest_pcr: Option<MpegTsPcr> = .None
+    priv first_extra: Option<MpegTsExtraHeader> = .None
+    priv latest_extra: Option<MpegTsExtraHeader> = .None
+}
+
+/// Opens a `StreamMpegTsDemuxer` from the ambient `media.io.Source` (works on non-seekable pipes).
+pub fn StreamMpegTsDemuxer.open(options: DemuxOptions) -> StreamMpegTsDemuxer needs { media.io.Source } fails { media.core.Error } {
+    let lim = options.limits
+    let reader = cstm_make_reader(lim)?
+    let seekable = cstm_source_seekable()?
+    let origin = reader.position()
+
+    // Read a bounded probe window to lock sync (188 vs 192) and parse PAT + PMT(s).
+    let probe_cap = cstm_min_u64(lim.max_probe_bytes, lim.max_output_bytes)
+    if probe_cap == 0 {
+        fail .LimitExceeded
+    }
+    let probe_buf = std.bytes.Bytes.new()
+    let got_first = cstm_read_up_to(mut reader, cstm_min_u64(probe_cap, 4_096), mut probe_buf)?
+    if got_first == 0 {
+        fail .Truncated
+    }
+    // Grow probe buffer up to `probe_cap` until sync and PAT/PMT are found or EOF.
+    while probe_buf.len() < cstm_min_u64(probe_cap, CSTM_MAX_PROBE_PREFIX) {
+        let try_sync: Option<MpegTsSync> = try {
+            .Some(mpegts_detect_sync(probe_buf.view_of(), probe_cap)?)
+        } catch {
+            media.core.Error.Truncated | media.core.Error.Malformed | media.core.Error.LimitExceeded
+            | media.core.Error.InvalidArgument | media.core.Error.Eof | media.core.Error.Again
+            | media.core.Error.Unsupported | media.core.Error.ChecksumMismatch
+            | media.core.Error.BufferTooSmall | media.core.Error.NotFound | media.core.Error.Io
+            | media.core.Error.Canceled => .None
+        }
+        if try_sync.is_some() {
+            break
+        }
+        let step = cstm_min_u64(4_096, cstm_min_u64(probe_cap, CSTM_MAX_PROBE_PREFIX) - probe_buf.len())
+        if cstm_read_up_to(mut reader, step, mut probe_buf)? == 0 {
+            break
+        }
+    }
+    let sync = mpegts_detect_sync(probe_buf.view_of(), probe_cap)?
+    let fmt = sync.format
+    let pkt_size = fmt.packet_size()
+    let sync_off = fmt.sync_offset()
+    let rel_start = sync.start_offset
+
+    let first_extra: Option<MpegTsExtraHeader> = if fmt is .M2ts192 && probe_buf.len() - rel_start >= MPEGTS_M2TS_HEADER_SIZE {
+        .Some(mpegts_parse_extra_header(probe_buf.view_of(), rel_start)?)
+    } else {
+        .None
+    }
+
+    let pat_asm = TsSectionAssembler { pid: MPEGTS_PID_PAT, buf: std.bytes.Bytes.new() }
+    let pmt_asms: Vec<TsSectionAssembler> = []
+    let pat_opt: Option<MpegTsPat> = .None
+    let pmts: Vec<MpegTsPmt> = []
+    let pmt_pids_seen: Vec<bool> = []
+    let seen_pids = ts_bitset_new()
+    let distinct_pids: u64 = 0
+    let max_distinct_pids = ts_max_distinct_pids(lim)
+    let p = rel_start
+    let have_trailing_partial = false
+
+    loop {
+        if probe_buf.len() - p < pkt_size {
+            if probe_buf.len() < probe_cap {
+                let want = cstm_min_u64(pkt_size * 16, probe_cap - probe_buf.len())
+                let added = cstm_read_up_to(mut reader, want, mut probe_buf)?
+                if added > 0 {
+                    continue
+                }
+            }
+            if probe_buf.len() > p {
+                have_trailing_partial = true
+            }
+            break
+        }
+        let view = probe_buf.view_of()
+        let ts_off = p + sync_off
+        if view[ts_off] != MPEGTS_SYNC_BYTE {
+            fail .Malformed
+        }
+        let hdr = mpegts_parse_packet_header(view, ts_off)?
+        if hdr.adaptation_field_control == 0 {
+            fail .Malformed
+        }
+        if !hdr.transport_error && hdr.pid != MPEGTS_PID_NULL {
+            if ts_bitset_insert(mut seen_pids, hdr.pid) {
+                distinct_pids += 1
+                if distinct_pids > max_distinct_pids {
+                    fail .LimitExceeded
+                }
+            }
+            let payload_start = ts_off + 4
+            let disc = false
+            if hdr.has_adaptation() {
+                let af_res = mpegts_parse_adaptation_field(view, ts_off, hdr.has_payload())?
+                disc = af_res.0.discontinuity
+                payload_start += af_res.1
+            }
+            let ts_end = ts_off + MPEGTS_PACKET_SIZE
+            if hdr.has_payload() && payload_start < ts_end {
+                let payload = view[payload_start..ts_end]
+                if hdr.pid == MPEGTS_PID_PAT {
+                    let cc_status = ts_check_cc(mut pat_asm.cc, hdr.continuity_counter, disc)
+                    if cc_status == 2 {
+                        pat_asm.active = false
+                        pat_asm.expected_len = 0
+                        pat_asm.buf.clear()
+                    }
+                    if cc_status != 1 {
+                        let secs = ts_sec_push(mut pat_asm, payload, hdr.payload_unit_start, MPEGTS_MAX_PSI_SECTION_LEN)?
+                        for si in 0..secs.len() {
+                            if !secs[si].is_empty() && secs[si][0] == MPEGTS_TABLE_PAT {
+                                let parsed_pat = mpegts_parse_pat(secs[si], lim)?
+                                if parsed_pat.current_next && pat_opt.is_none() {
+                                    for ei in 0..parsed_pat.entries.len() {
+                                        let pmt_pid = parsed_pat.entries[ei].pmt_pid
+                                        if ts_find_asm_by_pid(pmt_asms, pmt_pid).is_none() {
+                                            pmt_asms.push(TsSectionAssembler { pid: pmt_pid, buf: std.bytes.Bytes.new() })
+                                            pmt_pids_seen.push(false)
+                                        }
+                                    }
+                                    pat_opt = .Some(move parsed_pat)
+                                }
+                            }
+                        }
+                    }
+                } else if ts_find_asm_by_pid(pmt_asms, hdr.pid) is .Some(ai) {
+                    let cc_status = ts_check_cc(mut pmt_asms[ai].cc, hdr.continuity_counter, disc)
+                    if cc_status == 2 {
+                        pmt_asms[ai].active = false
+                        pmt_asms[ai].expected_len = 0
+                        pmt_asms[ai].buf.clear()
+                    }
+                    if cc_status != 1 {
+                        let secs = ts_sec_push(mut pmt_asms[ai], payload, hdr.payload_unit_start, MPEGTS_MAX_PSI_SECTION_LEN)?
+                        for si in 0..secs.len() {
+                            if !secs[si].is_empty() && secs[si][0] == MPEGTS_TABLE_PMT {
+                                let parsed_pmt = mpegts_parse_pmt(secs[si], lim)?
+                                if parsed_pmt.current_next && !pmt_pids_seen[ai] {
+                                    pmt_pids_seen[ai] = true
+                                    pmts.push(move parsed_pmt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p += pkt_size
+        if pat_opt.is_some() && ts_all_true(pmt_pids_seen) {
+            break
+        }
+    }
+
+    let .Some(pat) = pat_opt else {
+        if have_trailing_partial || pat_asm.active || probe_buf.len() - rel_start < pkt_size * 2 {
+            fail .Truncated
+        }
+        fail .Malformed
+    }
+    if !pat.entries.is_empty() && pmts.is_empty() {
+        fail .Truncated
+    }
+    if !pat.entries.is_empty() && !ts_all_true(pmt_pids_seen) && (have_trailing_partial || ts_any_asm_active(pmt_asms)) {
+        fail .Truncated
+    }
+
+    let container_id: media.core.ContainerId = match fmt {
+        .Ts188 => .MpegTs
+        .M2ts192 => .M2ts
+    }
+    let fmt_name = match fmt {
+        .Ts188 => "mpegts"
+        .M2ts192 => "m2ts"
+    }
+    let meta = Info.new(container_id, fmt_name, "video/mp2t")
+    meta.seekable = false
+
+    let pes_states: Vec<TsPesState> = []
+    let assigned_pids = ts_bitset_new()
+    for pi in 0..pmts.len() {
+        let pmt = pmts[pi]
+        let is_hdmv = ts_has_hdmv_registration(pmt.program_descriptors)
+        if is_hdmv {
+            upsert_tag(mut meta.tags, "registration", "HDMV")
+        }
+        let prog_has_bl = false
+        let prog_has_dovi = false
+        for si in 0..pmt.streams.len() {
+            let es = pmt.streams[si]
+            if es.elementary_pid == MPEGTS_PID_BDAV_VIDEO_BL {
+                prog_has_bl = true
+            }
+            let r = ts_resolve_stream(es.stream_type, es.descriptors)?
+            if r.dovi.is_some() || r.has_dovi_reg {
+                prog_has_dovi = true
+            }
+        }
+        for si in 0..pmt.streams.len() {
+            let es = pmt.streams[si]
+            if !ts_bitset_insert(mut assigned_pids, es.elementary_pid) {
+                continue
+            }
+            if meta.streams.len() >= lim.max_streams.to_u64() {
+                fail .LimitExceeded
+            }
+            let resolved = ts_resolve_stream(es.stream_type, es.descriptors)?
+            let idx = meta.streams.len().to_u32()
+            let sb = StreamBuilder.new(idx, resolved.kind, resolved.codec)
+                .with_id(es.elementary_pid.to_i64())
+                .with_codec_tag(resolved.codec_tag)
+                .with_time_base(MPEGTS_TIME_BASE)
+                .with_language(resolved.language)
+            if resolved.aac_latm {
+                sb = sb.with_tag("aac_framing", "latm")
+            }
+            if resolved.hdmv_lpcm {
+                sb = sb.with_tag("hdmv_lpcm", "true")
+            }
+            if resolved.opus_channels > 0 {
+                let layout = ts_channel_layout_from_count(resolved.opus_channels)
+                sb = sb.with_audio(media.core.AudioParams { sample_rate: 48_000, layout })
+            } else if resolved.is_subtitle_bitmap {
+                sb = sb.with_subtitle(.Bitmap)
+            }
+            let stream = sb.finish()
+            if resolved.dovi is .Some(dv) {
+                ts_build_dovi_side_data(mut stream, dv)?
+            } else if es.elementary_pid == MPEGTS_PID_BDAV_VIDEO_EL
+                && prog_has_bl
+                && (resolved.codec is .Hevc | .H264)
+                && (prog_has_dovi || is_hdmv || fmt is .M2ts192)
+            {
+                let el_data = std.bytes.Bytes.with_capacity(2)
+                el_data.push_u16_be(MPEGTS_PID_BDAV_VIDEO_BL)
+                upsert_side_data(mut stream.side_data, media.core.SideData {
+                    kind: .DolbyVisionEnhancementLayer
+                    tag: "bdav_el"
+                    data: std.bytes.Bytes.into_vec(move el_data)
+                })
+                upsert_tag(mut stream.tags, "dovi_dependency_pid", ts_u16_hex(MPEGTS_PID_BDAV_VIDEO_BL))
+            }
+            validate_stream_info(stream, lim)?
+            meta.streams.push(move stream)
+            pes_states.push(TsPesState {
+                pid: es.elementary_pid
+                stream_index: idx
+                header_buf: std.bytes.Bytes.new()
+                payload_buf: std.bytes.Bytes.new()
+            })
+        }
+    }
+    ts_probe_audio_layers(probe_buf.view_of(), fmt, rel_start, probe_buf.len(), mut meta, pes_states)
+    validate_info(meta, lim)?
+
+    let abs_start = cstm_add_u64(origin, rel_start)?
+    let replay: Vec<u8> = if seekable {
+        cstm_move_to(mut reader, true, abs_start, 0)?
+        []
+    } else {
+        cstm_copy_bytes(probe_buf.view_range(rel_start, probe_buf.len()))
+    }
+    StreamMpegTsDemuxer {
+        options: options.clone()
+        reader: move reader
+        format: fmt
+        start_offset: abs_start
+        meta: move meta
+        pes_states: move pes_states
+        ready: std.VecDeque.new()
+        probe_replay: move replay
+        probe_cursor: 0
+        first_extra
+    }
+}
+
+/// Borrows the parsed container metadata and stream catalog.
+pub fn StreamMpegTsDemuxer.info(d: StreamMpegTsDemuxer) -> view Info { d.meta }
+
+/// Detected packet format (`Ts188` or `M2ts192`).
+pub fn StreamMpegTsDemuxer.format(d: StreamMpegTsDemuxer) -> MpegTsPacketFormat { d.format }
+
+/// Reads the next completed PES packet from `media.io.Source`, returning `.None` at clean EOF.
+pub fn StreamMpegTsDemuxer.read_packet(mut d: StreamMpegTsDemuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    let pkt_size = d.format.packet_size()
+    let sync_off = d.format.sync_offset()
+    let pkt_buf = std.bytes.Bytes.with_capacity(pkt_size)
+    loop {
+        if d.ready.pop_front() is .Some(pkt) {
+            return .Some(move pkt)
+        }
+        pkt_buf.clear()
+        let pkt_pos: u64 = 0
+        if d.probe_cursor < d.probe_replay.len() {
+            pkt_pos = d.start_offset + d.probe_cursor
+            let avail = d.probe_replay.len() - d.probe_cursor
+            let take = cstm_min_u64(pkt_size, avail)
+            pkt_buf.push_bytes(d.probe_replay[d.probe_cursor..(d.probe_cursor + take)])
+            d.probe_cursor += take
+            if d.probe_cursor == d.probe_replay.len() {
+                d.probe_replay.clear()
+                d.probe_cursor = 0
+            }
+            if take < pkt_size {
+                let rem = pkt_size - take
+                d.reader.read_exact(rem, rem, mut pkt_buf)?
+            }
+        } else {
+            pkt_pos = d.reader.position()
+            let ok = cstm_read_exact_or_eof(mut d.reader, pkt_size, pkt_size, mut pkt_buf)?
+            if !ok {
+                if !d.eof_flushed {
+                    d.eof_flushed = true
+                    ts_flush_all_pes_eof(mut d.pes_states, mut d.ready)?
+                    continue
+                }
+                return .None
+            }
+        }
+        let raw = pkt_buf.view_of()
+        if d.format is .M2ts192 {
+            d.latest_extra = .Some(mpegts_parse_extra_header(raw, 0)?)
+        }
+        let hdr = mpegts_parse_packet_header(raw, sync_off)?
+        if hdr.adaptation_field_control == 0 {
+            fail .Malformed
+        }
+        if hdr.pid == MPEGTS_PID_NULL {
+            continue
+        }
+        if hdr.transport_error {
+            d.transport_error_count += 1
+            if ts_find_pes_by_pid(d.pes_states, hdr.pid) is .Some(si) && d.pes_states[si].active {
+                d.pes_states[si].corrupt = true
+            }
+            continue
+        }
+        let payload_start = sync_off + 4
+        let disc = false
+        let rai = false
+        if hdr.has_adaptation() {
+            let af_res = mpegts_parse_adaptation_field(raw, sync_off, hdr.has_payload())?
+            disc = af_res.0.discontinuity
+            rai = af_res.0.random_access
+            if af_res.0.pcr is .Some(pcr_val) {
+                d.pcr_seen_count += 1
+                d.latest_pcr = .Some(pcr_val)
+            }
+            payload_start += af_res.1
+        }
+        if !hdr.has_payload() {
+            continue
+        }
+        let ts_end = sync_off + MPEGTS_PACKET_SIZE
+        if payload_start >= ts_end {
+            continue
+        }
+        let .Some(si) = ts_find_pes_by_pid(d.pes_states, hdr.pid) else {
+            continue
+        }
+        let cc_status = ts_check_cc(mut d.pes_states[si].cc, hdr.continuity_counter, disc)
+        if cc_status == 1 {
+            d.duplicate_packet_count += 1
+            continue
+        }
+        if cc_status == 2 {
+            d.continuity_error_count += 1
+            if d.pes_states[si].active {
+                d.pes_states[si].corrupt = true
+            }
+        }
+        let max_out = d.options.limits.max_output_bytes
+        let eff_pkt_cap = cstm_min_u64(d.options.limits.max_packet_bytes, max_out)
+        let chunk_len = ts_end - payload_start
+        if !hdr.payload_unit_start && d.pes_states[si].active {
+            let active_before = cstm_ts_active_pes_bytes(d.pes_states)?
+            let _ = cstm_add_limit(active_before, chunk_len, max_out)?
+        }
+        ts_feed_pes_chunk(
+            mut d.pes_states[si],
+            raw[payload_start..ts_end],
+            hdr.payload_unit_start,
+            rai,
+            pkt_pos,
+            eff_pkt_cap,
+            mut d.ready,
+        )?
+        let active_after = cstm_ts_active_pes_bytes(d.pes_states)?
+        media.core.check_byte_limit(active_after, max_out)?
+    }
+}
+
+priv fn cstm_ts_active_pes_bytes(states: [TsPesState]) -> u64 fails { media.core.Error } {
+    let total: u64 = 0
+    for ps in states {
+        total = cstm_add_u64(total, ps.header_buf.len())?
+        total = cstm_add_u64(total, ps.payload_buf.len())?
+    }
+    total
+}
+
+/// Streaming MPEG-TS does not pre-scan an index; seeking fails with `.Unsupported`.
+pub fn StreamMpegTsDemuxer.seek(
+    mut _d: StreamMpegTsDemuxer,
+    _stream_index: Option<u32>,
+    _timestamp: i64,
+    _flags: SeekFlags,
+) fails { media.core.Error } {
+    fail .Unsupported
+}
+
+/// Bounded-RAM streaming MPEG-TS (188-byte) and BDAV M2TS (192-byte) muxer backed by `media.io.Sink`.
+pub struct StreamMpegTsMuxer {
+    priv inner: MpegTsMuxer
+    priv bytes_written: u64 = 0
+}
+
+/// Creates a `StreamMpegTsMuxer` with default 188-byte TS configuration.
+pub fn StreamMpegTsMuxer.from_options(options: MuxOptions) -> StreamMpegTsMuxer fails { media.core.Error } {
+    StreamMpegTsMuxer.with_config(options, MpegTsMuxConfig.default())?
+}
+
+/// Creates a `StreamMpegTsMuxer` with explicit `MpegTsMuxConfig` (e.g. `MpegTsMuxConfig.m2ts()`).
+pub fn StreamMpegTsMuxer.with_config(options: MuxOptions, config: MpegTsMuxConfig) -> StreamMpegTsMuxer fails { media.core.Error } {
+    StreamMpegTsMuxer { inner: MpegTsMuxer.with_config(options, config)? }
+}
+
+/// Total bytes emitted to `media.io.Sink` so far.
+pub fn StreamMpegTsMuxer.bytes_written(m: StreamMpegTsMuxer) -> u64 { m.bytes_written }
+
+/// Validates `info` and writes initial PAT/PMT transport packets directly to `media.io.Sink`.
+pub fn StreamMpegTsMuxer.write_header(mut m: StreamMpegTsMuxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_header(info)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Packetizes `packet` into 188/192-byte transport packets and writes them directly to `Sink`.
+pub fn StreamMpegTsMuxer.write_packet(mut m: StreamMpegTsMuxer, packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_packet(packet)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Flushes the ambient `media.io.Sink`.
+pub fn StreamMpegTsMuxer.flush(mut m: StreamMpegTsMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.flush()?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+    media.io.Sink.flush()?
+}
+
+/// Finalizes the transport stream and flushes `media.io.Sink`.
+pub fn StreamMpegTsMuxer.write_trailer(mut m: StreamMpegTsMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_trailer()?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+    media.io.Sink.flush()?
+}

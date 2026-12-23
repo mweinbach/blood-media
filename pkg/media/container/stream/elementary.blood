@@ -1,0 +1,1357 @@
+/// True bounded-RAM streaming elementary & raw container demuxers and muxers over
+/// `media.io.{Source,Sink}` (`caps: []`, zero `unsafe`):
+/// - IVF (`StreamIvfDemuxer`, `StreamIvfMuxer`)
+/// - YUV4MPEG2 (`StreamY4mDemuxer`, `StreamY4mMuxer`)
+/// - Native FLAC (`StreamFlacDemuxer`, metadata blocks then bounded sliding-window frame scan)
+/// - MP3 (`StreamMp3Demuxer`, `StreamMp3Muxer`)
+/// - ADTS AAC (`StreamAdtsDemuxer`, `StreamAdtsMuxer`)
+/// - Annex-B H.264/HEVC/VVC (`StreamAnnexBDemuxer`, `StreamAnnexBMuxer`, bounded sliding window)
+namespace media.container
+
+// ============================================================================
+// Shared helper for skipping a leading ID3v2 tag on a `BufferedReader`
+// ============================================================================
+
+priv fn cstm_peek_id3v2_size(
+    mut r: media.io.BufferedReader,
+    limit: u64,
+) -> Option<u64> needs { media.io.Source } fails { media.core.Error } {
+    let head = r.peek(10)?
+    if head.is_empty() {
+        return .None
+    }
+    if head.len() < 3 {
+        if rawc_match_at(b"ID3", 0, head) {
+            fail .Truncated
+        }
+        return .None
+    }
+    if !rawc_match_at(head, 0, b"ID3") {
+        return .None
+    }
+    if head.len() < 10 {
+        fail .Truncated
+    }
+    let major = head[3]
+    let minor = head[4]
+    let flags = head[5]
+    if major == 0xFF || minor == 0xFF {
+        fail .Malformed
+    }
+    let .Some(body_sz) = rawc_parse_synchsafe_u32(head, 6) else {
+        fail .Malformed
+    }
+    let footer: u64 = if major >= 4 && (flags & 0x10) != 0 { 10 } else { 0 }
+    let total = 10 + body_sz.to_u64() + footer
+    media.core.check_byte_limit(total, limit)?
+    .Some(total)
+}
+
+priv fn cstm_skip_leading_id3v2(
+    mut r: media.io.BufferedReader,
+    seekable: bool,
+    limit: u64,
+) needs { media.io.Source } fails { media.core.Error } {
+    let loops: u64 = 0
+    while loops < 4 {
+        let .Some(sz) = cstm_peek_id3v2_size(mut r, limit)? else {
+            break
+        }
+        cstm_skip_bounded(mut r, seekable, sz, limit)?
+        loops += 1
+    }
+}
+
+// ============================================================================
+// IVF (`StreamIvfDemuxer` / `StreamIvfMuxer`)
+// ============================================================================
+
+/// Bounded-RAM streaming IVF demuxer backed by `media.io.Source`.
+pub struct StreamIvfDemuxer {
+    priv options: DemuxOptions
+    priv reader: media.io.BufferedReader
+    priv hdr: IvfHeader
+    priv meta: Info
+    priv frame_index: u64 = 0
+}
+
+/// Opens a `StreamIvfDemuxer` from the ambient `media.io.Source`.
+pub fn StreamIvfDemuxer.open(options: DemuxOptions) -> StreamIvfDemuxer needs { media.io.Source } fails { media.core.Error } {
+    let lim = options.limits
+    let reader = cstm_make_reader(lim)?
+    let hbuf = std.bytes.Bytes.with_capacity(IVF_HEADER_LEN)
+    let ok = cstm_read_exact_or_eof(mut reader, IVF_HEADER_LEN, IVF_HEADER_LEN, mut hbuf)?
+    if !ok {
+        fail .Truncated
+    }
+    let hdr = ivf_parse_header(hbuf.view_of())?
+    let _ = lim.check_dimensions(hdr.width.to_u32(), hdr.height.to_u32())?
+    let codec = hdr.codec()
+    let tb = hdr.time_base()
+    let fps = media.core.Rational { num: hdr.rate.to_i64(), den: hdr.scale.to_i64() }
+    let sb = StreamBuilder.new(0, .Video, codec)
+        .with_codec_tag(hdr.fourcc.raw)
+        .with_time_base(tb)
+        .with_default(true)
+        .with_video(media.core.VideoParams {
+            width: hdr.width.to_u32()
+            height: hdr.height.to_u32()
+            frame_rate: fps
+        })
+    let dur_frames = hdr.frame_count.to_u64()
+    let sb2 = if dur_frames > 0 { sb.with_duration(dur_frames.to_i64()) } else { move sb }
+    let stream = sb2.finish_checked(lim)?
+    let meta = Info.new(.Ivf, "ivf", "video/x-ivf")
+    meta.seekable = false
+    if dur_frames > 0 {
+        meta.duration_us = rawc_rescale_duration_us(dur_frames, tb)
+    }
+    meta.streams.push(move stream)
+    StreamIvfDemuxer { options: options.clone(), reader: move reader, hdr, meta: move meta }
+}
+
+/// Borrows the parsed container metadata and stream catalog.
+pub fn StreamIvfDemuxer.info(d: StreamIvfDemuxer) -> view Info { d.meta }
+
+/// Reads the next IVF frame packet, returning `.None` at clean EOF.
+pub fn StreamIvfDemuxer.read_packet(mut d: StreamIvfDemuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    let pos = d.reader.position()
+    let fhdr = std.bytes.Bytes.with_capacity(IVF_FRAME_HEADER_LEN)
+    let ok = cstm_read_exact_or_eof(mut d.reader, IVF_FRAME_HEADER_LEN, IVF_FRAME_HEADER_LEN, mut fhdr)?
+    if !ok {
+        return .None
+    }
+    let fsize = std.bytes.load_u32_le(fhdr.view_of(), 0).to_u64()
+    let pts_u = std.bytes.load_u64_le(fhdr.view_of(), 4)
+    if pts_u > RAWC_MAX_I64_U64 {
+        fail .Malformed
+    }
+    let payload = cstm_read_exact_vec(mut d.reader, fsize, d.options.limits.max_packet_bytes)?
+    let is_key = ivf_detect_keyframe(d.hdr.codec(), payload) ?? (d.frame_index == 0)
+    d.frame_index += 1
+    let pts = pts_u.to_i64()
+    .Some(media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp {
+            pts: .Some(pts)
+            dts: .Some(pts)
+            duration: .Some(1)
+            time_base: d.hdr.time_base()
+        }
+        pos: .Some(pos)
+        keyframe: is_key
+        data: move payload
+        side_data: []
+    })
+}
+
+/// Streaming IVF does not pre-scan a frame index; seeking fails with `.Unsupported`.
+pub fn StreamIvfDemuxer.seek(
+    mut _d: StreamIvfDemuxer,
+    _stream_index: Option<u32>,
+    _timestamp: i64,
+    _flags: SeekFlags,
+) fails { media.core.Error } {
+    fail .Unsupported
+}
+
+/// Bounded-RAM streaming IVF muxer backed by `media.io.Sink`.
+pub struct StreamIvfMuxer {
+    priv inner: IvfMuxer
+    priv seekable: bool = false
+    priv bytes_written: u64 = 0
+}
+
+/// Creates a `StreamIvfMuxer` with `options`.
+pub fn StreamIvfMuxer.from_options(options: MuxOptions) -> StreamIvfMuxer fails { media.core.Error } {
+    StreamIvfMuxer { inner: IvfMuxer.from_options(options)? }
+}
+
+/// Total bytes emitted to `media.io.Sink` so far.
+pub fn StreamIvfMuxer.bytes_written(m: StreamIvfMuxer) -> u64 { m.bytes_written }
+
+/// Writes the 32-byte IVF header to `media.io.Sink`.
+pub fn StreamIvfMuxer.write_header(mut m: StreamIvfMuxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
+    let seekable = cstm_sink_seekable_at_zero()?
+    m.inner.write_header(info)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+    m.seekable = seekable
+}
+
+/// Writes one IVF frame directly to `media.io.Sink`.
+pub fn StreamIvfMuxer.write_packet(mut m: StreamIvfMuxer, packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_packet(packet)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Flushes the ambient `media.io.Sink`.
+pub fn StreamIvfMuxer.flush(mut m: StreamIvfMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.flush()?
+    media.io.Sink.flush()?
+}
+
+/// Patches `frame_count` at offset 24 when `Sink` is seekable and flushes.
+pub fn StreamIvfMuxer.write_trailer(mut m: StreamIvfMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    if !m.inner.header_written || m.inner.finalized {
+        fail .InvalidArgument
+    }
+    m.inner.finalized = true
+    if m.seekable {
+        cstm_patch_sink_u32_le(24, m.inner.frames_written)?
+        cstm_finish_sink_seek(m.bytes_written)?
+    } else {
+        media.io.Sink.flush()?
+    }
+}
+
+// ============================================================================
+// YUV4MPEG2 (`StreamY4mDemuxer` / `StreamY4mMuxer`)
+// ============================================================================
+
+/// Bounded-RAM streaming YUV4MPEG2 demuxer backed by `media.io.Source`.
+pub struct StreamY4mDemuxer {
+    priv options: DemuxOptions
+    priv reader: media.io.BufferedReader
+    priv hdr: Y4mHeader
+    priv meta: Info
+    priv frame_index: u64 = 0
+}
+
+priv fn cstm_y4m_line_limit(limits: media.core.Limits) -> u64 {
+    cstm_min_u64(limits.max_probe_bytes, limits.max_output_bytes)
+}
+
+/// Opens a `StreamY4mDemuxer` from the ambient `media.io.Source`.
+pub fn StreamY4mDemuxer.open(options: DemuxOptions) -> StreamY4mDemuxer needs { media.io.Source } fails { media.core.Error } {
+    let lim = options.limits
+    let reader = cstm_make_reader(lim)?
+    let line = std.bytes.Bytes.new()
+    let got = reader.read_until('\n', cstm_y4m_line_limit(lim), mut line)?
+    if got == 0 {
+        fail .Truncated
+    }
+    let parsed = y4m_parse_header(line.view_of(), lim)?
+    let hdr = move parsed.0
+    let x_tags = move parsed.1
+    let tb = if hdr.frame_rate.is_positive() {
+        media.core.Rational { num: hdr.frame_rate.den, den: hdr.frame_rate.num }
+    } else {
+        media.core.Rational.one()
+    }
+    let color = media.core.ColorDescriptor { range: hdr.color_range, chroma_location: hdr.chroma_location }
+    let sb = StreamBuilder.new(0, .Video, .RawVideo)
+        .with_time_base(tb)
+        .with_default(true)
+        .with_video(media.core.VideoParams {
+            width: hdr.width
+            height: hdr.height
+            format: hdr.pixel_format
+            color
+            sample_aspect_ratio: hdr.aspect_ratio
+            frame_rate: hdr.frame_rate
+        })
+    let sb2 = if options.read_tags && !(hdr.interlace is .Unknown) {
+        sb.with_tag("y4m.interlace", rawc_y4m_interlace_code(hdr.interlace))
+    } else {
+        move sb
+    }
+    let stream = sb2.finish_checked(lim)?
+    let meta = Info.new(.Y4m, "yuv4mpegpipe", "video/x-yuv4mpeg")
+    meta.seekable = false
+    if options.read_tags {
+        meta.tags = move x_tags
+    }
+    meta.streams.push(move stream)
+    StreamY4mDemuxer { options: options.clone(), reader: move reader, hdr: move hdr, meta: move meta }
+}
+
+/// Borrows the parsed container metadata and stream catalog.
+pub fn StreamY4mDemuxer.info(d: StreamY4mDemuxer) -> view Info { d.meta }
+
+/// Reads the next raw video frame from `media.io.Source`, returning `.None` at clean EOF.
+pub fn StreamY4mDemuxer.read_packet(mut d: StreamY4mDemuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    let pos = d.reader.position()
+    let line = std.bytes.Bytes.new()
+    let got = d.reader.read_until('\n', cstm_y4m_line_limit(d.options.limits), mut line)?
+    if got == 0 {
+        return .None
+    }
+    let payload_start = rawc_y4m_parse_frame_header_end(line.view_of(), 0, d.options.limits)?
+    let ext_start: u64 = 5
+    let ext_end = payload_start - 1
+    let payload = cstm_read_exact_vec(mut d.reader, d.hdr.frame_bytes, d.options.limits.max_packet_bytes)?
+    let side_data: Vec<media.core.SideData> = []
+    if ext_end > ext_start {
+        let ext_len = ext_end - ext_start
+        let _ = cstm_check_sd_budget(0, 0, Y4M_FRAME_HEADER_SIDE_DATA_TAG.len(), ext_len, d.options.limits)?
+        side_data.push(media.core.SideData {
+            kind: .Opaque
+            tag: Y4M_FRAME_HEADER_SIDE_DATA_TAG.clone()
+            data: cstm_copy_bytes(line.view_range(ext_start, ext_end))
+        })
+    }
+    let pts = cstm_u64_to_i64(d.frame_index)?
+    d.frame_index += 1
+    .Some(media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp {
+            pts: .Some(pts)
+            dts: .Some(pts)
+            duration: .Some(1)
+            time_base: d.meta.streams[0].time_base
+        }
+        pos: .Some(pos)
+        keyframe: true
+        data: move payload
+        side_data: move side_data
+    })
+}
+
+/// Streaming Y4M does not assume fixed-length frame headers; seeking fails with `.Unsupported`.
+pub fn StreamY4mDemuxer.seek(
+    mut _d: StreamY4mDemuxer,
+    _stream_index: Option<u32>,
+    _timestamp: i64,
+    _flags: SeekFlags,
+) fails { media.core.Error } {
+    fail .Unsupported
+}
+
+/// Bounded-RAM streaming YUV4MPEG2 muxer backed by `media.io.Sink`.
+pub struct StreamY4mMuxer {
+    priv inner: Y4mMuxer
+    priv bytes_written: u64 = 0
+}
+
+/// Creates a `StreamY4mMuxer` with `options`.
+pub fn StreamY4mMuxer.from_options(options: MuxOptions) -> StreamY4mMuxer fails { media.core.Error } {
+    StreamY4mMuxer { inner: Y4mMuxer.from_options(options)? }
+}
+
+/// Total bytes emitted to `media.io.Sink` so far.
+pub fn StreamY4mMuxer.bytes_written(m: StreamY4mMuxer) -> u64 { m.bytes_written }
+
+/// Writes the Y4M stream header line to `media.io.Sink`.
+pub fn StreamY4mMuxer.write_header(mut m: StreamY4mMuxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_header(info)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Writes one `FRAME` header and raw video frame directly to `media.io.Sink`.
+pub fn StreamY4mMuxer.write_packet(mut m: StreamY4mMuxer, packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_packet(packet)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Flushes the ambient `media.io.Sink`.
+pub fn StreamY4mMuxer.flush(mut m: StreamY4mMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.flush()?
+    media.io.Sink.flush()?
+}
+
+/// Finalizes the Y4M stream and flushes `media.io.Sink`.
+pub fn StreamY4mMuxer.write_trailer(mut m: StreamY4mMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_trailer()?
+    media.io.Sink.flush()?
+}
+
+// ============================================================================
+// Native FLAC (`StreamFlacDemuxer`)
+// ============================================================================
+
+/// Bounded-RAM streaming native FLAC demuxer backed by `media.io.Source`.
+/// Reads metadata blocks then extracts frames sequentially using a bounded sliding window.
+pub struct StreamFlacDemuxer {
+    priv options: DemuxOptions
+    priv reader: media.io.BufferedReader
+    priv seekable: bool
+    priv streaminfo: FlacContainerStreamInfo
+    priv audio_start: u64
+    priv meta: Info
+    priv index: SeekTable
+    priv has_seektable: bool = false
+    priv win: std.bytes.Bytes
+    priv win_offset: u64 = 0
+    priv src_eof: bool = false
+}
+
+/// Opens a `StreamFlacDemuxer` from the ambient `media.io.Source`.
+pub fn StreamFlacDemuxer.open(options: DemuxOptions) -> StreamFlacDemuxer needs { media.io.Source } fails { media.core.Error } {
+    let lim = options.limits
+    if lim.max_output_bytes == 0 {
+        fail .LimitExceeded
+    }
+    let seekable = cstm_source_seekable()?
+    let reader = cstm_make_reader(lim)?
+    cstm_skip_leading_id3v2(mut reader, seekable, lim.max_output_bytes)?
+    let magic = std.bytes.Bytes.with_capacity(4)
+    let ok = cstm_read_exact_or_eof(mut reader, 4, 4, mut magic)?
+    if !ok {
+        fail .Truncated
+    }
+    if !rawc_match_at(magic.view_of(), 0, b"fLaC") {
+        fail .Malformed
+    }
+
+    let have_si = false
+    let seen_seektable = false
+    let seen_vc = false
+    let si = FlacContainerStreamInfo {
+        min_block_size: 16
+        max_block_size: 16
+        min_frame_size: 0
+        max_frame_size: 0
+        sample_rate: 44_100
+        channels: 1
+        bits_per_sample: 16
+        total_samples: 0
+        md5: [0; 16]
+    }
+    let extradata: Vec<u8> = []
+    let seekpoints: Vec<FlacContainerSeekPoint> = []
+    let tags: Vec<media.core.Tag> = []
+    let chapters: Vec<media.core.Chapter> = []
+    let attachments: Vec<media.core.Attachment> = []
+    let side_data: Vec<media.core.SideData> = []
+    let total_sd_bytes: u64 = 0
+    let block_count: u64 = 0
+    let max_blocks = cstm_max_u64(lim.max_side_data_items, 16)
+    let bhdr = std.bytes.Bytes.with_capacity(4)
+
+    loop {
+        if block_count >= max_blocks {
+            fail .LimitExceeded
+        }
+        bhdr.clear()
+        reader.read_exact(4, 4, mut bhdr)?
+        let bh0 = bhdr.byte(0)
+        let is_last = (bh0 & 0x80) != 0
+        let btype = bh0 & 0x7F
+        if btype == 127 || (block_count == 0 && btype != 0) || (block_count > 0 && btype == 0) {
+            fail .Malformed
+        }
+        let blen = std.bytes.load_u24_be(bhdr.view_of(), 1).to_u64()
+        if btype == 1 {
+            cstm_skip_bounded(mut reader, seekable, blen, lim.max_output_bytes)?
+        } else {
+            let block = cstm_read_exact_vec(mut reader, blen, lim.max_output_bytes)?
+            if btype == 0 {
+                si = flac_container_parse_streaminfo(block)?
+                if si.channels.to_u16() > lim.max_channels || si.sample_rate > lim.max_sample_rate {
+                    fail .LimitExceeded
+                }
+                extradata = rawc_copy_slice(block, 0, blen, lim.max_extradata_bytes)?
+                have_si = true
+            } else if btype == 2 {
+                if blen < 4 { fail .Malformed }
+                if options.preserve_unknown_side_data {
+                    total_sd_bytes = cstm_check_sd_budget(
+                        side_data.len(), total_sd_bytes, FLAC_CONTAINER_APPLICATION_TAG.len(), blen, lim,
+                    )?
+                    side_data.push(media.core.SideData {
+                        kind: .Opaque
+                        tag: FLAC_CONTAINER_APPLICATION_TAG.clone()
+                        data: move block
+                    })
+                }
+            } else if btype == 3 {
+                if seen_seektable || blen % FLAC_CONTAINER_SEEKPOINT_LEN != 0 { fail .Malformed }
+                seen_seektable = true
+                let npts = blen / FLAC_CONTAINER_SEEKPOINT_LEN
+                let _ = rawc_checked_add_limit(seekpoints.len(), npts, lim.max_index_entries)?
+                for i in 0..npts {
+                    let off = i * FLAC_CONTAINER_SEEKPOINT_LEN
+                    let sn = std.bytes.load_u64_be(block, off)
+                    let so = std.bytes.load_u64_be(block, off + 8)
+                    let fs = std.bytes.load_u16_be(block, off + 16)
+                    if sn != FLAC_CONTAINER_SEEKPOINT_PLACEHOLDER {
+                        seekpoints.push(FlacContainerSeekPoint { sample_number: sn, stream_offset: so, frame_samples: fs })
+                    }
+                }
+            } else if btype == 4 {
+                if seen_vc { fail .Malformed }
+                seen_vc = true
+                media.core.check_byte_limit(blen, lim.max_side_data_bytes)?
+                let _ = rawc_flac_parse_vorbis_comment(block, lim, options.read_tags, mut tags)?
+            } else if btype == 5 {
+                if options.read_chapters {
+                    rawc_flac_parse_cuesheet(block, si.sample_rate, si.total_samples, lim, mut chapters)?
+                } else if blen < 396 {
+                    fail .Truncated
+                }
+            } else if btype == 6 {
+                if options.read_attachments {
+                    let att = rawc_flac_parse_picture(block, attachments, lim)?
+                    rawc_add_attachment_checked(mut attachments, move att, lim)?
+                } else if blen < 32 {
+                    fail .Truncated
+                }
+            }
+        }
+        block_count += 1
+        if is_last {
+            break
+        }
+    }
+    if !have_si {
+        fail .Malformed
+    }
+    let audio_start = reader.position()
+    let index = rawc_seek_table(lim)
+    let has_seektable = false
+    if options.build_index && seekable && !seekpoints.is_empty() {
+        let file_sz = media.io.Source.size() ?? std.u64.MAX
+        let audio_avail = if file_sz >= audio_start { file_sz - audio_start } else { 0 }
+        for i in 0..seekpoints.len() {
+            let sp = seekpoints[i]
+            if sp.stream_offset < audio_avail && sp.sample_number <= RAWC_MAX_I64_U64 {
+                index.push(SeekEntry {
+                    stream_index: 0
+                    pts: sp.sample_number.to_i64()
+                    dts: sp.sample_number.to_i64()
+                    pos: cstm_add_u64(audio_start, sp.stream_offset)?
+                    size: 0
+                    is_keyframe: true
+                })?
+                has_seektable = true
+            }
+        }
+        index.sort()
+    }
+    let tb = media.core.Rational { num: 1, den: si.sample_rate.to_i64() }
+    let sample_fmt: media.core.SampleFormat = if si.bits_per_sample <= 16 {
+        .S16
+    } else if si.bits_per_sample <= 24 {
+        .S24
+    } else {
+        .S32
+    }
+    let sb = StreamBuilder.new(0, .Audio, .Flac)
+        .with_time_base(tb)
+        .with_default(true)
+        .with_extradata(move extradata)
+        .with_audio(media.core.AudioParams {
+            sample_rate: si.sample_rate
+            format: sample_fmt
+            layout: rawc_channel_layout(si.channels.to_u16())
+            bits_per_coded_sample: si.bits_per_sample.to_u16()
+            frame_size: if si.min_block_size == si.max_block_size { si.min_block_size.to_u32() } else { 0 }
+        })
+    let sb2 = if si.total_samples > 0 { sb.with_duration(si.total_samples.to_i64()) } else { move sb }
+    let stream = sb2.finish_checked(lim)?
+    let meta = Info.new(.Flac, "flac", "audio/flac")
+    meta.seekable = seekable && has_seektable
+    if si.total_samples > 0 {
+        meta.duration_us = rawc_rescale_duration_us(si.total_samples, tb)
+    }
+    meta.streams.push(move stream)
+    meta.tags = move tags
+    meta.chapters = move chapters
+    meta.attachments = move attachments
+    meta.side_data = move side_data
+    StreamFlacDemuxer {
+        options: options.clone()
+        reader: move reader
+        seekable
+        streaminfo: si
+        audio_start
+        meta: move meta
+        index: move index
+        has_seektable
+        win: std.bytes.Bytes.new()
+        win_offset: audio_start
+    }
+}
+
+/// Borrows the parsed container metadata and stream catalog.
+pub fn StreamFlacDemuxer.info(d: StreamFlacDemuxer) -> view Info { d.meta }
+
+priv fn cstm_flac_fill(mut d: StreamFlacDemuxer, target: u64) -> bool needs { media.io.Source } fails { media.core.Error } {
+    if d.src_eof || d.win.len() >= target {
+        return d.win.len() >= target
+    }
+    let want = target - d.win.len()
+    let got = cstm_read_up_to(mut d.reader, want, mut d.win)?
+    if got < want {
+        d.src_eof = true
+    }
+    d.win.len() >= target
+}
+
+/// Searches `data` (starting at `0`) for a valid next FLAC frame boundary using CRC-16 + next-frame
+/// header validation. Returns `.Some(frame_len)` when confirmed, `.None` when more bytes are needed.
+priv fn cstm_flac_find_next_boundary(
+    data: [u8],
+    hdr: FlacContainerFrameHeader,
+    si: FlacContainerStreamInfo,
+    max_pkt: u64,
+) -> Option<u64> fails { media.core.Error } {
+    let hdr_end = hdr.header_len.to_u64()
+    if data.len() < hdr_end + 4 {
+        return .None
+    }
+    let expected_next = if hdr.variable_blocksize {
+        cstm_add_u64(hdr.coded_number, hdr.block_size.to_u64())?
+    } else {
+        cstm_add_u64(hdr.coded_number, 1)?
+    }
+    let crc = media.bitstream.crc16_flac(data[0..hdr_end])
+    let crc_pos = hdr_end
+    let cand = hdr_end + 2
+    while cand <= max_pkt && cand + 1 < data.len() {
+        if data[cand] == 0xFF && (data[cand + 1] & 0xFE) == 0xF8 {
+            let body_end = cand - 2
+            crc = media.bitstream.crc16_flac_from(crc, data[crc_pos..body_end])
+            crc_pos = body_end
+            let footer_crc = std.bytes.load_u16_be(data, body_end)
+            if crc == footer_crc {
+                let next_hdr: Option<FlacContainerFrameHeader> = try {
+                    .Some(flac_container_parse_frame_header(data, cand, si)?)
+                } catch {
+                    media.core.Error.Truncated => return .None
+                    media.core.Error.Malformed | media.core.Error.ChecksumMismatch
+                    | media.core.Error.Eof | media.core.Error.Again | media.core.Error.Unsupported
+                    | media.core.Error.InvalidArgument | media.core.Error.LimitExceeded
+                    | media.core.Error.BufferTooSmall | media.core.Error.NotFound | media.core.Error.Io
+                    | media.core.Error.Canceled => .None
+                }
+                if next_hdr is .Some(nh)
+                    && nh.variable_blocksize == hdr.variable_blocksize
+                    && nh.channels == hdr.channels
+                    && nh.sample_rate == hdr.sample_rate
+                    && nh.bits_per_sample == hdr.bits_per_sample
+                    && nh.coded_number == expected_next
+                {
+                    return .Some(cand)
+                }
+            }
+        }
+        cand += 1
+    }
+    .None
+}
+
+/// Reads the next FLAC frame from `media.io.Source`, returning `.None` at clean EOF.
+pub fn StreamFlacDemuxer.read_packet(mut d: StreamFlacDemuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    let lim = d.options.limits
+    let max_pkt = cstm_min_u64(lim.max_packet_bytes, lim.max_output_bytes)
+    let _ = cstm_flac_fill(mut d, cstm_min_u64(16, lim.max_output_bytes))?
+    if d.win.is_empty() {
+        if d.src_eof || d.reader.peek_u8()?.is_none() {
+            return .None
+        }
+        fail .LimitExceeded
+    }
+    if max_pkt == 0 {
+        fail .LimitExceeded
+    }
+    let win_cap = cstm_min_u64(cstm_add_u64(lim.max_packet_bytes, 16)?, lim.max_output_bytes)
+    let hdr = flac_container_parse_frame_header(d.win.view_of(), 0, d.streaminfo)?
+    let frame_len: u64 = loop {
+        if !d.src_eof {
+            if cstm_flac_find_next_boundary(d.win.view_of(), hdr, d.streaminfo, max_pkt)? is .Some(fl) {
+                break fl
+            }
+            if d.win.len() >= win_cap {
+                fail .LimitExceeded
+            }
+            let next_target = cstm_min_u64(d.win.len() + CSTM_ELEM_READ_CHUNK, win_cap)
+            let _ = cstm_flac_fill(mut d, next_target)?
+        } else {
+            break rawc_flac_find_frame_end(d.win.view_of(), 0, hdr, d.streaminfo, max_pkt)?
+        }
+    }
+    let payload = cstm_copy_bytes(d.win.view_range(0, frame_len))
+    let pos = d.win_offset
+    d.win.consume(frame_len)
+    d.win_offset = cstm_add_u64(d.win_offset, frame_len)?
+    let start_s = rawc_flac_frame_start_sample(hdr, d.streaminfo)?
+    if start_s > RAWC_MAX_I64_U64 {
+        fail .LimitExceeded
+    }
+    .Some(media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp {
+            pts: .Some(start_s.to_i64())
+            dts: .Some(start_s.to_i64())
+            duration: .Some(hdr.block_size.to_i64())
+            time_base: d.meta.streams[0].time_base
+        }
+        pos: .Some(pos)
+        keyframe: true
+        data: move payload
+        side_data: []
+    })
+}
+
+/// Seeks using `SEEKTABLE` on seekable FLAC sources; fails `.Unsupported` otherwise.
+pub fn StreamFlacDemuxer.seek(
+    mut d: StreamFlacDemuxer,
+    stream_index: Option<u32>,
+    timestamp: i64,
+    flags: SeekFlags,
+) needs { media.io.Source } fails { media.core.Error } {
+    if !d.seekable || !d.has_seektable {
+        fail .Unsupported
+    }
+    rawc_validate_single_stream_seek(stream_index, timestamp, flags)?
+    let entry_opt = if flags.byte_offset {
+        d.index.find_by_pos(.Some(0), timestamp.to_u64(), flags)
+    } else {
+        let target = rawc_seek_target_pts(stream_index, timestamp, d.meta.streams[0].time_base, flags)?
+        d.index.find_by_pts(0, target, flags)?
+    }
+    let .Some(entry) = entry_opt else {
+        fail .NotFound
+    }
+    cstm_move_to(mut d.reader, true, entry.pos, 0)?
+    d.win.clear()
+    d.win_offset = entry.pos
+    d.src_eof = false
+}
+
+// ============================================================================
+// MP3 (`StreamMp3Demuxer` / `StreamMp3Muxer`)
+// ============================================================================
+
+/// Bounded-RAM streaming MPEG-1/2/2.5 Layer I/II/III (MP3) demuxer backed by `media.io.Source`.
+pub struct StreamMp3Demuxer {
+    priv options: DemuxOptions
+    priv reader: media.io.BufferedReader
+    priv ref_header: Mp3ContainerFrameHeader
+    priv audio_end: Option<u64>
+    priv meta: Info
+    priv current_sample: u64 = 0
+}
+
+/// Opens a `StreamMp3Demuxer` from the ambient `media.io.Source`.
+pub fn StreamMp3Demuxer.open(options: DemuxOptions) -> StreamMp3Demuxer needs { media.io.Source } fails { media.core.Error } {
+    let lim = options.limits
+    let seekable = cstm_source_seekable()?
+    let file_size = media.io.Source.size()
+    let reader = cstm_make_reader(lim)?
+    let tags: Vec<media.core.Tag> = []
+    let attachments: Vec<media.core.Attachment> = []
+    let chapters: Vec<media.core.Chapter> = []
+    let tocs: Vec<Id3Toc> = []
+    let id3_budget = rawc_id3_budget_from_limits(lim)
+    let id3_loops: u64 = 0
+
+    while id3_loops < 4 {
+        let .Some(sz) = cstm_peek_id3v2_size(mut reader, lim.max_output_bytes)? else {
+            break
+        }
+        let raw = cstm_read_exact_vec(mut reader, sz, lim.max_output_bytes)?
+        let id3_tags: Vec<media.core.Tag> = []
+        let _ = rawc_id3_parse_v2_into(
+            raw, lim, mut id3_budget, mut id3_tags, mut attachments, mut chapters, mut tocs,
+            options.read_tags, options.read_attachments, options.read_chapters,
+        )?
+        if options.read_tags {
+            rawc_mp3_merge_missing_tags(mut tags, id3_tags, lim)?
+        }
+        id3_loops += 1
+    }
+
+    // Check optional trailing ID3v1 tag when seekable with known size.
+    let audio_start_scan = reader.position()
+    let audio_end: Option<u64> = file_size
+    if seekable {
+        if audio_end is .Some(ae) && ae >= audio_start_scan + ID3_V1_LEN {
+            cstm_move_to(mut reader, true, ae - ID3_V1_LEN, 0)?
+            let tail = cstm_read_exact_vec(mut reader, ID3_V1_LEN, ID3_V1_LEN)?
+            if rawc_match_at(tail, 0, b"TAG") {
+                let v1 = Id3Tag.parse_v1(tail)?
+                if options.read_tags {
+                    rawc_mp3_merge_missing_tags(mut tags, v1.tags, lim)?
+                }
+                audio_end = .Some(ae - ID3_V1_LEN)
+            }
+            cstm_move_to(mut reader, true, audio_start_scan, 0)?
+        }
+    }
+
+    // Scan forward within bounded probe window for first valid MPEG frame header.
+    let scan_cap = cstm_min_u64(CSTM_MAX_PROBE_PREFIX, cstm_max_u64(lim.max_probe_bytes, 4_096))
+    let scanned: u64 = 0
+    let first_hdr_opt: Option<Mp3ContainerFrameHeader> = .None
+    while scanned < scan_cap {
+        if audio_end is .Some(ae) && reader.position() + 4 > ae {
+            break
+        }
+        let pk = reader.peek(4)?
+        if pk.len() < 4 {
+            break
+        }
+        if rawc_mp3_try_parse_header(pk, 0) is .Some(h) {
+            first_hdr_opt = .Some(h)
+            break
+        }
+        reader.consume(1)?
+        scanned += 1
+    }
+    let .Some(first_hdr) = first_hdr_opt else {
+        if scanned == 0 { fail .Truncated }
+        fail .Malformed
+    }
+    if first_hdr.channels.to_u16() > lim.max_channels || first_hdr.sample_rate > lim.max_sample_rate {
+        fail .LimitExceeded
+    }
+    let tb = media.core.Rational { num: 1, den: first_hdr.sample_rate.to_i64() }
+    let bit_rate = first_hdr.bitrate_kbps.to_u64() * 1_000
+    let sb = StreamBuilder.new(0, .Audio, first_hdr.codec())
+        .with_time_base(tb)
+        .with_default(true)
+        .with_bit_rate(bit_rate)
+        .with_audio(media.core.AudioParams {
+            sample_rate: first_hdr.sample_rate
+            layout: if first_hdr.channels == 1 { .Mono } else { .Stereo }
+            frame_size: first_hdr.samples_per_frame.to_u32()
+        })
+    let stream = sb.finish_checked(lim)?
+    let meta = Info.new(.Mp3, "mp3", "audio/mpeg")
+    meta.seekable = false
+    meta.bit_rate = .Some(bit_rate)
+    meta.streams.push(move stream)
+    meta.tags = move tags
+    meta.chapters = move chapters
+    meta.attachments = move attachments
+    StreamMp3Demuxer {
+        options: options.clone()
+        reader: move reader
+        ref_header: first_hdr
+        audio_end
+        meta: move meta
+    }
+}
+
+/// Borrows the parsed container metadata and stream catalog.
+pub fn StreamMp3Demuxer.info(d: StreamMp3Demuxer) -> view Info { d.meta }
+
+/// Reads the next MPEG audio frame from `media.io.Source`, returning `.None` at clean EOF.
+pub fn StreamMp3Demuxer.read_packet(mut d: StreamMp3Demuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    let pos = d.reader.position()
+    if d.audio_end is .Some(ae) {
+        if pos >= ae {
+            return .None
+        }
+        let rem = ae - pos
+        if rem < 4 {
+            let tail = cstm_read_exact_vec(mut d.reader, rem, 4)?
+            let all_zero = for i in 0..tail.len() {
+                if tail[i] != 0 { break false }
+            } else { true }
+            if all_zero { return .None }
+            fail .Truncated
+        }
+    }
+    let pk = d.reader.peek(4)?
+    if pk.is_empty() {
+        return .None
+    }
+    if pk.len() < 4 {
+        let all_zero = for i in 0..pk.len() {
+            if pk[i] != 0 { break false }
+        } else { true }
+        if all_zero { return .None }
+        fail .Truncated
+    }
+    // On non-seekable streams (where `audio_end` is `.None`), stop cleanly at trailing ID3v1/APEv2.
+    if d.audio_end.is_none() && (rawc_match_at(pk, 0, b"TAG") || rawc_match_at(pk, 0, b"APET")) {
+        return .None
+    }
+    let hdr = mp3_container_parse_frame_header(pk, 0)?
+    let fl = hdr.frame_size.to_u64()
+    if d.audio_end is .Some(ae) && ae - pos < fl {
+        fail .Truncated
+    }
+    let payload = cstm_read_exact_vec(mut d.reader, fl, d.options.limits.max_packet_bytes)?
+    let spf = hdr.samples_per_frame.to_u64()
+    if d.current_sample > RAWC_MAX_I64_U64 {
+        fail .LimitExceeded
+    }
+    let pts = d.current_sample.to_i64()
+    d.current_sample = cstm_add_u64(d.current_sample, spf)?
+    .Some(media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp {
+            pts: .Some(pts)
+            dts: .Some(pts)
+            duration: .Some(spf.to_i64())
+            time_base: d.meta.streams[0].time_base
+        }
+        pos: .Some(pos)
+        keyframe: true
+        data: move payload
+        side_data: []
+    })
+}
+
+/// Streaming MP3 does not build a frame index; seeking fails with `.Unsupported`.
+pub fn StreamMp3Demuxer.seek(
+    mut _d: StreamMp3Demuxer,
+    _stream_index: Option<u32>,
+    _timestamp: i64,
+    _flags: SeekFlags,
+) fails { media.core.Error } {
+    fail .Unsupported
+}
+
+/// Bounded-RAM streaming MP3 muxer backed by `media.io.Sink`.
+pub struct StreamMp3Muxer {
+    priv inner: Mp3Muxer
+    priv bytes_written: u64 = 0
+}
+
+/// Creates a `StreamMp3Muxer` with `options`.
+pub fn StreamMp3Muxer.from_options(options: MuxOptions) -> StreamMp3Muxer fails { media.core.Error } {
+    StreamMp3Muxer { inner: Mp3Muxer.from_options(options)? }
+}
+
+/// Total bytes emitted to `media.io.Sink` so far.
+pub fn StreamMp3Muxer.bytes_written(m: StreamMp3Muxer) -> u64 { m.bytes_written }
+
+/// Writes optional ID3v2 header to `media.io.Sink`.
+pub fn StreamMp3Muxer.write_header(mut m: StreamMp3Muxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_header(info)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Validates and writes one MPEG audio frame directly to `media.io.Sink`.
+pub fn StreamMp3Muxer.write_packet(mut m: StreamMp3Muxer, packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_packet(packet)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Flushes the ambient `media.io.Sink`.
+pub fn StreamMp3Muxer.flush(mut m: StreamMp3Muxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.flush()?
+    media.io.Sink.flush()?
+}
+
+/// Writes optional APEv2/ID3v1 trailer tags and flushes `media.io.Sink`.
+pub fn StreamMp3Muxer.write_trailer(mut m: StreamMp3Muxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_trailer()?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+    media.io.Sink.flush()?
+}
+
+// ============================================================================
+// ADTS AAC (`StreamAdtsDemuxer` / `StreamAdtsMuxer`)
+// ============================================================================
+
+/// Bounded-RAM streaming ADTS AAC demuxer backed by `media.io.Source`.
+pub struct StreamAdtsDemuxer {
+    priv options: DemuxOptions
+    priv strip_headers: bool
+    priv reader: media.io.BufferedReader
+    priv meta: Info
+    priv current_sample: u64 = 0
+}
+
+/// Opens a `StreamAdtsDemuxer` with default `AdtsOptions`.
+pub fn StreamAdtsDemuxer.open(options: DemuxOptions) -> StreamAdtsDemuxer needs { media.io.Source } fails { media.core.Error } {
+    StreamAdtsDemuxer.open_with_options(options, AdtsOptions.default())?
+}
+
+/// Opens a `StreamAdtsDemuxer` with explicit `AdtsOptions`.
+pub fn StreamAdtsDemuxer.open_with_options(
+    options: DemuxOptions,
+    adts_options: AdtsOptions,
+) -> StreamAdtsDemuxer needs { media.io.Source } fails { media.core.Error } {
+    let lim = options.limits
+    let seekable = cstm_source_seekable()?
+    let reader = cstm_make_reader(lim)?
+    cstm_skip_leading_id3v2(mut reader, seekable, lim.max_output_bytes)?
+    let pk = reader.peek(ADTS_HEADER_LEN + 2)?
+    if pk.is_empty() {
+        fail .Truncated
+    }
+    let first = adts_parse_header(pk)?
+    let layout = adts_channel_layout(first.channel_configuration)?
+    if layout.channels_checked() > lim.max_channels.to_u32() || first.sample_rate > lim.max_sample_rate {
+        fail .LimitExceeded
+    }
+    let asc = adts_audio_specific_config(first.profile + 1, first.sampling_frequency_index, first.channel_configuration)?
+    let extra = Vec.with_capacity_u8(2)
+    extra.push_bytes(asc)
+    let tb = media.core.Rational { num: 1, den: first.sample_rate.to_i64() }
+    let stream = StreamBuilder.new(0, .Audio, .Aac)
+        .with_profile(rawc_adts_profile_name(first.profile))
+        .with_time_base(tb)
+        .with_default(true)
+        .with_extradata(move extra)
+        .with_audio(media.core.AudioParams {
+            sample_rate: first.sample_rate
+            layout
+            frame_size: first.sample_count()
+        })
+        .finish_checked(lim)?
+    let meta = Info.new(.Adts, "adts", "audio/aac")
+    meta.seekable = false
+    meta.streams.push(move stream)
+    StreamAdtsDemuxer {
+        options: options.clone()
+        strip_headers: adts_options.strip_headers
+        reader: move reader
+        meta: move meta
+    }
+}
+
+/// Borrows the parsed container metadata and stream catalog.
+pub fn StreamAdtsDemuxer.info(d: StreamAdtsDemuxer) -> view Info { d.meta }
+
+/// Reads the next ADTS frame from `media.io.Source`, returning `.None` at clean EOF.
+pub fn StreamAdtsDemuxer.read_packet(mut d: StreamAdtsDemuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    let pos = d.reader.position()
+    let pk = d.reader.peek(ADTS_HEADER_LEN + 2)?
+    if pk.is_empty() {
+        return .None
+    }
+    let hdr = adts_parse_header(pk)?
+    let fl = hdr.frame_length.to_u64()
+    let hlen = hdr.header_len()
+    if fl < hlen {
+        fail .Malformed
+    }
+    let payload: Vec<u8> = if d.strip_headers {
+        d.reader.skip(hlen)?
+        cstm_read_exact_vec(mut d.reader, fl - hlen, d.options.limits.max_packet_bytes)?
+    } else {
+        cstm_read_exact_vec(mut d.reader, fl, d.options.limits.max_packet_bytes)?
+    }
+    let samples = hdr.sample_count().to_u64()
+    if d.current_sample > RAWC_MAX_I64_U64 {
+        fail .LimitExceeded
+    }
+    let pts = d.current_sample.to_i64()
+    d.current_sample = cstm_add_u64(d.current_sample, samples)?
+    .Some(media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp {
+            pts: .Some(pts)
+            dts: .Some(pts)
+            duration: .Some(samples.to_i64())
+            time_base: d.meta.streams[0].time_base
+        }
+        pos: .Some(pos)
+        keyframe: true
+        data: move payload
+        side_data: []
+    })
+}
+
+/// Streaming ADTS does not build a frame index; seeking fails with `.Unsupported`.
+pub fn StreamAdtsDemuxer.seek(
+    mut _d: StreamAdtsDemuxer,
+    _stream_index: Option<u32>,
+    _timestamp: i64,
+    _flags: SeekFlags,
+) fails { media.core.Error } {
+    fail .Unsupported
+}
+
+/// Bounded-RAM streaming ADTS AAC muxer backed by `media.io.Sink`.
+pub struct StreamAdtsMuxer {
+    priv inner: AdtsMuxer
+    priv bytes_written: u64 = 0
+}
+
+/// Creates a `StreamAdtsMuxer` with `options`.
+pub fn StreamAdtsMuxer.from_options(options: MuxOptions) -> StreamAdtsMuxer fails { media.core.Error } {
+    StreamAdtsMuxer { inner: AdtsMuxer.from_options(options)? }
+}
+
+/// Total bytes emitted to `media.io.Sink` so far.
+pub fn StreamAdtsMuxer.bytes_written(m: StreamAdtsMuxer) -> u64 { m.bytes_written }
+
+/// Validates `info` and configures ADTS header fields.
+pub fn StreamAdtsMuxer.write_header(mut m: StreamAdtsMuxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_header(info)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Writes one ADTS frame directly to `media.io.Sink`.
+pub fn StreamAdtsMuxer.write_packet(mut m: StreamAdtsMuxer, packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_packet(packet)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Flushes the ambient `media.io.Sink`.
+pub fn StreamAdtsMuxer.flush(mut m: StreamAdtsMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.flush()?
+    media.io.Sink.flush()?
+}
+
+/// Finalizes the ADTS stream and flushes `media.io.Sink`.
+pub fn StreamAdtsMuxer.write_trailer(mut m: StreamAdtsMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_trailer()?
+    media.io.Sink.flush()?
+}
+
+// ============================================================================
+// Annex-B H.264 / HEVC / VVC (`StreamAnnexBDemuxer` / `StreamAnnexBMuxer`)
+// ============================================================================
+
+/// Bounded-RAM sliding-window streaming Annex-B demuxer backed by `media.io.Source`.
+pub struct StreamAnnexBDemuxer {
+    priv options: DemuxOptions
+    priv annexb_options: AnnexBOptions
+    priv reader: media.io.BufferedReader
+    priv codec: media.core.CodecId
+    priv meta: Info
+    priv win: std.bytes.Bytes
+    priv win_offset: u64 = 0
+    priv src_eof: bool = false
+    priv pkt_index: u64 = 0
+}
+
+priv fn cstm_annexb_fill(mut r: media.io.BufferedReader, mut win: std.bytes.Bytes, mut src_eof: bool, target: u64) needs { media.io.Source } fails { media.core.Error } {
+    if src_eof || win.len() >= target {
+        return
+    }
+    let want = target - win.len()
+    let got = cstm_read_up_to(mut r, want, mut win)?
+    if got < want {
+        src_eof = true
+    }
+}
+
+/// Opens a `StreamAnnexBDemuxer` with default `AnnexBOptions`.
+pub fn StreamAnnexBDemuxer.open(options: DemuxOptions) -> StreamAnnexBDemuxer needs { media.io.Source } fails { media.core.Error } {
+    StreamAnnexBDemuxer.open_with_options(options, AnnexBOptions.default())?
+}
+
+/// Opens a `StreamAnnexBDemuxer` with explicit `AnnexBOptions`.
+pub fn StreamAnnexBDemuxer.open_with_options(
+    options: DemuxOptions,
+    annexb_options: AnnexBOptions,
+) -> StreamAnnexBDemuxer needs { media.io.Source } fails { media.core.Error } {
+    if !(annexb_options.codec is .Unknown | .H264 | .Hevc | .Vvc) {
+        fail .Unsupported
+    }
+    let lim = options.limits
+    if lim.max_output_bytes == 0 {
+        fail .LimitExceeded
+    }
+    let reader = cstm_make_reader(lim)?
+    let origin = reader.position()
+    let win = std.bytes.Bytes.new()
+    let src_eof = false
+    let probe_cap = cstm_min_u64(
+        cstm_max_u64(lim.max_probe_bytes, 4_096),
+        lim.max_output_bytes,
+    )
+    let probe_want = cstm_min_u64(probe_cap, CSTM_ELEM_READ_CHUNK)
+    cstm_annexb_fill(mut reader, mut win, mut src_eof, probe_want)?
+    if win.is_empty() {
+        fail .Truncated
+    }
+    let raw_spans = annexb_split_nals(win.view_of(), annexb_options.codec, lim)?
+    let codec = if annexb_options.codec is .Unknown {
+        annexb_detect_codec(win.view_of(), raw_spans)
+    } else {
+        annexb_options.codec
+    }
+    let spans = if annexb_options.codec is .Unknown && !(codec is .Unknown) {
+        annexb_split_nals(win.view_of(), codec, lim)?
+    } else {
+        move raw_spans
+    }
+    // Extract initial VPS/SPS/PPS into `extradata` (skipping the last span if not at EOF since it may be partial).
+    let extra = std.bytes.Bytes.new()
+    let safe_n = if src_eof || spans.len() == 0 { spans.len() } else { spans.len() - 1 }
+    let scan_n = cstm_min_u64(safe_n, 32)
+    for i in 0..scan_n {
+        let sp = spans[i]
+        if rawc_annexb_is_param_set(codec, sp.nal_type) {
+            let nal_end = sp.payload_pos + sp.payload_len
+            let full = win.view_range(sp.start_code_pos, nal_end)
+            if full.len() <= lim.max_extradata_bytes - extra.len() {
+                extra.push_bytes(full)
+            }
+        } else if sp.is_vcl && !extra.is_empty() {
+            break
+        }
+    }
+    let fps = annexb_options.frame_rate
+    let tb = if fps.is_positive() {
+        media.core.Rational { num: fps.den, den: fps.num }
+    } else {
+        media.core.Rational.one()
+    }
+    let stream = StreamBuilder.new(0, .Video, codec)
+        .with_time_base(tb)
+        .with_default(true)
+        .with_extradata(std.bytes.Bytes.into_vec(move extra))
+        .with_video(media.core.VideoParams { frame_rate: fps })
+        .finish_checked(lim)?
+    let meta = Info.new(.AnnexB, "annexb", "application/octet-stream")
+    meta.seekable = false
+    meta.streams.push(move stream)
+    StreamAnnexBDemuxer {
+        options: options.clone()
+        annexb_options
+        reader: move reader
+        codec
+        meta: move meta
+        win: move win
+        win_offset: origin
+        src_eof
+    }
+}
+
+/// Borrows the parsed container metadata and stream catalog.
+pub fn StreamAnnexBDemuxer.info(d: StreamAnnexBDemuxer) -> view Info { d.meta }
+
+/// Reads the next NAL unit (when `nal_unit_mode`) or Access Unit from the bounded sliding window.
+pub fn StreamAnnexBDemuxer.read_packet(mut d: StreamAnnexBDemuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    let lim = d.options.limits
+    if lim.max_output_bytes == 0 || lim.max_packet_bytes == 0 {
+        fail .LimitExceeded
+    }
+    let win_cap = cstm_min_u64(cstm_add_u64(lim.max_packet_bytes, 64)?, lim.max_output_bytes)
+    loop {
+        if d.win.is_empty() {
+            if d.src_eof {
+                return .None
+            }
+            cstm_annexb_fill(mut d.reader, mut d.win, mut d.src_eof, cstm_min_u64(CSTM_ELEM_READ_CHUNK, win_cap))?
+            if d.win.is_empty() {
+                return .None
+            }
+        }
+        let spans = annexb_split_nals(d.win.view_of(), d.codec, lim)?
+        let emit_end_opt: Option<(u64, u64, bool)> = if d.annexb_options.nal_unit_mode {
+            if spans.len() >= 2 {
+                .Some((spans[0].start_code_pos, spans[1].start_code_pos, spans[0].is_keyframe))
+            } else if d.src_eof {
+                let sp = spans[0]
+                .Some((sp.start_code_pos, sp.payload_pos + sp.payload_len, sp.is_keyframe))
+            } else {
+                .None
+            }
+        } else {
+            let complete_count = if d.src_eof { spans.len() } else if spans.len() > 0 { spans.len() - 1 } else { 0 }
+            let au_start = spans[0].start_code_pos
+            let au_has_vcl = spans[0].is_vcl
+            let au_has_aud = rawc_annexb_is_aud(d.codec, spans[0].nal_type)
+            let au_key = spans[0].is_keyframe
+            let prev_vcl_b0: u8 = if spans[0].is_vcl { d.win.byte(spans[0].payload_pos) } else { 0 }
+            let prev_vcl_idr = spans[0].is_vcl && spans[0].is_keyframe
+            let found_split: Option<(u64, u64, bool)> = .None
+            for i in 1..spans.len() {
+                // Only inspect NAL `i` if at least its header bytes (2 bytes for HEVC/VVC, 1 for H.264) are present.
+                let sp = spans[i]
+                if !d.src_eof && i == spans.len() - 1 && sp.payload_len < 4 {
+                    break
+                }
+                let is_aud = rawc_annexb_is_aud(d.codec, sp.nal_type)
+                let split = if au_has_vcl {
+                    if !sp.is_vcl {
+                        rawc_annexb_is_prefix_non_vcl(d.codec, sp.nal_type)
+                    } else {
+                        rawc_annexb_vcl_starts_new_au(d.codec, d.win.view_of(), sp, prev_vcl_b0, prev_vcl_idr)
+                    }
+                } else {
+                    is_aud && au_has_aud
+                }
+                if split {
+                    found_split = .Some((au_start, sp.start_code_pos, au_key))
+                    break
+                }
+                if sp.is_vcl {
+                    au_has_vcl = true
+                    prev_vcl_b0 = d.win.byte(sp.payload_pos)
+                    prev_vcl_idr = sp.is_keyframe
+                }
+                if is_aud { au_has_aud = true }
+                if sp.is_keyframe { au_key = true }
+            }
+            let _ = complete_count
+            if found_split.is_some() {
+                found_split
+            } else if d.src_eof {
+                .Some((au_start, d.win.len(), au_key))
+            } else {
+                .None
+            }
+        }
+        if emit_end_opt is .Some((s_off, e_off, is_key)) {
+            let plen = e_off - s_off
+            media.core.check_byte_limit(plen, lim.max_packet_bytes)?
+            let payload = cstm_copy_bytes(d.win.view_range(s_off, e_off))
+            let abs_pos = cstm_add_u64(d.win_offset, s_off)?
+            d.win.consume(e_off)
+            d.win_offset = cstm_add_u64(d.win_offset, e_off)?
+            let pts = cstm_u64_to_i64(d.pkt_index)?
+            d.pkt_index += 1
+            return .Some(media.core.Packet {
+                stream_index: 0
+                timing: media.core.Timestamp {
+                    pts: .Some(pts)
+                    dts: .Some(pts)
+                    duration: .Some(1)
+                    time_base: d.meta.streams[0].time_base
+                }
+                pos: .Some(abs_pos)
+                keyframe: is_key
+                data: move payload
+                side_data: []
+            })
+        }
+        if d.win.len() >= win_cap {
+            fail .LimitExceeded
+        }
+        let next_target = cstm_min_u64(d.win.len() + CSTM_ELEM_READ_CHUNK, win_cap)
+        cstm_annexb_fill(mut d.reader, mut d.win, mut d.src_eof, next_target)?
+    }
+}
+
+/// Streaming Annex-B does not pre-scan an AU index; seeking fails with `.Unsupported`.
+pub fn StreamAnnexBDemuxer.seek(
+    mut _d: StreamAnnexBDemuxer,
+    _stream_index: Option<u32>,
+    _timestamp: i64,
+    _flags: SeekFlags,
+) fails { media.core.Error } {
+    fail .Unsupported
+}
+
+/// Bounded-RAM streaming Annex-B muxer backed by `media.io.Sink`.
+pub struct StreamAnnexBMuxer {
+    priv inner: AnnexBMuxer
+    priv bytes_written: u64 = 0
+}
+
+/// Creates a `StreamAnnexBMuxer` with `options`.
+pub fn StreamAnnexBMuxer.from_options(options: MuxOptions) -> StreamAnnexBMuxer fails { media.core.Error } {
+    StreamAnnexBMuxer { inner: AnnexBMuxer.from_options(options)? }
+}
+
+/// Total bytes emitted to `media.io.Sink` so far.
+pub fn StreamAnnexBMuxer.bytes_written(m: StreamAnnexBMuxer) -> u64 { m.bytes_written }
+
+/// Validates `info` and captures optional start-code-prefixed extradata.
+pub fn StreamAnnexBMuxer.write_header(mut m: StreamAnnexBMuxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_header(info)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Writes one Annex-B packet (prepending parameter sets on the first packet when absent) to `Sink`.
+pub fn StreamAnnexBMuxer.write_packet(mut m: StreamAnnexBMuxer, packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_packet(packet)?
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+}
+
+/// Flushes the ambient `media.io.Sink`.
+pub fn StreamAnnexBMuxer.flush(mut m: StreamAnnexBMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.flush()?
+    media.io.Sink.flush()?
+}
+
+/// Finalizes the Annex-B stream and flushes `media.io.Sink`.
+pub fn StreamAnnexBMuxer.write_trailer(mut m: StreamAnnexBMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_trailer()?
+    media.io.Sink.flush()?
+}

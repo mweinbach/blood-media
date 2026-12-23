@@ -1,0 +1,591 @@
+/// True bounded-RAM streaming pipeline helpers over `media.io.{Source,Sink}` (`caps: []`,
+/// zero `unsafe`):
+/// - `stream_remux`: probes `Source` when `in_fmt` is `.None` (rewinding on seekable sources,
+///   or replaying the bounded probe prefix via a wrapper layer on non-seekable pipes), opens
+///   `media.container.AnyStreamDemuxer` and `AnyStreamMuxer`, applies stream mapping, optional
+///   bitstream filters (`BsfChain`), side-data policy, and timestamp rescaling, and streams
+///   packet-by-packet to `Sink` without buffering the media payload.
+/// - `stream_inspect_audio`: low-RAM streaming metadata & ITU-R BS.1770 / EBU R128 loudness
+///   inspection returning `AudioReport` (reusing `inspect_audio`, `AnyAudioDecoder`, and
+///   `media.resample.LoudnessMeter`).
+namespace media.pipeline
+
+priv const PSTM_MAX_PROBE_PREFIX: u64 = 65_536
+
+/// Configuration for `stream_remux`.
+/// Not `Copy` because `media.core.Limits` and owned filter/map vectors exceed 64 bytes.
+@derive(Eq, Show)
+pub struct StreamRemuxOptions {
+    pub limits: media.core.Limits = media.core.Limits {}
+    pub maps: Vec<StreamMap> = []
+    pub bsfs: Vec<(u32, BitstreamFilterSpec)> = []
+    /// Default strict side-data handling when `side_data` is `.None` (`true` -> `.StrictPreserve`,
+    /// `false` -> `.PreserveBestEffort`).
+    pub strict_side_data: bool = true
+    /// Optional explicit side-data policy overriding `strict_side_data` (e.g. `.Strip`).
+    pub side_data: Option<SideDataPolicy> = .None
+    pub fragmented: bool = false
+    pub fast_start: bool = false
+    pub interleave: bool = false
+    pub interleave_max_delay_us: u64 = media.container.DEFAULT_INTERLEAVE_MAX_DELAY_US
+    pub copy_chapters: bool = true
+    pub copy_attachments: bool = true
+    pub copy_tags: bool = true
+    pub parse_all_headers: bool = true
+    pub build_index: bool = true
+    /// Optional explicit destination timebases indexed by output stream (non-positive slots use
+    /// the target container default).
+    pub dst_time_bases: Vec<media.core.Rational> = []
+}
+
+/// Returns default `StreamRemuxOptions` (`strict_side_data = true`, `Limits.default()`).
+pub fn StreamRemuxOptions.default() -> StreamRemuxOptions {
+    StreamRemuxOptions {}
+}
+
+/// Returns a copy of `options` with `limits` replaced.
+pub fn StreamRemuxOptions.with_limits(
+    move options: StreamRemuxOptions,
+    move limits: media.core.Limits,
+) -> StreamRemuxOptions {
+    StreamRemuxOptions { limits: move limits, ..options }
+}
+
+/// Resolves the effective `SideDataPolicy` for `options`.
+pub fn StreamRemuxOptions.effective_side_data(options: StreamRemuxOptions) -> SideDataPolicy {
+    match options.side_data {
+        .Some(p) => p
+        .None => if options.strict_side_data { .StrictPreserve } else { .PreserveBestEffort }
+    }
+}
+
+/// Summary counters emitted by `stream_remux` (56 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct StreamRemuxReport {
+    pub input_format: media.core.ContainerId = .Unknown
+    pub output_format: media.core.ContainerId = .Unknown
+    pub streams_mapped: u32 = 0
+    pub packets_read: u64 = 0
+    pub packets_written: u64 = 0
+    /// Total encoded container bytes written to `media.io.Sink`.
+    pub bytes_written: u64 = 0
+    /// Total packet payload bytes passed to the muxer.
+    pub payload_bytes: u64 = 0
+    pub side_data_preserved: u64 = 0
+    pub side_data_dropped: u64 = 0
+}
+
+priv struct PstmPrefixState {
+    pub prefix: Vec<u8>
+    pub cursor: u64 = 0
+    pub pos: u64 = 0
+}
+
+/// Wrapping `Source` layer that replays a bounded probed prefix before forwarding reads to the
+/// underlying non-seekable `Source`.
+priv layer Source.PstmPrefix(
+    state: std.sync.Shared<std.sync.Mutex<PstmPrefixState>>,
+): media.io.Source needs { media.io.Source } {
+    fn read_some(max_bytes: u64, mut into: std.bytes.Bytes) -> u64 fails { media.core.Error } {
+        state.with_mutex { s =>
+            if max_bytes == 0 {
+                return 0
+            }
+            if s.cursor < s.prefix.len() {
+                let avail = s.prefix.len() - s.cursor
+                let take = if max_bytes < avail { max_bytes } else { avail }
+                into.push_bytes(s.prefix[s.cursor..(s.cursor + take)])
+                s.cursor += take
+                s.pos += take
+                return take
+            }
+            let got = media.io.Source.read_some(max_bytes, mut into)?
+            s.pos += got
+            got
+        }
+    }
+
+    fn seek(_pos: media.io.SeekFrom) -> u64 fails { media.core.Error } {
+        fail .Unsupported
+    }
+
+    fn size() -> Option<u64> {
+        media.io.Source.size()
+    }
+
+    fn position() -> u64 {
+        state.with_mutex { s => s.pos }
+    }
+}
+
+priv fn pstm_source_seekable() -> bool needs { media.io.Source } fails { media.core.Error } {
+    let cur = media.io.Source.position()
+    try {
+        let landed = media.io.Source.seek(.Start(cur))?
+        landed == cur
+    } catch {
+        media.core.Error.Unsupported | media.core.Error.InvalidArgument => false
+        e => fail e
+    }
+}
+
+priv fn pstm_read_probe_prefix(limits: media.core.Limits) -> Vec<u8> needs { media.io.Source } fails { media.core.Error } {
+    let cap1 = if limits.max_probe_bytes < limits.max_output_bytes {
+        limits.max_probe_bytes
+    } else {
+        limits.max_output_bytes
+    }
+    let cap = if cap1 < PSTM_MAX_PROBE_PREFIX { cap1 } else { PSTM_MAX_PROBE_PREFIX }
+    let buf = std.bytes.Bytes.with_capacity(if cap < 4_096 { cap } else { 4_096 })
+    let total: u64 = 0
+    while total < cap {
+        let want = cap - total
+        let before = buf.len()
+        let got = media.io.Source.read_some(want, mut buf)?
+        if got > want || buf.len() < before || buf.len() - before != got {
+            fail .Io
+        }
+        if got == 0 {
+            break
+        }
+        total += got
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn pstm_emit_packet(
+    mut muxer: media.container.AnyStreamMuxer,
+    mut interleaver: Option<media.container.PacketInterleaver>,
+    mut report: StreamRemuxReport,
+    move pkt: media.core.Packet,
+    out_stream_index: u32,
+    stream_src_tb: media.core.Rational,
+    dst_tb: media.core.Rational,
+    is_opus_to_mkv: bool,
+    caps: ContainerCapabilities,
+    policy: SideDataPolicy,
+    limits: media.core.Limits,
+) needs { media.io.Sink } fails { media.core.Error } {
+    let sd_res = filter_side_data_for_target(pkt.side_data, caps, policy)?
+    pkt.side_data = move sd_res.0
+    report.side_data_preserved += sd_res.1
+    report.side_data_dropped += sd_res.2
+
+    let src_tb = if pkt.timing.time_base.is_positive() { pkt.timing.time_base } else { stream_src_tb }
+    if is_opus_to_mkv && src_tb.num == 1 && src_tb.den == 48_000 {
+        if pkt.timing.duration is .Some(dur) && dur >= 0 {
+            if media.container.ogg_opus_packet_samples(pkt.data) is .Some(full_dur) && dur < full_dur {
+                let has_dp = for i in 0..pkt.side_data.len() {
+                    if (pkt.side_data[i].kind is .Opaque) && pkt.side_data[i].tag == media.container.MKV_SIDE_DATA_DISCARD_PADDING {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                let cur_sd_bytes: u64 = 0
+                let sd_overflow = for i in 0..pkt.side_data.len() {
+                    let add = pkt.side_data[i].data.len() + pkt.side_data[i].tag.len()
+                    if add > limits.max_side_data_bytes || cur_sd_bytes > limits.max_side_data_bytes - add {
+                        break true
+                    }
+                    cur_sd_bytes += add
+                } else {
+                    false
+                }
+                let dp_entry_bytes = 8u64 + media.container.MKV_SIDE_DATA_DISCARD_PADDING.len()
+                if !has_dp && !sd_overflow
+                    && pkt.side_data.len() < limits.max_side_data_items
+                    && dp_entry_bytes <= limits.max_side_data_bytes
+                    && cur_sd_bytes <= limits.max_side_data_bytes - dp_entry_bytes
+                {
+                    let ns_tb = media.core.Rational { num: 1, den: 1_000_000_000 }
+                    let dp_ns = media.core.rescale_ts(full_dur - dur, src_tb, ns_tb, .NearHalfUp)?
+                    pkt.side_data.push(media.container.mkv_discard_padding_side_data(dp_ns))
+                }
+            }
+        }
+    }
+    pkt.timing.pts = rescale_opt_ts(pkt.timing.pts, src_tb, dst_tb, .NearHalfUp)?
+    pkt.timing.dts = rescale_opt_ts(pkt.timing.dts, src_tb, dst_tb, .NearHalfUp)?
+    pkt.timing.duration = rescale_opt_ts(pkt.timing.duration, src_tb, dst_tb, .NearHalfUp)?
+    pkt.timing.time_base = dst_tb
+    pkt.stream_index = out_stream_index
+
+    match move std.mem.replace(mut interleaver, .None) {
+        .Some(il) => {
+            let push_res = try il.push(move pkt)
+            if push_res is .Err(e) {
+                interleaver = .Some(move il)
+                fail e
+            }
+            while il.pop_ready() is .Some(ready) {
+                report.payload_bytes += ready.data.len()
+                let w_res = try muxer.write_packet(ready)
+                if w_res is .Err(e) {
+                    interleaver = .Some(move il)
+                    fail e
+                }
+                report.packets_written += 1
+            }
+            interleaver = .Some(move il)
+        }
+        .None => {
+            report.payload_bytes += pkt.data.len()
+            muxer.write_packet(pkt)?
+            report.packets_written += 1
+        }
+    }
+}
+
+priv fn pstm_remux_as(
+    resolved_in: media.core.ContainerId,
+    out_fmt: media.core.ContainerId,
+    options: StreamRemuxOptions,
+) -> StreamRemuxReport needs { media.io.Source, media.io.Sink } fails { media.core.Error } {
+    let early_out_ok = (out_fmt is .Unknown) || media.container.can_stream_mux(out_fmt)
+    if !media.container.can_stream_demux(resolved_in) || !early_out_ok {
+        fail .Unsupported
+    }
+    let limits = options.limits
+    let policy = options.effective_side_data()
+    let demux_opts = media.container.DemuxOptions {
+        limits: limits.clone()
+        parse_all_headers: options.parse_all_headers
+        preserve_unknown_side_data: !(policy is .Strip)
+        read_chapters: options.copy_chapters
+        read_attachments: options.copy_attachments
+        read_tags: options.copy_tags
+        build_index: options.build_index
+    }
+    let demuxer = media.container.AnyStreamDemuxer.open_as(resolved_in, demux_opts)?
+    let src_info: media.container.Info = demuxer.info().to_owned()
+    media.container.validate_info(src_info, limits)?
+    let src_stream_count = src_info.streams.len().to_u32()
+
+    let selected = resolve_stream_maps(src_info.streams, options.maps)?
+    if selected.len() > limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    let out_count = selected.len()
+    let target_format = if out_fmt is .Unknown { src_info.format } else { out_fmt }
+    if !media.container.can_stream_mux(target_format) {
+        fail .Unsupported
+    }
+    let caps = container_capabilities(target_format)
+
+    let mux_opts = media.container.MuxOptions {
+        limits: limits.clone()
+        fragmented: options.fragmented
+        fast_start: options.fast_start
+        interleave_max_delay_us: options.interleave_max_delay_us
+        strict_side_data: policy is .StrictPreserve
+        write_chapters: options.copy_chapters
+        write_tags: options.copy_tags
+        write_attachments: options.copy_attachments
+    }
+    let muxer = media.container.AnyStreamMuxer.from_format(target_format, mux_opts)?
+
+    let report = StreamRemuxReport {
+        input_format: src_info.format
+        output_format: target_format
+        streams_mapped: out_count.to_u32()
+    }
+
+    let src_to_out: Vec<Vec<u64>> = Vec.with_capacity(src_info.streams.len())
+    for _ in 0..src_info.streams.len() {
+        src_to_out.push([])
+    }
+
+    let out_streams: Vec<media.core.StreamInfo> = Vec.with_capacity(out_count)
+    let chains: Vec<BsfChain> = Vec.with_capacity(out_count)
+    let src_tbs: Vec<media.core.Rational> = Vec.with_capacity(out_count)
+    let dst_tbs: Vec<media.core.Rational> = Vec.with_capacity(out_count)
+    let opus_to_mkv: Vec<bool> = Vec.with_capacity(out_count)
+    let target_is_mkv = target_format is .Matroska | .Webm
+    let all_positive_dst_tb = true
+
+    for out_idx in 0..out_count {
+        let src_idx = selected[out_idx].to_u64()
+        let src_stream = src_info.streams[src_idx]
+        src_to_out[src_idx].push(out_idx)
+
+        let stage_specs: Vec<BitstreamFilterSpec> = []
+        for b in 0..options.bsfs.len() {
+            if options.bsfs[b].0 == out_idx.to_u32() {
+                stage_specs.push(options.bsfs[b].1.clone())
+            }
+        }
+        let chain = BsfChain.init(src_stream, stage_specs, limits)?
+        let out_stream = src_stream.clone()
+        out_stream.index = out_idx.to_u32()
+        if chain.output_extradata() is .Some(ed) {
+            out_stream.extradata = move ed
+        }
+
+        let sd_res = filter_side_data_for_target(out_stream.side_data, caps, policy)?
+        out_stream.side_data = move sd_res.0
+        report.side_data_preserved += sd_res.1
+        report.side_data_dropped += sd_res.2
+
+        let dst_tb = if out_idx < options.dst_time_bases.len() && options.dst_time_bases[out_idx].is_positive() {
+            options.dst_time_bases[out_idx]
+        } else {
+            choose_target_time_base(src_info.format, target_format, src_stream)
+        }
+        if !dst_tb.is_positive() {
+            all_positive_dst_tb = false
+        }
+        out_stream.start_time = rescale_opt_ts(out_stream.start_time, src_stream.time_base, dst_tb, .NearHalfUp)?
+        out_stream.duration = rescale_opt_ts(out_stream.duration, src_stream.time_base, dst_tb, .NearHalfUp)?
+        out_stream.time_base = dst_tb
+        if !options.copy_tags {
+            out_stream.tags = []
+        }
+
+        src_tbs.push(src_stream.time_base)
+        dst_tbs.push(dst_tb)
+        opus_to_mkv.push(target_is_mkv && (src_stream.codec is .Opus))
+        out_streams.push(move out_stream)
+        chains.push(move chain)
+    }
+
+    let c_sd = filter_side_data_for_target(src_info.side_data, caps, policy)?
+    report.side_data_preserved += c_sd.1
+    report.side_data_dropped += c_sd.2
+
+    let out_info = media.container.Info {
+        format: target_format
+        format_name: container_name(target_format).clone()
+        mime_type: container_mime(target_format).clone()
+        duration_us: src_info.duration_us
+        start_time_us: src_info.start_time_us
+        bit_rate: src_info.bit_rate
+        seekable: src_info.seekable
+        streams: move out_streams
+        chapters: if options.copy_chapters { src_info.chapters.clone() } else { [] }
+        tags: if options.copy_tags { src_info.tags.clone() } else { [] }
+        attachments: if options.copy_attachments { src_info.attachments.clone() } else { [] }
+        side_data: move c_sd.0
+    }
+    media.container.validate_info(out_info, limits)?
+    muxer.write_header(out_info)?
+
+    let interleaver: Option<media.container.PacketInterleaver> = if options.interleave && out_count > 0 && all_positive_dst_tb {
+        .Some(media.container.PacketInterleaver.new(dst_tbs, options.interleave_max_delay_us, limits)?)
+    } else {
+        .None
+    }
+
+    while demuxer.read_packet()? is .Some(pkt) {
+        report.packets_read += 1
+        media.container.validate_packet(pkt, src_stream_count, limits)?
+        let targets = src_to_out[pkt.stream_index.to_u64()]
+        let t_len = targets.len()
+        if t_len == 0 {
+            continue
+        }
+        if t_len > 1 {
+            for ti in 0..(t_len - 1) {
+                let out_idx = targets[ti]
+                let emitted = chains[out_idx].filter_packet(pkt.clone())?
+                for ep in move emitted {
+                    pstm_emit_packet(
+                        mut muxer, mut interleaver, mut report, move ep, out_idx.to_u32(),
+                        src_tbs[out_idx], dst_tbs[out_idx], opus_to_mkv[out_idx], caps, policy, limits,
+                    )?
+                }
+            }
+        }
+        let last_idx = targets[t_len - 1]
+        let emitted_last = chains[last_idx].filter_packet(move pkt)?
+        for ep in move emitted_last {
+            pstm_emit_packet(
+                mut muxer, mut interleaver, mut report, move ep, last_idx.to_u32(),
+                src_tbs[last_idx], dst_tbs[last_idx], opus_to_mkv[last_idx], caps, policy, limits,
+            )?
+        }
+    }
+
+    for out_idx in 0..out_count {
+        let flushed = chains[out_idx].flush()?
+        for ep in move flushed {
+            pstm_emit_packet(
+                mut muxer, mut interleaver, mut report, move ep, out_idx.to_u32(),
+                src_tbs[out_idx], dst_tbs[out_idx], opus_to_mkv[out_idx], caps, policy, limits,
+            )?
+        }
+    }
+
+    if move std.mem.replace(mut interleaver, .None) is .Some(il) {
+        let drained = il.flush()
+        for dp in move drained {
+            report.payload_bytes += dp.data.len()
+            muxer.write_packet(dp)?
+            report.packets_written += 1
+        }
+    }
+
+    muxer.write_trailer()?
+    report.bytes_written = muxer.bytes_written()
+    report
+}
+
+/// Streams a media container from `media.io.Source` to `media.io.Sink` in bounded RAM without
+/// buffering the entire file.
+///
+/// When `in_fmt` is `.None`, probes at most 64 KiB from `Source` (rewinding on seekable sources,
+/// or replaying the probed prefix transparently on non-seekable pipes). Fails `.Unsupported` if
+/// either the input or output container lacks a true streaming implementation or if critical
+/// `SideData` cannot be preserved under `SideDataPolicy.StrictPreserve`.
+pub fn stream_remux(
+    in_fmt: Option<media.core.ContainerId>,
+    out_fmt: media.core.ContainerId,
+    options: StreamRemuxOptions,
+) -> StreamRemuxReport needs { media.io.Source, media.io.Sink } fails { media.core.Error } {
+    match in_fmt {
+        .Some(fmt) => pstm_remux_as(fmt, out_fmt, options)?
+        .None => {
+            if pstm_source_seekable()? {
+                let probed = media.container.probe_source(options.limits)?
+                pstm_remux_as(probed.container, out_fmt, options)?
+            } else {
+                let start_pos = media.io.Source.position()
+                let prefix = pstm_read_probe_prefix(options.limits)?
+                let probed = media.container.probe_bytes(prefix)
+                let state = std.sync.Shared.new_mutex<PstmPrefixState>(PstmPrefixState {
+                    prefix: move prefix
+                    cursor: 0
+                    pos: start_pos
+                })
+                defer std.sync.Shared.release_mutex(move state)
+                provide { Source.PstmPrefix(state) } {
+                    pstm_remux_as(probed.container, out_fmt, options)?
+                }
+            }
+        }
+    }
+}
+
+priv fn pstm_inspect_audio_as(
+    resolved_in: media.core.ContainerId,
+    limits: media.core.Limits,
+) -> AudioReport needs { media.io.Source } fails { media.core.Error } {
+    if !media.container.can_stream_demux(resolved_in) {
+        fail .Unsupported
+    }
+    let demuxer = media.container.AnyStreamDemuxer.open_as(
+        resolved_in,
+        media.container.DemuxOptions { limits: limits.clone(), build_index: false },
+    )?
+    let info: media.container.Info = demuxer.info().to_owned()
+    let report = inspect_audio(info, limits)?
+    let target_opt: Option<media.core.StreamInfo> = for i in 0..info.streams.len() {
+        if info.streams[i].kind is .Audio {
+            break .Some(info.streams[i].clone())
+        }
+    } else {
+        .None
+    }
+    let .Some(target) = move target_opt else {
+        return report
+    }
+    if !can_decode_audio(target.codec) {
+        push_warning(mut report.warnings, "loudness skipped: audio codec decoder unsupported", limits)
+        return report
+    }
+    let dec = try {
+        AnyAudioDecoder.from_stream_for_container(
+            target,
+            info.format,
+            media.audio.DecodeConfig { limits: limits.clone() },
+        )?
+    } catch {
+        media.core.Error.Unsupported => {
+            push_warning(mut report.warnings, "loudness skipped: audio decoder configuration unsupported", limits)
+            return report
+        }
+        media.core.Error.LimitExceeded => {
+            push_warning(mut report.warnings, "loudness skipped: audio stream exceeds limits", limits)
+            return report
+        }
+        e => fail e
+    }
+    let meter_opt: Option<media.resample.LoudnessMeter> = .None
+    let meter_sr: u32 = 0
+    let meter_layout = media.core.ChannelLayout.Mono
+    let total_samples: u64 = 0
+    let pkt_count: u64 = 0
+    let run_res: Result<(), media.core.Error> = try {
+        while demuxer.read_packet()? is .Some(pkt) {
+            if pkt_count >= limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            pkt_count += 1
+            if pkt.stream_index != target.index {
+                continue
+            }
+            let frames = dec.decode_packet(pkt)?
+            // Bound each decoded packet's transient planar buffer by `limits.max_output_bytes`
+            // without accumulating a multi-GB lifetime byte cap.
+            let frame_pcm_bytes: u64 = 0
+            feed_loudness_frames(
+                move frames, mut meter_opt, mut meter_sr, mut meter_layout,
+                mut total_samples, mut frame_pcm_bytes, limits,
+            )?
+        }
+        let flushed = dec.flush()?
+        let flush_pcm_bytes: u64 = 0
+        feed_loudness_frames(
+            move flushed, mut meter_opt, mut meter_sr, mut meter_layout,
+            mut total_samples, mut flush_pcm_bytes, limits,
+        )?
+    }
+    match move run_res {
+        .Ok(_) => {
+            if total_samples > 0 && meter_opt is .Some(meter) {
+                report.loudness = .Some(summarize_loudness_meter(meter, meter_sr, meter_layout, total_samples))
+            }
+        }
+        .Err(.Unsupported) => {
+            push_warning(mut report.warnings, "loudness skipped: unsupported audio frame or layout", limits)
+        }
+        .Err(.LimitExceeded) => {
+            push_warning(mut report.warnings, "loudness skipped: decoded audio exceeds safety limits", limits)
+        }
+        .Err(e) => fail e
+    }
+    report
+}
+
+/// Low-RAM streaming audio metadata and ITU-R BS.1770 / EBU R128 loudness inspection over
+/// `media.io.Source`. Returns the same `AudioReport` type as `inspect_audio_demuxer`.
+///
+/// When `in_fmt` is `.None`, probes at most 64 KiB from `Source` (rewinding when seekable, or
+/// replaying the probed prefix via a wrapper layer when non-seekable).
+pub fn stream_inspect_audio(
+    in_fmt: Option<media.core.ContainerId>,
+    limits: media.core.Limits,
+) -> AudioReport needs { media.io.Source } fails { media.core.Error } {
+    match in_fmt {
+        .Some(fmt) => pstm_inspect_audio_as(fmt, limits)?
+        .None => {
+            if pstm_source_seekable()? {
+                let probed = media.container.probe_source(limits)?
+                pstm_inspect_audio_as(probed.container, limits)?
+            } else {
+                let start_pos = media.io.Source.position()
+                let prefix = pstm_read_probe_prefix(limits)?
+                let probed = media.container.probe_bytes(prefix)
+                let state = std.sync.Shared.new_mutex<PstmPrefixState>(PstmPrefixState {
+                    prefix: move prefix
+                    cursor: 0
+                    pos: start_pos
+                })
+                defer std.sync.Shared.release_mutex(move state)
+                provide { Source.PstmPrefix(state) } {
+                    pstm_inspect_audio_as(probed.container, limits)?
+                }
+            }
+        }
+    }
+}

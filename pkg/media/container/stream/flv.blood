@@ -1,0 +1,434 @@
+/// True bounded-RAM tag-by-tag streaming FLV (Flash Video v1) and Enhanced RTMP v2 demuxer
+/// and muxer over `media.io.{Source,Sink}` (`caps: []`, zero `unsafe`).
+namespace media.container
+
+/// Bounded-RAM streaming FLV / Enhanced RTMP v2 demuxer backed by `media.io.Source`.
+pub struct StreamFlvDemuxer {
+    priv options: DemuxOptions
+    priv reader: media.io.BufferedReader
+    priv header: FlvHeader
+    priv state: FlvScanState
+    priv unwrap: FlvTsUnwrapper = FlvTsUnwrapper {}
+    priv meta: Info
+    /// Maps internal `FlvScanState.slots` index -> deterministic `meta.streams` index.
+    priv slot_to_stream: Vec<u32>
+    priv pending: std.VecDeque<media.core.Packet>
+    priv eof: bool = false
+    priv expect_prev_size: bool = false
+}
+
+/// Rebuilds `meta` and `slot_to_stream` from `state.slots` and `state.meta` in deterministic order
+/// (Video ascending `track_id`, then Audio ascending `track_id`), matching `FlvDemuxer`.
+priv fn cstm_flv_refresh_meta(
+    state: FlvScanState,
+    file_size: Option<u64>,
+    limits: media.core.Limits,
+    mut meta: Info,
+    mut slot_to_stream: Vec<u32>,
+) fails { media.core.Error } {
+    let n = state.slots.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by { a, b => flv_cmp_slot(state.slots[a], state.slots[b]) }
+    slot_to_stream.clear()
+    for _ in 0..n {
+        slot_to_stream.push(0)
+    }
+    let streams: Vec<media.core.StreamInfo> = Vec.with_capacity(n)
+    for new_i in 0..n {
+        let old_i = order[new_i]
+        slot_to_stream[old_i] = new_i.to_u32()
+        let s = state.slots[old_i].stream.clone()
+        s.index = new_i.to_u32()
+        validate_stream_info(s, limits)?
+        streams.push(move s)
+    }
+    meta.streams = move streams
+    meta.duration_us = state.meta.duration_us
+    meta.tags = state.meta.tags.clone()
+    let sz = file_size ?? 0
+    meta.bit_rate = flv_compute_total_bitrate(sz, meta.duration_us, state.meta.video_bit_rate, state.meta.audio_bit_rate)
+}
+
+/// Reads and dispatches one FLV tag from `reader` into `state` + `pending`.
+/// Returns `false` at clean EOF.
+priv fn cstm_flv_read_one_tag(
+    mut reader: media.io.BufferedReader,
+    mut expect_prev_size: bool,
+    mut unwrap: FlvTsUnwrapper,
+    mut state: FlvScanState,
+    slot_to_stream: [u32],
+    limits: media.core.Limits,
+    mut pending: std.VecDeque<media.core.Packet>,
+) -> bool needs { media.io.Source } fails { media.core.Error } {
+    if expect_prev_size {
+        let prev = std.bytes.Bytes.with_capacity(4)
+        let ok_prev = cstm_read_exact_or_eof(mut reader, 4, 4, mut prev)?
+        if !ok_prev {
+            return false
+        }
+        expect_prev_size = false
+    }
+    let tag_pos = reader.position()
+    let thdr = std.bytes.Bytes.with_capacity(FLV_TAG_HEADER_LEN)
+    let ok = cstm_read_exact_or_eof(mut reader, FLV_TAG_HEADER_LEN, FLV_TAG_HEADER_LEN, mut thdr)?
+    if !ok {
+        return false
+    }
+    let tv = thdr.view_of()
+    let type_byte = tv[0]
+    if (type_byte & FLV_TAG_FILTER_BIT) != 0 {
+        fail .Unsupported
+    }
+    let tag_type = type_byte & 0x1F
+    let data_size = std.bytes.load_u24_be(tv, 1).to_u64()
+    let ts_lo = std.bytes.load_u24_be(tv, 4)
+    let ts_hi = tv[7].to_u32()
+    let raw_ts = ts_lo | (ts_hi << 24)
+    let ts_ms = flv_unwrap_ts(mut unwrap, raw_ts)?
+    let buf_lim = limits.max_output_bytes
+
+    if tag_type == FLV_TAG_SCRIPT {
+        let cap = cstm_min_u64(limits.max_side_data_bytes, buf_lim)
+        let body = cstm_read_exact_vec(mut reader, data_size, cap)?
+        flv_handle_script_tag(body, mut state)?
+    } else if tag_type == FLV_TAG_AUDIO {
+        let cap = cstm_min_u64(limits.max_packet_bytes, buf_lim)
+        let body = cstm_read_exact_vec(mut reader, data_size, cap)?
+        state.packets.clear()
+        flv_handle_audio_tag(body, tag_pos, 0, data_size, ts_ms, mut state)?
+        cstm_flv_emit_refs(body, state.packets, slot_to_stream, limits, mut pending)?
+        state.packets.clear()
+    } else if tag_type == FLV_TAG_VIDEO {
+        let cap = cstm_min_u64(limits.max_packet_bytes, buf_lim)
+        let body = cstm_read_exact_vec(mut reader, data_size, cap)?
+        state.packets.clear()
+        flv_handle_video_tag(body, tag_pos, 0, data_size, ts_ms, mut state)?
+        cstm_flv_emit_refs(body, state.packets, slot_to_stream, limits, mut pending)?
+        state.packets.clear()
+    } else {
+        cstm_skip_bounded(mut reader, false, data_size, buf_lim)?
+    }
+    expect_prev_size = true
+    true
+}
+
+priv fn cstm_flv_emit_refs(
+    body: [u8],
+    refs: [FlvPacketRef],
+    slot_to_stream: [u32],
+    limits: media.core.Limits,
+    mut pending: std.VecDeque<media.core.Packet>,
+) fails { media.core.Error } {
+    for i in 0..refs.len() {
+        let pref = refs[i]
+        let plen = pref.payload_len.to_u64()
+        media.core.check_byte_limit(plen, limits.max_packet_bytes)?
+        if pref.payload_offset > body.len() || plen > body.len() - pref.payload_offset {
+            fail .Truncated
+        }
+        let sidx = if pref.slot_index.to_u64() < slot_to_stream.len() {
+            slot_to_stream[pref.slot_index.to_u64()]
+        } else {
+            pref.slot_index
+        }
+        let payload = cstm_copy_bytes(body[pref.payload_offset..(pref.payload_offset + plen)])
+        pending.push_back(media.core.Packet {
+            stream_index: sidx
+            timing: media.core.Timestamp {
+                pts: .Some(pref.pts_ms)
+                dts: .Some(pref.dts_ms)
+                duration: .None
+                time_base: FLV_TIME_BASE_MS
+            }
+            pos: .Some(pref.tag_pos)
+            keyframe: pref.is_keyframe
+            corrupt: false
+            discard: false
+            data: move payload
+            side_data: []
+        })
+    }
+}
+
+/// Opens a `StreamFlvDemuxer` from the ambient `media.io.Source` (works on non-seekable pipes).
+pub fn StreamFlvDemuxer.open(options: DemuxOptions) -> StreamFlvDemuxer needs { media.io.Source } fails { media.core.Error } {
+    let lim = options.limits
+    let reader = cstm_make_reader(lim)?
+    let file_size = media.io.Source.size()
+    let fhdr_buf = std.bytes.Bytes.with_capacity(FLV_HEADER_LEN)
+    let ok = cstm_read_exact_or_eof(mut reader, FLV_HEADER_LEN, FLV_HEADER_LEN, mut fhdr_buf)?
+    if !ok {
+        fail .Truncated
+    }
+    let header = flv_parse_header(fhdr_buf.view_of())?
+    let extra_hdr = header.data_offset.to_u64() - FLV_HEADER_LEN
+    if extra_hdr > 0 {
+        cstm_skip_bounded(mut reader, false, extra_hdr, cstm_min_u64(lim.max_probe_bytes, lim.max_output_bytes))?
+    }
+    let prev0 = std.bytes.Bytes.with_capacity(4)
+    let ok0 = cstm_read_exact_or_eof(mut reader, 4, 4, mut prev0)?
+    if !ok0 {
+        fail .Truncated
+    }
+
+    let state = FlvScanState {
+        slots: []
+        packets: []
+        meta: FlvMetaSummary { keyframes: [], tags: [] }
+        limits: lim.clone()
+        read_tags: options.read_tags
+    }
+    let unwrap = FlvTsUnwrapper {}
+    let raw_pending: std.VecDeque<media.core.Packet> = std.VecDeque.new()
+    let empty_map: Vec<u32> = []
+    let expect_prev = false
+    let eof = false
+
+    // Read leading tags until `onMetaData` / `SequenceStart` and expected tracks are discovered
+    // (stopping within `min(max_probe_bytes, max_output_bytes)` and buffering at most initial packets).
+    if lim.max_output_bytes == 0 {
+        fail .LimitExceeded
+    }
+    let probe_budget = cstm_min_u64(lim.max_probe_bytes, lim.max_output_bytes)
+    let probe_start = reader.position()
+    let tags_probed: u64 = 0
+    while tags_probed < 32 && reader.position() - probe_start < probe_budget {
+        let saw_v = false
+        let saw_a = false
+        for i in 0..state.slots.len() {
+            if state.slots[i].kind == .Video { saw_v = true }
+            if state.slots[i].kind == .Audio { saw_a = true }
+        }
+        let need_v = header.has_video() && !saw_v
+        let need_a = header.has_audio() && !saw_a
+        if !raw_pending.is_empty() && !need_v && !need_a {
+            break
+        }
+        let got = cstm_flv_read_one_tag(
+            mut reader, mut expect_prev, mut unwrap, mut state, empty_map, lim, mut raw_pending,
+        )?
+        if !got {
+            eof = true
+            break
+        }
+        tags_probed += 1
+        // After the first media packet on a single-stream file, stop probing immediately.
+        if !raw_pending.is_empty() && !header.has_video() && !header.has_audio() {
+            break
+        }
+    }
+
+    flv_apply_meta_to_slots(mut state)?
+    let meta = Info.new(.Flv, "flv", "video/x-flv")
+    meta.seekable = false
+    let slot_to_stream: Vec<u32> = []
+    cstm_flv_refresh_meta(state, file_size, lim, mut meta, mut slot_to_stream)?
+    // Remap any probe-buffered packets to their deterministic stream indices.
+    let pending: std.VecDeque<media.core.Packet> = std.VecDeque.new()
+    while raw_pending.pop_front() is .Some(pkt) {
+        let old = pkt.stream_index.to_u64()
+        if old < slot_to_stream.len() {
+            pkt.stream_index = slot_to_stream[old]
+        }
+        pending.push_back(move pkt)
+    }
+
+    StreamFlvDemuxer {
+        options: options.clone()
+        reader: move reader
+        header
+        state: move state
+        unwrap
+        meta: move meta
+        slot_to_stream: move slot_to_stream
+        pending: move pending
+        eof
+        expect_prev_size: expect_prev
+    }
+}
+
+/// Borrows the parsed container metadata and stream catalog.
+pub fn StreamFlvDemuxer.info(d: StreamFlvDemuxer) -> view Info { d.meta }
+
+/// Reads the next audio/video packet tag from `media.io.Source`, returning `.None` at clean EOF.
+pub fn StreamFlvDemuxer.read_packet(mut d: StreamFlvDemuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    loop {
+        if d.pending.pop_front() is .Some(pkt) {
+            return .Some(move pkt)
+        }
+        if d.eof {
+            return .None
+        }
+        let prev_slots = d.state.slots.len()
+        let got = cstm_flv_read_one_tag(
+            mut d.reader,
+            mut d.expect_prev_size,
+            mut d.unwrap,
+            mut d.state,
+            d.slot_to_stream,
+            d.options.limits,
+            mut d.pending,
+        )?
+        if d.state.slots.len() > prev_slots {
+            // Append identity-mapped stream slots for any track discovered mid-stream so existing
+            // emitted `stream_index` values remain stable.
+            for s_i in prev_slots..d.state.slots.len() {
+                let new_idx = d.meta.streams.len().to_u32()
+                let s = d.state.slots[s_i].stream.clone()
+                s.index = new_idx
+                validate_stream_info(s, d.options.limits)?
+                d.meta.streams.push(move s)
+                d.slot_to_stream.push(new_idx)
+            }
+        }
+        if !got {
+            d.eof = true
+            return .None
+        }
+    }
+}
+
+/// Streaming FLV does not build a full-file seek table; seeking fails with `.Unsupported`.
+pub fn StreamFlvDemuxer.seek(
+    mut _d: StreamFlvDemuxer,
+    _stream_index: Option<u32>,
+    _timestamp: i64,
+    _flags: SeekFlags,
+) fails { media.core.Error } {
+    fail .Unsupported
+}
+
+/// Bounded-RAM tag-by-tag streaming FLV / Enhanced RTMP v2 muxer backed by `media.io.Sink`.
+pub struct StreamFlvMuxer {
+    priv inner: FlvMuxer
+    priv seekable: bool = false
+    priv meta_tag_pos: u64 = 0
+    priv meta_payload_len: u64 = 0
+    priv bytes_written: u64 = 0
+}
+
+/// Creates a `StreamFlvMuxer` configured with `options`.
+pub fn StreamFlvMuxer.from_options(options: MuxOptions) -> StreamFlvMuxer fails { media.core.Error } {
+    StreamFlvMuxer { inner: FlvMuxer.from_options(options)? }
+}
+
+/// Total bytes emitted to `media.io.Sink` so far.
+pub fn StreamFlvMuxer.bytes_written(m: StreamFlvMuxer) -> u64 { m.bytes_written }
+
+/// Builds a fixed-shape `onMetaData` payload (without a variable-length `keyframes` array) so
+/// streaming writes stay O(1) RAM and seekable `write_trailer` can patch it cleanly in place.
+priv fn cstm_flv_build_stream_metadata(inner: FlvMuxer, total_size: u64) -> Vec<u8> fails { media.core.Error } {
+    let entries: Vec<FlvAmfProperty> = []
+    let dur_sec: f64 = match inner.declared_duration_us {
+        .Some(du) => du.to_f64() / 1_000_000.0
+        .None => if inner.has_packets && inner.max_ts_ms > 0 { inner.max_ts_ms.to_f64() / 1_000.0 } else { 0.0 }
+    }
+    entries.push(FlvAmfProperty.new("duration", .Number(dur_sec)))
+    if inner.video_stream_idx is .Some(vi_u32) {
+        let vs = inner.streams[vi_u32.to_u64()]
+        if vs.width > 0 { entries.push(FlvAmfProperty.new("width", .Number(vs.width.to_f64()))) }
+        if vs.height > 0 { entries.push(FlvAmfProperty.new("height", .Number(vs.height.to_f64()))) }
+        let vbr_kbps: f64 = match vs.bit_rate { .Some(b) => b.to_f64() / 1_000.0, .None => 0.0 }
+        entries.push(FlvAmfProperty.new("videodatarate", .Number(vbr_kbps)))
+        if vs.frame_rate.is_positive() {
+            entries.push(FlvAmfProperty.new("framerate", .Number(vs.frame_rate.to_f64())))
+        }
+        let vcid: f64 = if vs.is_enhanced { vs.fourcc.to_f64() } else { vs.legacy_id.to_f64() }
+        entries.push(FlvAmfProperty.new("videocodecid", .Number(vcid)))
+    }
+    if inner.audio_stream_idx is .Some(ai_u32) {
+        let aus = inner.streams[ai_u32.to_u64()]
+        let abr_kbps: f64 = match aus.bit_rate { .Some(b) => b.to_f64() / 1_000.0, .None => 0.0 }
+        entries.push(FlvAmfProperty.new("audiodatarate", .Number(abr_kbps)))
+        if aus.sample_rate > 0 {
+            entries.push(FlvAmfProperty.new("audiosamplerate", .Number(aus.sample_rate.to_f64())))
+        }
+        entries.push(FlvAmfProperty.new("audiosamplesize", .Number(aus.sample_size.to_f64())))
+        entries.push(FlvAmfProperty.new("stereo", .Boolean(aus.channels == 2)))
+        let acid: f64 = if aus.is_enhanced { aus.fourcc.to_f64() } else { aus.legacy_id.to_f64() }
+        entries.push(FlvAmfProperty.new("audiocodecid", .Number(acid)))
+    }
+    entries.push(FlvAmfProperty.new("hasVideo", .Boolean(inner.has_video)))
+    entries.push(FlvAmfProperty.new("hasAudio", .Boolean(inner.has_audio)))
+    entries.push(FlvAmfProperty.new("hasMetadata", .Boolean(true)))
+    entries.push(FlvAmfProperty.new("hasKeyframes", .Boolean(false)))
+    entries.push(FlvAmfProperty.new("canSeekToEnd", .Boolean(inner.last_video_key)))
+    entries.push(FlvAmfProperty.new("filesize", .Number(total_size.to_f64())))
+    entries.push(FlvAmfProperty.new("videosize", .Number(inner.video_bytes.to_f64())))
+    entries.push(FlvAmfProperty.new("audiosize", .Number(inner.audio_bytes.to_f64())))
+    let last_ts: f64 = if inner.has_packets { inner.max_ts_ms.to_f64() / 1_000.0 } else { 0.0 }
+    entries.push(FlvAmfProperty.new("lasttimestamp", .Number(last_ts)))
+    for ti in 0..inner.tags.len() {
+        entries.push(FlvAmfProperty.new(inner.tags[ti].key, .String(inner.tags[ti].value.clone())))
+    }
+    let hint = if entries.len() > std.u32.MAX.to_u64() { std.u32.MAX } else { entries.len().to_u32() }
+    flv_amf_write_pair("onMetaData", .EcmaArray { hint_count: hint, entries: move entries }, inner.options.limits)?
+}
+
+/// Writes the 9-byte FLV header, `onMetaData` script tag, and initial `SequenceStart` tags to `Sink`.
+pub fn StreamFlvMuxer.write_header(mut m: StreamFlvMuxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_header(info)?
+    let seekable = cstm_sink_seekable_at_zero()?
+    let meta_body = cstm_flv_build_stream_metadata(m.inner, 0)?
+    if meta_body.len() > FLV_MAX_TAG_DATA {
+        fail .LimitExceeded
+    }
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_bytes(b"FLV")
+    hdr.push_byte(1)
+    let hdr_flags: u8 = (if m.inner.has_audio { FLV_FLAG_AUDIO } else { 0 })
+        | (if m.inner.has_video { FLV_FLAG_VIDEO } else { 0 })
+    hdr.push_byte(hdr_flags)
+    hdr.push_u32_be(FLV_HEADER_LEN.to_u32())
+    hdr.push_u32_be(0)
+    m.meta_tag_pos = hdr.len()
+    m.meta_payload_len = meta_body.len()
+    flv_mux_append_tag(mut hdr, FLV_TAG_SCRIPT, 0, meta_body, m.inner.options.limits.max_output_bytes)?
+    cstm_write_to_sink(hdr.view_of(), mut m.bytes_written)?
+    cstm_drain_to_sink(mut m.inner.media_buf, mut m.bytes_written)?
+    m.seekable = seekable
+}
+
+/// Encodes one packet as an FLV / Enhanced RTMP tag and writes it directly to `media.io.Sink`.
+pub fn StreamFlvMuxer.write_packet(mut m: StreamFlvMuxer, packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_packet(packet)?
+    m.inner.keyframes.clear()
+    cstm_drain_to_sink(mut m.inner.media_buf, mut m.bytes_written)?
+}
+
+/// Flushes the ambient `media.io.Sink`.
+pub fn StreamFlvMuxer.flush(mut m: StreamFlvMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.flush()?
+    media.io.Sink.flush()?
+}
+
+/// Emits the legacy AVC end-of-sequence marker (when applicable), patches `onMetaData` in place
+/// if `Sink` is seekable, and flushes `Sink`.
+pub fn StreamFlvMuxer.write_trailer(mut m: StreamFlvMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    if m.inner.state != FLV_MUX_STARTED {
+        fail .InvalidArgument
+    }
+    if m.inner.video_stream_idx is .Some(vi_u32) {
+        let vi = vi_u32.to_u64()
+        if !m.inner.streams[vi].is_enhanced && m.inner.streams[vi].legacy_id == 7 && m.inner.has_packets {
+            let eos_ts = (m.inner.streams[vi].last_dts_ms.to_u64() & 0xFFFF_FFFF).to_u32()
+            let eos: [u8; 5] = [0x17, 0x02, 0x00, 0x00, 0x00]
+            flv_mux_append_tag(mut m.inner.media_buf, FLV_TAG_VIDEO, eos_ts, eos, m.inner.options.limits.max_output_bytes)?
+            cstm_drain_to_sink(mut m.inner.media_buf, mut m.bytes_written)?
+        }
+    }
+    if m.seekable {
+        let final_meta = cstm_flv_build_stream_metadata(m.inner, m.bytes_written)?
+        if final_meta.len() == m.meta_payload_len {
+            cstm_patch_sink(m.meta_tag_pos + FLV_TAG_HEADER_LEN, final_meta)?
+        }
+        m.inner.state = FLV_MUX_FINISHED
+        cstm_finish_sink_seek(m.bytes_written)?
+    } else {
+        m.inner.state = FLV_MUX_FINISHED
+        media.io.Sink.flush()?
+    }
+}

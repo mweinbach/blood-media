@@ -1,0 +1,1254 @@
+/// Comprehensive tests for `media.container` streaming demuxers, muxers, `probe_source`,
+/// `AnyStreamDemuxer`/`AnyStreamMuxer`, and `StreamDemuxer.Any`/`StreamMuxer.Any` layers:
+/// - round-trip & byte/packet parity vs in-memory `AnyDemuxer`/`AnyMuxer`
+/// - non-seekable pipes, unknown-size sources, and 1-byte / prime short-read chunking
+/// - `> 4 GiB` (5 GiB) virtual `Source` tests for RF64 (`ds64`) and MP4 (`co64`, `moov` at EOF)
+///   with tight `max_output_bytes` / `max_packet_bytes`
+/// - multi-packet streaming beyond `max_output_bytes` (proving O(1)/bounded buffering)
+/// - `copy_stream` layer integration with `Shared.release_mutex`
+/// - empty, 1-byte, prefix-truncation, malformed magic, hostile `Limits`, and `@derive(Copy)` size
+/// - seeded `std.Tape` fuzzing across all 12 streaming demuxers
+namespace media.container
+
+priv fn cstm_t_ok_err(err: media.core.Error) -> bool {
+    match err {
+        .Truncated | .Malformed | .Unsupported | .LimitExceeded | .InvalidArgument | .ChecksumMismatch => true
+        .Eof | .Again | .BufferTooSmall | .NotFound | .Io | .Canceled => false
+    }
+}
+
+priv fn cstm_t_cell(v: u64) -> std.cell.Cell<u64> {
+    std.cell.Cell.new<u64>(v)
+}
+
+/// Counting wrapper `Source` that records total bytes returned by `read_some`.
+priv layer Source.CstmTCount(counter: std.sync.Shared<std.sync.Mutex<u64>>): media.io.Source needs { media.io.Source } {
+    fn read_some(max_bytes: u64, mut into: std.bytes.Bytes) -> u64 fails { media.core.Error } {
+        let got = media.io.Source.read_some(max_bytes, mut into)?
+        counter.with_mutex { c => c += got }
+        got
+    }
+    ..
+}
+
+/// Virtual `media.io.Source` simulating a `> 4 GiB` file with an explicit header prefix and an
+/// optional trailer suffix (e.g. MP4 `moov` at EOF), generating deterministic pattern bytes in
+/// between without allocating gigabytes.
+priv layer Source.CstmTHuge(
+    header: Vec<u8>,
+    trailer: Vec<u8>,
+    total_size: u64,
+    max_single_read: u64,
+): media.io.Source {
+    let pos: std.cell.Cell<u64> = cstm_t_cell(0)
+    fn read_some(max_bytes: u64, mut into: std.bytes.Bytes) -> u64 fails { media.core.Error } {
+        let cur = pos.get()
+        if max_bytes == 0 || cur >= total_size {
+            return 0
+        }
+        let avail = total_size - cur
+        let cap1 = if max_bytes < avail { max_bytes } else { avail }
+        let take = if cap1 < max_single_read { cap1 } else { max_single_read }
+        let trailer_start = total_size - trailer.len()
+        for i in 0..take {
+            let at = cur + i
+            if at < header.len() {
+                into.push_byte(header[at])
+            } else if at >= trailer_start {
+                into.push_byte(trailer[at - trailer_start])
+            } else {
+                into.push_byte((((at >> 24) ^ (at >> 8) ^ at) & 0xFF).to_u8())
+            }
+        }
+        pos.set(cur + take)
+        take
+    }
+    fn seek(anchor: media.io.SeekFrom) -> u64 fails { media.core.Error } {
+        let next = media.io.resolve_seek(anchor, pos.get(), total_size, total_size)?
+        pos.set(next)
+        next
+    }
+    fn size() -> Option<u64> {
+        .Some(total_size)
+    }
+    fn position() -> u64 {
+        pos.get()
+    }
+}
+
+/// Discarding `media.io.Sink` (optionally seekable) that tracks total bytes written without
+/// storing them, used to test streaming output well above `Limits.max_output_bytes`.
+@derive(Copy)
+priv struct CstmTNullSinkState {
+    pub pos: u64 = 0
+    pub len: u64 = 0
+    pub patches: u64 = 0
+}
+
+priv layer Sink.CstmTNull(
+    state: std.sync.Shared<std.sync.Mutex<CstmTNullSinkState>>,
+    seekable: bool,
+): media.io.Sink {
+    fn write_all(bytes: [u8]) fails { media.core.Error } {
+        state.with_mutex { s =>
+            if s.pos < s.len {
+                s.patches += 1
+            }
+            s.pos += bytes.len()
+            if s.pos > s.len {
+                s.len = s.pos
+            }
+        }
+    }
+    fn seek(pos: media.io.SeekFrom) -> u64 fails { media.core.Error } {
+        if !seekable {
+            fail .Unsupported
+        }
+        state.with_mutex { s =>
+            let next = media.io.resolve_seek(pos, s.pos, s.len, std.u64.MAX)?
+            s.pos = next
+            next
+        }
+    }
+    fn flush() {}
+}
+
+priv fn cstm_t_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(len)
+    for i in 0..len {
+        out.push(((i * 37 + seed.to_u64() * 13 + 7) & 0xFF).to_u8())
+    }
+    out
+}
+
+priv fn cstm_t_mem_mux(
+    fmt: media.core.ContainerId,
+    info: Info,
+    pkts: [media.core.Packet],
+    opts: MuxOptions,
+) -> Vec<u8> fails { media.core.Error } {
+    let m = AnyMuxer.from_format(fmt, opts)?
+    m.write_header(info)?
+    for i in 0..pkts.len() {
+        m.write_packet(pkts[i].clone())?
+    }
+    m.flush()?
+    m.write_trailer()?
+    AnyMuxer.into_bytes(move m)
+}
+
+priv fn cstm_t_mem_demux(
+    fmt: media.core.ContainerId,
+    data: [u8],
+    opts: DemuxOptions,
+) -> (Info, Vec<media.core.Packet>) fails { media.core.Error } {
+    let d = AnyDemuxer.from_bytes_as(fmt, data, opts)?
+    let info: Info = d.info().to_owned()
+    let pkts: Vec<media.core.Packet> = []
+    while d.read_packet()? is .Some(pkt) {
+        pkts.push(move pkt)
+    }
+    (move info, move pkts)
+}
+
+priv fn cstm_t_stream_mux(
+    fmt: media.core.ContainerId,
+    info: Info,
+    pkts: [media.core.Packet],
+    opts: MuxOptions,
+    non_seekable: bool,
+) -> (Vec<u8>, u64) fails { media.core.Error } {
+    provide { media.io.Sink.Memory(.None) } {
+        if non_seekable {
+            provide { media.io.Sink.NonSeekable } {
+                let m = AnyStreamMuxer.from_format(fmt, opts)?
+                m.write_header(info)?
+                for i in 0..pkts.len() {
+                    m.write_packet(pkts[i].clone())?
+                }
+                m.flush()?
+                m.write_trailer()?
+                let bw = m.bytes_written()
+                (media.io.Sink.Memory.take_bytes(), bw)
+            }
+        } else {
+            let m = AnyStreamMuxer.from_format(fmt, opts)?
+            m.write_header(info)?
+            for i in 0..pkts.len() {
+                m.write_packet(pkts[i].clone())?
+            }
+            m.flush()?
+            m.write_trailer()?
+            let bw = m.bytes_written()
+            (media.io.Sink.Memory.take_bytes(), bw)
+        }
+    }
+}
+
+priv fn cstm_t_stream_demux(
+    fmt: media.core.ContainerId,
+    move data: Vec<u8>,
+    opts: DemuxOptions,
+    non_seekable: bool,
+    unknown_size: bool,
+    chunk: u64,
+) -> (Info, Vec<media.core.Packet>) fails { media.core.Error } {
+    provide { media.io.Source.Memory(move data) } {
+        let ch = if chunk == 0 { 65_536 } else { chunk }
+        provide { media.io.Source.Chunked(ch) } {
+            if non_seekable && unknown_size {
+                provide { media.io.Source.NonSeekable } {
+                    provide { media.io.Source.UnknownSize } {
+                        let d = AnyStreamDemuxer.open_as(fmt, opts)?
+                        let info: Info = d.info().to_owned()
+                        let pkts: Vec<media.core.Packet> = []
+                        while d.read_packet()? is .Some(pkt) {
+                            pkts.push(move pkt)
+                        }
+                        (move info, move pkts)
+                    }
+                }
+            } else if non_seekable {
+                provide { media.io.Source.NonSeekable } {
+                    let d = AnyStreamDemuxer.open_as(fmt, opts)?
+                    let info: Info = d.info().to_owned()
+                    let pkts: Vec<media.core.Packet> = []
+                    while d.read_packet()? is .Some(pkt) {
+                        pkts.push(move pkt)
+                    }
+                    (move info, move pkts)
+                }
+            } else {
+                let d = AnyStreamDemuxer.open_as(fmt, opts)?
+                let info: Info = d.info().to_owned()
+                let pkts: Vec<media.core.Packet> = []
+                while d.read_packet()? is .Some(pkt) {
+                    pkts.push(move pkt)
+                }
+                (move info, move pkts)
+            }
+        }
+    }
+}
+
+priv fn cstm_t_assert_pkts_eq(a: [media.core.Packet], b: [media.core.Packet], check_ts: bool) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i].stream_index == b[i].stream_index
+        assert std.bytes.eq(a[i].data, b[i].data)
+        if check_ts {
+            assert a[i].timing.pts == b[i].timing.pts
+            assert a[i].timing.dts == b[i].timing.dts
+        }
+    }
+}
+
+priv fn cstm_t_h264_avcc() -> Vec<u8> {
+    // Minimal syntactically valid avcC (configurationVersion=1, Baseline L1, 4-byte NAL len).
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([1, 0x42, 0x00, 0x0A, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x42, 0x00, 0x0A, 0x01, 0x00, 0x02, 0x68, 0xCE])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cstm_t_avc_info(fmt: media.core.ContainerId, tb_den: i64) -> Info {
+    let info = Info.new(fmt, "test", "application/octet-stream")
+    let st = StreamBuilder.new(0, .Video, .H264)
+        .with_time_base(media.core.Rational { num: 1, den: tb_den })
+        .with_default(true)
+        .with_extradata(cstm_t_h264_avcc())
+        .with_video(media.core.VideoParams {
+            width: 320
+            height: 240
+            format: .Yuv420p
+            frame_rate: media.core.Rational { num: 30, den: 1 }
+        })
+        .finish()
+    info.streams.push(move st)
+    info.tags.push(media.core.Tag { key: "title", value: "StreamTest" })
+    info
+}
+
+priv fn cstm_t_avc_pkts(tb_den: i64, step: i64, count: u64) -> Vec<media.core.Packet> {
+    let out: Vec<media.core.Packet> = []
+    for i in 0..count {
+        let is_kf = (i % 3) == 0
+        let raw = cstm_t_pattern(24 + (i % 7) * 5, (i + 1).to_u8())
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be((raw.len() + 1).to_u32())
+        b.push_byte(if is_kf { 0x65 } else { 0x41 })
+        b.push_bytes(raw)
+        let ts = i.to_i64() * step
+        out.push(media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp {
+                pts: .Some(ts)
+                dts: .Some(ts)
+                duration: .Some(step)
+                time_base: media.core.Rational { num: 1, den: tb_den }
+            }
+            keyframe: is_kf
+            data: std.bytes.Bytes.into_vec(move b)
+            side_data: []
+        })
+    }
+    out
+}
+
+priv fn cstm_t_opus_head() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"OpusHead")
+    b.push_byte(1)
+    b.push_byte(2)
+    b.push_u16_le(312)
+    b.push_u32_le(48_000)
+    b.push_u16_le(0)
+    b.push_byte(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cstm_t_pcm_info(fmt: media.core.ContainerId, sr: u32) -> Info {
+    let info = Info.new(fmt, "wav", "audio/wav")
+    let st = StreamBuilder.new(0, .Audio, .PcmS16Le)
+        .with_time_base(media.core.Rational { num: 1, den: sr.to_i64() })
+        .with_default(true)
+        .with_audio(media.core.AudioParams {
+            sample_rate: sr
+            format: .S16
+            layout: .Stereo
+        })
+        .finish()
+    info.streams.push(move st)
+    info
+}
+
+priv fn cstm_t_concat(pkts: [media.core.Packet]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..pkts.len() {
+        out.push_bytes(pkts[i].data)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "stream: Copy struct sizes, capability predicates, and unsupported errors" {
+    assert std.mem.size_of<CstmMp4BoxHead>() <= 64
+    assert std.mem.size_of<CstmTNullSinkState>() <= 64
+
+    assert can_stream_demux(.Mp4) && can_stream_mux(.Mp4)
+    assert can_stream_demux(.Mov) && can_stream_mux(.Mov)
+    assert can_stream_demux(.M4a) && can_stream_mux(.M4a)
+    assert can_stream_demux(.Fmp4) && can_stream_mux(.Fmp4)
+    assert can_stream_demux(.Matroska) && can_stream_mux(.Matroska)
+    assert can_stream_demux(.Webm) && can_stream_mux(.Webm)
+    assert can_stream_demux(.MpegTs) && can_stream_mux(.MpegTs)
+    assert can_stream_demux(.M2ts) && can_stream_mux(.M2ts)
+    assert can_stream_demux(.Ogg) && can_stream_mux(.Ogg)
+    assert can_stream_demux(.Wav) && can_stream_mux(.Wav)
+    assert can_stream_demux(.Rf64) && can_stream_mux(.Rf64)
+    assert can_stream_demux(.W64) && can_stream_mux(.W64)
+    assert can_stream_demux(.Caf) && !can_stream_mux(.Caf)
+    assert can_stream_demux(.Flv) && can_stream_mux(.Flv)
+    assert can_stream_demux(.Ivf) && can_stream_mux(.Ivf)
+    assert can_stream_demux(.Y4m) && can_stream_mux(.Y4m)
+    assert can_stream_demux(.Flac) && !can_stream_mux(.Flac)
+    assert can_stream_demux(.Mp3) && can_stream_mux(.Mp3)
+    assert can_stream_demux(.Adts) && can_stream_mux(.Adts)
+    assert can_stream_demux(.AnnexB) && can_stream_mux(.AnnexB)
+
+    assert !can_stream_demux(.Unknown) && !can_stream_mux(.Unknown)
+    assert !can_stream_demux(.Mxf) && !can_stream_mux(.Mxf)
+    assert !can_stream_demux(.Asf) && !can_stream_mux(.Asf)
+    assert !can_stream_demux(.Avi) && !can_stream_mux(.Avi)
+
+    assert (try AnyStreamMuxer.from_format(.Mxf, MuxOptions.default())) is .Err(.Unsupported)
+    assert (try AnyStreamMuxer.from_format(.Flac, MuxOptions.default())) is .Err(.Unsupported)
+    assert (try AnyStreamMuxer.from_format(.Caf, MuxOptions.default())) is .Err(.Unsupported)
+    provide { media.io.Source.Memory([]) } {
+        assert (try AnyStreamDemuxer.open_as(.Mxf, DemuxOptions.default())) is .Err(.Unsupported)
+        assert (try AnyStreamDemuxer.open_as(.Unknown, DemuxOptions.default())) is .Err(.Unsupported)
+    }
+}
+
+test "stream: probe_source rewinds seekable sources, bounds reads, and handles non-seekable" {
+    let info = cstm_t_pcm_info(.Wav, 48_000)
+    let pkts: Vec<media.core.Packet> = [media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(32), time_base: media.core.Rational { num: 1, den: 48_000 } }
+        keyframe: true
+        data: cstm_t_pattern(128, 3)
+        side_data: []
+    }]
+    let wav = cstm_t_mem_mux(.Wav, info, pkts, MuxOptions.default())?
+
+    // Seekable probe must rewind to 0 and respect max_probe_bytes.
+    let read_counter = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move read_counter)
+    provide { media.io.Source.Memory(wav.clone()) } {
+        provide { Source.CstmTCount(read_counter) } {
+            let tight = media.core.Limits { max_probe_bytes: 32 }
+            let pr = probe_source(tight)?
+            assert pr.container is .Wav
+            assert pr.score == 100
+            assert pr.is_seekable
+            assert pr.size_bytes == .Some(wav.len())
+            assert media.io.Source.position() == 0
+            assert read_counter.with_mutex { c => c } <= 32
+            // Opening immediately after probe works cleanly from offset 0.
+            let d = AnyStreamDemuxer.open(DemuxOptions.default())?
+            assert d.info().format is .Wav
+            assert d.info().streams.len() == 1
+        }
+    }
+
+    // Non-seekable probe reports is_seekable == false; AnyStreamDemuxer.open fails .Unsupported.
+    provide { media.io.Source.Memory(wav.clone()) } {
+        provide { media.io.Source.NonSeekable } {
+            let pr = probe_source(media.core.Limits.default())?
+            assert pr.container is .Wav
+            assert !pr.is_seekable
+        }
+    }
+    provide { media.io.Source.Memory(wav) } {
+        provide { media.io.Source.NonSeekable } {
+            assert (try AnyStreamDemuxer.open(DemuxOptions.default())) is .Err(.Unsupported)
+        }
+    }
+}
+
+test "stream: MP4 standard, fast_start, fMP4 parity, seek, and non-seekable boundaries" {
+    let info = cstm_t_avc_info(.Mp4, 90_000)
+    let pkts = cstm_t_avc_pkts(90_000, 3_000, 7)
+
+    // 1. Standard MP4 (`mdat` then `moov`): StreamMp4Muxer is byte-identical to Mp4Muxer.
+    let ref_std = cstm_t_mem_mux(.Mp4, info, pkts, MuxOptions.default())?
+    let (stm_std, bw) = cstm_t_stream_mux(.Mp4, info, pkts, MuxOptions.default(), false)?
+    assert bw == stm_std.len()
+    assert std.bytes.eq(ref_std, stm_std)
+
+    let (_, ref_p) = cstm_t_mem_demux(.Mp4, ref_std, DemuxOptions.default())?
+    let (si, stm_p) = cstm_t_stream_demux(.Mp4, ref_std.clone(), DemuxOptions.default(), false, false, 13)?
+    assert si.streams.len() == 1 && si.seekable
+    cstm_t_assert_pkts_eq(ref_p, stm_p, true)
+
+    // Seek to second keyframe (index 3, pts 9000) and by byte offset.
+    provide { media.io.Source.Memory(ref_std.clone()) } {
+        provide { media.io.Source.Chunked(5) } {
+            let d = StreamMp4Demuxer.open(DemuxOptions.default())?
+            d.seek(.Some(0), 9_000, SeekFlags.exact())?
+            let .Some(p3) = d.read_packet()? else { fail media.core.Error.NotFound }
+            assert p3.timing.pts == .Some(9_000) && std.bytes.eq(p3.data, ref_p[3].data)
+            let .Some(p0_pos) = ref_p[0].pos else { fail media.core.Error.NotFound }
+            d.seek(.Some(0), p0_pos.to_i64(), SeekFlags { byte_offset: true, ..SeekFlags.default() })?
+            let .Some(p0) = d.read_packet()? else { fail media.core.Error.NotFound }
+            assert std.bytes.eq(p0.data, ref_p[0].data)
+        }
+    }
+
+    // Standard `mdat`-before-`moov` on non-seekable source must fail .Unsupported honestly.
+    assert (try cstm_t_stream_demux(.Mp4, ref_std, DemuxOptions.default(), true, true, 7)) is .Err(.Unsupported)
+
+    // Explicit `fast_start` on non-fragmented seekable sink must fail .Unsupported honestly.
+    assert (try cstm_t_stream_mux(.Mp4, info, pkts, MuxOptions { fast_start: true }, false)) is .Err(.Unsupported)
+
+    // 2. Fast-start MP4 (`moov` before `mdat`) streams on non-seekable + 1-byte chunked pipe.
+    let ref_fs = cstm_t_mem_mux(.Mp4, info, pkts, MuxOptions { fast_start: true })?
+    let (fs_i, fs_p) = cstm_t_stream_demux(.Mp4, ref_fs, DemuxOptions.default(), true, true, 1)?
+    assert !fs_i.seekable
+    cstm_t_assert_pkts_eq(ref_p, fs_p, true)
+
+    // 3. Fragmented MP4 on non-seekable sink + non-seekable unknown-size chunked source.
+    let (stm_fmp4, _) = cstm_t_stream_mux(.Mp4, info, pkts, MuxOptions.default(), true)?
+    let (_, ref_fp) = cstm_t_mem_demux(.Fmp4, stm_fmp4, DemuxOptions.default())?
+    let (fi, stm_fp) = cstm_t_stream_demux(.Fmp4, stm_fmp4, DemuxOptions.default(), true, true, 1)?
+    assert fi.format is .Fmp4
+    cstm_t_assert_pkts_eq(ref_fp, stm_fp, true)
+    assert stm_fp.len() == pkts.len()
+}
+
+test "stream: MKV and WebM parity, Cues seek, and non-seekable unknown-size pipe" {
+    let info = cstm_t_avc_info(.Matroska, 1_000)
+    // Attach HDR10 static side data to verify preservation through streaming MKV.
+    let md = Vec.with_capacity_u8(24)
+    for i in 0..24u64 { md.push((i + 1).to_u8()) }
+    info.streams[0].side_data.push(media.core.SideData { kind: .MasteringDisplay, tag: "", data: move md })
+    let pkts = cstm_t_avc_pkts(1_000, 33, 6)
+
+    // Explicit fast_start on single-pass StreamMkvMuxer must fail .Unsupported honestly.
+    assert (try cstm_t_stream_mux(.Matroska, info, pkts, MuxOptions { fast_start: true }, false)) is .Err(.Unsupported)
+
+    // Seekable StreamMkvMuxer -> StreamMkvDemuxer parity vs MkvDemuxer + Cues seek.
+    let (mkv_bytes, bw) = cstm_t_stream_mux(.Matroska, info, pkts, MuxOptions.default(), false)?
+    assert bw == mkv_bytes.len()
+    let (ref_i, ref_p) = cstm_t_mem_demux(.Matroska, mkv_bytes, DemuxOptions.default())?
+    let (stm_i, stm_p) = cstm_t_stream_demux(.Matroska, mkv_bytes.clone(), DemuxOptions.default(), false, false, 11)?
+    assert stm_i.format is .Matroska && stm_i.seekable
+    assert find_side_data(stm_i.streams[0].side_data, .MasteringDisplay).is_some()
+    assert ref_i.streams.len() == stm_i.streams.len()
+    cstm_t_assert_pkts_eq(ref_p, stm_p, true)
+
+    provide { media.io.Source.Memory(mkv_bytes) } {
+        let d = StreamMkvDemuxer.open(DemuxOptions.default())?
+        d.seek(.Some(0), 99, SeekFlags.default())?
+        let .Some(pk) = d.read_packet()? else { fail media.core.Error.NotFound }
+        assert pk.timing.pts == .Some(99) && pk.keyframe
+    }
+
+    // Non-seekable WebM (VP9) with unknown-size Segment over non-seekable sink & pipe.
+    let winfo = Info.new(.Webm, "webm", "video/webm")
+    winfo.streams.push(
+        StreamBuilder.new(0, .Video, .Vp9)
+            .with_time_base(media.core.Rational { num: 1, den: 1_000 })
+            .with_default(true)
+            .with_video(media.core.VideoParams { width: 160, height: 120, format: .Yuv420p })
+            .finish(),
+    )
+    let wpkts: Vec<media.core.Packet> = [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(40), time_base: media.core.Rational { num: 1, den: 1_000 } }, keyframe: true, data: cstm_t_pattern(20, 1), side_data: [] },
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(40), dts: .Some(40), duration: .Some(40), time_base: media.core.Rational { num: 1, den: 1_000 } }, keyframe: false, data: cstm_t_pattern(18, 2), side_data: [] },
+    ]
+    let (webm_bytes, _) = cstm_t_stream_mux(.Webm, winfo, wpkts, MuxOptions.default(), true)?
+    let (_, ref_wp) = cstm_t_mem_demux(.Webm, webm_bytes, DemuxOptions.default())?
+    let (wi, wp) = cstm_t_stream_demux(.Webm, webm_bytes, DemuxOptions.default(), true, true, 1)?
+    assert wi.format is .Webm && !wi.seekable
+    cstm_t_assert_pkts_eq(ref_wp, wp, true)
+    assert wp.len() == 2 && wp[0].timing.pts == .Some(0) && wp[1].timing.pts == .Some(40)
+}
+
+test "stream: MPEG-TS and M2TS parity over seekable and non-seekable chunked pipe" {
+    let info = Info.new(.MpegTs, "mpegts", "video/mp2t")
+    info.streams.push(
+        StreamBuilder.new(0, .Video, .H264)
+            .with_time_base(media.core.Rational { num: 1, den: 90_000 })
+            .with_default(true)
+            .finish(),
+    )
+    let pkts: Vec<media.core.Packet> = [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(9_000), dts: .Some(9_000), duration: .Some(3_000), time_base: media.core.Rational { num: 1, den: 90_000 } }, keyframe: true, data: [0, 0, 0, 1, 0x65, 1, 2, 3, 4], side_data: [] },
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(12_000), dts: .Some(12_000), duration: .Some(3_000), time_base: media.core.Rational { num: 1, den: 90_000 } }, keyframe: false, data: [0, 0, 0, 1, 0x41, 5, 6, 7], side_data: [] },
+    ]
+    for is_m2ts in [false, true] {
+        let fmt: media.core.ContainerId = if is_m2ts { .M2ts } else { .MpegTs }
+        let ti = info.clone()
+        ti.format = fmt
+        let ref_bytes = cstm_t_mem_mux(fmt, ti, pkts, MuxOptions.default())?
+        let (stm_bytes, bw) = cstm_t_stream_mux(fmt, ti, pkts, MuxOptions.default(), true)?
+        assert bw == stm_bytes.len()
+        assert std.bytes.eq(ref_bytes, stm_bytes)
+        let (_, ref_p) = cstm_t_mem_demux(fmt, ref_bytes, DemuxOptions.default())?
+        let (si, stm_p) = cstm_t_stream_demux(fmt, ref_bytes, DemuxOptions.default(), true, true, 7)?
+        assert si.format == fmt
+        cstm_t_assert_pkts_eq(ref_p, stm_p, true)
+    }
+}
+
+test "stream: WAV, RF64 auto-upgrade, W64, non-seekable pipe, and CAF parity" {
+    let info = cstm_t_pcm_info(.Wav, 48_000)
+    info.tags.push(media.core.Tag { key: "title", value: "Tone" })
+    let pcm = cstm_t_pattern(256, 9) // 64 stereo s16 frames
+    let pkts: Vec<media.core.Packet> = [media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(64), time_base: media.core.Rational { num: 1, den: 48_000 } }
+        keyframe: true
+        data: pcm.clone()
+        side_data: []
+    }]
+    let ref_wav = cstm_t_mem_mux(.Wav, info, pkts, MuxOptions.default())?
+    let (stm_wav, bw) = cstm_t_stream_mux(.Wav, info, pkts, MuxOptions.default(), false)?
+    assert bw == stm_wav.len()
+    assert std.bytes.eq(ref_wav, stm_wav)
+    let (wi, wp) = cstm_t_stream_demux(.Wav, stm_wav.clone(), DemuxOptions.default(), false, false, 9)?
+    assert wi.seekable && find_tag(wi.tags, "title") == .Some("Tone")
+    assert std.bytes.eq(cstm_t_concat(wp), pcm)
+
+    // Non-seekable WAV write -> non-seekable read.
+    let (pipe_wav, _) = cstm_t_stream_mux(.Wav, info, pkts, MuxOptions.default(), true)?
+    let (pwi, pwp) = cstm_t_stream_demux(.Wav, pipe_wav, DemuxOptions.default(), true, true, 1)?
+    assert !pwi.seekable
+    assert std.bytes.eq(cstm_t_concat(pwp), pcm)
+
+    // RF64 auto-upgrade when `rf64_threshold_bytes` is small.
+    let rf_bytes = provide { media.io.Sink.Memory(.None) } {
+        let m = StreamWavMuxer.with_config(
+            MuxOptions.default(),
+            WavConfig { rf64_threshold_bytes: 64, ..WavConfig.default() },
+        )
+        m.write_header(info)?
+        m.write_packet(pkts[0].clone())?
+        m.write_trailer()?
+        assert m.flavor() is .Rf64
+        media.io.Sink.Memory.take_bytes()
+    }
+    let (rfi, rfp) = cstm_t_stream_demux(.Rf64, rf_bytes, DemuxOptions.default(), false, false, 17)?
+    assert rfi.format is .Rf64 && std.bytes.eq(cstm_t_concat(rfp), pcm)
+
+    // Wave64 parity.
+    let w64_info = cstm_t_pcm_info(.W64, 48_000)
+    let ref_w64 = cstm_t_mem_mux(.W64, w64_info, pkts, MuxOptions.default())?
+    let (stm_w64, _) = cstm_t_stream_mux(.W64, w64_info, pkts, MuxOptions.default(), false)?
+    assert std.bytes.eq(ref_w64, stm_w64)
+    let (w64i, w64p) = cstm_t_stream_demux(.W64, stm_w64, DemuxOptions.default(), true, true, 5)?
+    assert w64i.format is .W64 && std.bytes.eq(cstm_t_concat(w64p), pcm)
+
+    // CAF via AnyStreamDemuxer (reusing CafStreamDemuxer).
+    let caf_info = cstm_t_pcm_info(.Caf, 48_000)
+    let caf_bytes = cstm_t_mem_mux(.Caf, caf_info, pkts, MuxOptions.default())?
+    let (ci, cp) = cstm_t_stream_demux(.Caf, caf_bytes, DemuxOptions.default(), true, true, 7)?
+    assert ci.format is .Caf && std.bytes.eq(cstm_t_concat(cp), pcm)
+}
+
+test "stream: Ogg and FLV parity over seekable and non-seekable pipes" {
+    // Ogg Opus
+    let oinfo = Info.new(.Ogg, "ogg", "application/ogg")
+    oinfo.streams.push(
+        StreamBuilder.new(0, .Audio, .Opus)
+            .with_time_base(media.core.Rational { num: 1, den: 48_000 })
+            .with_extradata(cstm_t_opus_head())
+            .with_audio(media.core.AudioParams { sample_rate: 48_000, format: .F32p, layout: .Stereo, initial_padding: 312 })
+            .finish(),
+    )
+    // Valid Opus TOC byte 0xFC (CELT-only FB, 20 ms = 960 samples, stereo, 1 frame).
+    let op0: Vec<u8> = [0xFC, 0x11, 0x22, 0x33]
+    let op1: Vec<u8> = [0xFC, 0x44, 0x55, 0x66, 0x77]
+    let opkts: Vec<media.core.Packet> = [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(960), time_base: media.core.Rational { num: 1, den: 48_000 } }, keyframe: true, data: move op0, side_data: [] },
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(960), dts: .Some(960), duration: .Some(960), time_base: media.core.Rational { num: 1, den: 48_000 } }, keyframe: true, data: move op1, side_data: [] },
+    ]
+    let (ogg_bytes, _) = cstm_t_stream_mux(.Ogg, oinfo, opkts, MuxOptions.default(), true)?
+    let (_, ref_op) = cstm_t_mem_demux(.Ogg, ogg_bytes, DemuxOptions.default())?
+    let (oi, stm_op) = cstm_t_stream_demux(.Ogg, ogg_bytes.clone(), DemuxOptions.default(), true, true, 5)?
+    assert oi.format is .Ogg && oi.streams[0].codec is .Opus
+    cstm_t_assert_pkts_eq(ref_op, stm_op, true)
+
+    // Ogg rewind seek to 0 on seekable source.
+    provide { media.io.Source.Memory(ogg_bytes) } {
+        let d = StreamOggDemuxer.open(DemuxOptions.default())?
+        let .Some(first) = d.read_packet()? else { fail media.core.Error.NotFound }
+        d.seek(.Some(0), 0, SeekFlags.default())?
+        let .Some(again) = d.read_packet()? else { fail media.core.Error.NotFound }
+        assert std.bytes.eq(first.data, again.data)
+    }
+
+    // FLV legacy AVC
+    let finfo = cstm_t_avc_info(.Flv, 1_000)
+    let fpkts = cstm_t_avc_pkts(1_000, 40, 4)
+    let (flv_bytes, _) = cstm_t_stream_mux(.Flv, finfo, fpkts, MuxOptions.default(), false)?
+    let (_, ref_fp) = cstm_t_mem_demux(.Flv, flv_bytes, DemuxOptions.default())?
+    let (fi, stm_fp) = cstm_t_stream_demux(.Flv, flv_bytes, DemuxOptions.default(), true, true, 7)?
+    assert fi.format is .Flv && fi.streams.len() == 1
+    assert find_tag(fi.tags, "title") == .Some("StreamTest")
+    cstm_t_assert_pkts_eq(ref_fp, stm_fp, true)
+}
+
+test "stream: IVF, Y4M, FLAC, MP3, ADTS, and Annex-B parity over 1-byte chunked pipe" {
+    // IVF (VP8)
+    let ivf_info = Info.new(.Ivf, "ivf", "video/x-ivf")
+    ivf_info.streams.push(
+        StreamBuilder.new(0, .Video, .Vp8)
+            .with_time_base(media.core.Rational { num: 1, den: 30 })
+            .with_video(media.core.VideoParams { width: 64, height: 64, frame_rate: media.core.Rational { num: 30, den: 1 } })
+            .finish(),
+    )
+    let ivf_pkts: Vec<media.core.Packet> = [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(1), time_base: media.core.Rational { num: 1, den: 30 } }, keyframe: true, data: [0x10, 0x00, 0x00, 0x9D], side_data: [] },
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(1), dts: .Some(1), duration: .Some(1), time_base: media.core.Rational { num: 1, den: 30 } }, keyframe: false, data: [0x11, 0xAA, 0xBB], side_data: [] },
+    ]
+    let ref_ivf = cstm_t_mem_mux(.Ivf, ivf_info, ivf_pkts, MuxOptions.default())?
+    let (stm_ivf, _) = cstm_t_stream_mux(.Ivf, ivf_info, ivf_pkts, MuxOptions.default(), false)?
+    assert std.bytes.eq(ref_ivf, stm_ivf)
+    let (_, ivf_p) = cstm_t_stream_demux(.Ivf, stm_ivf, DemuxOptions.default(), true, true, 1)?
+    cstm_t_assert_pkts_eq(ivf_pkts, ivf_p, true)
+
+    // Y4M (4x4 YUV420p = 24 bytes/frame)
+    let yinfo = Info.new(.Y4m, "yuv4mpegpipe", "video/x-yuv4mpeg")
+    yinfo.streams.push(
+        StreamBuilder.new(0, .Video, .RawVideo)
+            .with_time_base(media.core.Rational { num: 1, den: 24 })
+            .with_video(media.core.VideoParams { width: 4, height: 4, format: .Yuv420p, frame_rate: media.core.Rational { num: 24, den: 1 } })
+            .finish(),
+    )
+    let ypkts: Vec<media.core.Packet> = [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(1), time_base: media.core.Rational { num: 1, den: 24 } }, keyframe: true, data: cstm_t_pattern(24, 1), side_data: [] },
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(1), dts: .Some(1), duration: .Some(1), time_base: media.core.Rational { num: 1, den: 24 } }, keyframe: true, data: cstm_t_pattern(24, 2), side_data: [] },
+    ]
+    let ref_y4m = cstm_t_mem_mux(.Y4m, yinfo, ypkts, MuxOptions.default())?
+    let (stm_y4m, _) = cstm_t_stream_mux(.Y4m, yinfo, ypkts, MuxOptions.default(), true)?
+    assert std.bytes.eq(ref_y4m, stm_y4m)
+    let (_, y_p) = cstm_t_stream_demux(.Y4m, stm_y4m, DemuxOptions.default(), true, true, 1)?
+    cstm_t_assert_pkts_eq(ypkts, y_p, true)
+
+    // FLAC (with leading ID3v2 skip, VORBIS_COMMENT, and false sync inside payload)
+    let si = FlacContainerStreamInfo {
+        min_block_size: 1152, max_block_size: 1152, min_frame_size: 0, max_frame_size: 0,
+        sample_rate: 44_100, channels: 2, bits_per_sample: 16, total_samples: 0, md5: [0; 16],
+    }
+    let si_b = std.bytes.Bytes.new()
+    flac_container_write_streaminfo(si, mut si_b)?
+    let flac_info = Info.new(.Flac, "flac", "audio/flac")
+    flac_info.streams.push(StreamBuilder.new(0, .Audio, .Flac).with_extradata(std.bytes.Bytes.into_vec(move si_b)).finish())
+    flac_info.tags.push(media.core.Tag { key: "TITLE", value: "FlacStream" })
+    let ff0 = rawc_t_flac_build_frame(0, 3, .None, [0x11, 0xFF, 0xF8, 0x39, 0x18, 0x22])
+    let ff1 = rawc_t_flac_build_frame(1, 7, .Some(500), [0xAA, 0xBB, 0xCC])
+    let flac_raw = cstm_t_mem_mux(.Flac, flac_info, [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp {}, keyframe: true, data: ff0.clone(), side_data: [] },
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp {}, keyframe: true, data: ff1.clone(), side_data: [] },
+    ], MuxOptions.default())?
+    let id3_prefix = std.bytes.Bytes.new()
+    Id3Tag.write_v24([media.core.Tag { key: "artist", value: "Skip" }], [], [], mut id3_prefix, media.core.Limits.default())?
+    let flac_with_id3 = std.bytes.Bytes.new()
+    flac_with_id3.push_bytes(id3_prefix.view_of())
+    flac_with_id3.push_bytes(flac_raw)
+    let (fli, flp) = cstm_t_stream_demux(.Flac, std.bytes.Bytes.into_vec(move flac_with_id3), DemuxOptions.default(), true, true, 1)?
+    assert find_tag(fli.tags, "TITLE") == .Some("FlacStream")
+    assert flp.len() == 2 && std.bytes.eq(flp[0].data, ff0) && std.bytes.eq(flp[1].data, ff1)
+
+    // MP3 (with ID3v2.4 header tags + 2 frames)
+    let minfo = Info.new(.Mp3, "mp3", "audio/mpeg")
+    minfo.streams.push(StreamBuilder.new(0, .Audio, .Mp3).with_time_base(media.core.Rational { num: 1, den: 48_000 }).finish())
+    minfo.tags.push(media.core.Tag { key: "title", value: "Mp3Stream" })
+    let mf0 = rawc_t_mp3_frame_m1l3_128_48k(0x11, false)
+    let mf1 = rawc_t_mp3_frame_m1l3_128_48k(0x22, false)
+    let mpkts: Vec<media.core.Packet> = [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(1152), time_base: media.core.Rational { num: 1, den: 48_000 } }, keyframe: true, data: mf0, side_data: [] },
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(1152), dts: .Some(1152), duration: .Some(1152), time_base: media.core.Rational { num: 1, den: 48_000 } }, keyframe: true, data: mf1, side_data: [] },
+    ]
+    let ref_mp3 = cstm_t_mem_mux(.Mp3, minfo, mpkts, MuxOptions.default())?
+    let (stm_mp3, _) = cstm_t_stream_mux(.Mp3, minfo, mpkts, MuxOptions.default(), true)?
+    assert std.bytes.eq(ref_mp3, stm_mp3)
+    let (mi, mp) = cstm_t_stream_demux(.Mp3, stm_mp3, DemuxOptions.default(), true, true, 13)?
+    assert find_tag(mi.tags, "title") == .Some("Mp3Stream")
+    cstm_t_assert_pkts_eq(mpkts, mp, true)
+
+    // ADTS (7B and 9B CRC)
+    let af0 = rawc_t_adts_frame(false, false, 1, 4, 2, 0, 0, [0x01, 0x02, 0x03])?
+    let af1 = rawc_t_adts_frame(false, true, 1, 4, 2, 1, 0x1234, [0xAA, 0xBB, 0xCC, 0xDD])?
+    let ainfo = Info.new(.Adts, "adts", "audio/aac")
+    ainfo.streams.push(StreamBuilder.new(0, .Audio, .Aac).with_time_base(media.core.Rational { num: 1, den: 44_100 }).with_audio(media.core.AudioParams { sample_rate: 44_100, layout: .Stereo }).finish())
+    let apkts: Vec<media.core.Packet> = [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(1024), time_base: media.core.Rational { num: 1, den: 44_100 } }, keyframe: true, data: af0, side_data: [] },
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(1024), dts: .Some(1024), duration: .Some(2048), time_base: media.core.Rational { num: 1, den: 44_100 } }, keyframe: true, data: af1, side_data: [] },
+    ]
+    let ref_adts = cstm_t_mem_mux(.Adts, ainfo, apkts, MuxOptions.default())?
+    let (stm_adts, _) = cstm_t_stream_mux(.Adts, ainfo, apkts, MuxOptions.default(), true)?
+    assert std.bytes.eq(ref_adts, stm_adts)
+    let (_, ap) = cstm_t_stream_demux(.Adts, stm_adts, DemuxOptions.default(), true, true, 1)?
+    cstm_t_assert_pkts_eq(apkts, ap, true)
+
+    // Annex-B (H.264 SPS + PPS + IDR + non-IDR)
+    let ab = std.bytes.Bytes.new()
+    ab.push_bytes([0, 0, 0, 1, 0x67, 0x42, 0x00, 0x0A, 0x01])
+    ab.push_bytes([0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0x02])
+    ab.push_bytes([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0x03])
+    ab.push_bytes([0, 0, 1, 0x41, 0x9A, 0x24, 0x68, 0x04])
+    let ab_vec = std.bytes.Bytes.into_vec(move ab)
+    let (abi, abp) = cstm_t_stream_demux(.AnnexB, ab_vec.clone(), DemuxOptions.default(), true, true, 1)?
+    assert abi.streams[0].codec is .H264
+    let (_, ref_abp) = cstm_t_mem_demux(.AnnexB, ab_vec, DemuxOptions.default())?
+    cstm_t_assert_pkts_eq(ref_abp, abp, false)
+}
+
+test "stream: >4 GiB (5 GiB) virtual RF64 and MP4 co64 moov-at-EOF without allocating" {
+    let tiny = media.core.Limits { max_output_bytes: 65_536, max_packet_bytes: 4_096, max_probe_bytes: 4_096 }
+    let dopts = DemuxOptions { limits: tiny }
+
+    // 1. 5 GiB RF64 (`ds64` chunk)
+    let data_len: u64 = 5_368_709_120 // 5 GiB (stereo s16 -> 1_342_177_280 frames)
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_bytes(b"RF64")
+    hdr.push_u32_le(0xFFFF_FFFF)
+    hdr.push_bytes(b"WAVE")
+    let ds64_pos = hdr.len()
+    hdr.push_bytes(b"ds64")
+    hdr.push_u32_le(28)
+    for _ in 0..28u64 { hdr.push_byte(0) }
+    hdr.push_bytes(b"fmt ")
+    hdr.push_u32_le(16)
+    hdr.push_u16_le(1)       // PCM
+    hdr.push_u16_le(2)       // stereo
+    hdr.push_u32_le(48_000)  // rate
+    hdr.push_u32_le(192_000) // avg bytes/sec
+    hdr.push_u16_le(4)       // block align
+    hdr.push_u16_le(16)      // bits
+    hdr.push_bytes(b"data")
+    hdr.push_u32_le(0xFFFF_FFFF)
+    let data_offset = hdr.len()
+    let total_rf64 = data_offset + data_len
+    let riff_size = total_rf64 - 8
+    let sample_count = data_len / 4
+    let ds64_payload = riff_write_ds64(RiffDs64 { riff_size, data_size: data_len, sample_count, table: [] })?
+    hdr.copy_from_slice(ds64_pos + 8, ds64_payload, 0, ds64_payload.len())
+    let rf_hdr_vec = std.bytes.Bytes.into_vec(move hdr)
+
+    provide { Source.CstmTHuge(rf_hdr_vec, [], total_rf64, 4_096) } {
+        let d = AnyStreamDemuxer.open(dopts.clone())?
+        assert d.info().format is .Rf64
+        assert d.info().streams[0].duration == .Some(sample_count.to_i64())
+        let target: i64 = 1_100_000_000
+        d.seek(.Some(0), target, SeekFlags.exact())?
+        let .Some(pkt) = d.read_packet()? else { fail media.core.Error.NotFound }
+        assert pkt.timing.pts == .Some(target)
+        assert pkt.data.len() == 4_096
+        let at = data_offset + target.to_u64() * 4
+        assert pkt.data[0] == (((at >> 24) ^ (at >> 8) ^ at) & 0xFF).to_u8()
+    }
+
+    // 2. 5 GiB MP4 with 16-byte `mdat` `largesize`, `moov` at EOF, and `co64` offsets > 4 GiB.
+    let mdat_payload_len: u64 = 5_368_709_120
+    let mp4_hdr = std.bytes.Bytes.new()
+    mp4_hdr.push_u32_be(20)
+    mp4_hdr.push_bytes(b"ftyp")
+    mp4_hdr.push_bytes(b"isom")
+    mp4_hdr.push_u32_be(0x200)
+    mp4_hdr.push_bytes(b"isom")
+    let mdat_start = mp4_hdr.len()
+    mp4_hdr.push_u32_be(1) // largesize
+    mp4_hdr.push_bytes(b"mdat")
+    mp4_hdr.push_u64_be(16 + mdat_payload_len)
+    let mdat_data_start = mp4_hdr.len()
+    assert mdat_data_start == mdat_start + 16
+    let off0_rel: u64 = 16
+    let off1_rel: u64 = 4_500_000_000 // > 4 GiB
+    let m = Mp4Muxer.new()
+    let t_info = cstm_t_avc_info(.Mp4, 90_000)
+    let track = Mp4MuxTrack {
+        track_id: 1
+        timescale: 90_000
+        codec_tag: MP4_AVC1
+        stream: t_info.streams[0].clone()
+        samples: [
+            Mp4MuxSample { rel_offset: off0_rel, size: 16, dts: 0, pts: 0, duration: 3_000, has_duration: true, keyframe: true },
+            Mp4MuxSample { rel_offset: off1_rel, size: 32, dts: 3_000, pts: 3_000, duration: 3_000, has_duration: true, keyframe: true },
+        ]
+        frag_samples: []
+    }
+    let _ = m
+    let moov_vec = mp4_build_moov([move track], [], [], [], MuxOptions.default(), 1_000, mdat_data_start, true, false)?
+    let total_mp4 = mdat_data_start + mdat_payload_len + moov_vec.len()
+    let mp4_hdr_vec = std.bytes.Bytes.into_vec(move mp4_hdr)
+
+    provide { Source.CstmTHuge(mp4_hdr_vec, moov_vec, total_mp4, 4_096) } {
+        let d = AnyStreamDemuxer.open(dopts)?
+        assert d.info().format is .Mp4 && d.info().streams.len() == 1
+        let .Some(p0) = d.read_packet()? else { fail media.core.Error.NotFound }
+        let .Some(p1) = d.read_packet()? else { fail media.core.Error.NotFound }
+        assert d.read_packet()?.is_none()
+        let abs0 = mdat_data_start + off0_rel
+        let abs1 = mdat_data_start + off1_rel
+        assert p0.pos == .Some(abs0) && p0.data.len() == 16
+        assert p0.data[0] == (((abs0 >> 24) ^ (abs0 >> 8) ^ abs0) & 0xFF).to_u8()
+        assert p1.pos == .Some(abs1) && p1.data.len() == 32
+        assert p1.data[0] == (((abs1 >> 24) ^ (abs1 >> 8) ^ abs1) & 0xFF).to_u8()
+        // Seek directly to sample 1 past 4 GiB.
+        d.seek(.Some(0), 3_000, SeekFlags.exact())?
+        let .Some(p1b) = d.read_packet()? else { fail media.core.Error.NotFound }
+        assert std.bytes.eq(p1.data, p1b.data)
+    }
+}
+
+test "stream: streaming muxers exceed tight max_output_bytes cumulatively without trapping" {
+    let tight = MuxOptions { limits: media.core.Limits { max_output_bytes: 4_096, max_packet_bytes: 2_048 } }
+    let payload = cstm_t_pattern(512, 5)
+
+    // WAV: 20 * 512 = 10 KiB > 4 KiB
+    let ns1 = std.sync.Shared.new_mutex<CstmTNullSinkState>(CstmTNullSinkState {})
+    defer std.sync.Shared.release_mutex(move ns1)
+    provide { Sink.CstmTNull(ns1, true) } {
+        let m = AnyStreamMuxer.from_format(.Wav, tight.clone())?
+        m.write_header(cstm_t_pcm_info(.Wav, 48_000))?
+        for i in 0..20u64 {
+            m.write_packet(media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some((i * 128).to_i64()), dts: .Some((i * 128).to_i64()), duration: .Some(128), time_base: media.core.Rational { num: 1, den: 48_000 } }, keyframe: true, data: payload.clone(), side_data: [] })?
+        }
+        m.write_trailer()?
+        assert m.bytes_written() > 10_000
+    }
+    assert ns1.with_mutex { s => s.patches > 0 && s.len > 10_000 }
+
+    // MPEG-TS: 20 * 512 > 10 KiB > 4 KiB on non-seekable sink
+    let ns2 = std.sync.Shared.new_mutex<CstmTNullSinkState>(CstmTNullSinkState {})
+    defer std.sync.Shared.release_mutex(move ns2)
+    provide { Sink.CstmTNull(ns2, false) } {
+        let m = AnyStreamMuxer.from_format(.MpegTs, tight.clone())?
+        m.write_header(cstm_t_avc_info(.MpegTs, 90_000))?
+        for i in 0..20u64 {
+            m.write_packet(media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some((i * 3_000).to_i64()), dts: .Some((i * 3_000).to_i64()), duration: .Some(3_000), time_base: media.core.Rational { num: 1, den: 90_000 } }, keyframe: true, data: payload.clone(), side_data: [] })?
+        }
+        m.write_trailer()?
+        assert m.bytes_written() > 10_000
+    }
+
+    // Standard seekable MP4 & fragmented MP4 & MKV: 20 * 512 > 10 KiB > 4 KiB
+    for fmt in [media.core.ContainerId.Mp4, media.core.ContainerId.Fmp4, media.core.ContainerId.Matroska] {
+        let ns = std.sync.Shared.new_mutex<CstmTNullSinkState>(CstmTNullSinkState {})
+        defer std.sync.Shared.release_mutex(move ns)
+        let seekable = !(fmt is .Fmp4)
+        provide { Sink.CstmTNull(ns, seekable) } {
+            let m = AnyStreamMuxer.from_format(fmt, tight.clone())?
+            m.write_header(cstm_t_avc_info(fmt, 1_000))?
+            for i in 0..20u64 {
+                m.write_packet(media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some((i * 40).to_i64()), dts: .Some((i * 40).to_i64()), duration: .Some(40), time_base: media.core.Rational { num: 1, den: 1_000 } }, keyframe: (i % 5) == 0, data: payload.clone(), side_data: [] })?
+            }
+            m.write_trailer()?
+            assert m.bytes_written() > 10_000
+        }
+    }
+}
+
+test "stream: StreamDemuxer.Any and StreamMuxer.Any layers work with copy_stream" {
+    let info = cstm_t_avc_info(.Mp4, 1_000)
+    let pkts = cstm_t_avc_pkts(1_000, 33, 5)
+    let src_mp4 = cstm_t_mem_mux(.Mp4, info, pkts, MuxOptions.default())?
+
+    let out_mp4 = provide { media.io.Source.Memory(src_mp4.clone()) } {
+        provide { media.io.Sink.Memory(.None) } {
+            let d = AnyStreamDemuxer.open(DemuxOptions.default())?
+            let m = AnyStreamMuxer.from_format(.Mp4, MuxOptions.default())?
+            let ds = std.sync.Shared.new_mutex<AnyStreamDemuxer>(move d)
+            defer std.sync.Shared.release_mutex(move ds)
+            let ms = std.sync.Shared.new_mutex<AnyStreamMuxer>(move m)
+            defer std.sync.Shared.release_mutex(move ms)
+            provide { StreamDemuxer.Any(ds) } {
+                provide { StreamMuxer.Any(ms) } {
+                    let copied = copy_stream(media.core.Limits.default())?
+                    assert copied == 5
+                }
+            }
+            media.io.Sink.Memory.take_bytes()
+        }
+    }
+    let (_, out_pkts) = cstm_t_mem_demux(.Mp4, out_mp4, DemuxOptions.default())?
+    cstm_t_assert_pkts_eq(pkts, out_pkts, true)
+}
+
+test "stream: empty, 1-byte, truncated prefixes, and hostile limits across all formats" {
+    let fmts: [media.core.ContainerId; 12] = [
+        .Mp4, .Matroska, .MpegTs, .Ogg, .Wav, .Flv, .Ivf, .Y4m, .Flac, .Mp3, .Adts, .AnnexB,
+    ]
+    for i in 0..12u64 {
+        let fmt = fmts[i]
+        let r0 = try cstm_t_stream_demux(fmt, [], DemuxOptions.default(), true, true, 1)
+        assert r0 is .Err(e) && cstm_t_ok_err(e)
+        let r1 = try cstm_t_stream_demux(fmt, [0x00u8], DemuxOptions.default(), true, true, 1)
+        assert r1 is .Err(e) && cstm_t_ok_err(e)
+    }
+
+    // Prefix truncation on a valid WAV and MP4: every strict prefix either fails cleanly or returns fewer packets.
+    let winfo = cstm_t_pcm_info(.Wav, 48_000)
+    let wpkts: Vec<media.core.Packet> = [media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(16), time_base: media.core.Rational { num: 1, den: 48_000 } }, keyframe: true, data: cstm_t_pattern(64, 2), side_data: [] }]
+    let wav = cstm_t_mem_mux(.Wav, winfo, wpkts, MuxOptions.default())?
+    for cut in 0..wav.len() {
+        let res = try cstm_t_stream_demux(.Wav, cstm_copy_bytes(wav[0..cut]), DemuxOptions.default(), false, false, 1)
+        assert res is .Err(e) && cstm_t_ok_err(e)
+    }
+    let tight_pkt = DemuxOptions { limits: media.core.Limits { max_packet_bytes: 2 } }
+    assert (try cstm_t_stream_demux(.Wav, wav, tight_pkt, false, false, 4)) is .Err(.LimitExceeded)
+
+    let minfo = cstm_t_avc_info(.Mp4, 1_000)
+    let mpkts = cstm_t_avc_pkts(1_000, 33, 2)
+    let mp4 = cstm_t_mem_mux(.Mp4, minfo, mpkts, MuxOptions { fast_start: true })?
+    for cut in 0..mp4.len() {
+        let res = try cstm_t_stream_demux(.Mp4, cstm_copy_bytes(mp4[0..cut]), DemuxOptions.default(), false, false, 1)
+        assert res is .Err(e) && cstm_t_ok_err(e)
+    }
+    // Hostile max_output_bytes rejects moov before allocating.
+    let tiny_moov = DemuxOptions { limits: media.core.Limits { max_output_bytes: 16 } }
+    assert (try cstm_t_stream_demux(.Mp4, mp4, tiny_moov, false, false, 8)) is .Err(.LimitExceeded)
+}
+
+test "fuzz stream demuxers never trap on arbitrary bytes" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let fmts: [media.core.ContainerId; 12] = [
+        .Mp4, .Matroska, .MpegTs, .Ogg, .Wav, .Flv, .Ivf, .Y4m, .Flac, .Mp3, .Adts, .AnnexB,
+    ]
+    let fmt = fmts[rng.below(12)]
+    let n = rng.below(256)
+    let buf = std.rand.stream_bytes(seed ^ 0x9E37_79B9_7F4A_7C15, n)
+    let non_seek = rng.below(2) == 1
+    let chunk = 1 + rng.below(17)
+    let lim = media.core.Limits {
+        max_output_bytes: 4_096
+        max_packet_bytes: 1_024
+        max_probe_bytes: 1_024
+        max_index_entries: 64
+        max_streams: 4
+        max_depth: 8
+    }
+    let opts = DemuxOptions { limits: lim }
+    let res = try {
+        let _ = cstm_t_stream_demux(fmt, move buf, opts, non_seek, non_seek, chunk)?
+        true
+    } catch {
+        e => {
+            assert cstm_t_ok_err(e)
+            false
+        }
+    }
+    let _ = res
+}
+
+/// Counting `Source` wrapper that tracks total `seek` calls (used for MKV duplicate `SeekHead` check).
+priv layer Source.CstmTSeekCount(counter: std.sync.Shared<std.sync.Mutex<u64>>): media.io.Source needs { media.io.Source } {
+    fn seek(pos: media.io.SeekFrom) -> u64 fails { media.core.Error } {
+        counter.with_mutex { c => c += 1 }
+        media.io.Source.seek(pos)?
+    }
+    ..
+}
+
+test "stream: audit 409 regressions (bounded pipe skip, MKV pre-alloc/SeekHead, caps, Ogg EOS)" {
+    // 1a. cstm_move_to on non-seekable source refuses huge forward skip immediately.
+    let zero_reads = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move zero_reads)
+    provide { Source.CstmTHuge([], [], 100_000_000_000, 4_096) } {
+        provide { Source.CstmTCount(zero_reads) } {
+            provide { media.io.Source.NonSeekable } {
+                let r = cstm_make_reader(media.core.Limits.default())?
+                assert (try cstm_move_to(mut r, false, 50_000_000_000, 1_024)) is .Err(.LimitExceeded)
+                assert (try cstm_move_to(mut r, false, 50_000_000_000, 1_024)) is .Err(.LimitExceeded)
+            }
+        }
+    }
+    assert zero_reads.with_mutex { c => c } == 0
+
+    // 1b. Fast-start MP4 on non-seekable pipe with 50 GiB co64 sample offset fails .LimitExceeded without draining.
+    let hdr_b = std.bytes.Bytes.new()
+    hdr_b.push_u32_be(20)
+    hdr_b.push_bytes(b"ftyp")
+    hdr_b.push_bytes(b"isom")
+    hdr_b.push_u32_be(0x200)
+    hdr_b.push_bytes(b"isom")
+    let t_info = cstm_t_avc_info(.Mp4, 90_000)
+    let big_track = Mp4MuxTrack {
+        track_id: 1
+        timescale: 90_000
+        codec_tag: MP4_AVC1
+        stream: t_info.streams[0].clone()
+        samples: [
+            Mp4MuxSample { rel_offset: 50_000_000_000, size: 8, dts: 0, pts: 0, duration: 3_000, has_duration: true, keyframe: true },
+        ]
+        frag_samples: []
+    }
+    let moov_v = mp4_build_moov([move big_track], [], [], [], MuxOptions.default(), 1_000, 0, true, false)?
+    hdr_b.push_bytes(moov_v)
+    let mp4_prefix = std.bytes.Bytes.into_vec(move hdr_b)
+    let mp4_reads = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move mp4_reads)
+    provide { Source.CstmTHuge(mp4_prefix, [], 60_000_000_000, 4_096) } {
+        provide { Source.CstmTCount(mp4_reads) } {
+            provide { media.io.Source.NonSeekable } {
+                let d = StreamMp4Demuxer.open(DemuxOptions { limits: media.core.Limits { max_output_bytes: 8_192 } })?
+                assert (try d.read_packet()) is .Err(.LimitExceeded)
+            }
+        }
+    }
+    assert mp4_reads.with_mutex { c => c } <= 16_384
+
+    // 1c. Fragmented MP4 on non-seekable pipe with `mdat` size = 500 MB fails .LimitExceeded without draining.
+    let fmp4_base = cstm_t_mem_mux(.Fmp4, cstm_t_avc_info(.Fmp4, 90_000), cstm_t_avc_pkts(90_000, 3_000, 1), MuxOptions { fragmented: true })?
+    let fpos: u64 = 0
+    let mdat_at: u64 = 0
+    while fpos + 8 <= fmp4_base.len() {
+        let sz = std.bytes.load_u32_be(fmp4_base, fpos).to_u64()
+        let bt = std.bytes.load_u32_be(fmp4_base, fpos + 4)
+        if bt == MP4_MDAT {
+            mdat_at = fpos
+            break
+        }
+        fpos += sz
+    }
+    assert mdat_at > 0
+    let bad_fmp4 = std.bytes.Bytes.new()
+    bad_fmp4.push_bytes(fmp4_base)
+    bad_fmp4.put_u32_be(mdat_at, 500_000_000)
+    let bad_fmp4_vec = std.bytes.Bytes.into_vec(move bad_fmp4)
+    let fmp4_reads = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move fmp4_reads)
+    provide { Source.CstmTHuge(bad_fmp4_vec, [], 60_000_000_000, 4_096) } {
+        provide { Source.CstmTCount(fmp4_reads) } {
+            provide { media.io.Source.NonSeekable } {
+                let d = StreamMp4Demuxer.open(DemuxOptions { limits: media.core.Limits { max_output_bytes: 8_192 } })?
+                // Sample 0 reads fine; advancing to the end of the 50 GiB `mdat` rejects with .LimitExceeded.
+                let _ = d.read_packet()?
+                assert (try d.read_packet()) is .Err(.LimitExceeded)
+            }
+        }
+    }
+    assert fmp4_reads.with_mutex { c => c } <= 32_768
+
+    // 2a. StreamMkvMuxer pre-checks codec_state + block_mores against max_output_bytes before allocating blk/bg.
+    let mkv_lim = MuxOptions { limits: media.core.Limits { max_output_bytes: 2_048, max_packet_bytes: 2_048, max_side_data_bytes: 8_192 } }
+    provide { media.io.Sink.Memory(.None) } {
+        let m = StreamMkvMuxer.from_options(mkv_lim)
+        m.write_header(cstm_t_avc_info(.Matroska, 1_000))?
+        let huge_pkt = media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(33), time_base: media.core.Rational { num: 1, den: 1_000 } }
+            keyframe: true
+            data: [1u8, 2u8, 3u8, 4u8]
+            side_data: [
+                media.core.SideData { kind: .Opaque, tag: MKV_SIDE_DATA_CODEC_STATE.clone(), data: cstm_t_pattern(2_100, 7) },
+            ]
+        }
+        assert (try m.write_packet(huge_pkt)) is .Err(.LimitExceeded)
+    }
+
+    // 2b. StreamMkvDemuxer marks duplicate bogus SeekHead offsets visited so they are not re-seeked.
+    let eb = std.bytes.Bytes.new()
+    mkv_write_uint(mut eb, MKV_ID_EBML_VERSION, 1)?
+    mkv_write_str(mut eb, MKV_ID_DOC_TYPE, "matroska")?
+    let sh = std.bytes.Bytes.new()
+    for _ in 0..8u64 {
+        let se = std.bytes.Bytes.new()
+        let cid = std.bytes.Bytes.new()
+        mkv_write_id(mut cid, MKV_ID_CUES)?
+        mkv_write_binary(mut se, MKV_ID_SEEK_ID, cid.view_of())?
+        // Point all 8 Seek entries at offset 0 (which is SeekHead, not Cues!).
+        mkv_write_uint(mut se, MKV_ID_SEEK_POSITION, 0)?
+        mkv_write_master(mut sh, MKV_ID_SEEK, se.view_of())?
+    }
+    // Wait: offset 0 is already visited by initial scan; instead add a second group pointing to a
+    // trailing Void element whose ID does not match Cues, placed after Info.
+    let ib = std.bytes.Bytes.new()
+    mkv_write_uint(mut ib, MKV_ID_TIMESTAMP_SCALE, 1_000_000)?
+    let seg_body_probe = std.bytes.Bytes.new()
+    let sh2 = std.bytes.Bytes.new()
+    for _ in 0..30u64 {
+        let se = std.bytes.Bytes.new()
+        let cid = std.bytes.Bytes.new()
+        mkv_write_id(mut cid, MKV_ID_CUES)?
+        mkv_write_binary(mut se, MKV_ID_SEEK_ID, cid.view_of())?
+        mkv_write_uint(mut se, MKV_ID_SEEK_POSITION, 1_000)?
+        mkv_write_master(mut sh2, MKV_ID_SEEK, se.view_of())?
+    }
+    let sh_el = std.bytes.Bytes.new()
+    mkv_write_master(mut sh_el, MKV_ID_SEEK_HEAD, sh2.view_of())?
+    let info_el = std.bytes.Bytes.new()
+    mkv_write_master(mut info_el, MKV_ID_INFO, ib.view_of())?
+    seg_body_probe.push_bytes(sh_el.view_of())
+    seg_body_probe.push_bytes(info_el.view_of())
+    let pad_need = 1_000 - seg_body_probe.len()
+    let cl_body = std.bytes.Bytes.new()
+    mkv_write_uint(mut cl_body, MKV_ID_TIMESTAMP, 0)?
+    let void_fill = pad_need - (4 + 2 + cl_body.len())
+    mkv_write_void(mut seg_body_probe, void_fill)?
+    mkv_write_id(mut seg_body_probe, MKV_ID_CLUSTER)?
+    mkv_write_vint_width(mut seg_body_probe, cl_body.len(), 2)?
+    seg_body_probe.push_bytes(cl_body.view_of())
+    assert seg_body_probe.len() == 1_000
+    mkv_write_void(mut seg_body_probe, 4)?
+    let mkv_dup = std.bytes.Bytes.new()
+    mkv_write_master(mut mkv_dup, MKV_ID_EBML, eb.view_of())?
+    mkv_write_master(mut mkv_dup, MKV_ID_SEGMENT, seg_body_probe.view_of())?
+    let _ = sh
+    let seeks = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move seeks)
+    provide { media.io.Source.Memory(std.bytes.Bytes.into_vec(move mkv_dup)) } {
+        provide { Source.CstmTSeekCount(seeks) } {
+            let _ = StreamMkvDemuxer.open(DemuxOptions.default())?
+        }
+    }
+    // 1 seekable probe + 3 scan skips (Void/Cluster/Void) + 1 SeekHead visit to 1000 + 1 rewind = 6 (not 35!).
+    assert seeks.with_mutex { c => c } <= 8
+
+    // 3a. max_output_bytes == 0 fails .LimitExceeded (no upward floor clamp).
+    let zopts = DemuxOptions { limits: media.core.Limits { max_output_bytes: 0 } }
+    let z_fmts: [media.core.ContainerId; 6] = [.MpegTs, .Ogg, .Flv, .Y4m, .Flac, .AnnexB]
+    for zf in z_fmts {
+        assert (try cstm_t_stream_demux(zf, [0u8, 0u8, 0u8, 0u8], zopts.clone(), true, true, 4)) is .Err(.LimitExceeded) || zf is .Flv
+    }
+    let flv_hdr: Vec<u8> = [0x46, 0x4C, 0x56, 0x01, 0x01, 0, 0, 0, 9, 0, 0, 0, 0]
+    assert (try cstm_t_stream_demux(.Flv, flv_hdr, zopts, true, true, 13)) is .Err(.LimitExceeded)
+
+    // 3b. StreamAnnexBDemuxer and StreamFlacDemuxer cap sliding window against max_output_bytes.
+    let big_ab = std.bytes.Bytes.new()
+    big_ab.push_bytes([0, 0, 0, 1, 0x67, 0x42, 0x00, 0x0A])
+    big_ab.push_bytes([0, 0, 0, 1, 0x65])
+    big_ab.push_bytes(cstm_t_pattern(256, 9))
+    let ab_tight = DemuxOptions { limits: media.core.Limits { max_output_bytes: 64, max_packet_bytes: 4_096 } }
+    assert (try cstm_t_stream_demux(.AnnexB, std.bytes.Bytes.into_vec(move big_ab), ab_tight, true, true, 8)) is .Err(.LimitExceeded)
+
+    let si = FlacContainerStreamInfo {
+        min_block_size: 1152, max_block_size: 1152, min_frame_size: 0, max_frame_size: 0,
+        sample_rate: 44_100, channels: 2, bits_per_sample: 16, total_samples: 0, md5: [0; 16],
+    }
+    let si_b = std.bytes.Bytes.new()
+    flac_container_write_streaminfo(si, mut si_b)?
+    let fi = Info.new(.Flac, "flac", "audio/flac")
+    fi.streams.push(StreamBuilder.new(0, .Audio, .Flac).with_extradata(std.bytes.Bytes.into_vec(move si_b)).finish())
+    let flac_big = cstm_t_mem_mux(.Flac, fi, [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp {}, keyframe: true, data: rawc_t_flac_build_frame(0, 3, .None, cstm_t_pattern(200, 4)), side_data: [] },
+    ], MuxOptions.default())?
+    let flac_tight = DemuxOptions { limits: media.core.Limits { max_output_bytes: 128, max_packet_bytes: 4_096 } }
+    assert (try cstm_t_stream_demux(.Flac, flac_big, flac_tight, true, true, 8)) is .Err(.LimitExceeded)
+
+    // 3c. StreamMpegTsDemuxer enforces cumulative active PES bytes across 2 PIDs against max_output_bytes.
+    let ts2_info = Info.new(.MpegTs, "mpegts", "video/mp2t")
+    ts2_info.streams.push(StreamBuilder.new(0, .Video, .H264).with_time_base(media.core.Rational { num: 1, den: 90_000 }).finish())
+    ts2_info.streams.push(StreamBuilder.new(1, .Video, .H264).with_time_base(media.core.Rational { num: 1, den: 90_000 }).finish())
+    let ts2_hdr = cstm_t_mem_mux(.MpegTs, ts2_info, [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), time_base: media.core.Rational { num: 1, den: 90_000 } }, keyframe: true, data: cstm_t_pattern(300, 1), side_data: [] },
+        media.core.Packet { stream_index: 1, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), time_base: media.core.Rational { num: 1, den: 90_000 } }, keyframe: true, data: cstm_t_pattern(300, 2), side_data: [] },
+    ], MuxOptions.default())?
+    // 512 B fits PAT+PMT (376 B) and each single 300 B PES, but rejects both 300 B PES active together (~600 B).
+    let ts_tight = DemuxOptions { limits: media.core.Limits { max_output_bytes: 512, max_packet_bytes: 4_096 } }
+    assert (try cstm_t_stream_demux(.MpegTs, ts2_hdr, ts_tight, true, true, 188)) is .Err(.LimitExceeded)
+
+    // 4. StreamOggMuxer exact page-boundary EOS (max_page_bytes = 0) matches OggMuxer byte-for-byte.
+    let oinfo = Info.new(.Ogg, "ogg", "application/ogg")
+    oinfo.streams.push(
+        StreamBuilder.new(0, .Audio, .Opus)
+            .with_time_base(media.core.Rational { num: 1, den: 48_000 })
+            .with_extradata(cstm_t_opus_head())
+            .with_audio(media.core.AudioParams { sample_rate: 48_000, format: .F32p, layout: .Stereo, initial_padding: 312 })
+            .finish(),
+    )
+    let oopts = OggMuxOptions { max_page_bytes: 0 }
+    let opkts: Vec<media.core.Packet> = [
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(960), time_base: media.core.Rational { num: 1, den: 48_000 } }, keyframe: true, data: [0xFC, 0x01, 0x02], side_data: [] },
+        media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(960), dts: .Some(960), duration: .Some(480), time_base: media.core.Rational { num: 1, den: 48_000 } }, keyframe: true, data: [0xFC, 0x03, 0x04, 0x05], side_data: [] },
+    ]
+    let ref_m = OggMuxer.from_options_with(MuxOptions.default(), oopts)
+    ref_m.write_header(oinfo)?
+    for i in 0..opkts.len() { ref_m.write_packet(opkts[i].clone())? }
+    ref_m.write_trailer()?
+    let ref_ogg = OggMuxer.into_bytes(move ref_m)
+    let stm_ogg = provide { media.io.Sink.Memory(.None) } {
+        provide { media.io.Sink.NonSeekable } {
+            let sm = StreamOggMuxer.from_options_with(MuxOptions.default(), oopts)
+            sm.write_header(oinfo)?
+            for i in 0..opkts.len() { sm.write_packet(opkts[i].clone())? }
+            sm.write_trailer()?
+            media.io.Sink.Memory.take_bytes()
+        }
+    }
+    assert std.bytes.eq(ref_ogg, stm_ogg)
+    // Confirm the final page carries OGG_FLAG_EOS AND is non-empty (segment_count > 0).
+    let last_off: u64 = 0
+    let p: u64 = 0
+    while p < stm_ogg.len() {
+        let ph = ogg_parse_page_header(stm_ogg, p, true)?
+        last_off = p
+        p += ph.page_len.to_u64()
+    }
+    let last_hdr = ogg_parse_page_header(stm_ogg, last_off, true)?
+    assert last_hdr.is_eos() && last_hdr.segment_count > 0 && last_hdr.body_len > 0
+
+    // 4b. Multi-stream Ogg anti-pinning: quiet stream 0 + active stream 1 exceeds tight max_output_bytes cleanly.
+    let mo_info = Info.new(.Ogg, "ogg", "application/ogg")
+    mo_info.streams.push(StreamBuilder.new(0, .Audio, .Opus).with_id(10).with_time_base(media.core.Rational { num: 1, den: 48_000 }).with_extradata(cstm_t_opus_head()).with_audio(media.core.AudioParams { sample_rate: 48_000, format: .F32p, layout: .Stereo, initial_padding: 312 }).finish())
+    mo_info.streams.push(StreamBuilder.new(1, .Audio, .Opus).with_id(20).with_time_base(media.core.Rational { num: 1, den: 48_000 }).with_extradata(cstm_t_opus_head()).with_audio(media.core.AudioParams { sample_rate: 48_000, format: .F32p, layout: .Stereo, initial_padding: 312 }).finish())
+    let mo_ns = std.sync.Shared.new_mutex<CstmTNullSinkState>(CstmTNullSinkState {})
+    defer std.sync.Shared.release_mutex(move mo_ns)
+    provide { Sink.CstmTNull(mo_ns, false) } {
+        let sm = StreamOggMuxer.from_options_with(
+            MuxOptions { limits: media.core.Limits { max_output_bytes: 2_048, max_packet_bytes: 1_024 } },
+            OggMuxOptions { max_page_bytes: 0 },
+        )
+        sm.write_header(mo_info)?
+        sm.write_packet(media.core.Packet { stream_index: 0, timing: media.core.Timestamp { pts: .Some(0), dts: .Some(0), duration: .Some(960), time_base: media.core.Rational { num: 1, den: 48_000 } }, keyframe: true, data: [0xFC, 0xAA], side_data: [] })?
+        for i in 0..30u64 {
+            let chunk = cstm_t_pattern(256, i.to_u8())
+            chunk[0] = 0xFC
+            sm.write_packet(media.core.Packet { stream_index: 1, timing: media.core.Timestamp { pts: .Some((i * 960).to_i64()), dts: .Some((i * 960).to_i64()), duration: .Some(960), time_base: media.core.Rational { num: 1, den: 48_000 } }, keyframe: true, data: move chunk, side_data: [] })?
+        }
+        sm.write_trailer()?
+        assert sm.bytes_written() > 8_000
+    }
+}

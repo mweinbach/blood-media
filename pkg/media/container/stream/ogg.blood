@@ -1,0 +1,474 @@
+/// True bounded-RAM page-by-page streaming Ogg (RFC 3533) demuxer and muxer over
+/// `media.io.{Source,Sink}` (`caps: []`, zero `unsafe`).
+///
+/// Reuses `OggDemuxer` and `OggMuxer` codec header parsing, lacing/reassembly, granulepos math,
+/// CRC-32/Ogg verification, chained bitstream handling, and `SideData`/Vorbis comment support,
+/// while holding at most one Ogg page (`<= 65_307` bytes) plus bounded per-stream partial packet
+/// buffers in memory.
+namespace media.container
+
+/// Bounded-RAM streaming Ogg demuxer backed by `media.io.Source`.
+pub struct StreamOggDemuxer {
+    priv inner: OggDemuxer
+    priv reader: media.io.BufferedReader
+    priv seekable: bool
+    priv partial_abs_pos: Vec<u64>
+    priv out_pending: std.VecDeque<media.core.Packet>
+    priv eof: bool = false
+}
+
+/// Reads the next complete Ogg page (at most 65,307 bytes) from `r` into `page_buf`, verifying
+/// header structure and (when `verify_crc` is true) CRC-32/Ogg. Returns `.None` at clean EOF.
+priv fn cstm_ogg_read_page(
+    mut r: media.io.BufferedReader,
+    opts: OggDemuxOptions,
+    max_page_limit: u64,
+    mut page_buf: std.bytes.Bytes,
+) -> Option<(u64, OggPageHeader)> needs { media.io.Source } fails { media.core.Error } {
+    page_buf.clear()
+    if max_page_limit == 0 {
+        fail .LimitExceeded
+    }
+    let page_off = r.position()
+    let ok = cstm_read_exact_or_eof(mut r, OGG_PAGE_HEADER_MIN_LEN, OGG_PAGE_HEADER_MIN_LEN, mut page_buf)?
+    if !ok {
+        return .None
+    }
+    let hv = page_buf.view_of()
+    if hv[0] != 'O' || hv[1] != 'g' || hv[2] != 'g' || hv[3] != 'S' {
+        fail .Malformed
+    }
+    let seg_count = hv[26].to_u64()
+    if seg_count > 0 {
+        r.read_exact(seg_count, OGG_MAX_PAGE_SEGMENTS, mut page_buf)?
+    }
+    let sv = page_buf.view_of()
+    let body_len: u64 = 0
+    for i in 0..seg_count {
+        body_len += sv[OGG_PAGE_HEADER_MIN_LEN + i].to_u64()
+    }
+    let total_len = OGG_PAGE_HEADER_MIN_LEN + seg_count + body_len
+    media.core.check_byte_limit(total_len, cstm_min_u64(OGG_MAX_PAGE_LEN, max_page_limit))?
+    if body_len > 0 {
+        r.read_exact(body_len, OGG_MAX_PAGE_BODY_LEN, mut page_buf)?
+    }
+    let hdr = ogg_parse_page_header_checked(page_buf.view_of(), 0, opts.verify_crc, opts.strict)?
+    .Some((page_off, hdr))
+}
+
+/// Ensures `partial_abs_pos` stays in lockstep with `inner.slots.len()`.
+priv fn cstm_ogg_sync_slot_pos(inner: OggDemuxer, mut partial_abs_pos: Vec<u64>) {
+    while partial_abs_pos.len() < inner.slots.len() {
+        partial_abs_pos.push(0)
+    }
+}
+
+/// Ingests a single page stored in `page_bytes` (with true stream offset `page_off`) into `inner`,
+/// draining any newly completed packets into `out_pending` with exact `pos` metadata.
+priv fn cstm_ogg_ingest_single_page(
+    mut inner: OggDemuxer,
+    slot_idx: u64,
+    page_off: u64,
+    hdr: OggPageHeader,
+    page_bytes: [u8],
+    mut partial_abs_pos: Vec<u64>,
+    mut out_pending: std.VecDeque<media.core.Packet>,
+) fails { media.core.Error } {
+    cstm_ogg_sync_slot_pos(inner, mut partial_abs_pos)
+    let was_partial = inner.slots[slot_idx].partial_active
+    let prev_pos = partial_abs_pos[slot_idx]
+    let was_headers_done = inner.slots[slot_idx].headers_done
+    inner.cursor.data.clear()
+    inner.cursor.data.push_bytes(page_bytes)
+    inner.cursor.pos = 0
+    ogg_ingest_page(mut inner, slot_idx, 0, hdr)?
+    inner.cursor.data.clear()
+    if !was_partial && inner.slots[slot_idx].partial_active {
+        partial_abs_pos[slot_idx] = page_off
+    }
+    if !was_headers_done && inner.slots[slot_idx].headers_done {
+        inner.slots[slot_idx].header_end_offset = page_off + hdr.page_len.to_u64()
+    }
+    let first = true
+    while inner.pending.pop_front() is .Some(pkt) {
+        if first && was_partial {
+            pkt.pos = .Some(prev_pos)
+        } else {
+            pkt.pos = .Some(page_off)
+        }
+        first = false
+        out_pending.push_back(move pkt)
+    }
+}
+
+/// Parses a single Ogg link's BOS + secondary header pages starting from an already-read first BOS page.
+priv fn cstm_ogg_parse_link_from_bos(
+    mut inner: OggDemuxer,
+    mut reader: media.io.BufferedReader,
+    first_off: u64,
+    first_hdr: OggPageHeader,
+    first_page: [u8],
+    max_page_limit: u64,
+    mut partial_abs_pos: Vec<u64>,
+    mut out_pending: std.VecDeque<media.core.Packet>,
+) needs { media.io.Source } fails { media.core.Error } {
+    if inner.links.len() >= inner.options.limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    if !first_hdr.is_bos() || first_hdr.is_continued() {
+        fail .Malformed
+    }
+    let link_idx = inner.links.len().to_u32()
+    let first_stream = inner.meta.streams.len().to_u32()
+    inner.current_link = link_idx
+    let link_slot_start = inner.slots.len()
+
+    inner.cursor.data.clear()
+    inner.cursor.data.push_bytes(first_page)
+    inner.cursor.pos = 0
+    ogg_open_bos_slot(mut inner, link_idx, 0, first_hdr)?
+    inner.cursor.data.clear()
+    if !inner.slots.is_empty() {
+        let last = inner.slots.len() - 1
+        inner.slots[last].header_end_offset = first_off + first_hdr.page_len.to_u64()
+    }
+    cstm_ogg_sync_slot_pos(inner, mut partial_abs_pos)
+
+    let reading_bos = true
+    let page_buf = std.bytes.Bytes.new()
+    let first_data_off: Option<u64> = .None
+    let header_pages: u64 = 1
+    let max_header_pages = cstm_max_u64(inner.options.limits.max_streams.to_u64() * 32, 64)
+
+    while !ogg_link_all_headers_done(inner, link_idx) {
+        header_pages += 1
+        if header_pages > max_header_pages {
+            fail .LimitExceeded
+        }
+        let next_opt = cstm_ogg_read_page(mut reader, inner.ogg_options, max_page_limit, mut page_buf)?
+        let .Some(found) = next_opt else {
+            if ogg_link_has_partial(inner, link_idx) {
+                fail .Truncated
+            }
+            if ogg_finalize_optional_vp8_headers(mut inner, link_idx) {
+                break
+            }
+            fail .Truncated
+        }
+        let page_off = found.0
+        let hdr = found.1
+        if hdr.is_bos() {
+            if !reading_bos {
+                if !ogg_finalize_optional_vp8_headers(mut inner, link_idx) {
+                    fail .Malformed
+                }
+                cstm_move_to(mut reader, cstm_source_seekable()?, page_off, 0)?
+                break
+            }
+            if hdr.is_continued() || ogg_find_slot_by_serial(inner, link_idx, hdr.serial).is_some() {
+                fail .Malformed
+            }
+            if inner.slots.len() - link_slot_start >= inner.options.limits.max_streams.to_u64() {
+                fail .LimitExceeded
+            }
+            inner.cursor.data.clear()
+            inner.cursor.data.push_bytes(page_buf.view_of())
+            inner.cursor.pos = 0
+            ogg_open_bos_slot(mut inner, link_idx, 0, hdr)?
+            inner.cursor.data.clear()
+            let last = inner.slots.len() - 1
+            inner.slots[last].header_end_offset = page_off + hdr.page_len.to_u64()
+            cstm_ogg_sync_slot_pos(inner, mut partial_abs_pos)
+            continue
+        }
+        reading_bos = false
+        let .Some(slot_idx) = ogg_find_slot_by_serial(inner, link_idx, hdr.serial) else {
+            if inner.ogg_options.strict {
+                fail .Malformed
+            }
+            continue
+        }
+        let before = out_pending.len()
+        cstm_ogg_ingest_single_page(
+            mut inner, slot_idx, page_off, hdr, page_buf.view_of(), mut partial_abs_pos, mut out_pending,
+        )?
+        if first_data_off.is_none() && out_pending.len() > before {
+            first_data_off = .Some(page_off)
+        }
+    }
+    if inner.slots.len() == link_slot_start {
+        fail .Malformed
+    }
+    let data_offset = first_data_off ?? reader.position()
+    let stream_count = inner.meta.streams.len().to_u32() - first_stream
+    inner.links.push(OggLink {
+        index: link_idx
+        first_stream
+        stream_count
+        start_offset: first_off
+        data_offset
+        end_offset: media.io.Source.size() ?? std.u64.MAX
+    })
+}
+
+/// Opens a `StreamOggDemuxer` with default `OggDemuxOptions`.
+pub fn StreamOggDemuxer.open(options: DemuxOptions) -> StreamOggDemuxer needs { media.io.Source } fails { media.core.Error } {
+    StreamOggDemuxer.open_with(options, OggDemuxOptions.default())?
+}
+
+/// Opens a `StreamOggDemuxer` with explicit `OggDemuxOptions` (works on non-seekable pipes).
+pub fn StreamOggDemuxer.open_with(
+    options: DemuxOptions,
+    ogg_options: OggDemuxOptions,
+) -> StreamOggDemuxer needs { media.io.Source } fails { media.core.Error } {
+    let lim = options.limits
+    let seekable = cstm_source_seekable()?
+    let reader = cstm_make_reader(lim)?
+    let meta = Info.new(.Ogg, "ogg", "application/ogg")
+    meta.seekable = false
+    let inner = OggDemuxer {
+        options: options.clone()
+        ogg_options
+        cursor: media.io.MemoryCursor.from_bytes([])
+        meta: move meta
+        links: []
+        slots: []
+        pending: std.VecDeque.new()
+    }
+    let max_page_lim = lim.max_output_bytes
+    let page_buf = std.bytes.Bytes.new()
+    let first_opt = cstm_ogg_read_page(mut reader, ogg_options, max_page_lim, mut page_buf)?
+    let .Some(first) = first_opt else {
+        fail .Truncated
+    }
+    let partial_abs_pos: Vec<u64> = []
+    let out_pending: std.VecDeque<media.core.Packet> = std.VecDeque.new()
+    cstm_ogg_parse_link_from_bos(
+        mut inner, mut reader, first.0, first.1, page_buf.view_of(), max_page_lim, mut partial_abs_pos, mut out_pending,
+    )?
+    // Mark seekable for byte-offset seeking / rewind to data_offset when Source is seekable.
+    inner.meta.seekable = seekable
+    StreamOggDemuxer {
+        inner: move inner
+        reader: move reader
+        seekable
+        partial_abs_pos: move partial_abs_pos
+        out_pending: move out_pending
+    }
+}
+
+/// Borrows the parsed container metadata and stream catalog.
+pub fn StreamOggDemuxer.info(d: StreamOggDemuxer) -> view Info { d.inner.meta }
+
+/// Reads the next completed Ogg packet from `media.io.Source`, returning `.None` at clean EOF.
+pub fn StreamOggDemuxer.read_packet(mut d: StreamOggDemuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    let max_page_lim = d.inner.options.limits.max_output_bytes
+    let page_buf = std.bytes.Bytes.new()
+    loop {
+        if d.out_pending.pop_front() is .Some(pkt) {
+            return .Some(move pkt)
+        }
+        if d.eof {
+            return .None
+        }
+        let next_opt = cstm_ogg_read_page(mut d.reader, d.inner.ogg_options, max_page_lim, mut page_buf)?
+        let .Some(found) = next_opt else {
+            if ogg_link_has_partial(d.inner, d.inner.current_link) {
+                fail .Truncated
+            }
+            if ogg_finalize_optional_vp8_headers(mut d.inner, d.inner.current_link) {
+                if d.out_pending.pop_front() is .Some(pkt) {
+                    return .Some(move pkt)
+                }
+            }
+            d.eof = true
+            return .None
+        }
+        let page_off = found.0
+        let hdr = found.1
+        if hdr.is_bos() {
+            if d.inner.ogg_options.strict && !ogg_link_all_eos(d.inner, d.inner.current_link) {
+                fail .Malformed
+            }
+            if ogg_link_has_partial(d.inner, d.inner.current_link) {
+                if d.inner.ogg_options.strict {
+                    fail .Malformed
+                }
+                ogg_reset_link_partials(mut d.inner, d.inner.current_link, true)
+            }
+            d.inner.links[d.inner.current_link.to_u64()].end_offset = page_off
+            cstm_ogg_parse_link_from_bos(
+                mut d.inner, mut d.reader, page_off, hdr, page_buf.view_of(), max_page_lim, mut d.partial_abs_pos, mut d.out_pending,
+            )?
+            continue
+        }
+        let .Some(slot_idx) = ogg_find_slot_by_serial(d.inner, d.inner.current_link, hdr.serial) else {
+            if d.inner.ogg_options.strict {
+                fail .Malformed
+            }
+            continue
+        }
+        cstm_ogg_ingest_single_page(
+            mut d.inner, slot_idx, page_off, hdr, page_buf.view_of(), mut d.partial_abs_pos, mut d.out_pending,
+        )?
+    }
+}
+
+/// Seeks to timestamp `0` (start of link 0 media data) or a byte offset on seekable sources;
+/// fails `.Unsupported` on non-seekable streams or arbitrary timestamp bisection.
+pub fn StreamOggDemuxer.seek(
+    mut d: StreamOggDemuxer,
+    stream_index: Option<u32>,
+    timestamp: i64,
+    flags: SeekFlags,
+) needs { media.io.Source } fails { media.core.Error } {
+    if !d.seekable || d.inner.links.is_empty() {
+        fail .Unsupported
+    }
+    if stream_index is .Some(si) && si.to_u64() >= d.inner.meta.streams.len() {
+        fail .InvalidArgument
+    }
+    if !flags.byte_offset && timestamp != 0 {
+        fail .Unsupported
+    }
+    let target = if flags.byte_offset {
+        if timestamp < 0 { fail .InvalidArgument }
+        timestamp.to_u64()
+    } else {
+        d.inner.links[0].data_offset
+    }
+    cstm_move_to(mut d.reader, true, target, 0)?
+    d.out_pending.clear()
+    d.inner.pending.clear()
+    d.eof = false
+    ogg_reset_link_partials(mut d.inner, 0, target > d.inner.links[0].data_offset)
+    for i in 0..d.inner.slots.len() {
+        if d.inner.slots[i].link_index == 0 {
+            d.inner.slots[i].seen_eos = false
+            d.inner.slots[i].last_granule = .None
+            d.inner.slots[i].vorbis_prev_bs = 0
+        }
+    }
+}
+
+/// Bounded-RAM page-by-page streaming Ogg muxer backed by `media.io.Sink`.
+/// Retains the most recent un-EOS'd data page (within `min(2 * OGG_MAX_PAGE_LEN, max_output_bytes / 2)`)
+/// so `write_trailer` can patch `OGG_FLAG_EOS` and recompute CRC-32/Ogg directly on the final data
+/// page even when a packet lands on an exact page boundary (preserving RFC 7845 Opus end-trimming).
+pub struct StreamOggMuxer {
+    priv inner: OggMuxer
+    priv bytes_written: u64 = 0
+}
+
+/// Creates a `StreamOggMuxer` with default `OggMuxOptions`.
+pub fn StreamOggMuxer.from_options(options: MuxOptions) -> StreamOggMuxer fails { media.core.Error } {
+    StreamOggMuxer { inner: OggMuxer.from_options(options)? }
+}
+
+/// Creates a `StreamOggMuxer` with explicit `OggMuxOptions`.
+pub fn StreamOggMuxer.from_options_with(options: MuxOptions, ogg_options: OggMuxOptions) -> StreamOggMuxer {
+    StreamOggMuxer { inner: OggMuxer.from_options_with(options, ogg_options) }
+}
+
+/// Total bytes emitted to `media.io.Sink` so far.
+pub fn StreamOggMuxer.bytes_written(m: StreamOggMuxer) -> u64 { m.bytes_written }
+
+priv fn cstm_ogg_drain_pages(mut m: StreamOggMuxer, drain_all: bool) needs { media.io.Sink } fails { media.core.Error } {
+    let total = m.inner.out.len()
+    if total == 0 {
+        return
+    }
+    if drain_all {
+        cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+        for st in mut m.inner.streams {
+            st.last_page_offset = .None
+            st.last_page_len = 0
+        }
+        return
+    }
+    let retain_cap = cstm_min_u64(OGG_MAX_PAGE_LEN * 2, m.inner.options.limits.max_output_bytes / 2)
+    let min_allowed_keep = if total > retain_cap { total - retain_cap } else { 0 }
+    let drain_len = total
+    for st in m.inner.streams {
+        // Streams with buffered segments will emit a later page on `write_trailer` anyway.
+        if st.seg_buf.is_empty() {
+            if st.last_page_offset is .Some(off) && off >= min_allowed_keep && off < drain_len {
+                drain_len = off
+            }
+        }
+    }
+    if drain_len == 0 {
+        return
+    }
+    if drain_len >= total {
+        cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+        for st in mut m.inner.streams {
+            st.last_page_offset = .None
+            st.last_page_len = 0
+        }
+        return
+    }
+    cstm_write_to_sink(m.inner.out.view_range(0, drain_len), mut m.bytes_written)?
+    m.inner.out.consume(drain_len)
+    for st in mut m.inner.streams {
+        if st.last_page_offset is .Some(off) {
+            if off >= drain_len {
+                st.last_page_offset = .Some(off - drain_len)
+            } else {
+                st.last_page_offset = .None
+                st.last_page_len = 0
+            }
+        }
+    }
+}
+
+/// Emits BOS and secondary header pages (RFC 3533 §4) directly to `media.io.Sink`.
+pub fn StreamOggMuxer.write_header(mut m: StreamOggMuxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_header(info)?
+    cstm_ogg_drain_pages(mut m, true)?
+}
+
+/// Stages one packet and flushes completed Ogg pages to `media.io.Sink`, retaining the single
+/// latest un-EOS'd data page (within `min(2 * OGG_MAX_PAGE_LEN, max_output_bytes / 2)`) for
+/// in-place EOS patching on `write_trailer`.
+pub fn StreamOggMuxer.write_packet(mut m: StreamOggMuxer, packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    let max_out = m.inner.options.limits.max_output_bytes
+    if !m.inner.out.is_empty() {
+        let si = packet.stream_index.to_u64()
+        let staged = if si < m.inner.streams.len() { m.inner.streams[si].body_buf.len() } else { 0 }
+        let overhead = OGG_PAGE_HEADER_MIN_LEN + OGG_MAX_PAGE_SEGMENTS
+        let need_res: Option<u64> = try {
+            let a = cstm_add_u64(m.inner.out.len(), overhead)?
+            let b = cstm_add_u64(a, staged)?
+            .Some(cstm_add_u64(b, packet.data.len())?)
+        } catch {
+            media.core.Error.LimitExceeded | media.core.Error.Truncated | media.core.Error.Malformed
+            | media.core.Error.Unsupported | media.core.Error.InvalidArgument | media.core.Error.ChecksumMismatch
+            | media.core.Error.Eof | media.core.Error.Again | media.core.Error.BufferTooSmall
+            | media.core.Error.NotFound | media.core.Error.Io | media.core.Error.Canceled => .None
+        }
+        let flush_retained = match need_res {
+            .Some(need) => need > max_out
+            .None => true
+        }
+        if flush_retained {
+            cstm_ogg_drain_pages(mut m, true)?
+        }
+    }
+    m.inner.write_packet(packet)?
+    cstm_ogg_drain_pages(mut m, false)?
+}
+
+/// Flushes open and retained Ogg pages and the ambient `media.io.Sink`.
+pub fn StreamOggMuxer.flush(mut m: StreamOggMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.flush()?
+    cstm_ogg_drain_pages(mut m, true)?
+    media.io.Sink.flush()?
+}
+
+/// Patches or emits final EOS page(s) for all logical bitstreams and flushes `media.io.Sink`.
+pub fn StreamOggMuxer.write_trailer(mut m: StreamOggMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    m.inner.write_trailer()?
+    cstm_ogg_drain_pages(mut m, true)?
+    media.io.Sink.flush()?
+}
