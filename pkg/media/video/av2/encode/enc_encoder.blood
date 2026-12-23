@@ -1,0 +1,913 @@
+/// Stateful pure-Blood AV2 v1.0.0 encoder (`EncodeOptions`, `Encoder`, `encode_all`).
+///
+/// Supports AV2 Profiles 0 (4:2:0/4:0:0), 3 (4:2:2), and 4 (4:4:4/RGB identity) at 8-bit and
+/// 10-bit, arbitrary/odd dimensions down to 1x1, `single_picture_header_flag` for AVIF2 still
+/// images, uniform multi-tile encoding, `OBU_CLOSED_LOOP_KEY` and `OBU_REGULAR_TILE_GROUP`
+/// (with explicit single-reference map), lossless 4x4 WHT (`base_q_idx = 0`), CQP/CRF/ABR rate
+/// control, optional deblocking and CDEF, `av2C` extradata generation, `OBU_CONTENT_INTERPRETATION`,
+/// `OBU_METADATA_SHORT` emission, strict pre-allocation `Limits` accounting, and atomic error state.
+namespace media.video.av2
+
+priv const ENC_MAX_BITRATE_BPS: u64 = 10_000_000_000
+priv const ENC_MAX_GOP_OH: u64 = 1u64 << 28
+priv const ENC_CDF_ARENA_BYTES: u64 = CDF_TOTAL_LEN * 2
+
+/// Configuration options for opening an AV2 v1.0.0 `Encoder`.
+@derive(Show)
+pub struct EncodeOptions {
+    pub width: u32
+    pub height: u32
+    pub pixel_format: media.core.PixelFormat = .Yuv420p
+    pub frame_rate: media.core.Rational = media.core.Rational { num: 30, den: 1 }
+    pub color: media.core.ColorDescriptor = media.core.ColorDescriptor {}
+    pub sample_aspect_ratio: media.core.Rational = media.core.Rational { num: 1, den: 1 }
+    /// Base quantizer index (`0..=255` for 8-bit, `0..=303` for 10-bit; `0` is lossless).
+    pub base_q_idx: u16 = 100
+    /// Optional CRF-like quality (`0.0..=63.0`, overrides `base_q_idx` when set; `0.0` is lossless).
+    pub crf: Option<f64> = .None
+    /// Optional target average bitrate in bits/second (incompatible with `lossless: true`).
+    pub bitrate_bps: Option<u64> = .None
+    pub lossless: bool = false
+    pub gop_size: u32 = 120
+    pub tile_cols_log2: u8 = 0
+    pub tile_rows_log2: u8 = 0
+    pub enable_cdef: bool = false
+    pub enable_loop_filter: bool = false
+    /// Emit `single_picture_header_flag = 1` (single-frame AVIF2 mode; omits temporal delimiter).
+    pub still_picture: bool = false
+    /// Optional explicit AV2 `seq_profile_idc` (`0..=4` or `31`); must allow `pixel_format`.
+    pub profile: Option<u8> = .None
+    pub stream_index: u32 = 0
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Resolved AV2 chroma/bit-depth/profile descriptor (`<= 16` bytes).
+@derive(Copy, Eq, Show)
+priv struct EncFormatSpec {
+    pub profile_idc: u8
+    pub chroma_format_idc: u32
+    pub bit_depth_idc: u32
+    pub bit_depth: u8
+    pub max_q: i32
+    pub sub_x: u8
+    pub sub_y: u8
+    pub monochrome: bool
+    pub is_rgb: bool
+}
+
+/// Stateful pure-Blood AV2 v1.0.0 encoder (zero reordering delay; `caps: []`).
+pub struct Encoder {
+    priv options: EncodeOptions
+    priv seq: SequenceHeader
+    priv seq_obu: Vec<u8>
+    priv ci_obu: Vec<u8>
+    priv av2c: Vec<u8>
+    priv tile_bounds: EncTileBounds
+    priv init_q_idx: i32
+    priv is_lossless: bool
+    priv ctx: XLayerContext
+    priv tables: TableCache
+    priv frame_cdf: CdfState
+    priv saved_cdf: CdfState
+    priv tile_cdf: CdfState
+    priv work: EncWork
+    priv stride_y: u64
+    priv height_y: u64
+    priv stride_uv: u64
+    priv height_uv: u64
+    priv src_bytes: u64
+    priv frames_encoded: u64 = 0
+    priv gop_frame_idx: u64 = 0
+    priv total_output_bytes: u64 = 0
+    priv total_side_data_items: u64 = 0
+    priv total_side_data_bytes: u64 = 0
+    priv rc_q_idx: i32 = 100
+    priv rc_bits_actual: u64 = 0
+    priv rc_bits_target: u64 = 0
+    priv flushed: bool = false
+}
+
+priv fn enc_clone_options(o: EncodeOptions) -> EncodeOptions {
+    EncodeOptions {
+        width: o.width
+        height: o.height
+        pixel_format: o.pixel_format
+        frame_rate: o.frame_rate
+        color: o.color
+        sample_aspect_ratio: o.sample_aspect_ratio
+        base_q_idx: o.base_q_idx
+        crf: o.crf
+        bitrate_bps: o.bitrate_bps
+        lossless: o.lossless
+        gop_size: o.gop_size
+        tile_cols_log2: o.tile_cols_log2
+        tile_rows_log2: o.tile_rows_log2
+        enable_cdef: o.enable_cdef
+        enable_loop_filter: o.enable_loop_filter
+        still_picture: o.still_picture
+        profile: o.profile
+        stream_index: o.stream_index
+        limits: media.core.Limits { ..o.limits }
+    }
+}
+
+priv fn enc_format_spec(fmt: media.core.PixelFormat) -> EncFormatSpec fails { media.core.Error } {
+    match fmt {
+        .Yuv420p => EncFormatSpec { profile_idc: 0, chroma_format_idc: CHROMA_FORMAT_420, bit_depth_idc: 1, bit_depth: 8, max_q: MAXQ_8_BITS, sub_x: 1, sub_y: 1, monochrome: false, is_rgb: false }
+        .Yuv420p10Le => EncFormatSpec { profile_idc: 0, chroma_format_idc: CHROMA_FORMAT_420, bit_depth_idc: 0, bit_depth: 10, max_q: MAXQ_10_BITS, sub_x: 1, sub_y: 1, monochrome: false, is_rgb: false }
+        .Gray8 => EncFormatSpec { profile_idc: 0, chroma_format_idc: CHROMA_FORMAT_400, bit_depth_idc: 1, bit_depth: 8, max_q: MAXQ_8_BITS, sub_x: 1, sub_y: 1, monochrome: true, is_rgb: false }
+        .Gray10Le => EncFormatSpec { profile_idc: 0, chroma_format_idc: CHROMA_FORMAT_400, bit_depth_idc: 0, bit_depth: 10, max_q: MAXQ_10_BITS, sub_x: 1, sub_y: 1, monochrome: true, is_rgb: false }
+        .Yuv422p => EncFormatSpec { profile_idc: 3, chroma_format_idc: CHROMA_FORMAT_422, bit_depth_idc: 1, bit_depth: 8, max_q: MAXQ_8_BITS, sub_x: 1, sub_y: 0, monochrome: false, is_rgb: false }
+        .Yuv422p10Le => EncFormatSpec { profile_idc: 3, chroma_format_idc: CHROMA_FORMAT_422, bit_depth_idc: 0, bit_depth: 10, max_q: MAXQ_10_BITS, sub_x: 1, sub_y: 0, monochrome: false, is_rgb: false }
+        .Yuv444p => EncFormatSpec { profile_idc: 4, chroma_format_idc: CHROMA_FORMAT_444, bit_depth_idc: 1, bit_depth: 8, max_q: MAXQ_8_BITS, sub_x: 0, sub_y: 0, monochrome: false, is_rgb: false }
+        .Yuv444p10Le => EncFormatSpec { profile_idc: 4, chroma_format_idc: CHROMA_FORMAT_444, bit_depth_idc: 0, bit_depth: 10, max_q: MAXQ_10_BITS, sub_x: 0, sub_y: 0, monochrome: false, is_rgb: false }
+        .Gbrp => EncFormatSpec { profile_idc: 4, chroma_format_idc: CHROMA_FORMAT_444, bit_depth_idc: 1, bit_depth: 8, max_q: MAXQ_8_BITS, sub_x: 0, sub_y: 0, monochrome: false, is_rgb: true }
+        .Gbrp10Le => EncFormatSpec { profile_idc: 4, chroma_format_idc: CHROMA_FORMAT_444, bit_depth_idc: 0, bit_depth: 10, max_q: MAXQ_10_BITS, sub_x: 0, sub_y: 0, monochrome: false, is_rgb: true }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn enc_profile_allows_chroma(profile_idc: u8, chroma_idc: u32) -> bool {
+    if profile_idc <= 2 {
+        chroma_idc == CHROMA_FORMAT_400 || chroma_idc == CHROMA_FORMAT_420
+    } else if profile_idc == 3 {
+        chroma_idc != CHROMA_FORMAT_444
+    } else if profile_idc == 4 {
+        chroma_idc != CHROMA_FORMAT_422
+    } else {
+        profile_idc == 31
+    }
+}
+
+priv fn enc_estimate_bitrate_q(width: u32, height: u32, fps: media.core.Rational, bps: u64, bit_depth: u8, max_q: i32) -> i32 {
+    let px = width.to_f64() * height.to_f64()
+    let rate = fps.num.to_f64() / fps.den.to_f64()
+    let bpp = bps.to_f64() / (px * rate * (bit_depth.to_f64() / 8.0))
+    let q: i32 = if bpp >= 2.0 {
+        28
+    } else if bpp >= 1.0 {
+        56
+    } else if bpp >= 0.5 {
+        88
+    } else if bpp >= 0.2 {
+        120
+    } else if bpp >= 0.08 {
+        156
+    } else if bpp >= 0.03 {
+        192
+    } else {
+        228
+    }
+    clip3(1, max_q, q + (if bit_depth == 10 { MAXQ_OFFSET } else { 0 }))
+}
+
+priv fn enc_padded_planes_bytes(mi_cols: u64, mi_rows: u64, num_planes: u8, sub_x: u8, sub_y: u8) -> (u64, u64, u64, u64, u64) fails { media.core.Error } {
+    let sy = checked_mul_u64(mi_cols, MI_SIZE)?
+    let hy = checked_mul_u64(mi_rows, MI_SIZE)?
+    let y_pels = checked_mul_u64(sy, hy)?
+    let suv = sy >> sub_x.to_u64()
+    let huv = hy >> sub_y.to_u64()
+    let uv_pels = if num_planes > 1 { checked_mul_u64(suv, huv)? } else { 0u64 }
+    let total_pels = checked_add_u64(y_pels, checked_mul_u64(uv_pels, 2)?)?
+    let bytes = checked_mul_u64(total_pels, 2)?
+    (sy, hy, suv, huv, bytes)
+}
+
+/// Conservative working-set byte estimate matching `frame_work_new` + wrapup copies.
+priv fn enc_frame_work_estimate(
+    mi_cols: u64,
+    mi_rows: u64,
+    frame_bytes: u64,
+    is_intra: bool,
+) -> (u64, u64) fails { media.core.Error } {
+    let mi_n = checked_mul_u64(mi_rows, mi_cols)?
+    let sbr = checked_mul_u64(checked_add_u64(mi_rows, 15)? / 16, 16)?
+    let sbc = checked_mul_u64(checked_add_u64(mi_cols, 15)? / 16, 16)?
+    let sb_bytes = checked_add_u64(checked_mul_u64(checked_mul_u64(sbr, sbc)?, 4)?, checked_mul_u64(checked_add_u64(sbr, sbc)?, 4)?)?
+    let meta_bytes = checked_mul_u64(mi_n, 240)?
+    let grid_bytes = checked_add_u64(meta_bytes, sb_bytes)?
+    let scratch_bytes: u64 = if is_intra { 65_536 } else { 819_200 }
+    let no_wrap = checked_add_u64(checked_add_u64(frame_bytes, grid_bytes)?, scratch_bytes)?
+    let total = checked_add_u64(no_wrap, checked_mul_u64(frame_bytes, 2)?)?
+    (no_wrap, total)
+}
+
+priv fn enc_staged_ref_estimate(frame_bytes: u64, mi_cols: u64, mi_rows: u64, still_picture: bool) -> u64 fails { media.core.Error } {
+    if still_picture { return 0 }
+    let mi_n = checked_mul_u64(mi_rows, mi_cols)?
+    let n8 = (mi_rows >> 1) * (mi_cols >> 1)
+    let meta = checked_add_u64(mi_n, checked_mul_u64(n8, 10)?)?
+    checked_add_u64(frame_bytes, checked_add_u64(ENC_CDF_ARENA_BYTES, checked_add_u64(meta, 512)?)?)?
+}
+
+priv fn enc_table_cache_bytes(need_other: bool) -> u64 {
+    if need_other { TBL_CDFS_RAW_LEN + TBL_OTHER_RAW_LEN } else { TBL_CDFS_RAW_LEN }
+}
+
+priv fn enc_init_sequence_header(options: EncodeOptions, spec: EncFormatSpec, seq_profile_idc: u8, is_lossless: bool) -> SequenceHeader {
+    let w_bits = enc_dim_bits(options.width)
+    let h_bits = enc_dim_bits(options.height)
+    let lvl = enc_pick_level_idx(options.width, options.height, options.frame_rate)
+    let single = options.still_picture
+    let tdep = Vec.filled<bool>(128, false)
+    tdep[0] = true
+    let mdep = Vec.filled<bool>(64, false)
+    mdep[0] = true
+    let mpres = Vec.filled<bool>(64, false)
+    mpres[0] = true
+    SequenceHeader {
+        seq_header_id: 0
+        seq_profile_idc
+        single_picture_header_flag: single
+        seq_level_idx: lvl
+        seq_tier: false
+        chroma_format_idc: spec.chroma_format_idc
+        bit_depth_idc: spec.bit_depth_idc
+        bit_depth: spec.bit_depth
+        max_q: spec.max_q
+        subsampling_x: spec.sub_x
+        subsampling_y: spec.sub_y
+        monochrome: spec.monochrome
+        num_planes: if spec.monochrome { 1 } else { 3 }
+        still_picture: single
+        max_tlayer_id: 0
+        max_mlayer_id: 0
+        seq_max_mlayer_cnt: 1
+        monotonic_output_order: true
+        frame_width_bits_minus_1: w_bits - 1
+        frame_height_bits_minus_1: h_bits - 1
+        max_frame_width: options.width
+        max_frame_height: options.height
+        tlayer_dep: move tdep
+        mlayer_dep: move mdep
+        mlayer_presence: move mpres
+        seq_seg_info: seg_info_empty()
+        max_segments: 8
+        max_pb_aspect_ratio: 8
+        order_hint_bits: if single { 0 } else { 8 }
+        drl_reorder: DRL_REORDER_DISABLED
+        explicit_ref_frame_map: !single
+        num_ref_frames: if single { 2 } else { 8 }
+        active_num_ref_frames: if single { 2 } else { 7 }
+        seq_max_drl_bits_minus_1: 0
+        seq_max_bvp_drl_bits_minus_1: 0
+        seq_force_screen_content_tools: if single { SELECT_SCREEN_CONTENT_TOOLS } else { 0u8 }
+        seq_force_integer_mv: SELECT_INTEGER_MV
+        enable_chroma_dctonly: !spec.monochrome
+        reduced_tx_part_set: false
+        enable_avg_cdf: single
+        avg_cdf_type: single
+        equal_ac_dc_q: true
+        enable_cdef: options.enable_cdef && !is_lossless
+        cdef_on_skip_txfm: if single { CDEF_ON_SKIP_TXFM_ADAPTIVE } else { CDEF_ON_SKIP_TXFM_DISABLED }
+    }
+}
+
+priv fn enc_make_frame_header(
+    options: EncodeOptions,
+    seq: SequenceHeader,
+    is_key: bool,
+    q_idx: i32,
+    is_lossless: bool,
+    order_hint: i64,
+) -> (FrameHeader, EncTileBounds) fails { media.core.Error } {
+    let fh = frame_header_new()
+    fh.obu_kind = if is_key { .ClosedLoopKey } else { .RegularTileGroup }
+    fh.seq_header_id = seq.seq_header_id
+    fh.frame_type = if is_key { FRAME_KEY } else { FRAME_INTER }
+    fh.frame_is_intra = is_key
+    fh.immediate_output_frame = true
+    fh.implicit_output_frame = false
+    fh.sb_size = BLOCK_64X64
+    fh.frame_width = seq.max_frame_width
+    fh.frame_height = seq.max_frame_height
+    fh.bit_depth = seq.bit_depth
+    fh.max_q = seq.max_q
+    fh.subsampling_x = seq.subsampling_x
+    fh.subsampling_y = seq.subsampling_y
+    fh.monochrome = seq.monochrome
+    fh.num_planes = seq.num_planes
+    compute_image_size(mut fh, seq)?
+    let tb = enc_build_tile_info(seq, mut fh, options.tile_cols_log2, options.tile_rows_log2)?
+
+    fh.order_hint = order_hint
+    fh.order_hint_lsbs = if seq.order_hint_bits == 0 {
+        0u32
+    } else {
+        (order_hint.to_u64() & ((1u64 << seq.order_hint_bits.to_u64()) - 1)).to_u32()
+    }
+    if is_key {
+        fh.primary_ref_frame = PRIMARY_REF_NONE
+        fh.derived_primary_ref_frame = PRIMARY_REF_NONE
+        fh.disable_cross_frame_cdf_init = true
+        fh.refresh_frame_flags = ((1u64 << seq.num_ref_frames) - 1).to_u32()
+        fh.num_total_refs = 0
+        fh.frame_mv_precision = MV_PRECISION_ONE_PEL
+    } else {
+        fh.primary_ref_frame = PRIMARY_REF_CHOOSE
+        fh.signal_primary_ref_frame = false
+        fh.disable_cross_frame_cdf_init = false
+        fh.refresh_frame_flags = 0x01u32
+        fh.explicit_ref_frame_map = true
+        fh.num_total_refs = 1
+        fh.ref_frame_idx[0] = 0
+        fh.frame_mv_precision = MV_PRECISION_HALF_PEL
+    }
+    fh.interpolation_filter = INTERP_EIGHTTAP
+    fh.disable_cdf_update = false
+    fh.base_q_idx = q_idx
+    fh.coded_lossless = is_lossless
+    fh.has_lossless_segment = is_lossless
+    for i in 0u64..16 { fh.lossless_array[i] = is_lossless }
+    fh.tx_mode = if is_lossless { ONLY_4X4 } else { TX_MODE_LARGEST }
+    fh.reference_select = false
+    fh.skip_mode_present = false
+    fh.reduced_tx_set = 2
+
+    if !is_lossless && options.enable_loop_filter {
+        fh.apply_deblocking_filter[0] = true
+        fh.apply_deblocking_filter[1] = true
+        if seq.num_planes > 1 {
+            fh.apply_deblocking_filter[2] = true
+            fh.apply_deblocking_filter[3] = true
+        }
+    }
+    if !is_lossless && seq.enable_cdef {
+        let pri = clip3(1, 15, q_idx / 16).to_u8()
+        let sec: u8 = if pri >= 8 { 2 } else { 1 }
+        let damp = clip3(3, 6, 3 + q_idx / 64).to_u8()
+        let cpri = if seq.num_planes > 1 { clip3(0, 15, pri.to_i32() / 2).to_u8() } else { 0u8 }
+        let csec: u8 = if seq.num_planes > 1 && cpri > 0 { 1 } else { 0 }
+        fh.cdef_frame_enable = true
+        fh.cdef_damping = damp
+        fh.cdef_strengths = 2
+        fh.cdef_on_skip_txfm_frame_enable = false
+        fh.cdef_y_pri[0] = 0
+        fh.cdef_y_sec[0] = 0
+        fh.cdef_y_pri[1] = pri
+        fh.cdef_y_sec[1] = sec
+        fh.cdef_uv_pri[0] = 0
+        fh.cdef_uv_sec[0] = 0
+        fh.cdef_uv_pri[1] = cpri
+        fh.cdef_uv_sec[1] = csec
+    }
+    (move fh, tb)
+}
+
+/// Validates `options` and constructs a new AV2 v1.0.0 `Encoder`.
+pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error } {
+    if options.width == 0 || options.height == 0 {
+        fail .InvalidArgument
+    }
+    if options.width > ENC_MAX_DIM || options.height > ENC_MAX_DIM {
+        if options.width > options.limits.max_width || options.height > options.limits.max_height {
+            fail .LimitExceeded
+        }
+        fail .InvalidArgument
+    }
+    let _ = options.limits.check_dimensions(options.width, options.height)?
+    if options.frame_rate.num <= 0 || options.frame_rate.den <= 0
+        || options.frame_rate.num > 1_000_000_000 || options.frame_rate.den > 1_000_000_000 {
+        fail .InvalidArgument
+    }
+    if !options.still_picture && options.gop_size == 0 {
+        fail .InvalidArgument
+    }
+    if options.tile_cols_log2 > 6 || options.tile_rows_log2 > 6 {
+        fail .InvalidArgument
+    }
+    if options.crf is .Some(v) {
+        if !(v >= 0.0 && v <= 63.0) { fail .InvalidArgument }
+    }
+    if options.bitrate_bps is .Some(bps) {
+        if bps == 0 || bps > ENC_MAX_BITRATE_BPS || options.lossless { fail .InvalidArgument }
+    }
+    let spec = enc_format_spec(options.pixel_format)?
+    if options.base_q_idx.to_i32() > spec.max_q {
+        fail .InvalidArgument
+    }
+    let seq_profile_idc = match options.profile {
+        .Some(p) => {
+            if !enc_profile_allows_chroma(p, spec.chroma_format_idc) { fail .InvalidArgument }
+            p
+        }
+        .None => spec.profile_idc
+    }
+    let ci_payload_opt = enc_build_content_interp(
+        spec.is_rgb, spec.monochrome, spec.sub_x, spec.sub_y, options.color, options.sample_aspect_ratio,
+    )?
+    let (init_q, is_lossless) = if options.lossless {
+        (0i32, true)
+    } else if options.bitrate_bps is .Some(bps) {
+        (enc_estimate_bitrate_q(options.width, options.height, options.frame_rate, bps, spec.bit_depth, spec.max_q), false)
+    } else if options.crf is .Some(v) {
+        let q = (v * spec.max_q.to_f64() / 63.0 + 0.5).to_i32()
+        let qc = clip3(0, spec.max_q, q)
+        (qc, qc == 0)
+    } else {
+        let q = options.base_q_idx.to_i32()
+        (q, q == 0)
+    }
+
+    let seq = enc_init_sequence_header(options, spec, seq_profile_idc, is_lossless)
+    let seq_payload = enc_write_sequence_header(seq)?
+    let seq_b = std.bytes.Bytes.new()
+    enc_append_obu(mut seq_b, .SequenceHeader, seq_payload, options.limits.max_extradata_bytes)?
+    let seq_obu = std.bytes.Bytes.into_vec(move seq_b)
+
+    let ci_obu: Vec<u8> = match ci_payload_opt {
+        .Some(cp) => {
+            let cb = std.bytes.Bytes.new()
+            enc_append_obu(mut cb, .ContentInterpretation, cp, options.limits.max_extradata_bytes)?
+            std.bytes.Bytes.into_vec(move cb)
+        }
+        .None => []
+    }
+    let av2c = enc_build_av2c(seq_obu, ci_obu, options.limits.max_extradata_bytes, options.limits.max_index_entries)?
+
+    let probe = enc_make_frame_header(options, seq, true, init_q, is_lossless, 0)?
+    let probe_fh = move probe.0
+    let tb = probe.1
+    let num_tiles = checked_mul_u64(probe_fh.tile_cols, probe_fh.tile_rows)?
+    if num_tiles > options.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let dims = enc_padded_planes_bytes(probe_fh.mi_cols, probe_fh.mi_rows, seq.num_planes, seq.subsampling_x, seq.subsampling_y)?
+    let stride_y = dims.0
+    let height_y = dims.1
+    let stride_uv = dims.2
+    let height_uv = dims.3
+    let src_bytes = dims.4
+
+    let need_other = !is_lossless && (stride_y >= 32 || height_y >= 32)
+    let tc_bytes = enc_table_cache_bytes(need_other)
+    let fw_est = enc_frame_work_estimate(probe_fh.mi_cols, probe_fh.mi_rows, src_bytes, true)?
+    media.core.check_byte_limit(checked_add_u64(src_bytes, fw_est.0)?, options.limits.max_frame_bytes)?
+    let fixed_res = checked_add_u64(
+        checked_add_u64(tc_bytes, ENC_WORK_FIXED_BYTES)?,
+        checked_add_u64(src_bytes, 3 * ENC_CDF_ARENA_BYTES)?,
+    )?
+    let hdr_bytes = checked_add_u64(seq_obu.len(), checked_add_u64(ci_obu.len(), av2c.len())?)?
+    let ref_est = enc_staged_ref_estimate(src_bytes, probe_fh.mi_cols, probe_fh.mi_rows, options.still_picture)?
+    let peak = checked_add_u64(checked_add_u64(fixed_res, hdr_bytes)?, checked_add_u64(fw_est.1, ref_est)?)?
+    media.core.check_byte_limit(peak, options.limits.max_output_bytes)?
+
+    let tables = TableCache.new()
+    tc_ensure_cdfs(mut tables)?
+    if need_other {
+        tc_ensure_other(mut tables)?
+    }
+    let frame_cdf = CdfState.empty()
+    let saved_cdf = CdfState.empty()
+    let tile_cdf = CdfState.empty()
+    cdf_ensure_len(mut frame_cdf)
+    cdf_ensure_len(mut saved_cdf)
+    cdf_ensure_len(mut tile_cdf)
+
+    let work = enc_work_new()
+    let src_planes = Vec.with_capacity<Vec<u16>>(3)
+    src_planes.push(Vec.filled<u16>(stride_y * height_y, 0))
+    if seq.num_planes > 1 {
+        src_planes.push(Vec.filled<u16>(stride_uv * height_uv, 0))
+        src_planes.push(Vec.filled<u16>(stride_uv * height_uv, 0))
+    } else {
+        src_planes.push([])
+        src_planes.push([])
+    }
+    work.src_planes = move src_planes
+
+    let ctx = xlayer_ctx_new(0)
+    ctx.seq_headers[0] = .Some(seq.clone_seq())
+    ctx.active_seq = .Some(seq.clone_seq())
+
+    Encoder {
+        options: enc_clone_options(options)
+        seq: move seq
+        seq_obu: move seq_obu
+        ci_obu: move ci_obu
+        av2c: move av2c
+        tile_bounds: tb
+        init_q_idx: init_q
+        is_lossless
+        ctx: move ctx
+        tables: move tables
+        frame_cdf: move frame_cdf
+        saved_cdf: move saved_cdf
+        tile_cdf: move tile_cdf
+        work: move work
+        stride_y
+        height_y
+        stride_uv
+        height_uv
+        src_bytes
+        rc_q_idx: init_q
+    }
+}
+
+/// Returns the AV2-ISOBMFF `av2C` `OutOfBandAV2CodecConfigurationBox` payload
+/// (containing the embedded `OBU_SEQUENCE_HEADER` and optional `OBU_CONTENT_INTERPRETATION`).
+pub fn Encoder.extradata(enc: Encoder) -> Vec<u8> fails { media.core.Error } {
+    media.core.check_byte_limit(enc.av2c.len(), enc.options.limits.max_extradata_bytes)?
+    enc.av2c.clone()
+}
+
+/// Alias for `Encoder.extradata` returning the AV2-ISOBMFF `av2C` payload.
+pub fn Encoder.av2c_extradata(enc: Encoder) -> Vec<u8> fails { media.core.Error } {
+    enc.extradata()?
+}
+
+/// Returns the Annex B length-delimited `OBU_SEQUENCE_HEADER` bytes for this encoder.
+pub fn Encoder.sequence_header_obu(enc: Encoder) -> Vec<u8> fails { media.core.Error } {
+    media.core.check_byte_limit(enc.seq_obu.len(), enc.options.limits.max_extradata_bytes)?
+    enc.seq_obu.clone()
+}
+
+/// Resets reference pool, CDF arenas, rate-control state, and cumulative limit counters
+/// while preserving validated options and decompressed Section 9 tables.
+pub fn Encoder.reset(mut enc: Encoder) {
+    let ctx = xlayer_ctx_new(0)
+    ctx.seq_headers[0] = .Some(enc.seq.clone_seq())
+    ctx.active_seq = .Some(enc.seq.clone_seq())
+    enc.ctx = move ctx
+    enc.frames_encoded = 0
+    enc.gop_frame_idx = 0
+    enc.total_output_bytes = 0
+    enc.total_side_data_items = 0
+    enc.total_side_data_bytes = 0
+    enc.rc_q_idx = enc.init_q_idx
+    enc.rc_bits_actual = 0
+    enc.rc_bits_target = 0
+    enc.flushed = false
+}
+
+priv fn enc_validate_and_load_frame(
+    options: EncodeOptions,
+    seq: SequenceHeader,
+    stride_y: u64,
+    height_y: u64,
+    stride_uv: u64,
+    height_uv: u64,
+    frame: media.core.VideoFrame,
+    mut src_planes: Vec<Vec<u16>>,
+) fails { media.core.Error } {
+    if frame.width != options.width || frame.height != options.height {
+        fail .InvalidArgument
+    }
+    if frame.format != options.pixel_format {
+        fail .InvalidArgument
+    }
+    if frame.interlaced {
+        fail .Unsupported
+    }
+    let n_planes = seq.num_planes.to_u64()
+    if frame.planes.len() != n_planes || frame.strides.len() != n_planes {
+        fail .InvalidArgument
+    }
+    let bps: u64 = if seq.bit_depth == 8 { 1 } else { 2 }
+    let max_sample: u16 = ((1u32 << seq.bit_depth.to_u32()) - 1).to_u16()
+    let total_input_bytes: u64 = 0
+    for p in 0..n_planes {
+        let sx: u64 = if p == 0 { 0 } else { seq.subsampling_x.to_u64() }
+        let sy: u64 = if p == 0 { 0 } else { seq.subsampling_y.to_u64() }
+        let pw = (frame.width.to_u64() + sx) >> sx
+        let ph = (frame.height.to_u64() + sy) >> sy
+        let row_bytes = checked_mul_u64(pw, bps)?
+        let stride = frame.strides[p]
+        if stride < row_bytes { fail .InvalidArgument }
+        let need = if ph == 0 {
+            0u64
+        } else {
+            checked_add_u64(checked_mul_u64(ph - 1, stride)?, row_bytes)?
+        }
+        if frame.planes[p].len() < need { fail .InvalidArgument }
+        total_input_bytes = checked_add_u64(total_input_bytes, need)?
+        media.core.check_byte_limit(total_input_bytes, options.limits.max_frame_bytes)?
+    }
+    // Validate 10-bit sample bounds and load edge-replicated padded source planes.
+    for p in 0..n_planes {
+        let sx: u64 = if p == 0 { 0 } else { seq.subsampling_x.to_u64() }
+        let sy: u64 = if p == 0 { 0 } else { seq.subsampling_y.to_u64() }
+        let pw = (frame.width.to_u64() + sx) >> sx
+        let ph = (frame.height.to_u64() + sy) >> sy
+        let dst_w = if p == 0 { stride_y } else { stride_uv }
+        let dst_h = if p == 0 { height_y } else { height_uv }
+        let in_stride = frame.strides[p]
+        let src_bytes = frame.planes[p]
+        let dst = src_planes[p].items.slice_mut(0, dst_w * dst_h)
+        for y in 0..ph {
+            let s_ro = y * in_stride
+            let d_ro = y * dst_w
+            if seq.bit_depth == 8 {
+                for x in 0..pw { dst[d_ro + x] = src_bytes[s_ro + x].to_u16() }
+            } else {
+                for x in 0..pw {
+                    let v = std.bytes.load_u16_le(src_bytes, s_ro + x * 2)
+                    if v > max_sample { fail .InvalidArgument }
+                    dst[d_ro + x] = v
+                }
+            }
+            let edge = dst[d_ro + pw - 1]
+            for x in pw..dst_w { dst[d_ro + x] = edge }
+        }
+        let last_ro = (ph - 1) * dst_w
+        for y in ph..dst_h {
+            let d_ro = y * dst_w
+            for x in 0..dst_w { dst[d_ro + x] = dst[last_ro + x] }
+        }
+    }
+}
+
+priv fn enc_build_ref_slot(
+    fh: FrameHeader,
+    seq: SequenceHeader,
+    fw: FrameWork,
+    move planes: Vec<Vec<u16>>,
+    move saved_cdfs: CdfState,
+    counter: u64,
+) -> RefSlot {
+    let ccso_cp: Vec<CcsoPlaneParams> = []
+    for _ in 0u64..3 { ccso_cp.push(CcsoPlaneParams {}) }
+    let out_ord = fh.order_hint * (seq.max_mlayer_id.to_i64() + 1) + fh.mlayer_id.to_i64()
+    RefSlot {
+        valid: true
+        output_done: false
+        counter
+        frame_width: fh.frame_width
+        frame_height: fh.frame_height
+        crop_width: fh.crop_width
+        crop_height: fh.crop_height
+        crop_left: fh.crop_left
+        crop_top: fh.crop_top
+        mi_cols: fh.mi_cols
+        mi_rows: fh.mi_rows
+        frame_type: fh.frame_type
+        subsampling_x: fh.subsampling_x
+        subsampling_y: fh.subsampling_y
+        bit_depth: fh.bit_depth
+        num_planes: fh.num_planes
+        long_term_id: -1
+        output_order: out_ord
+        implicit_output_frame: false
+        immediate_output_frame: true
+        order_hint: fh.order_hint
+        order_hint_lsbs: fh.order_hint_lsbs
+        base_q_idx: fh.base_q_idx
+        delta_q_u_ac: 0
+        delta_q_v_ac: 0
+        frame_filters_on: [false, false, false]
+        num_filter_classes: 1
+        frame_lr_wiener_ns: []
+        num_total_refs: fh.num_total_refs
+        tlayer_id: 0
+        mlayer_id: 0
+        saved_order_hints: fh.order_hints
+        saved_gm_params: fh.gm_params.clone()
+        saved_segment_ids: fw.segment_ids.clone()
+        saved_mf_refs: fw.mf_ref_frames.clone()
+        saved_mf_mvs: fw.mf_mvs.clone()
+        saved_cdfs: move saved_cdfs
+        saved_ccso: move ccso_cp
+        film_grain_present: false
+        apply_grain: false
+        grain_seed: 0
+        grain_model: FilmGrainModel {}
+        planes: move planes
+        saved_side_data: []
+    }
+}
+
+/// Encodes one `VideoFrame` into a single AV2 `Packet` (Annex B length-delimited OBU temporal unit).
+/// Atomic on error: any validation or `Limits` failure leaves `enc` observable state unchanged.
+pub fn Encoder.encode_frame(mut enc: Encoder, frame: media.core.VideoFrame) -> media.core.Packet fails { media.core.Error } {
+    if enc.flushed { fail .InvalidArgument }
+    if enc.options.still_picture && enc.frames_encoded >= 1 { fail .InvalidArgument }
+    let limits = media.core.Limits { ..enc.options.limits }
+
+    // Validate cumulative side-data items and bytes (including `tag.len()`) before allocating.
+    let new_sd_items = checked_add_u64(enc.total_side_data_items, frame.side_data.len())?
+    if new_sd_items > limits.max_side_data_items { fail .LimitExceeded }
+    let frame_sd_bytes = side_data_used_bytes(frame.side_data, limits.max_side_data_bytes)?
+    let new_sd_bytes = checked_add_u64(enc.total_side_data_bytes, frame_sd_bytes)?
+    if new_sd_bytes > limits.max_side_data_bytes { fail .LimitExceeded }
+
+    // Validate frame dimensions/format/strides/10-bit sample bounds and load into scratch `src_planes`.
+    enc_validate_and_load_frame(
+        enc.options, enc.seq, enc.stride_y, enc.height_y, enc.stride_uv, enc.height_uv,
+        frame, mut enc.work.src_planes,
+    )?
+
+    let is_key = enc.frames_encoded == 0
+        || enc.options.still_picture
+        || (enc.frames_encoded % enc.options.gop_size.to_u64()) == 0
+        || enc.gop_frame_idx >= ENC_MAX_GOP_OH
+        || !enc.ctx.refs[0].valid
+    let next_gop_idx = if is_key { 0u64 } else { enc.gop_frame_idx }
+    let order_hint: i64 = if enc.seq.single_picture_header_flag { 0 } else { next_gop_idx.to_i64() }
+    let q_idx: i32 = if enc.is_lossless {
+        0
+    } else if enc.options.bitrate_bps is .Some(_) {
+        clip3(1, enc.seq.max_q, enc.rc_q_idx)
+    } else {
+        enc.init_q_idx
+    }
+
+    let made = enc_make_frame_header(enc.options, enc.seq, is_key, q_idx, enc.is_lossless, order_hint)?
+    let fh = move made.0
+    if !is_key {
+        let oh0 = enc.ctx.refs[0].order_hint
+        fh.scores_distance[0] = get_relative_dist(fh.order_hint, oh0)
+        get_past_future_cur_ref_lists(enc.ctx, mut fh)
+        fh.frame_distance[0] = fh.scores_distance[0]
+        fh.order_hints[0] = oh0
+    }
+
+    // Pre-alloc `max_output_bytes` accounting across live ref pool + staged ref + scratch
+    // (`TableCache` + `EncWork` + `FrameWork` + CDF arenas) + cumulative output + retained `SideData`.
+    let need_other = !enc.is_lossless && (enc.stride_y >= 32 || enc.height_y >= 32)
+    let tc_bytes = enc_table_cache_bytes(need_other || !enc.tables.other.is_empty())
+    let live_pool = ctx_pool_bytes(enc.ctx)
+    let staged_ref_est = enc_staged_ref_estimate(enc.src_bytes, fh.mi_cols, fh.mi_rows, enc.options.still_picture)?
+    let fw_est = enc_frame_work_estimate(fh.mi_cols, fh.mi_rows, enc.src_bytes, is_key)?
+    let fixed_res = checked_add_u64(
+        checked_add_u64(tc_bytes, ENC_WORK_FIXED_BYTES)?,
+        checked_add_u64(enc.src_bytes, 3 * ENC_CDF_ARENA_BYTES)?,
+    )?
+    let hdr_bytes = checked_add_u64(enc.seq_obu.len(), checked_add_u64(enc.ci_obu.len(), enc.av2c.len())?)?
+    let resident_no_fw = checked_add_u64(
+        checked_add_u64(fixed_res, hdr_bytes)?,
+        checked_add_u64(live_pool, staged_ref_est)?,
+    )?
+    let rem_sd_bytes = enc_retained_side_data_bytes(frame.side_data)?
+    let base_used = checked_add_u64(
+        checked_add_u64(resident_no_fw, fw_est.1)?,
+        checked_add_u64(enc.total_output_bytes, rem_sd_bytes)?,
+    )?
+    media.core.check_byte_limit(base_used, limits.max_output_bytes)?
+    let data_limit = min_u64(limits.max_packet_bytes, limits.max_output_bytes - base_used)
+
+    let obu_count: u64 = 0
+    let pkt_buf = std.bytes.Bytes.new()
+    if !enc.options.still_picture {
+        if obu_count >= limits.max_index_entries { fail .LimitExceeded }
+        enc_append_obu(mut pkt_buf, .TemporalDelimiter, [], data_limit)?
+        obu_count += 1
+    }
+    if is_key {
+        if obu_count >= limits.max_index_entries { fail .LimitExceeded }
+        media.core.check_byte_limit(checked_add_u64(pkt_buf.len(), enc.seq_obu.len())?, data_limit)?
+        pkt_buf.push_bytes(enc.seq_obu)
+        obu_count += 1
+        if !enc.ci_obu.is_empty() {
+            if obu_count >= limits.max_index_entries { fail .LimitExceeded }
+            media.core.check_byte_limit(checked_add_u64(pkt_buf.len(), enc.ci_obu.len())?, data_limit)?
+            pkt_buf.push_bytes(enc.ci_obu)
+            obu_count += 1
+        }
+    }
+    let rem_sd = enc_emit_metadata_obus(frame.side_data, mut pkt_buf, limits, data_limit, mut obu_count)?
+    if obu_count >= limits.max_index_entries { fail .LimitExceeded }
+    let max_frame_payload = enc_max_obu_payload(data_limit - pkt_buf.len())?
+
+    // Resolve primary ref and load starting CDFs into local `enc.frame_cdf` (leaves `enc.ctx` untouched).
+    let pair_ref = choose_primary_secondary_ref(enc.ctx, fh)
+    fh.derived_primary_ref_frame = pair_ref.0
+    if fh.primary_ref_frame == PRIMARY_REF_CHOOSE {
+        fh.primary_ref_frame = fh.derived_primary_ref_frame
+    }
+    let reset_cdfs = fh.derived_primary_ref_frame == PRIMARY_REF_NONE
+        || fh.primary_ref_frame == PRIMARY_REF_NONE
+        || fh.disable_cross_frame_cdf_init
+    if reset_cdfs {
+        fh.primary_ref_frame = PRIMARY_REF_NONE
+        fh.derived_primary_ref_frame = PRIMARY_REF_NONE
+        cdf_init_non_coeff(mut enc.frame_cdf, enc.tables, enc.seq.reduced_tx_part_set)?
+        cdf_init_coeff(mut enc.frame_cdf, enc.tables, fh.base_q_idx)?
+    } else {
+        let pslot = fh.ref_frame_idx[fh.primary_ref_frame.to_u64()].to_u64()
+        cdf_copy_from(mut enc.frame_cdf, enc.ctx.refs[pslot].saved_cdfs)?
+        fh.prev_gm_params = enc.ctx.refs[pslot].saved_gm_params.clone()
+    }
+
+    let fw_existing = checked_add_u64(resident_no_fw, checked_add_u64(enc.total_output_bytes, rem_sd_bytes)?)?
+    let fw = frame_work_new(fh, enc.ctx, limits, fw_existing)?
+    if !is_key {
+        run_motion_field_estimation(fh, enc.seq, enc.ctx, mut fw)
+    }
+
+    let tg_hdr = enc_write_tile_group_header(enc.seq, fh, enc.tile_bounds)?
+    if tg_hdr.len() > max_frame_payload { fail .LimitExceeded }
+    let frame_buf = std.bytes.Bytes.new()
+    frame_buf.push_bytes(tg_hdr)
+    enc_encode_tile_group(
+        enc.seq, fh, enc.ctx, enc.frame_cdf, mut enc.saved_cdf, mut enc.tile_cdf,
+        mut enc.tables, mut fw, mut enc.work, mut frame_buf, max_frame_payload,
+    )?
+    enc_append_obu(mut pkt_buf, fh.obu_kind, frame_buf, data_limit)?
+    let pkt_data = std.bytes.Bytes.into_vec(move pkt_buf)
+    let pkt_data_len = pkt_data.len()
+    let pkt_total_bytes = checked_add_u64(pkt_data_len, rem_sd_bytes)?
+    let new_out_bytes = checked_add_u64(enc.total_output_bytes, pkt_total_bytes)?
+    media.core.check_byte_limit(checked_add_u64(checked_add_u64(resident_no_fw, fw_est.1)?, new_out_bytes)?, limits.max_output_bytes)?
+
+    // Closed-loop wrapup (CDF frame-end update + deblocking + CDEF + staged RefSlot).
+    let staged_slot: Option<RefSlot> = if !enc.options.still_picture && fh.refresh_frame_flags != 0 {
+        let next_cdf = CdfState.empty()
+        if !fh.disable_cdf_update && !enc.saved_cdf.data.is_empty() {
+            cdf_frame_end_update_from(mut next_cdf, enc.saved_cdf)?
+        } else {
+            cdf_copy_from(mut next_cdf, enc.frame_cdf)?
+        }
+        if fh.apply_deblocking_filter[0] || fh.apply_deblocking_filter[1] {
+            apply_deblocking_filter(fh, enc.seq, mut fw)
+        }
+        let ref_planes = apply_cdef(fh, enc.seq, fw)
+        let slot = enc_build_ref_slot(fh, enc.seq, fw, move ref_planes, move next_cdf, enc.frames_encoded)
+        let actual_slot_b = ref_slot_bytes(slot)
+        let post_peak = checked_add_u64(checked_add_u64(fixed_res, hdr_bytes)?, checked_add_u64(actual_slot_b, new_out_bytes)?)?
+        media.core.check_byte_limit(post_peak, limits.max_output_bytes)?
+        .Some(move slot)
+    } else {
+        .None
+    }
+
+    // Infallible commit of reference slot, counters, and rate control.
+    if staged_slot is .Some(slot) {
+        enc.ctx.refs[0] = move slot
+        enc.ctx.frame_counter = enc.frames_encoded
+        enc.ctx.has_frame_counter = true
+        if is_key {
+            for i in 1..NUM_REF_FRAMES { enc.ctx.refs[i] = ref_slot_empty() }
+        }
+    }
+    enc.frames_encoded += 1
+    enc.gop_frame_idx = next_gop_idx + 1
+    enc.total_output_bytes = new_out_bytes
+    enc.total_side_data_items = new_sd_items
+    enc.total_side_data_bytes = new_sd_bytes
+
+    if enc.options.bitrate_bps is .Some(bps) {
+        let tfb_f = (bps.to_f64() * enc.options.frame_rate.den.to_f64()) / enc.options.frame_rate.num.to_f64()
+        let target_frame_bits = if tfb_f < 1.0 { 1u64 } else { tfb_f.to_u64() }
+        let add_bits = if pkt_data_len > std.u64.MAX / 8 { std.u64.MAX } else { pkt_data_len * 8 }
+        enc.rc_bits_actual = if enc.rc_bits_actual > std.u64.MAX - add_bits { std.u64.MAX } else { enc.rc_bits_actual + add_bits }
+        enc.rc_bits_target = if enc.rc_bits_target > std.u64.MAX - target_frame_bits { std.u64.MAX } else { enc.rc_bits_target + target_frame_bits }
+        if enc.rc_bits_actual > enc.rc_bits_target {
+            let diff = enc.rc_bits_actual - enc.rc_bits_target
+            let over = if diff > std.u64.MAX / 16 { 24u64 } else { (diff * 16) / target_frame_bits }
+            let step = if over < 2 { 2i32 } else if over > 24 { 24i32 } else { over.to_i32() }
+            enc.rc_q_idx = clip3(1, enc.seq.max_q, enc.rc_q_idx + step)
+        } else if enc.rc_bits_actual < enc.rc_bits_target {
+            let diff = enc.rc_bits_target - enc.rc_bits_actual
+            let under = if diff > std.u64.MAX / 16 { 24u64 } else { (diff * 16) / target_frame_bits }
+            let step = if under < 2 { 2i32 } else if under > 24 { 24i32 } else { under.to_i32() }
+            enc.rc_q_idx = clip3(1, enc.seq.max_q, enc.rc_q_idx - step)
+        }
+    }
+
+    let timing = media.core.Timestamp {
+        pts: frame.timing.pts
+        dts: frame.timing.pts
+        duration: frame.timing.duration
+        time_base: frame.timing.time_base
+    }
+    media.core.Packet {
+        stream_index: enc.options.stream_index
+        timing
+        keyframe: is_key
+        data: move pkt_data
+        side_data: move rem_sd
+    }
+}
+
+/// Encodes one `VideoFrame`, returning the emitted packet slice (`len == 1` on success).
+pub fn Encoder.encode(mut enc: Encoder, frame: media.core.VideoFrame) -> Vec<media.core.Packet> fails { media.core.Error } {
+    let pkt = enc.encode_frame(frame)?
+    let out = Vec.with_capacity<media.core.Packet>(1)
+    out.push(move pkt)
+    out
+}
+
+/// Flushes any delayed packets (zero-delay encoder; returns `[]` and marks the encoder flushed).
+pub fn Encoder.flush(mut enc: Encoder) -> Vec<media.core.Packet> {
+    enc.flushed = true
+    []
+}
+
+/// Encodes all frames in `frames` using `options`, flushing at the end.
+pub fn encode_all(
+    frames: [media.core.VideoFrame],
+    options: EncodeOptions,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if frames.len() > options.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let enc = Encoder.new(options)?
+    let out = Vec.with_capacity<media.core.Packet>(frames.len())
+    for i in 0..frames.len() {
+        let pkts = enc.encode(frames[i])?
+        out.append_move(move pkts)
+    }
+    let tail = enc.flush()
+    out.append_move(move tail)
+    out
+}
