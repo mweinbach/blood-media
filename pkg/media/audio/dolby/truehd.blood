@@ -1,0 +1,1518 @@
+/// Pure-Blood bit-exact lossless MLP (DVD-Audio, `0xF8726FBB`) and Dolby TrueHD (`0xF8726FBA`)
+/// decoder, plus the `truehd_core` bitstream filter (`truehd_strip_atmos` / `TrueHdCoreFilter`)
+/// for stripping or isolating the 4th Dolby Atmos extension substream.
+///
+/// Honest boundaries:
+/// - Substream 3 (TrueHD Atmos 16-channel presentation, `0x31EC`) is never decoded; its raw
+///   bytes are preserved losslessly as `SideDataKind.DolbyAtmosTrueHd` (`"truehd:atmos"`) or
+///   isolated by `TrueHdCoreFilter`.
+/// - Restart header `0x31EB` (`noise_type == 1`) with non-zero `matrix_noise_shift` returns
+///   `fail .Unsupported` because the 256-entry TPDF table is not bundled verbatim.
+/// - Dual-rate DVD-Audio MLP (`rate_2 != 0xF && rate_2 != rate_1`) returns `fail .Unsupported`.
+namespace media.audio.dolby
+
+/// Dolby TrueHD (FBA) major sync word (`0xF8726FBA`).
+pub const TRUEHD_MAJOR_SYNC: u32 = 0xF872_6FBA
+
+/// DVD-Audio MLP (FBB) major sync word (`0xF8726FBB`).
+pub const MLP_MAJOR_SYNC: u32 = 0xF872_6FBB
+
+/// Major sync confirmation signature (`0xB752`).
+pub const MLP_MAJOR_SYNC_SIGNATURE: u16 = 0xB752
+
+/// Length of the standard MLP / TrueHD major sync header in bytes.
+pub const MLP_MAJOR_SYNC_BYTES: u64 = 28
+
+/// Side-data tag for raw TrueHD 4th substream (Atmos) bytes.
+pub const TRUEHD_ATMOS_SIDE_DATA_TAG: str = "truehd:atmos"
+
+priv const MLP_MAX_CHANNELS: u64 = 16
+priv const MLP_MAX_MATRICES: u64 = 16
+priv const MLP_MAX_SUBSTREAMS: u64 = 4
+priv const MLP_MAX_FIR_ORDER: u64 = 8
+priv const MLP_MAX_IIR_ORDER: u64 = 4
+
+/// Distinguishes DVD-Audio MLP (`FBB`) from Dolby TrueHD (`FBA`).
+@derive(Copy, Eq, Show)
+pub enum MlpStreamKind {
+    Mlp
+    TrueHd
+}
+
+/// Parsed 28-byte MLP or Dolby TrueHD major sync header.
+@derive(Copy, Eq, Show)
+pub struct MlpMajorSync {
+    pub kind: MlpStreamKind
+    pub format_info: u32
+    pub sample_rate: u32
+    pub rate_bits: u8
+    pub access_unit_size: u16
+    pub bits_per_sample: u8
+    pub flags: u16
+    pub is_vbr: bool
+    pub peak_data_rate: u16
+    pub num_substreams: u8
+    pub extended_substream_info: u8
+    pub substream_info: u8
+    pub channel_mask_6ch: u8
+    pub channel_mask_8ch: u16
+    pub mlp_channel_assignment: u8
+    pub has_atmos_substream: bool
+}
+
+/// Returns the sampling rate in Hz for the 4-bit MLP/TrueHD rate code (`0` if reserved).
+priv fn mlp_sample_rate_from_bits(bits: u8) -> u32 {
+    match bits {
+        0 => 48_000
+        1 => 96_000
+        2 => 192_000
+        8 => 44_100
+        9 => 88_200
+        10 => 176_400
+        _ => 0
+    }
+}
+
+/// Returns the access-unit length in samples (`40`, `80`, or `160`) for a valid rate code.
+priv fn mlp_au_size_from_bits(bits: u8) -> u16 {
+    let shift = bits & 3u8
+    if shift > 2 { 0 } else { (40u16) << shift.to_u16() }
+}
+
+/// Maps a TrueHD 6-ch/8-ch channel assignment bitmask to a `media.core.ChannelLayout`.
+priv fn truehd_layout_from_8ch_mask(mask: u16) -> media.core.ChannelLayout {
+    match mask {
+        0x0001u16 => .Stereo
+        0x0002u16 => .Mono
+        0x0003u16 => .Surround30
+        0x0005u16 => .Surround21
+        0x0007u16 => .Surround31
+        0x0009u16 => .Quad
+        0x000Bu16 => .Surround50
+        0x000Fu16 => .Surround51Side
+        0x004Fu16 => .Surround71
+        0x001Fu16 => .Surround512
+        _ => .Mask { channels: truehd_count_mask_channels(mask), mask: mask.to_u64() }
+    }
+}
+
+priv fn truehd_count_mask_channels(mask: u16) -> u16 {
+    // Channel counts per bit of Dolby TrueHD Table 6 (bits 0..=12).
+    let weights: [u16; 13] = [2, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 1, 1]
+    let n: u16 = 0
+    for i in 0..13u64 {
+        if ((mask >> i.to_u16()) & 1u16) != 0 {
+            n += weights[i]
+        }
+    }
+    n
+}
+
+priv fn mlp_default_layout(ch: u16) -> media.core.ChannelLayout {
+    match ch {
+        1 => .Mono
+        2 => .Stereo
+        3 => .Surround30
+        4 => .Quad
+        5 => .Surround50
+        6 => .Surround51Side
+        7 => .Surround61
+        8 => .Surround71
+        _ => .Unspecified { channels: ch }
+    }
+}
+
+/// Best-matching output channel layout for `ms` given decoded channel count `ch`.
+pub fn MlpMajorSync.layout(ms: MlpMajorSync, ch: u16) -> media.core.ChannelLayout {
+    if ch == 1 {
+        return .Mono
+    }
+    if ms.kind is .TrueHd {
+        if ch == 2 { return .Stereo }
+        if ch == 6 && ms.channel_mask_6ch != 0 {
+            let l = truehd_layout_from_8ch_mask(ms.channel_mask_6ch.to_u16())
+            if l.channels_checked() == ch.to_u32() { return l }
+        }
+        if ms.channel_mask_8ch != 0 {
+            let l = truehd_layout_from_8ch_mask(ms.channel_mask_8ch)
+            if l.channels_checked() == ch.to_u32() { return l }
+        }
+    }
+    mlp_default_layout(ch)
+}
+
+/// Parses a 28-byte MLP (`0xF8726FBB`) or TrueHD (`0xF8726FBA`) major sync at offset 0 of `data`.
+pub fn MlpMajorSync.parse(
+    data: [u8],
+    verify_crc: bool,
+    limits: media.core.Limits,
+) -> MlpMajorSync fails { media.core.Error } {
+    if data.len() < MLP_MAJOR_SYNC_BYTES {
+        fail .Truncated
+    }
+    let sync = std.bytes.load_u32_be(data, 0)
+    let kind: MlpStreamKind = if sync == TRUEHD_MAJOR_SYNC {
+        .TrueHd
+    } else if sync == MLP_MAJOR_SYNC {
+        .Mlp
+    } else {
+        fail .Malformed
+    }
+    if verify_crc {
+        let calc = mlp_crc16_major_sync(data[0..MLP_MAJOR_SYNC_BYTES])
+        let stored = std.bytes.load_u16_be(data, 26)
+        if calc != stored {
+            fail .ChecksumMismatch
+        }
+    }
+    let sig = std.bytes.load_u16_be(data, 8)
+    if sig != MLP_MAJOR_SYNC_SIGNATURE {
+        fail .Malformed
+    }
+    let fi = std.bytes.load_u32_be(data, 4)
+    let rate_bits: u8 = 0
+    let bits_per_sample: u8 = 24
+    let channel_mask_6ch: u8 = 0
+    let channel_mask_8ch: u16 = 0
+    let mlp_ch_assign: u8 = 0
+    match kind {
+        .TrueHd => {
+            rate_bits = ((fi >> 28) & 0xFu32).to_u8()
+            bits_per_sample = 24
+            channel_mask_6ch = ((fi >> 15) & 0x1Fu32).to_u8()
+            channel_mask_8ch = (fi & 0x1FFFu32).to_u16()
+        }
+        .Mlp => {
+            let q1 = ((fi >> 28) & 0xFu32).to_u8()
+            bits_per_sample = match q1 {
+                0 => 16
+                1 => 20
+                2 => 24
+                _ => fail .Malformed
+            }
+            rate_bits = ((fi >> 20) & 0xFu32).to_u8()
+            let r2 = ((fi >> 16) & 0xFu32).to_u8()
+            if r2 != 0x0Fu8 && r2 != rate_bits {
+                fail .Unsupported
+            }
+            mlp_ch_assign = (fi & 0x1Fu32).to_u8()
+        }
+    }
+    let sr = mlp_sample_rate_from_bits(rate_bits)
+    let aus = mlp_au_size_from_bits(rate_bits)
+    if sr == 0 || aus == 0 {
+        fail .Malformed
+    }
+    let flags = std.bytes.load_u16_be(data, 10)
+    let rate_word = std.bytes.load_u16_be(data, 14)
+    let is_vbr = (rate_word & 0x8000u16) != 0
+    let peak_data_rate = rate_word & 0x7FFFu16
+    let b16 = data[16]
+    let num_substreams = (b16 >> 4) & 0x0Fu8
+    let extended_substream_info = b16 & 0x03u8
+    let substream_info = data[17]
+    if num_substreams == 0 || num_substreams.to_u64() > MLP_MAX_SUBSTREAMS {
+        fail .Malformed
+    }
+    if (kind is .Mlp) && num_substreams > 2 {
+        fail .Malformed
+    }
+    let max_ch_hint: u16 = if kind is .TrueHd {
+        let c8 = truehd_count_mask_channels(channel_mask_8ch)
+        let c6 = truehd_count_mask_channels(channel_mask_6ch.to_u16())
+        if c8 > 0 { c8 } else if c6 > 0 { c6 } else { 2 }
+    } else {
+        if mlp_ch_assign == 0 { 1 } else { 2 }
+    }
+    dolby_check_audio_limits(sr, max_ch_hint, limits)?
+    MlpMajorSync {
+        kind
+        format_info: fi
+        sample_rate: sr
+        rate_bits
+        access_unit_size: aus
+        bits_per_sample
+        flags
+        is_vbr
+        peak_data_rate
+        num_substreams
+        extended_substream_info
+        substream_info
+        channel_mask_6ch
+        channel_mask_8ch
+        mlp_channel_assignment: mlp_ch_assign
+        has_atmos_substream: (kind is .TrueHd) && num_substreams == 4
+    }
+}
+
+/// Decoded MLP / TrueHD access unit with both exact planar `i32` samples and a packed `AudioFrame`.
+///
+/// For 16-bit MLP (`bits_per_sample == 16`), `samples[c][i]` holds exact signed 16-bit integers.
+/// For TrueHD and 20/24-bit MLP, `samples[c][i]` holds exact signed 24-bit integers in
+/// `[-8388608, 8388607]`.
+pub struct TrueHdDecodedFrame {
+    pub samples: Vec<Vec<i32>>
+    pub frame: media.core.AudioFrame
+    pub bytes_consumed: u64
+    pub is_major_sync: bool
+    pub has_atmos_substream: bool
+}
+
+/// Stateful bit-exact lossless MLP / Dolby TrueHD decoder.
+pub struct TrueHdDecoder {
+    priv limits: media.core.Limits
+    priv preserve_spatial_side_data: bool
+    priv verify_crc: bool
+    priv output_format_override: Option<media.core.SampleFormat>
+    priv synced: bool
+    priv sync: MlpMajorSync
+    priv substreams: Vec<MlpSubstreamState>
+}
+
+/// Creates a new `TrueHdDecoder` configured by `config`.
+pub fn TrueHdDecoder.new(config: media.audio.DecodeConfig) -> TrueHdDecoder {
+    let ss = Vec.with_capacity<MlpSubstreamState>(MLP_MAX_SUBSTREAMS)
+    for _ in 0..MLP_MAX_SUBSTREAMS {
+        ss.push(mlp_substream_new())
+    }
+    TrueHdDecoder {
+        limits: dolby_clone_limits(config.limits)
+        preserve_spatial_side_data: config.preserve_spatial_side_data
+        verify_crc: true
+        output_format_override: .None
+        synced: false
+        sync: mlp_empty_major_sync()
+        substreams: move ss
+    }
+}
+
+/// Overrides the emitted `AudioFrame.format` (`.S16`, `.S24`, or `.S32` left-aligned by 8 bits
+/// for 24-bit streams matching `ffmpeg -f s32le`). Pass `.None` for default (`.S16` for 16-bit
+/// MLP, `.S24` for TrueHD and 20/24-bit MLP).
+pub fn TrueHdDecoder.set_output_format(
+    mut d: TrueHdDecoder,
+    fmt: Option<media.core.SampleFormat>,
+) {
+    d.output_format_override = fmt
+}
+
+/// Enables or disables check-nibble, major-sync CRC-16, restart CRC-8, substream parity/CRC-8,
+/// and running lossless-check verification (all enabled by default).
+pub fn TrueHdDecoder.set_verify_crc(mut d: TrueHdDecoder, enabled: bool) {
+    d.verify_crc = enabled
+}
+
+/// Resets synchronization and all substream decoding state.
+pub fn TrueHdDecoder.reset(mut d: TrueHdDecoder) {
+    d.synced = false
+    for s in 0..MLP_MAX_SUBSTREAMS {
+        d.substreams[s] = mlp_substream_new()
+    }
+}
+
+/// Returns the most recently parsed major sync header, if synchronized.
+pub fn TrueHdDecoder.major_sync(d: TrueHdDecoder) -> Option<MlpMajorSync> {
+    if d.synced { .Some(d.sync) } else { .None }
+}
+
+/// Decodes a single MLP / TrueHD access unit starting at byte 0 of `data`.
+/// Decoder state is committed only if decoding and packing succeed.
+pub fn TrueHdDecoder.decode_access_unit(
+    mut d: TrueHdDecoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+) -> TrueHdDecodedFrame fails { media.core.Error } {
+    let staged_sync = d.sync
+    let staged_synced = d.synced
+    let staged_ss = mlp_clone_substreams(d.substreams.view_of())
+    let res = truehd_decode_au_staged(
+        d.limits, d.preserve_spatial_side_data, d.verify_crc, d.output_format_override,
+        data, timing, move side_data, mut staged_sync, mut staged_synced, mut staged_ss,
+    )?
+    d.sync = staged_sync
+    d.synced = staged_synced
+    d.substreams = move staged_ss
+    res
+}
+
+/// Decodes one or more concatenated MLP / TrueHD access units from `packet`.
+/// Decoder state is committed only if every access unit in `packet` succeeds.
+pub fn TrueHdDecoder.decode_packet(
+    mut d: TrueHdDecoder,
+    packet: media.core.Packet,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    media.core.check_byte_limit(packet.data.len(), d.limits.max_packet_bytes)?
+    let in_sd_bytes = dolby_side_data_total_bytes(packet.side_data.view_of(), d.limits)?
+    media.core.check_byte_limit(in_sd_bytes, d.limits.max_output_bytes)?
+    let data = packet.data.view_of()
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let staged_sync = d.sync
+    let staged_synced = d.synced
+    let staged_ss = mlp_clone_substreams(d.substreams.view_of())
+    let out: Vec<media.core.AudioFrame> = []
+    let at: u64 = 0
+    let total_out_bytes: u64 = 0
+    while at < data.len() {
+        let sd = if at == 0 {
+            dolby_clone_side_data(packet.side_data.view_of(), d.limits)?
+        } else {
+            []
+        }
+        let timing = if at == 0 { packet.timing } else { media.core.Timestamp {} }
+        let rem_out = d.limits.max_output_bytes - total_out_bytes
+        let step_limits = dolby_clone_limits(d.limits)
+        step_limits.max_output_bytes = rem_out
+        if rem_out < step_limits.max_frame_bytes {
+            step_limits.max_frame_bytes = rem_out
+        }
+        let dec = truehd_decode_au_staged(
+            step_limits, d.preserve_spatial_side_data, d.verify_crc, d.output_format_override,
+            data[at..data.len()], timing, move sd, mut staged_sync, mut staged_synced, mut staged_ss,
+        )?
+        let frame_bytes = dec.frame.planes[0].len()
+        let frame_sd_bytes = dolby_side_data_total_bytes(dec.frame.side_data.view_of(), d.limits)?
+        total_out_bytes = dolby_add_u64(total_out_bytes, dolby_add_u64(frame_bytes, frame_sd_bytes)?)?
+        media.core.check_byte_limit(total_out_bytes, d.limits.max_output_bytes)?
+        at += dec.bytes_consumed
+        out.push(move dec.frame)
+    }
+    d.sync = staged_sync
+    d.synced = staged_synced
+    d.substreams = move staged_ss
+    out
+}
+
+priv fn truehd_decode_au_staged(
+    limits: media.core.Limits,
+    preserve_spatial_side_data: bool,
+    verify_crc: bool,
+    output_format_override: Option<media.core.SampleFormat>,
+    data: [u8],
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+    mut sync: MlpMajorSync,
+    mut synced: bool,
+    mut substreams: Vec<MlpSubstreamState>,
+) -> TrueHdDecodedFrame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    if data.len() < 4 {
+        fail .Truncated
+    }
+    let w0 = std.bytes.load_u16_be(data, 0)
+    let au_words = (w0 & 0x0FFFu16).to_u64()
+    let au_bytes = au_words * 2
+    if au_bytes < 4 {
+        fail .Malformed
+    }
+    if data.len() < au_bytes {
+        fail .Truncated
+    }
+    let au = data[0..au_bytes]
+    let off: u64 = 4
+    let is_major = false
+    if au_bytes >= 4 + MLP_MAJOR_SYNC_BYTES {
+        let maybe_sync = std.bytes.load_u32_be(au, 4)
+        if maybe_sync == TRUEHD_MAJOR_SYNC || maybe_sync == MLP_MAJOR_SYNC {
+            let ms = MlpMajorSync.parse(au[4..4 + MLP_MAJOR_SYNC_BYTES], verify_crc, limits)?
+            if synced && (
+                ms.kind != sync.kind
+                || ms.rate_bits != sync.rate_bits
+                || ms.num_substreams != sync.num_substreams
+                || ms.substream_info != sync.substream_info
+            ) {
+                for s in 0..MLP_MAX_SUBSTREAMS {
+                    substreams[s] = mlp_substream_new()
+                }
+            }
+            sync = ms
+            synced = true
+            is_major = true
+            off = 4 + MLP_MAJOR_SYNC_BYTES
+        }
+    }
+    if !synced {
+        fail .Malformed
+    }
+
+    let nsub = sync.num_substreams.to_u64()
+    let ends: [u64; 4] = [0; 4]
+    let check_flags: [bool; 4] = [false; 4]
+    let nonrestart: [bool; 4] = [false; 4]
+    let nib: u8 = 0
+    for i in 0..4u64 {
+        let b = au[i]
+        nib = nib ^ ((b >> 4) & 0x0Fu8) ^ (b & 0x0Fu8)
+    }
+    for s in 0..nsub {
+        if au_bytes - off < 2 {
+            fail .Truncated
+        }
+        let sw = std.bytes.load_u16_be(au, off)
+        nib = nib ^ ((au[off] >> 4) & 0x0Fu8) ^ (au[off] & 0x0Fu8)
+            ^ ((au[off + 1] >> 4) & 0x0Fu8) ^ (au[off + 1] & 0x0Fu8)
+        off += 2
+        let extra = (sw & 0x8000u16) != 0
+        nonrestart[s] = (sw & 0x4000u16) != 0
+        check_flags[s] = (sw & 0x2000u16) != 0
+        let end_b = (sw & 0x0FFFu16).to_u64() * 2
+        if extra {
+            if au_bytes - off < 2 {
+                fail .Truncated
+            }
+            nib = nib ^ ((au[off] >> 4) & 0x0Fu8) ^ (au[off] & 0x0Fu8)
+                ^ ((au[off + 1] >> 4) & 0x0Fu8) ^ (au[off + 1] & 0x0Fu8)
+            off += 2
+        }
+        ends[s] = end_b
+    }
+    if verify_crc && nib != 0x0Fu8 {
+        fail .ChecksumMismatch
+    }
+
+    let payload_len = au_bytes - off
+    let prev_end: u64 = 0
+    for s in 0..nsub {
+        if ends[s] < prev_end || ends[s] > payload_len {
+            fail .Malformed
+        }
+        prev_end = ends[s]
+    }
+
+    let aus = sync.access_unit_size.to_u64()
+    let is_mlp16 = (sync.kind is .Mlp) && sync.bits_per_sample == 16
+    let fmt: media.core.SampleFormat = match output_format_override {
+        .Some(f) => f
+        .None => if is_mlp16 { .S16 } else { .S24 }
+    }
+    if !(fmt is .S16 || fmt is .S24 || fmt is .S32) {
+        fail .Unsupported
+    }
+    let bps = fmt.bytes_per_sample().to_u64()
+    let sd = move side_data
+    let sd_bytes = dolby_side_data_total_bytes(sd.view_of(), limits)?
+    let hint_ch: u64 = if sync.kind is .TrueHd {
+        let c8 = truehd_count_mask_channels(sync.channel_mask_8ch).to_u64()
+        let c6 = truehd_count_mask_channels(sync.channel_mask_6ch.to_u16()).to_u64()
+        let c = if c8 > 0 { c8 } else if c6 > 0 { c6 } else { 1u64 }
+        if sync.has_atmos_substream && c > 8 { 8u64 } else { c }
+    } else {
+        if sync.mlp_channel_assignment == 0 { 1u64 } else { 2u64 }
+    }
+    let hint_bytes = dolby_mul_u64(dolby_mul_u64(hint_ch, aus)?, bps)?
+    media.core.check_byte_limit(hint_bytes, limits.max_frame_bytes)?
+    media.core.check_byte_limit(dolby_add_u64(hint_bytes, sd_bytes)?, limits.max_output_bytes)?
+
+    let aus_pow2 = 64u64 << (sync.rate_bits & 3u8).to_u64()
+    let samples_flat = dolby_zeros_i32(aus * MLP_MAX_CHANNELS)
+    let decode_nsub: u64 = if (sync.kind is .TrueHd) && nsub == 4 { 3 } else { nsub }
+
+    let ss_start: u64 = 0
+    for s in 0..nsub {
+        let ss_end = ends[s]
+        let ss_slice = au[off + ss_start..off + ss_end]
+        ss_start = ss_end
+        if s == 3 && (sync.kind is .TrueHd) {
+            if preserve_spatial_side_data {
+                let next_sd = dolby_check_side_data_add(
+                    sd.len(), sd_bytes, ss_slice.len(), TRUEHD_ATMOS_SIDE_DATA_TAG.len(), limits,
+                )?
+                media.core.check_byte_limit(dolby_add_u64(hint_bytes, next_sd)?, limits.max_output_bytes)?
+                sd_bytes = next_sd
+                sd.push(media.core.SideData {
+                    kind: .DolbyAtmosTrueHd
+                    tag: TRUEHD_ATMOS_SIDE_DATA_TAG.clone()
+                    data: dolby_copy_bytes(ss_slice)
+                })
+            }
+            continue
+        }
+        let body = if check_flags[s] {
+            if ss_slice.len() < 2 {
+                fail .Truncated
+            }
+            let b_len = ss_slice.len() - 2
+            let b = ss_slice[0..b_len]
+            if verify_crc {
+                let par = mlp_parity_checkdata(b)
+                let crc = mlp_crc8_checkdata(b)
+                if par != ss_slice[b_len] || crc != ss_slice[b_len + 1] {
+                    fail .ChecksumMismatch
+                }
+            }
+            b
+        } else {
+            ss_slice
+        }
+        let _ignored_nonr = nonrestart[s]
+        mlp_decode_substream(body, aus, aus_pow2, verify_crc, mut substreams[s], mut samples_flat)?
+    }
+
+    let last_s = decode_nsub - 1
+    let out_ch = substreams[last_s].max_mat_ch + 1
+    dolby_check_audio_limits(sync.sample_rate, out_ch.to_u16(), limits)?
+    let frame_bytes = dolby_mul_u64(dolby_mul_u64(out_ch, aus)?, bps)?
+    media.core.check_byte_limit(frame_bytes, limits.max_frame_bytes)?
+    media.core.check_byte_limit(dolby_add_u64(frame_bytes, sd_bytes)?, limits.max_output_bytes)?
+
+    let out_planes = Vec.with_capacity<Vec<i32>>(out_ch)
+    for c in 0..out_ch {
+        let mc = substreams[last_s].ch_assign[c]
+        let osh = substreams[last_s].output_shift[mc]
+        let plane = Vec.with_capacity<i32>(aus)
+        for i in 0..aus {
+            let v24 = mlp_shift_i32(samples_flat[i * MLP_MAX_CHANNELS + mc], osh)
+            if is_mlp16 {
+                plane.push(v24 >> 8)
+            } else {
+                plane.push(v24)
+            }
+        }
+        out_planes.push(move plane)
+    }
+
+    let shift_s32: u8 = if is_mlp16 { 16 } else { 8 }
+    let pack_planes = Vec.with_capacity<Vec<i32>>(out_ch)
+    for c in 0..out_ch {
+        let src = out_planes[c].view_of()
+        let cp = Vec.with_capacity<i32>(aus)
+        for i in 0..aus {
+            let v = src[i]
+            if (fmt is .S16) && !is_mlp16 {
+                cp.push(v >> 8)
+            } else if (fmt is .S24) && is_mlp16 {
+                cp.push(mlp_shift_i32(v, 8))
+            } else {
+                cp.push(v)
+            }
+        }
+        pack_planes.push(move cp)
+    }
+    let layout = sync.layout(out_ch.to_u16())
+    let frame = dolby_pack_int_frame(
+        pack_planes.view_of(), sync.sample_rate, aus, fmt, shift_s32,
+        layout, timing, move sd, limits,
+    )?
+    TrueHdDecodedFrame {
+        samples: move out_planes
+        frame: move frame
+        bytes_consumed: au_bytes
+        is_major_sync: is_major
+        has_atmos_substream: sync.has_atmos_substream
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `truehd_core` bitstream filter (strip / isolate 4th Atmos substream)
+// ---------------------------------------------------------------------------
+
+/// Result of running `truehd_strip_atmos` / `TrueHdCoreFilter.process_au` on one access unit.
+@derive(Eq, Show)
+pub struct TrueHdStripResult {
+    pub data: Vec<u8>
+    pub stripped_atmos: Option<Vec<u8>>
+    pub was_stripped: bool
+}
+
+/// Stateful `truehd_core` bitstream filter that tracks `num_substreams` across TrueHD access
+/// units, removes the 4th substream (Atmos) when present, patches `num_substreams` (`4 -> 3`)
+/// and clears `extended_substream_info` on major syncs, and recomputes the major-sync CRC-16,
+/// `access_unit_length`, and `check_nibble`.
+pub struct TrueHdCoreFilter {
+    priv limits: media.core.Limits
+    priv is_truehd: bool
+    priv orig_num_substreams: u8
+    priv synced: bool
+}
+
+/// Creates a new `TrueHdCoreFilter`.
+pub fn TrueHdCoreFilter.new(limits: media.core.Limits) -> TrueHdCoreFilter {
+    TrueHdCoreFilter {
+        limits: dolby_clone_limits(limits)
+        is_truehd: false
+        orig_num_substreams: 0
+        synced: false
+    }
+}
+
+/// Processes a single TrueHD/MLP access unit, stripping substream 3 when `num_substreams == 4`.
+pub fn TrueHdCoreFilter.process_au(
+    mut f: TrueHdCoreFilter,
+    data: [u8],
+) -> TrueHdStripResult fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), f.limits.max_packet_bytes)?
+    if data.len() < 4 {
+        fail .Truncated
+    }
+    let w0 = std.bytes.load_u16_be(data, 0)
+    let au_bytes = (w0 & 0x0FFFu16).to_u64() * 2
+    if au_bytes < 4 {
+        fail .Malformed
+    }
+    if data.len() < au_bytes {
+        fail .Truncated
+    }
+    let au = data[0..au_bytes]
+    let has_major = false
+    let dir_start: u64 = 4
+    let next_is_truehd = f.is_truehd
+    let next_orig_nsub = f.orig_num_substreams
+    let next_synced = f.synced
+    if au_bytes >= 4 + MLP_MAJOR_SYNC_BYTES {
+        let sync = std.bytes.load_u32_be(au, 4)
+        if sync == TRUEHD_MAJOR_SYNC || sync == MLP_MAJOR_SYNC {
+            let ms = MlpMajorSync.parse(au[4..4 + MLP_MAJOR_SYNC_BYTES], true, f.limits)?
+            next_is_truehd = ms.kind is .TrueHd
+            next_orig_nsub = ms.num_substreams
+            next_synced = true
+            has_major = true
+            dir_start = 4 + MLP_MAJOR_SYNC_BYTES
+        }
+    }
+    if !next_synced {
+        fail .Malformed
+    }
+    if !next_is_truehd || next_orig_nsub <= 3 {
+        media.core.check_byte_limit(au_bytes, f.limits.max_output_bytes)?
+        f.is_truehd = next_is_truehd
+        f.orig_num_substreams = next_orig_nsub
+        f.synced = next_synced
+        return TrueHdStripResult { data: dolby_copy_bytes(au), stripped_atmos: .None, was_stripped: false }
+    }
+
+    // Parse all 4 substream directory entries and verify original check_nibble.
+    if next_orig_nsub != 4 {
+        fail .Malformed
+    }
+    let entry_off: [u64; 4] = [0; 4]
+    let entry_len: [u64; 4] = [0; 4]
+    let ends: [u64; 4] = [0; 4]
+    let at = dir_start
+    let nib: u8 = 0
+    for i in 0..4u64 {
+        nib = nib ^ ((au[i] >> 4) & 0x0Fu8) ^ (au[i] & 0x0Fu8)
+    }
+    for s in 0..4u64 {
+        if au_bytes - at < 2 { fail .Truncated }
+        entry_off[s] = at
+        let sw = std.bytes.load_u16_be(au, at)
+        let extra = (sw & 0x8000u16) != 0
+        let elen: u64 = if extra { 4 } else { 2 }
+        if au_bytes - at < elen { fail .Truncated }
+        entry_len[s] = elen
+        ends[s] = (sw & 0x0FFFu16).to_u64() * 2
+        for k in 0..elen {
+            let b = au[at + k]
+            nib = nib ^ ((b >> 4) & 0x0Fu8) ^ (b & 0x0Fu8)
+        }
+        at += elen
+    }
+    if nib != 0x0Fu8 {
+        fail .ChecksumMismatch
+    }
+    let payload_start = at
+    let payload_len = au_bytes - payload_start
+    if ends[0] > ends[1] || ends[1] > ends[2] || ends[2] > ends[3] || ends[3] > payload_len {
+        fail .Malformed
+    }
+
+    let kept_payload_len = ends[2]
+    let kept_dir_len = entry_len[0] + entry_len[1] + entry_len[2]
+    let new_len = dir_start + kept_dir_len + kept_payload_len
+    let atmos_len = ends[3] - ends[2]
+    if new_len % 2 != 0 || (new_len / 2) > 0x0FFFu64 {
+        fail .Malformed
+    }
+    media.core.check_byte_limit(new_len, f.limits.max_output_bytes)?
+    media.core.check_byte_limit(atmos_len, f.limits.max_side_data_bytes)?
+    let out = Vec.with_capacity<u8>(new_len)
+    // Bytes 0..4 (check_nibble written last).
+    let new_words = (new_len / 2).to_u16()
+    out.push(((new_words >> 8) & 0x0Fu16).to_u8())
+    out.push((new_words & 0xFFu16).to_u8())
+    out.push(au[2])
+    out.push(au[3])
+    if has_major {
+        for i in 0..MLP_MAJOR_SYNC_BYTES {
+            out.push(au[4 + i])
+        }
+        // Patch num_substreams 4 -> 3, preserve bits 3..2, clear extended_substream_info (bits 1..0),
+        // and clear the 16-channel/Atmos presentation flag (bit 7) in substream_info.
+        out[4 + 16] = (out[4 + 16] & 0x0Cu8) | 0x30u8
+        out[4 + 17] = out[4 + 17] & 0x7Fu8
+        let new_crc = mlp_crc16_major_sync(out[4..4 + MLP_MAJOR_SYNC_BYTES])
+        out[4 + 26] = ((new_crc >> 8) & 0xFFu16).to_u8()
+        out[4 + 27] = (new_crc & 0xFFu16).to_u8()
+    }
+    // Copy directory entries 0..3.
+    for s in 0..3u64 {
+        dolby_append_bytes(mut out, au[entry_off[s]..entry_off[s] + entry_len[s]])
+    }
+    // Copy substream payloads 0..3 (end pointers remain unchanged relative to new payload start).
+    dolby_append_bytes(mut out, au[payload_start..payload_start + kept_payload_len])
+
+    // Recompute check_nibble across bytes 0..4 and kept directory entries so XOR == 0xF.
+    let new_nib: u8 = 0
+    for i in 0..4u64 {
+        let b = out[i]
+        new_nib = new_nib ^ ((b >> 4) & 0x0Fu8) ^ (b & 0x0Fu8)
+    }
+    for i in dir_start..dir_start + kept_dir_len {
+        let b = out[i]
+        new_nib = new_nib ^ ((b >> 4) & 0x0Fu8) ^ (b & 0x0Fu8)
+    }
+    let patch_nib = new_nib ^ 0x0Fu8
+    out[0] = (out[0] & 0x0Fu8) | ((patch_nib & 0x0Fu8) << 4)
+
+    let atmos = dolby_copy_bytes(au[payload_start + ends[2]..payload_start + ends[3]])
+    f.is_truehd = next_is_truehd
+    f.orig_num_substreams = next_orig_nsub
+    f.synced = next_synced
+    TrueHdStripResult {
+        data: move out
+        stripped_atmos: .Some(move atmos)
+        was_stripped: true
+    }
+}
+
+/// Convenience helper stripping substream 3 from a standalone major-sync TrueHD access unit.
+pub fn truehd_strip_atmos(au: [u8], limits: media.core.Limits) -> TrueHdStripResult fails { media.core.Error } {
+    let f = TrueHdCoreFilter.new(limits)
+    f.process_au(au)?
+}
+
+// ---------------------------------------------------------------------------
+// Internal MLP / TrueHD substream decoder & CRC helpers
+// ---------------------------------------------------------------------------
+
+priv struct MlpChannelParams {
+    pub fir_order: u64
+    pub fir_shift: u8
+    pub fir_coeff: [i32; 8]
+    pub fir_state: [i32; 8]
+    pub iir_order: u64
+    pub iir_shift: u8
+    pub iir_coeff: [i32; 4]
+    pub iir_state: [i32; 4]
+    pub huff_offset: i32
+    pub codebook: u8
+    pub huff_lsbs: u8
+}
+
+priv struct MlpMatrix {
+    pub out_ch: u64
+    pub frac_bits: u8
+    pub lsb_bypass: bool
+    pub coeff: [i32; 16]
+    pub noise_shift: u8
+}
+
+priv struct MlpSubstreamState {
+    pub restart_seen: bool
+    pub noise_type: u8
+    pub min_ch: u64
+    pub max_ch: u64
+    pub max_mat_ch: u64
+    pub noise_shift: u8
+    pub noisegen_seed: u32
+    pub data_check_present: bool
+    pub lossless_check_accum: u64
+    pub ch_assign: [u64; 16]
+    pub param_flags: u8
+    pub blocksize: u64
+    pub matrices: Vec<MlpMatrix>
+    pub output_shift: [i8; 16]
+    pub quant_step_size: [u8; 16]
+    pub channels: Vec<MlpChannelParams>
+}
+
+priv fn mlp_empty_major_sync() -> MlpMajorSync {
+    MlpMajorSync {
+        kind: .TrueHd
+        format_info: 0
+        sample_rate: 0
+        rate_bits: 0
+        access_unit_size: 0
+        bits_per_sample: 24
+        flags: 0
+        is_vbr: false
+        peak_data_rate: 0
+        num_substreams: 0
+        extended_substream_info: 0
+        substream_info: 0
+        channel_mask_6ch: 0
+        channel_mask_8ch: 0
+        mlp_channel_assignment: 0
+        has_atmos_substream: false
+    }
+}
+
+priv fn mlp_channel_new() -> MlpChannelParams {
+    MlpChannelParams {
+        fir_order: 0
+        fir_shift: 0
+        fir_coeff: [0; 8]
+        fir_state: [0; 8]
+        iir_order: 0
+        iir_shift: 0
+        iir_coeff: [0; 4]
+        iir_state: [0; 4]
+        huff_offset: 0
+        codebook: 0
+        huff_lsbs: 24
+    }
+}
+
+priv fn mlp_substream_new() -> MlpSubstreamState {
+    let chs = Vec.with_capacity<MlpChannelParams>(MLP_MAX_CHANNELS)
+    for _ in 0..MLP_MAX_CHANNELS {
+        chs.push(mlp_channel_new())
+    }
+    MlpSubstreamState {
+        restart_seen: false
+        noise_type: 0
+        min_ch: 0
+        max_ch: 0
+        max_mat_ch: 0
+        noise_shift: 0
+        noisegen_seed: 0
+        data_check_present: false
+        lossless_check_accum: 0
+        ch_assign: [0; 16]
+        param_flags: 0xFF
+        blocksize: 8
+        matrices: []
+        output_shift: [0; 16]
+        quant_step_size: [0; 16]
+        channels: move chs
+    }
+}
+
+priv fn mlp_clone_substreams(src: [MlpSubstreamState]) -> Vec<MlpSubstreamState> {
+    let out = Vec.with_capacity<MlpSubstreamState>(src.len())
+    for i in 0..src.len() {
+        let mats = Vec.with_capacity<MlpMatrix>(src[i].matrices.len())
+        for m in 0..src[i].matrices.len() {
+            mats.push(MlpMatrix {
+                out_ch: src[i].matrices[m].out_ch
+                frac_bits: src[i].matrices[m].frac_bits
+                lsb_bypass: src[i].matrices[m].lsb_bypass
+                coeff: src[i].matrices[m].coeff
+                noise_shift: src[i].matrices[m].noise_shift
+            })
+        }
+        let chs = Vec.with_capacity<MlpChannelParams>(src[i].channels.len())
+        for c in 0..src[i].channels.len() {
+            chs.push(MlpChannelParams {
+                fir_order: src[i].channels[c].fir_order
+                fir_shift: src[i].channels[c].fir_shift
+                fir_coeff: src[i].channels[c].fir_coeff
+                fir_state: src[i].channels[c].fir_state
+                iir_order: src[i].channels[c].iir_order
+                iir_shift: src[i].channels[c].iir_shift
+                iir_coeff: src[i].channels[c].iir_coeff
+                iir_state: src[i].channels[c].iir_state
+                huff_offset: src[i].channels[c].huff_offset
+                codebook: src[i].channels[c].codebook
+                huff_lsbs: src[i].channels[c].huff_lsbs
+            })
+        }
+        out.push(MlpSubstreamState {
+            restart_seen: src[i].restart_seen
+            noise_type: src[i].noise_type
+            min_ch: src[i].min_ch
+            max_ch: src[i].max_ch
+            max_mat_ch: src[i].max_mat_ch
+            noise_shift: src[i].noise_shift
+            noisegen_seed: src[i].noisegen_seed
+            data_check_present: src[i].data_check_present
+            lossless_check_accum: src[i].lossless_check_accum
+            ch_assign: src[i].ch_assign
+            param_flags: src[i].param_flags
+            blocksize: src[i].blocksize
+            matrices: move mats
+            output_shift: src[i].output_shift
+            quant_step_size: src[i].quant_step_size
+            channels: move chs
+        })
+    }
+    out
+}
+
+priv fn mlp_read_bit(data: [u8], mut pos: media.bitstream.BitPos, end_bit: u64) -> bool fails { media.core.Error } {
+    if pos.bit_offset >= end_bit { fail .Truncated }
+    media.bitstream.read_bits_be(data, mut pos, 1)? != 0
+}
+
+priv fn mlp_read_u32(data: [u8], mut pos: media.bitstream.BitPos, end_bit: u64, bits: u8) -> u32 fails { media.core.Error } {
+    if bits == 0 { return 0 }
+    if end_bit - pos.bit_offset < bits.to_u64() { fail .Truncated }
+    media.bitstream.read_bits_be(data, mut pos, bits)?.to_u32()
+}
+
+priv fn mlp_read_s32(data: [u8], mut pos: media.bitstream.BitPos, end_bit: u64, bits: u8) -> i32 fails { media.core.Error } {
+    if bits == 0 { return 0 }
+    if end_bit - pos.bit_offset < bits.to_u64() { fail .Truncated }
+    dolby_read_signed_be(data, mut pos, bits)?
+}
+
+/// Decodes one symbol from MLP Huffman codebook `1`, `2`, or `3`.
+priv fn mlp_read_huff(data: [u8], mut pos: media.bitstream.BitPos, end_bit: u64, cb: u8) -> i32 fails { media.core.Error } {
+    if cb == 1 {
+        if mlp_read_bit(data, mut pos, end_bit)? {
+            return mlp_read_u32(data, mut pos, end_bit, 2)?.to_i32() - 2
+        }
+        let sgn = mlp_read_bit(data, mut pos, end_bit)?
+        let z: i32 = 0
+        while !mlp_read_bit(data, mut pos, end_bit)? {
+            z += 1
+            if z > 7 { fail .Malformed }
+        }
+        return if sgn { 2 + z } else { -(3 + z) }
+    }
+    if cb == 2 {
+        if mlp_read_bit(data, mut pos, end_bit)? {
+            return mlp_read_u32(data, mut pos, end_bit, 1)?.to_i32() - 1
+        }
+        let sgn = mlp_read_bit(data, mut pos, end_bit)?
+        let z: i32 = 0
+        while !mlp_read_bit(data, mut pos, end_bit)? {
+            z += 1
+            if z > 7 { fail .Malformed }
+        }
+        return if sgn { 1 + z } else { -(2 + z) }
+    }
+    // cb == 3
+    if mlp_read_bit(data, mut pos, end_bit)? {
+        return 0
+    }
+    let sgn = mlp_read_bit(data, mut pos, end_bit)?
+    let z: i32 = 0
+    while !mlp_read_bit(data, mut pos, end_bit)? {
+        z += 1
+        if z > 7 { fail .Malformed }
+    }
+    if sgn { 1 + z } else { -(1 + z) }
+}
+
+priv fn mlp_decode_substream(
+    body: [u8],
+    aus: u64,
+    aus_pow2: u64,
+    verify_crc: bool,
+    mut st: MlpSubstreamState,
+    mut samples: Vec<i32>,
+) fails { media.core.Error } {
+    let pos = media.bitstream.BitPos.new()
+    let end_bit = body.len() * 8
+    let bpos: u64 = 0
+    let iterations: u32 = 0
+    while true {
+        iterations += 1
+        if iterations > 64 {
+            fail .Malformed
+        }
+        if mlp_read_bit(body, mut pos, end_bit)? {
+            if mlp_read_bit(body, mut pos, end_bit)? {
+                // Restart header.
+                let rs_start = pos.bit_offset
+                let rs_sync = mlp_read_u32(body, mut pos, end_bit, 14)?
+                if rs_sync != 0x31EAu32 && rs_sync != 0x31EBu32 {
+                    fail .Malformed
+                }
+                let nt = (rs_sync & 1u32).to_u8()
+                let _out_ts = mlp_read_u32(body, mut pos, end_bit, 16)?
+                let min_ch = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u64()
+                let max_ch = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u64()
+                let max_mat_ch = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u64()
+                let max_allowed = if nt == 0 { MLP_MAX_CHANNELS - 3 } else { MLP_MAX_CHANNELS - 1 }
+                if min_ch > max_ch || max_ch > max_mat_ch || max_mat_ch > max_allowed {
+                    fail .Malformed
+                }
+                let noise_shift = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u8()
+                let noisegen_seed = mlp_read_u32(body, mut pos, end_bit, 23)?
+                let _res1 = mlp_read_u32(body, mut pos, end_bit, 19)?
+                let dchk = mlp_read_bit(body, mut pos, end_bit)?
+                let lc_expected = mlp_read_u32(body, mut pos, end_bit, 8)?.to_u8()
+                let _res2 = mlp_read_u32(body, mut pos, end_bit, 16)?
+                let assign: [u64; 16] = [0; 16]
+                for c in 0..=max_mat_ch {
+                    let a = mlp_read_u32(body, mut pos, end_bit, 6)?.to_u64()
+                    if a > max_mat_ch { fail .Malformed }
+                    assign[c] = a
+                }
+                let rs_bits = pos.bit_offset - rs_start
+                let rs_crc = mlp_read_u32(body, mut pos, end_bit, 8)?.to_u8()
+                if verify_crc {
+                    let calc = mlp_crc8_restart(body, rs_start, rs_bits)
+                    if calc != rs_crc {
+                        fail .ChecksumMismatch
+                    }
+                    if st.restart_seen {
+                        let lc = st.lossless_check_accum
+                        let folded = (lc ^ (lc >> 8) ^ (lc >> 16) ^ (lc >> 24) ^ (lc >> 32)) & 0xFFu64
+                        if folded.to_u8() != lc_expected {
+                            fail .ChecksumMismatch
+                        }
+                    }
+                }
+                st.restart_seen = true
+                st.lossless_check_accum = 0
+                st.noise_type = nt
+                st.min_ch = min_ch
+                st.max_ch = max_ch
+                st.max_mat_ch = max_mat_ch
+                st.noise_shift = noise_shift
+                st.noisegen_seed = noisegen_seed
+                st.data_check_present = dchk
+                st.ch_assign = assign
+                st.param_flags = 0xFF
+                st.blocksize = 8
+                st.matrices.clear()
+                for c in 0..MLP_MAX_CHANNELS {
+                    st.output_shift[c] = 0
+                    st.quant_step_size[c] = 0
+                }
+                for c in min_ch..=max_ch {
+                    // Per TrueHD spec §9.6, filter histories persist across restart; orders/codes reset.
+                    st.channels[c].fir_order = 0
+                    st.channels[c].iir_order = 0
+                    st.channels[c].huff_offset = 0
+                    st.channels[c].codebook = 0
+                    st.channels[c].huff_lsbs = 24
+                }
+            }
+            if !st.restart_seen {
+                fail .Malformed
+            }
+
+            // Decoding parameters.
+            if mlp_read_bit(body, mut pos, end_bit)? {
+                st.param_flags = mlp_read_u32(body, mut pos, end_bit, 8)?.to_u8()
+            }
+            let pf = st.param_flags
+            if (pf & 0x80u8) != 0 && mlp_read_bit(body, mut pos, end_bit)? {
+                let bs = mlp_read_u32(body, mut pos, end_bit, 9)?.to_u64()
+                if bs == 0 || bs > aus { fail .Malformed }
+                st.blocksize = bs
+            }
+            if (pf & 0x40u8) != 0 && mlp_read_bit(body, mut pos, end_bit)? {
+                let nm = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u64()
+                if nm > MLP_MAX_MATRICES { fail .Malformed }
+                st.matrices.clear()
+                let n_in = st.max_mat_ch + (if st.noise_type == 0 { 2 } else { 0 }) + 1
+                for _ in 0..nm {
+                    let oc = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u64()
+                    if oc > st.max_mat_ch { fail .Malformed }
+                    let fb = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u8()
+                    if fb > 14 { fail .Malformed }
+                    let lb = mlp_read_bit(body, mut pos, end_bit)?
+                    let coeff: [i32; 16] = [0; 16]
+                    for c in 0..n_in {
+                        if mlp_read_bit(body, mut pos, end_bit)? {
+                            let cv = mlp_read_s32(body, mut pos, end_bit, fb + 2)?
+                            coeff[c] = mlp_wrap_shl_i32(cv, (14 - fb).to_u32())
+                        }
+                    }
+                    let mns: u8 = if st.noise_type != 0 {
+                        mlp_read_u32(body, mut pos, end_bit, 4)?.to_u8()
+                    } else {
+                        0
+                    }
+                    if st.noise_type != 0 && mns != 0 {
+                        fail .Unsupported
+                    }
+                    st.matrices.push(MlpMatrix {
+                        out_ch: oc
+                        frac_bits: fb
+                        lsb_bypass: lb
+                        coeff
+                        noise_shift: mns
+                    })
+                }
+            }
+            if (pf & 0x20u8) != 0 && mlp_read_bit(body, mut pos, end_bit)? {
+                for c in 0..=st.max_mat_ch {
+                    st.output_shift[c] = mlp_read_s32(body, mut pos, end_bit, 4)?.to_i8()
+                }
+            }
+            if (pf & 0x10u8) != 0 && mlp_read_bit(body, mut pos, end_bit)? {
+                for c in 0..=st.max_ch {
+                    st.quant_step_size[c] = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u8()
+                }
+            }
+            for c in st.min_ch..=st.max_ch {
+                if mlp_read_bit(body, mut pos, end_bit)? {
+                    if (pf & 0x08u8) != 0 {
+                        if mlp_read_bit(body, mut pos, end_bit)? {
+                            let fo = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u64()
+                            if fo > MLP_MAX_FIR_ORDER { fail .Malformed }
+                            st.channels[c].fir_order = fo
+                            if fo > 0 {
+                                st.channels[c].fir_shift = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u8()
+                                let cb = mlp_read_u32(body, mut pos, end_bit, 5)?.to_u8()
+                                let cs = mlp_read_u32(body, mut pos, end_bit, 3)?.to_u8()
+                                if cb > 24 || cb + cs > 31 { fail .Malformed }
+                                for k in 0..fo {
+                                    let v = mlp_read_s32(body, mut pos, end_bit, cb)?
+                                    st.channels[c].fir_coeff[k] = mlp_wrap_shl_i32(v, cs.to_u32())
+                                }
+                                if mlp_read_bit(body, mut pos, end_bit)? {
+                                    let sb = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u8()
+                                    let ss = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u8()
+                                    if sb + ss > 31 { fail .Malformed }
+                                    for k in 0..fo {
+                                        let v = mlp_read_s32(body, mut pos, end_bit, sb)?
+                                        st.channels[c].fir_state[k] = mlp_wrap_shl_i32(v, ss.to_u32())
+                                    }
+                                }
+                            }
+                        }
+                        if mlp_read_bit(body, mut pos, end_bit)? {
+                            let io = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u64()
+                            if io > MLP_MAX_IIR_ORDER || st.channels[c].fir_order + io > MLP_MAX_FIR_ORDER {
+                                fail .Malformed
+                            }
+                            st.channels[c].iir_order = io
+                            if io > 0 {
+                                let ish = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u8()
+                                st.channels[c].iir_shift = ish
+                                if st.channels[c].fir_order > 0 && ish != st.channels[c].fir_shift {
+                                    fail .Malformed
+                                }
+                                let cb = mlp_read_u32(body, mut pos, end_bit, 5)?.to_u8()
+                                let cs = mlp_read_u32(body, mut pos, end_bit, 3)?.to_u8()
+                                if cb > 24 || cb + cs > 31 { fail .Malformed }
+                                for k in 0..io {
+                                    let v = mlp_read_s32(body, mut pos, end_bit, cb)?
+                                    st.channels[c].iir_coeff[k] = mlp_wrap_shl_i32(v, cs.to_u32())
+                                }
+                                if mlp_read_bit(body, mut pos, end_bit)? {
+                                    let sb = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u8()
+                                    let ss = mlp_read_u32(body, mut pos, end_bit, 4)?.to_u8()
+                                    if sb + ss > 31 { fail .Malformed }
+                                    for k in 0..io {
+                                        let v = mlp_read_s32(body, mut pos, end_bit, sb)?
+                                        st.channels[c].iir_state[k] = mlp_wrap_shl_i32(v, ss.to_u32())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (pf & 0x04u8) != 0 && mlp_read_bit(body, mut pos, end_bit)? {
+                        st.channels[c].huff_offset = mlp_read_s32(body, mut pos, end_bit, 15)?
+                    }
+                    if (pf & 0x02u8) != 0 {
+                        st.channels[c].codebook = mlp_read_u32(body, mut pos, end_bit, 2)?.to_u8()
+                    }
+                    if (pf & 0x01u8) != 0 {
+                        let lsbs = mlp_read_u32(body, mut pos, end_bit, 5)?.to_u8()
+                        if lsbs > 24 { fail .Malformed }
+                        st.channels[c].huff_lsbs = lsbs
+                    }
+                }
+            }
+        }
+        if !st.restart_seen {
+            fail .Malformed
+        }
+
+        let bs = st.blocksize
+        if bs == 0 || bpos + bs > aus {
+            fail .Malformed
+        }
+        let nm = st.matrices.len()
+        let bypass = dolby_zeros_u8(nm * bs)
+        for i in 0..bs {
+            for mi in 0..nm {
+                if st.matrices[mi].lsb_bypass && mlp_read_bit(body, mut pos, end_bit)? {
+                    bypass[mi * bs + i] = 1
+                }
+            }
+            for c in st.min_ch..=st.max_ch {
+                let qs = st.quant_step_size[c]
+                let cb = st.channels[c].codebook
+                let lsbs = st.channels[c].huff_lsbs
+                let ho = st.channels[c].huff_offset
+                if lsbs < qs { fail .Malformed }
+                let lsb_bits = lsbs - qs
+                let res: i64 = 0
+                if cb > 0 {
+                    let hv = mlp_read_huff(body, mut pos, end_bit, cb)?
+                    res = mlp_wrap_add_i64(res, mlp_wrap_shl_i64(hv.to_i64(), lsbs.to_u64()))
+                }
+                if lsb_bits > 0 {
+                    let raw = mlp_read_u32(body, mut pos, end_bit, lsb_bits)?.to_i64()
+                    res = mlp_wrap_add_i64(res, mlp_wrap_shl_i64(raw, qs.to_u64()))
+                }
+                let ho_shifted = mlp_wrap_shl_i64(ho.to_i64(), qs.to_u64())
+                let center: i64 = if (cb == 0 || cb == 3) && lsbs > 0 {
+                    1i64 << (lsbs - 1).to_i64()
+                } else {
+                    0
+                }
+                res = mlp_wrap_add_i64(res, mlp_wrap_sub_i64(ho_shifted, center))
+                samples[(bpos + i) * MLP_MAX_CHANNELS + c] = mlp_sign_ext24(res)
+            }
+        }
+        if st.data_check_present {
+            let _data_check = mlp_read_u32(body, mut pos, end_bit, 16)?
+        }
+
+        // FIR + IIR prediction filters.
+        for c in st.min_ch..=st.max_ch {
+            let fo = st.channels[c].fir_order
+            let io = st.channels[c].iir_order
+            let qs = st.quant_step_size[c]
+            let mask_i64 = mlp_u64_to_i64(0xFFFF_FFFF_FFFF_FFFFu64 ^ ((1u64 << qs.to_u64()) - 1u64))
+            if fo > 0 || io > 0 {
+                let sh = if fo > 0 { st.channels[c].fir_shift } else { st.channels[c].iir_shift }
+                for i in 0..bs {
+                    let acc: i64 = 0
+                    for k in 0..fo {
+                        let prod = mlp_wrap_mul_i64(
+                            st.channels[c].fir_state[k].to_i64(),
+                            st.channels[c].fir_coeff[k].to_i64(),
+                        )
+                        acc = mlp_wrap_add_i64(acc, prod)
+                    }
+                    for k in 0..io {
+                        let prod = mlp_wrap_mul_i64(
+                            st.channels[c].iir_state[k].to_i64(),
+                            st.channels[c].iir_coeff[k].to_i64(),
+                        )
+                        acc = mlp_wrap_add_i64(acc, prod)
+                    }
+                    let pred = (acc >> sh.to_i64()) & mask_i64
+                    let res = samples[(bpos + i) * MLP_MAX_CHANNELS + c]
+                    let val = mlp_sign_ext24(mlp_wrap_add_i64(res.to_i64(), pred))
+                    samples[(bpos + i) * MLP_MAX_CHANNELS + c] = val
+                    let kf = MLP_MAX_FIR_ORDER - 1
+                    while kf > 0 {
+                        st.channels[c].fir_state[kf] = st.channels[c].fir_state[kf - 1]
+                        kf -= 1
+                    }
+                    st.channels[c].fir_state[0] = val
+                    let ki = MLP_MAX_IIR_ORDER - 1
+                    while ki > 0 {
+                        st.channels[c].iir_state[ki] = st.channels[c].iir_state[ki - 1]
+                        ki -= 1
+                    }
+                    st.channels[c].iir_state[0] = res
+                }
+            } else {
+                // Keep FIR and IIR state current across unfiltered blocks (residual equals sample).
+                for i in 0..bs {
+                    let v = samples[(bpos + i) * MLP_MAX_CHANNELS + c]
+                    let kf = MLP_MAX_FIR_ORDER - 1
+                    while kf > 0 {
+                        st.channels[c].fir_state[kf] = st.channels[c].fir_state[kf - 1]
+                        kf -= 1
+                    }
+                    st.channels[c].fir_state[0] = v
+                    let ki = MLP_MAX_IIR_ORDER - 1
+                    while ki > 0 {
+                        st.channels[c].iir_state[ki] = st.channels[c].iir_state[ki - 1]
+                        ki -= 1
+                    }
+                    st.channels[c].iir_state[0] = v
+                }
+            }
+        }
+
+        // Pseudo-random noise generator (type 0: 2 extra channels, 23-bit LFSR).
+        if st.noise_type == 0 {
+            let seed = st.noisegen_seed
+            let nsh = mlp_u8_to_i8(st.noise_shift)
+            let mc = st.max_mat_ch
+            for i in 0..bs {
+                let b0 = mlp_u8_to_i8(((seed >> 15) & 0xFFu32).to_u8()).to_i32()
+                let b1 = mlp_u8_to_i8(((seed >> 7) & 0xFFu32).to_u8()).to_i32()
+                samples[(bpos + i) * MLP_MAX_CHANNELS + mc + 1] = mlp_shift_i32(b0, nsh)
+                samples[(bpos + i) * MLP_MAX_CHANNELS + mc + 2] = mlp_shift_i32(b1, nsh)
+                let s7 = (seed >> 7) & 0xFFFFu32
+                seed = (mlp_wrap_shl_u32(seed, 16) ^ s7 ^ mlp_wrap_shl_u32(s7, 5)) & 0x007F_FFFFu32
+            }
+            st.noisegen_seed = seed
+        } else {
+            // Advance 23-bit LFSR seed once per AU when noise_type == 1 (only zero noise_shift reaches here).
+            if bpos == 0 {
+                let seed = st.noisegen_seed
+                for _ in 0..aus_pow2 {
+                    let s15 = (seed >> 15) & 0xFFu32
+                    seed = (mlp_wrap_shl_u32(seed, 8) ^ s15 ^ mlp_wrap_shl_u32(s15, 5)) & 0x007F_FFFFu32
+                }
+                st.noisegen_seed = seed
+            }
+        }
+
+        // Primitive reversible channel rematrixing.
+        let n_in = st.max_mat_ch + (if st.noise_type == 0 { 2 } else { 0 }) + 1
+        for mi in 0..nm {
+            let oc = st.matrices[mi].out_ch
+            let qs = st.quant_step_size[oc]
+            let mask_i64 = mlp_u64_to_i64(0xFFFF_FFFF_FFFF_FFFFu64 ^ ((1u64 << qs.to_u64()) - 1u64))
+            for i in 0..bs {
+                let acc: i64 = 0
+                for c in 0..n_in {
+                    let prod = mlp_wrap_mul_i64(
+                        samples[(bpos + i) * MLP_MAX_CHANNELS + c].to_i64(),
+                        st.matrices[mi].coeff[c].to_i64(),
+                    )
+                    acc = mlp_wrap_add_i64(acc, prod)
+                }
+                let bp = bypass[mi * bs + i].to_i64()
+                let val = mlp_sign_ext24(mlp_wrap_add_i64((acc >> 14) & mask_i64, bp))
+                samples[(bpos + i) * MLP_MAX_CHANNELS + oc] = val
+            }
+        }
+
+        bpos += bs
+        if mlp_read_bit(body, mut pos, end_bit)? {
+            break
+        }
+    }
+    if bpos != aus {
+        fail .Malformed
+    }
+
+    // Update running lossless check across all output samples of this substream.
+    let lc = st.lossless_check_accum
+    for i in 0..aus {
+        for out_c in 0..=st.max_mat_ch {
+            let mc = st.ch_assign[out_c]
+            let v24 = mlp_shift_i32(samples[i * MLP_MAX_CHANNELS + mc], st.output_shift[mc])
+            let u24 = v24.to_i64().cast_unsigned() & 0x00FF_FFFFu64
+            lc = lc ^ (u24 << mc)
+        }
+    }
+    st.lossless_check_accum = lc
+}
+
+/// MLP / TrueHD major-sync CRC-16 (poly `0x002D`, init `0x0000`, trailing-XOR of `ms[24..26]`).
+priv fn mlp_crc16_major_sync(ms: [u8]) -> u16 {
+    let c: u16 = 0
+    for i in 0..24u64 {
+        c = c ^ (ms[i].to_u16() << 8)
+        for _ in 0..8u64 {
+            if (c & 0x8000u16) != 0 {
+                c = mlp_wrap_shl_u16(c, 1) ^ 0x002Du16
+            } else {
+                c = mlp_wrap_shl_u16(c, 1)
+            }
+        }
+    }
+    c ^ std.bytes.load_u16_be(ms, 24)
+}
+
+/// MLP / TrueHD restart-header CRC-8 (poly `0x1D`, init `0x00`, trailing-XOR of final 8 bits).
+priv fn mlp_crc8_restart(data: [u8], start_bit: u64, bit_len: u64) -> u8 {
+    if bit_len < 8 { return 0 }
+    let c: u8 = 0
+    let body_bits = bit_len - 8
+    for i in 0..body_bits {
+        let p = start_bit + i
+        let sh = (7u64 - (p & 7u64)).to_u8()
+        let bit = (data[p >> 3] >> sh) & 1u8
+        let top = (c >> 7) & 1u8
+        c = mlp_wrap_shl_u8(c, 1)
+        if (top ^ bit) != 0 {
+            c = c ^ 0x1Du8
+        }
+    }
+    let tail: u8 = 0
+    for i in 0..8u64 {
+        let p = start_bit + body_bits + i
+        let sh = (7u64 - (p & 7u64)).to_u8()
+        let bit = (data[p >> 3] >> sh) & 1u8
+        tail = mlp_wrap_shl_u8(tail, 1) | bit
+    }
+    c ^ tail
+}
+
+/// MLP / TrueHD substream checkdata CRC-8 (poly `0x63`, init `0x3C`, trailing-XOR of last byte).
+priv fn mlp_crc8_checkdata(body: [u8]) -> u8 {
+    if body.is_empty() { return 0x3Cu8 }
+    let c: u8 = 0x3Cu8
+    let last = body.len() - 1
+    for i in 0..last {
+        c = c ^ body[i]
+        for _ in 0..8u64 {
+            if (c & 0x80u8) != 0 {
+                c = mlp_wrap_shl_u8(c, 1) ^ 0x63u8
+            } else {
+                c = mlp_wrap_shl_u8(c, 1)
+            }
+        }
+    }
+    c ^ body[last]
+}
+
+/// MLP / TrueHD substream checkdata parity byte (`xor(body) ^ 0xA9`).
+priv fn mlp_parity_checkdata(body: [u8]) -> u8 {
+    let x: u8 = 0xA9u8
+    for i in 0..body.len() {
+        x = x ^ body[i]
+    }
+    x
+}
+
+priv fn mlp_u8_to_i8(v: u8) -> i8 {
+    if v >= 128u8 { (v.to_i32() - 256).to_i8() } else { v.to_i8() }
+}
+
+priv fn mlp_u64_to_i64(v: u64) -> i64 {
+    v.cast_signed()
+}
+
+priv fn mlp_sign_ext24(x: i64) -> i32 {
+    let u = (x.cast_unsigned() & 0x00FF_FFFFu64).to_u32()
+    if u >= 0x0080_0000u32 {
+        (u | 0xFF00_0000u32).cast_signed()
+    } else {
+        u.cast_signed()
+    }
+}
+
+priv fn mlp_shift_i32(v: i32, sh: i8) -> i32 {
+    if sh == 0 {
+        return mlp_sign_ext24(v.to_i64())
+    }
+    if sh > 0 {
+        let s = sh.to_u64()
+        if s >= 24 { return 0 }
+        return mlp_sign_ext24(mlp_wrap_shl_i64(v.to_i64(), s))
+    }
+    let r = -(sh.to_i32())
+    if r >= 31 {
+        if v < 0 { -1 } else { 0 }
+    } else {
+        v >> r
+    }
+}
+
+@overflow(wrap)
+priv fn mlp_wrap_add_i64(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn mlp_wrap_sub_i64(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+priv fn mlp_wrap_mul_i64(a: i64, b: i64) -> i64 { a * b }
+
+@overflow(wrap)
+priv fn mlp_wrap_shl_i64(a: i64, b: u64) -> i64 { (a.cast_unsigned() << b).cast_signed() }
+
+@overflow(wrap)
+priv fn mlp_wrap_shl_i32(a: i32, b: u32) -> i32 { (a.cast_unsigned() << b).cast_signed() }
+
+@overflow(wrap)
+priv fn mlp_wrap_shl_u32(a: u32, b: u32) -> u32 { a << b }
+
+@overflow(wrap)
+priv fn mlp_wrap_shl_u16(a: u16, b: u16) -> u16 { a << b }
+
+@overflow(wrap)
+priv fn mlp_wrap_shl_u8(a: u8, b: u8) -> u8 { a << b }
