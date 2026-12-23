@@ -111,9 +111,28 @@ priv struct DebandTrig {
     priv cs_lut: Vec<u32>
 }
 
+priv struct DebandPlaneOffs {
+    priv pw: u64
+    priv ph: u64
+    priv ss: u64
+    priv max_r: u64
+    priv int_w: u64
+    priv int_h: u64
+    /// Packed `(off0 as u16) | ((off1 as u16) << 16)` byte offsets for `[max_r..pw-max_r) x [max_r..ph-max_r)`.
+    priv offs: Vec<u32>
+    /// Packed `(dx as u8) | ((dy as u8) << 8)` offsets for border pixels (`max_r <= 127`), empty if omitted.
+    priv border: Vec<u16>
+}
+
 priv struct DebandCache {
     priv options: DebandOptions
     priv trig: DebandTrig
+    priv planes: Vec<Option<DebandPlaneOffs>>
+}
+
+priv fn fv2_deband_cache_new(options: DebandOptions) -> DebandCache {
+    let trig = fv2_build_deband_trig(options.range, options.direction)
+    DebandCache { options, trig: move trig, planes: [] }
 }
 
 priv fn fv2_build_deband_trig(range: f64, direction: f64) -> DebandTrig {
@@ -629,6 +648,537 @@ priv fn fv2_apply_deband_par_with_trig(
             }
         } else {
             fv2_deband_plane_u8_rows(sp, ss, mut dp, ds, pw, ph, 0, ph, 0, seed_key, thr_i, blur, max_r, trig)
+        }
+    }
+    let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+    fv_clone_meta(frame, mut out, move sd)
+    out
+}
+
+/// Fills `dst` with packed `(off0: i16) | ((off1: i16) << 16)` interior byte offsets for rows `[ry0, ry0 + bh)`
+/// of a plane (`y = max_r + ry`, `x = max_r + ix`).
+// Proof: caller verified `max_r * (ss + 1) <= 32_767`, `dst.len() == bh * int_w`, and `trig` LUT length `4096` when `!fixed_dir`.
+@overflow(wrap)
+priv fn fv2_deband_fill_offs_rows(
+    mut dst: [u32],
+    int_w: u64,
+    ry0: u64,
+    bh: u64,
+    max_r: u64,
+    ss_i: i64,
+    seed_key: u64,
+    trig: DebandTrig,
+) {
+    if int_w == 0 || bh == 0 || int_w > dst.len() / bh
+        || (!trig.fixed_dir && (trig.cos_lut.len() < 4_096 || trig.sin_lut.len() < 4_096))
+    {
+        return
+    }
+    let fr = trig.fixed_range
+    let fdq = trig.fixed_dist_q8
+    let sq8 = trig.span_q8
+    let fdir = trig.fixed_dir
+    let fcq = trig.fixed_cos_q
+    let fsq = trig.fixed_sin_q
+    let clut = trig.cos_lut.view_of()
+    let slut = trig.sin_lut.view_of()
+    let cslut = trig.cs_lut.view_of()
+    let fast_rng = !fr && !fdir && cslut.len() >= 4_096
+    for dr in 0u64..bh {
+        let y = max_r + ry0 + dr
+        let row_key = seed_key ^ (y * 0x9E37_79B1u64)
+        let ob = dr * int_w
+        if fast_rng {
+            let cs = cslut[0..4_096]
+            for ix in 0u64..int_w {
+                let h0 = fv2_mix64(row_key ^ (max_r + ix))
+                let dq = 256i64 + ((((h0 >> 20) & 0xFFFF_FFFFu64).to_i64() * sq8) >> 32i64)
+                let w = cs[h0 >> 52].to_i32()
+                let dx = (((w << 16) >> 16).to_i64() * dq + 2_097_152i64) >> 22i64
+                let dy = ((w >> 16).to_i64() * dq + 2_097_152i64) >> 22i64
+                let o0 = dy * ss_i + dx
+                let o1 = dx * ss_i - dy
+                dst[ob + ix] = o0.to_i16().to_u16().to_u32() | (o1.to_i16().to_u16().to_u32() << 16)
+            }
+        } else {
+            for ix in 0u64..int_w {
+                let (dx, dy) = fv2_deband_offset_fast(row_key, max_r + ix, fr, fdq, sq8, fdir, fcq, fsq, clut, slut)
+                let o0 = dy * ss_i + dx
+                let o1 = dx * ss_i - dy
+                dst[ob + ix] = o0.to_i16().to_u16().to_u32() | (o1.to_i16().to_u16().to_u32() << 16)
+            }
+        }
+    }
+}
+
+priv fn fv2_deband_can_cache_plane(pw: u64, ph: u64, ss: u64, max_r: u64, budget: u64) -> Option<(u64, u64, u64)> {
+    if pw <= (max_r << 1) || ph <= (max_r << 1) || ss == 0 || ss >= 32_767 || max_r > 32_767 {
+        return .None
+    }
+    if max_r > 32_767 / (ss + 1) {
+        return .None
+    }
+    let int_w = pw - (max_r << 1)
+    let int_h = ph - (max_r << 1)
+    if int_w < 16 || int_w > 1_048_576 / int_h {
+        return .None
+    }
+    let bytes = int_w * int_h * 4
+    let border_cnt = (pw * ph) - (int_w * int_h)
+    let border_bytes = if max_r <= 127 { border_cnt * 2 } else { 0u64 }
+    let total = bytes + border_bytes
+    if total > budget {
+        return .None
+    }
+    .Some((int_w, int_h, total))
+}
+
+priv fn fv2_deband_build_border(
+    pw: u64,
+    ph: u64,
+    max_r: u64,
+    int_h: u64,
+    seed_key: u64,
+    trig: DebandTrig,
+) -> Vec<u16> {
+    if max_r > 127 || pw <= (max_r << 1) || ph <= (max_r << 1) || int_h != ph - (max_r << 1)
+        || pw > (std.u64.MAX >> 10) || int_h > (std.u64.MAX >> 10)
+        || (!trig.fixed_dir && (trig.cos_lut.len() < 4_096 || trig.sin_lut.len() < 4_096))
+    {
+        return []
+    }
+    let cnt = 2 * max_r * pw + 2 * max_r * int_h
+    let out: Vec<u16> = Vec.with_capacity(cnt)
+    let fr = trig.fixed_range
+    let fdq = trig.fixed_dist_q8
+    let sq8 = trig.span_q8
+    let fdir = trig.fixed_dir
+    let fcq = trig.fixed_cos_q
+    let fsq = trig.fixed_sin_q
+    let clut = trig.cos_lut.view_of()
+    let slut = trig.sin_lut.view_of()
+    let int_x_end = pw - max_r
+    let int_y_end = ph - max_r
+    for y in 0u64..max_r {
+        let rk = seed_key ^ y.wrapping_mul(0x9E37_79B1u64)
+        for x in 0u64..pw {
+            let (dx, dy) = fv2_deband_offset_fast(rk, x, fr, fdq, sq8, fdir, fcq, fsq, clut, slut)
+            out.push(dx.to_i8().to_u8().to_u16() | (dy.to_i8().to_u8().to_u16() << 8))
+        }
+    }
+    for y in max_r..int_y_end {
+        let rk = seed_key ^ y.wrapping_mul(0x9E37_79B1u64)
+        for x in 0u64..max_r {
+            let (dx, dy) = fv2_deband_offset_fast(rk, x, fr, fdq, sq8, fdir, fcq, fsq, clut, slut)
+            out.push(dx.to_i8().to_u8().to_u16() | (dy.to_i8().to_u8().to_u16() << 8))
+        }
+        for x in int_x_end..pw {
+            let (dx, dy) = fv2_deband_offset_fast(rk, x, fr, fdq, sq8, fdir, fcq, fsq, clut, slut)
+            out.push(dx.to_i8().to_u8().to_u16() | (dy.to_i8().to_u8().to_u16() << 8))
+        }
+    }
+    for y in int_y_end..ph {
+        let rk = seed_key ^ y.wrapping_mul(0x9E37_79B1u64)
+        for x in 0u64..pw {
+            let (dx, dy) = fv2_deband_offset_fast(rk, x, fr, fdq, sq8, fdir, fcq, fsq, clut, slut)
+            out.push(dx.to_i8().to_u8().to_u16() | (dy.to_i8().to_u8().to_u16() << 8))
+        }
+    }
+    out
+}
+
+priv fn fv2_deband_cache_budget(limits: media.core.Limits) -> u64 {
+    let lim_b = if limits.max_frame_bytes < limits.max_output_bytes {
+        limits.max_frame_bytes
+    } else {
+        limits.max_output_bytes
+    }
+    if lim_b < 8_388_608u64 { lim_b } else { 8_388_608u64 }
+}
+
+priv fn fv2_deband_ensure_planes_cache(
+    mut cache: DebandCache,
+    frame: media.core.VideoFrame,
+    lay: FvLayout,
+    max_r: u64,
+    limits: media.core.Limits,
+) {
+    let pc = lay.planes.to_u64()
+    if cache.options.coupling || lay.bytes_per_sample != 1 || pc == 0 {
+        return
+    }
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let max_f = fv2_max_sample(lay.bit_depth).to_f64()
+    let budget = fv2_deband_cache_budget(limits)
+    let used: u64 = 0
+    if cache.planes.len() < pc {
+        cache.planes.reserve(pc - cache.planes.len())
+        while cache.planes.len() < pc {
+            cache.planes.push(.None)
+        }
+    }
+    for pi in 0u64..pc {
+        let (pw, ph, _) = fv_plane_dims(lay, w, h, pi.to_u8())
+        let thr = fv2_deband_thr_for(cache.options, pi) * max_f
+        let thr_i = if thr <= 0.0 { 0i64 } else { std.f64.ceil(thr).to_i64() }
+        let ss = frame.strides[pi]
+        let (hit, po_bytes) = match cache.planes.get_view(pi) {
+            .Some(.Some(po)) => {
+                let pb = po.offs.len() * 4 + po.border.len() * 2
+                (thr_i > 0 && po.pw == pw && po.ph == ph && po.ss == ss && po.max_r == max_r && used <= budget && pb <= budget - used, pb)
+            }
+            _ => (false, 0u64)
+        }
+        if hit {
+            used += po_bytes
+            continue
+        }
+        if thr_i <= 0 || used >= budget {
+            cache.planes[pi] = .None
+            continue
+        }
+        if fv2_deband_can_cache_plane(pw, ph, ss, max_r, budget - used) is .Some((int_w, int_h, bytes)) {
+            let offs: Vec<u32> = Vec.filled(int_w * int_h, 0u32)
+            let seed_key = (cache.options.seed.to_u64() << 32) ^ pi.wrapping_mul(0xD6E8_FEB8_6659_FD93u64)
+            let os = offs.view_of_mut()
+            fv2_deband_fill_offs_rows(mut os, int_w, 0, int_h, max_r, ss.to_i64(), seed_key, cache.trig)
+            let border = fv2_deband_build_border(pw, ph, max_r, int_h, seed_key, cache.trig)
+            cache.planes[pi] = .Some(DebandPlaneOffs { pw, ph, ss, max_r, int_w, int_h, offs: move offs, border: move border })
+            used += bytes
+        } else {
+            cache.planes[pi] = .None
+        }
+    }
+}
+
+priv fn fv2_deband_ensure_planes_cache_par(
+    mut cache: DebandCache,
+    frame: media.core.VideoFrame,
+    lay: FvLayout,
+    max_r: u64,
+    limits: media.core.Limits,
+) needs { std.tasks.Tasks } {
+    let pc = lay.planes.to_u64()
+    if cache.options.coupling || lay.bytes_per_sample != 1 || pc == 0 {
+        return
+    }
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let max_f = fv2_max_sample(lay.bit_depth).to_f64()
+    let budget = fv2_deband_cache_budget(limits)
+    let used: u64 = 0
+    if cache.planes.len() < pc {
+        cache.planes.reserve(pc - cache.planes.len())
+        while cache.planes.len() < pc {
+            cache.planes.push(.None)
+        }
+    }
+    for pi in 0u64..pc {
+        let (pw, ph, _) = fv_plane_dims(lay, w, h, pi.to_u8())
+        let thr = fv2_deband_thr_for(cache.options, pi) * max_f
+        let thr_i = if thr <= 0.0 { 0i64 } else { std.f64.ceil(thr).to_i64() }
+        let ss = frame.strides[pi]
+        let (hit, po_bytes) = match cache.planes.get_view(pi) {
+            .Some(.Some(po)) => {
+                let pb = po.offs.len() * 4 + po.border.len() * 2
+                (thr_i > 0 && po.pw == pw && po.ph == ph && po.ss == ss && po.max_r == max_r && used <= budget && pb <= budget - used, pb)
+            }
+            _ => (false, 0u64)
+        }
+        if hit {
+            used += po_bytes
+            continue
+        }
+        if thr_i <= 0 || used >= budget {
+            cache.planes[pi] = .None
+            continue
+        }
+        if fv2_deband_can_cache_plane(pw, ph, ss, max_r, budget - used) is .Some((int_w, int_h, bytes)) {
+            let offs: Vec<u32> = Vec.filled(int_w * int_h, 0u32)
+            let seed_key = (cache.options.seed.to_u64() << 32) ^ pi.wrapping_mul(0xD6E8_FEB8_6659_FD93u64)
+            let os = offs.view_of_mut()
+            if int_h >= 64 && std.tasks.Tasks.width() > 1 {
+                let rpb = (int_h + 7) / 8
+                let ss_i = ss.to_i64()
+                std.tasks.par_for_chunks_mut(mut os, rpb * int_w) { bi, mut chunk =>
+                    fv2_deband_fill_offs_rows(mut chunk, int_w, bi * rpb, chunk.len() / int_w, max_r, ss_i, seed_key, cache.trig)
+                }
+            } else {
+                fv2_deband_fill_offs_rows(mut os, int_w, 0, int_h, max_r, ss.to_i64(), seed_key, cache.trig)
+            }
+            let border = fv2_deband_build_border(pw, ph, max_r, int_h, seed_key, cache.trig)
+            cache.planes[pi] = .Some(DebandPlaneOffs { pw, ph, ss, max_r, int_w, int_h, offs: move offs, border: move border })
+            used += bytes
+        } else {
+            cache.planes[pi] = .None
+        }
+    }
+}
+
+/// Evaluates one 8-bit plane band `[y_start, y_end)` using cached packed offsets on interior pixels
+/// and cached border `(dx, dy)` (when present) or the exact scalar offset generator on borders.
+// Proof: upfront wrap-free guard validates `po` matches `(pw, ph, ss)`, `max_r <= 32_767`,
+// `max_r <= 32_767 / (ss + 1)`, `offs`/`border` lengths, `src`/`dst` plane bounds, and LUT lengths.
+@overflow(wrap)
+priv fn fv2_deband_plane_u8_with_offs_rows(
+    src: [u8],
+    ss: u64,
+    mut dst: [u8],
+    ds: u64,
+    pw: u64,
+    ph: u64,
+    y_start: u64,
+    y_end: u64,
+    dst_y0: u64,
+    seed_key: u64,
+    thr_i: i64,
+    blur: bool,
+    po: DebandPlaneOffs,
+    trig: DebandTrig,
+) {
+    let max_r = po.max_r
+    let int_w = po.int_w
+    let int_h = po.int_h
+    let bv = po.border.view_of()
+    let has_border = !bv.is_empty()
+    if max_r > 32_767 || po.pw != pw || po.ph != ph || po.ss != ss
+        || pw <= (max_r << 1) || ph <= (max_r << 1)
+        || int_w != pw - (max_r << 1) || int_h != ph - (max_r << 1)
+        || int_w == 0 || int_h > po.offs.len() / int_w
+        || ss == 0 || ss >= 32_767 || max_r > 32_767 / (ss + 1)
+        || (has_border && (max_r > 127 || pw > std.u64.MAX / ph || bv.len() < pw * ph - int_w * int_h))
+        || y_start > y_end || y_end > ph || dst_y0 > y_start || thr_i <= 0
+        || (ph - 1) > src.len() / ss || pw > src.len() - (ph - 1) * ss
+        || (y_end > y_start && (ds == 0 || (y_end - 1 - dst_y0) > dst.len() / ds || pw > dst.len() - (y_end - 1 - dst_y0) * ds))
+        || (!trig.fixed_dir && (trig.cos_lut.len() < 4_096 || trig.sin_lut.len() < 4_096))
+    {
+        return
+    }
+    let int_y_end = ph - max_r
+    let int_x_end = pw - max_r
+    let fr = trig.fixed_range
+    let fdq = trig.fixed_dist_q8
+    let sq8 = trig.span_q8
+    let fdir = trig.fixed_dir
+    let fcq = trig.fixed_cos_q
+    let fsq = trig.fixed_sin_q
+    let clut = trig.cos_lut.view_of()
+    let slut = trig.sin_lut.view_of()
+    let offs_v = po.offs.view_of()
+    let pw_i = pw.to_i64()
+    let ph_i = ph.to_i64()
+    let tm1 = thr_i - 1i64
+    for y in y_start..y_end {
+        let srow = y * ss
+        let drow = (y - dst_y0) * ds
+        let row_key = seed_key ^ (y * 0x9E37_79B1u64)
+        let yi = y.to_i64()
+        if y >= max_r && y < int_y_end && drow + pw <= dst.len() {
+            let b_left = if has_border { max_r * pw + (y - max_r) * (max_r << 1) } else { 0u64 }
+            let x: u64 = 0
+            while x < max_r {
+                let (dx, dy) = if has_border {
+                    let pk = bv[b_left + x]
+                    ((pk & 0xFFu16).to_u8().to_i8().to_i64(), (pk >> 8).to_u8().to_i8().to_i64())
+                } else {
+                    fv2_deband_offset_fast(row_key, x, fr, fdq, sq8, fdir, fcq, fsq, clut, slut)
+                }
+                let cur = src[srow + x].to_i64()
+                let xi = x.to_i64()
+                let x0 = xi + dx; let cx0 = if x0 <= 0 { 0u64 } else if x0 >= pw_i { pw - 1 } else { x0.to_u64() }
+                let x1 = xi - dx; let cx1 = if x1 <= 0 { 0u64 } else if x1 >= pw_i { pw - 1 } else { x1.to_u64() }
+                let x2 = xi + dy; let cx2 = if x2 <= 0 { 0u64 } else if x2 >= pw_i { pw - 1 } else { x2.to_u64() }
+                let x3 = xi - dy; let cx3 = if x3 <= 0 { 0u64 } else if x3 >= pw_i { pw - 1 } else { x3.to_u64() }
+                let n0 = src[(yi + dy).to_u64() * ss + cx0].to_i64()
+                let n1 = src[(yi - dy).to_u64() * ss + cx1].to_i64()
+                let n2 = src[(yi - dx).to_u64() * ss + cx2].to_i64()
+                let n3 = src[(yi + dx).to_u64() * ss + cx3].to_i64()
+                let m = (cur - n0 + tm1) | (n0 - cur + tm1) | (cur - n1 + tm1) | (n1 - cur + tm1)
+                    | (cur - n2 + tm1) | (n2 - cur + tm1) | (cur - n3 + tm1) | (n3 - cur + tm1)
+                let cand = if blur { (n0 + n1 + n2 + n3 + 2) >> 2 } else { n0 }
+                dst[drow + x] = (if m >= 0 { cand } else { cur }).to_u8()
+                x += 1
+            }
+            let ob = (y - max_r) * int_w
+            fv2_deband_plane_u8_offs_row(
+                src, srow + max_r, offs_v[ob..(ob + int_w)],
+                mut dst[(drow + max_r)..(drow + int_x_end)], int_w, thr_i, blur,
+            )
+            let b_right = b_left + max_r
+            x = int_x_end
+            while x < pw {
+                let (dx, dy) = if has_border {
+                    let pk = bv[b_right + (x - int_x_end)]
+                    ((pk & 0xFFu16).to_u8().to_i8().to_i64(), (pk >> 8).to_u8().to_i8().to_i64())
+                } else {
+                    fv2_deband_offset_fast(row_key, x, fr, fdq, sq8, fdir, fcq, fsq, clut, slut)
+                }
+                let cur = src[srow + x].to_i64()
+                let xi = x.to_i64()
+                let x0 = xi + dx; let cx0 = if x0 <= 0 { 0u64 } else if x0 >= pw_i { pw - 1 } else { x0.to_u64() }
+                let x1 = xi - dx; let cx1 = if x1 <= 0 { 0u64 } else if x1 >= pw_i { pw - 1 } else { x1.to_u64() }
+                let x2 = xi + dy; let cx2 = if x2 <= 0 { 0u64 } else if x2 >= pw_i { pw - 1 } else { x2.to_u64() }
+                let x3 = xi - dy; let cx3 = if x3 <= 0 { 0u64 } else if x3 >= pw_i { pw - 1 } else { x3.to_u64() }
+                let n0 = src[(yi + dy).to_u64() * ss + cx0].to_i64()
+                let n1 = src[(yi - dy).to_u64() * ss + cx1].to_i64()
+                let n2 = src[(yi - dx).to_u64() * ss + cx2].to_i64()
+                let n3 = src[(yi + dx).to_u64() * ss + cx3].to_i64()
+                let m = (cur - n0 + tm1) | (n0 - cur + tm1) | (cur - n1 + tm1) | (n1 - cur + tm1)
+                    | (cur - n2 + tm1) | (n2 - cur + tm1) | (cur - n3 + tm1) | (n3 - cur + tm1)
+                let cand = if blur { (n0 + n1 + n2 + n3 + 2) >> 2 } else { n0 }
+                dst[drow + x] = (if m >= 0 { cand } else { cur }).to_u8()
+                x += 1
+            }
+        } else {
+            let b_row = if has_border {
+                if y < max_r { y * pw } else { max_r * pw + int_h * (max_r << 1) + (y - int_y_end) * pw }
+            } else {
+                0u64
+            }
+            for x in 0u64..pw {
+                let (dx, dy) = if has_border {
+                    let pk = bv[b_row + x]
+                    ((pk & 0xFFu16).to_u8().to_i8().to_i64(), (pk >> 8).to_u8().to_i8().to_i64())
+                } else {
+                    fv2_deband_offset_fast(row_key, x, fr, fdq, sq8, fdir, fcq, fsq, clut, slut)
+                }
+                let cur = src[srow + x].to_i64()
+                let xi = x.to_i64()
+                let x0 = xi + dx; let cx0 = if x0 <= 0 { 0u64 } else if x0 >= pw_i { pw - 1 } else { x0.to_u64() }
+                let y0 = yi + dy; let cy0 = if y0 <= 0 { 0u64 } else if y0 >= ph_i { ph - 1 } else { y0.to_u64() }
+                let x1 = xi - dx; let cx1 = if x1 <= 0 { 0u64 } else if x1 >= pw_i { pw - 1 } else { x1.to_u64() }
+                let y1 = yi - dy; let cy1 = if y1 <= 0 { 0u64 } else if y1 >= ph_i { ph - 1 } else { y1.to_u64() }
+                let x2 = xi + dy; let cx2 = if x2 <= 0 { 0u64 } else if x2 >= pw_i { pw - 1 } else { x2.to_u64() }
+                let y2 = yi - dx; let cy2 = if y2 <= 0 { 0u64 } else if y2 >= ph_i { ph - 1 } else { y2.to_u64() }
+                let x3 = xi - dy; let cx3 = if x3 <= 0 { 0u64 } else if x3 >= pw_i { pw - 1 } else { x3.to_u64() }
+                let y3 = yi + dx; let cy3 = if y3 <= 0 { 0u64 } else if y3 >= ph_i { ph - 1 } else { y3.to_u64() }
+                let n0 = src[cy0 * ss + cx0].to_i64()
+                let n1 = src[cy1 * ss + cx1].to_i64()
+                let n2 = src[cy2 * ss + cx2].to_i64()
+                let n3 = src[cy3 * ss + cx3].to_i64()
+                let m = (cur - n0 + tm1) | (n0 - cur + tm1) | (cur - n1 + tm1) | (n1 - cur + tm1)
+                    | (cur - n2 + tm1) | (n2 - cur + tm1) | (cur - n3 + tm1) | (n3 - cur + tm1)
+                let cand = if blur { (n0 + n1 + n2 + n3 + 2) >> 2 } else { n0 }
+                dst[drow + x] = (if m >= 0 { cand } else { cur }).to_u8()
+            }
+        }
+    }
+}
+
+priv fn fv2_apply_deband_cached(
+    mut cache: DebandCache,
+    frame: media.core.VideoFrame,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    if cache.options.coupling {
+        return fv2_apply_deband_with_trig(frame, cache.options, cache.trig, limits)?
+    }
+    let lay = fv2_validate_planar_frame(frame, limits)?
+    if lay.bytes_per_sample != 1 {
+        return fv2_apply_deband_with_trig(frame, cache.options, cache.trig, limits)?
+    }
+    let fb = fv2_packed_frame_bytes(frame.width, frame.height, lay, limits)?
+    let sb = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let _ = fv2_check_output_budget(fb, sb, limits)?
+    let max_r = std.f64.ceil(std.f64.abs(cache.options.range)).to_u64() + 1
+    fv2_deband_ensure_planes_cache(mut cache, frame, lay, max_r, limits)
+    let (out, _) = fv_allocate_frame(frame.width, frame.height, frame.format, limits)?
+    let max_f = fv2_max_sample(lay.bit_depth).to_f64()
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    for pi in 0u64..lay.planes.to_u64() {
+        let (pw, ph, bpe) = fv_plane_dims(lay, w, h, pi.to_u8())
+        let thr = fv2_deband_thr_for(cache.options, pi) * max_f
+        let thr_i = if thr <= 0.0 { 0i64 } else { std.f64.ceil(thr).to_i64() }
+        let ss = frame.strides[pi]
+        let ds = out.strides[pi]
+        let sp = frame.planes[pi].view_of()
+        let dp = out.planes[pi].view_of_mut()
+        if thr_i <= 0 {
+            let rb = pw * bpe
+            for y in 0u64..ph { fv_copy_row(sp, y * ss, mut dp, y * ds, rb) }
+            continue
+        }
+        let seed_key = (cache.options.seed.to_u64() << 32) ^ pi.wrapping_mul(0xD6E8_FEB8_6659_FD93u64)
+        match cache.planes.get_view(pi) {
+            .Some(.Some(po)) => {
+                fv2_deband_plane_u8_with_offs_rows(sp, ss, mut dp, ds, pw, ph, 0, ph, 0, seed_key, thr_i, cache.options.blur, po, cache.trig)
+            }
+            _ => {
+                fv2_deband_plane_u8_rows(sp, ss, mut dp, ds, pw, ph, 0, ph, 0, seed_key, thr_i, cache.options.blur, max_r, cache.trig)
+            }
+        }
+    }
+    let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+    fv_clone_meta(frame, mut out, move sd)
+    out
+}
+
+priv fn fv2_apply_deband_cached_par(
+    mut cache: DebandCache,
+    frame: media.core.VideoFrame,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame needs { std.tasks.Tasks } fails { media.core.Error } {
+    if std.tasks.Tasks.width() <= 1 || cache.options.coupling || frame.height < 32 {
+        return fv2_apply_deband_cached(mut cache, frame, limits)?
+    }
+    let lay = fv2_validate_planar_frame(frame, limits)?
+    if lay.bytes_per_sample != 1 {
+        return fv2_apply_deband_with_trig(frame, cache.options, cache.trig, limits)?
+    }
+    let fb = fv2_packed_frame_bytes(frame.width, frame.height, lay, limits)?
+    let sb = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let _ = fv2_check_output_budget(fb, sb, limits)?
+    let max_r = std.f64.ceil(std.f64.abs(cache.options.range)).to_u64() + 1
+    fv2_deband_ensure_planes_cache_par(mut cache, frame, lay, max_r, limits)
+    let (out, _) = fv_allocate_frame(frame.width, frame.height, frame.format, limits)?
+    let max_f = fv2_max_sample(lay.bit_depth).to_f64()
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let blur = cache.options.blur
+    for pi in 0u64..lay.planes.to_u64() {
+        let (pw, ph, bpe) = fv_plane_dims(lay, w, h, pi.to_u8())
+        let thr = fv2_deband_thr_for(cache.options, pi) * max_f
+        let thr_i = if thr <= 0.0 { 0i64 } else { std.f64.ceil(thr).to_i64() }
+        let ss = frame.strides[pi]
+        let ds = out.strides[pi]
+        let sp = frame.planes[pi].view_of()
+        let dp = out.planes[pi].view_of_mut()
+        if thr_i <= 0 {
+            let rb = pw * bpe
+            for y in 0u64..ph { fv_copy_row(sp, y * ss, mut dp, y * ds, rb) }
+            continue
+        }
+        let seed_key = (cache.options.seed.to_u64() << 32) ^ pi.wrapping_mul(0xD6E8_FEB8_6659_FD93u64)
+        let use_par = ph >= 32 && ds > 0 && dp.len() / ds == ph && dp.len() % ds == 0
+        match cache.planes.get_view(pi) {
+            .Some(.Some(po)) => {
+                if use_par {
+                    let rows_per_band = (ph + 7) / 8
+                    let band_bytes = fv_checked_mul(rows_per_band, ds)?
+                    std.tasks.par_for_chunks_mut(mut dp, band_bytes) { bi, mut chunk =>
+                        let y0 = bi * rows_per_band
+                        let bh = chunk.len() / ds
+                        fv2_deband_plane_u8_with_offs_rows(sp, ss, mut chunk, ds, pw, ph, y0, y0 + bh, y0, seed_key, thr_i, blur, po, cache.trig)
+                    }
+                } else {
+                    fv2_deband_plane_u8_with_offs_rows(sp, ss, mut dp, ds, pw, ph, 0, ph, 0, seed_key, thr_i, blur, po, cache.trig)
+                }
+            }
+            _ => {
+                if use_par {
+                    let rows_per_band = (ph + 7) / 8
+                    let band_bytes = fv_checked_mul(rows_per_band, ds)?
+                    std.tasks.par_for_chunks_mut(mut dp, band_bytes) { bi, mut chunk =>
+                        let y0 = bi * rows_per_band
+                        let bh = chunk.len() / ds
+                        fv2_deband_plane_u8_rows(sp, ss, mut chunk, ds, pw, ph, y0, y0 + bh, y0, seed_key, thr_i, blur, max_r, cache.trig)
+                    }
+                } else {
+                    fv2_deband_plane_u8_rows(sp, ss, mut dp, ds, pw, ph, 0, ph, 0, seed_key, thr_i, blur, max_r, cache.trig)
+                }
+            }
         }
     }
     let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
