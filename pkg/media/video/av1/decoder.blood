@@ -16,6 +16,8 @@ pub struct Decoder {
     priv pending_side_data: Vec<media.core.SideData> = []
     priv last_config: Option<ConfigRecord> = .None
     priv last_tile_list: Option<TileList> = .None
+    priv recycled_planes: Vec<Vec<u16>> = []
+    priv recycled_lr_planes: Vec<Vec<u16>> = []
 }
 
 /// Creates a new AV1 decoder configured with `config`.
@@ -78,6 +80,8 @@ pub fn Decoder.reset(mut dec: Decoder) {
     dec.pending_side_data = []
     dec.last_config = .None
     dec.last_tile_list = .None
+    dec.recycled_planes = []
+    dec.recycled_lr_planes = []
 }
 
 /// Flushes any buffered output frames (AV1 outputs synchronously on `show_frame` / `show_existing_frame`).
@@ -181,6 +185,16 @@ pub fn Decoder.decode_bytes(mut dec: Decoder, data: [u8]) -> Vec<media.core.Vide
     media.core.check_byte_limit(data.len(), dec.config.limits.max_packet_bytes)?
     let pkt = media.core.Packet { stream_index: 0, timing: media.core.Timestamp {}, data: copy_bytes_vec(data), side_data: [] }
     dec.decode_packet(pkt)?
+}
+
+/// Decodes raw low-overhead OBU bytes using `std.tasks.Tasks` for parallel plane loop-filter and frame packing when `Tasks.width() > 1`.
+pub fn Decoder.decode_bytes_par(mut dec: Decoder, data: [u8]) -> Vec<media.core.VideoFrame> needs { std.tasks.Tasks } fails { media.core.Error } {
+    if std.tasks.Tasks.width() <= 1u64 {
+        return dec.decode_bytes(data)?
+    }
+    media.core.check_byte_limit(data.len(), dec.config.limits.max_packet_bytes)?
+    let pkt = media.core.Packet { stream_index: 0, timing: media.core.Timestamp {}, data: copy_bytes_vec(data), side_data: [] }
+    dec.decode_packet_par(pkt)?
 }
 
 priv fn push_emitted_frame(
@@ -378,6 +392,181 @@ pub fn Decoder.decode_packet(
     frames
 }
 
+priv fn apply_loop_filter_par(seq: SequenceHeader, fh: FrameHeader, mut st: FrameState, wpar: u64) needs { std.tasks.Tasks } {
+    if fh.loop_filter.level[0] == 0 && fh.loop_filter.level[1] == 0 {
+        return
+    }
+    let np = seq.color.num_planes.to_u64()
+    if np < 3 || wpar <= 1u64 || fh.frame_width.to_u64() * fh.frame_height.to_u64() < 500_000u64 || (fh.loop_filter.level[2] == 0 && fh.loop_filter.level[3] == 0) {
+        apply_loop_filter(seq, fh, mut st)
+        return
+    }
+    let bd = seq.color.bit_depth
+    let luts = av1_lf_build_luts(fh.loop_filter.sharpness.to_i32(), (bd - 8).to_i32())
+    let mi_cols_pad = st.mi_cols_pad
+    let mi_cols_uv_pad = st.mi_cols_uv_pad
+    let s0 = st.strides[0]; let s1 = st.strides[1]; let s2 = st.strides[2]
+    let p0_v = st.planes[0].view_of()
+    let p1_v = st.planes[1].view_of()
+    let p2_v = st.planes[2].view_of()
+    let lf0 = st.lf_tx_sizes[0].view_of()
+    let lf1 = st.lf_tx_sizes[1].view_of()
+    let lf2 = st.lf_tx_sizes[2].view_of()
+    let mi_sizes = st.mi_sizes.view_of()
+    let skips = st.skips.view_of()
+    let ref0 = st.ref_frames_0.view_of()
+    let y_modes = st.y_modes.view_of()
+    let seg_ids = st.segment_ids.view_of()
+    let delta_lfs = st.delta_lfs.view_of()
+    let filtered = std.tasks.for_n_bounded<Vec<u16>>(3u64, wpar, |pi| {
+        if pi == 0u64 {
+            let b = std.slice.to_vec(p0_v)
+            let bs = b.slice_mut(0, b.len())
+            apply_loop_filter_plane(seq, fh, 0, mut bs, s0, mi_cols_pad, mi_cols_pad, lf0, mi_sizes, skips, ref0, y_modes, seg_ids, delta_lfs, luts, bd)
+            move b
+        } else if pi == 1u64 {
+            let b = std.slice.to_vec(p1_v)
+            let bs = b.slice_mut(0, b.len())
+            apply_loop_filter_plane(seq, fh, 1, mut bs, s1, mi_cols_pad, mi_cols_uv_pad, lf1, mi_sizes, skips, ref0, y_modes, seg_ids, delta_lfs, luts, bd)
+            move b
+        } else {
+            let b = std.slice.to_vec(p2_v)
+            let bs = b.slice_mut(0, b.len())
+            apply_loop_filter_plane(seq, fh, 2, mut bs, s2, mi_cols_pad, mi_cols_uv_pad, lf2, mi_sizes, skips, ref0, y_modes, seg_ids, delta_lfs, luts, bd)
+            move b
+        }
+    })
+    st.planes[0] = std.mem.take(mut filtered[0])
+    st.planes[1] = std.mem.take(mut filtered[1])
+    st.planes[2] = std.mem.take(mut filtered[2])
+}
+
+/// Decodes one `media.core.Packet` using `std.tasks.Tasks` for parallel 3-plane loop-filtering when `Tasks.width() > 1`.
+pub fn Decoder.decode_packet_par(
+    mut dec: Decoder,
+    packet: media.core.Packet,
+) -> Vec<media.core.VideoFrame> needs { std.tasks.Tasks } fails { media.core.Error } {
+    let wpar = std.tasks.Tasks.width()
+    if wpar <= 1u64 {
+        return dec.decode_packet(packet)?
+    }
+    let limits = dec.config.limits
+    media.core.check_byte_limit(packet.data.len(), limits.max_packet_bytes)?
+    if packet.side_data.len() > limits.max_side_data_items { fail .LimitExceeded }
+    let _ = side_data_slice_bytes(packet.side_data, limits)?
+    if packet.data.is_empty() { return [] }
+    let obus = parse_obus(packet.data, limits)?
+    let frames: Vec<media.core.VideoFrame> = []
+    let pkt_sd_used = false
+    let total_out_bytes: u64 = 0
+    for i in 0..obus.len() {
+        let obu = obus[i]
+        let payload = packet.data[obu.payload_offset..obu.payload_offset + obu.payload_len]
+        if dec.seq is .Some(s) {
+            if obu.header.kind is .FrameHeader | .Frame | .TileGroup | .RedundantFrameHeader | .TileList {
+                let op_idc = s.operating_points[0].idc
+                if op_idc != 0 {
+                    let in_t = ((op_idc >> obu.header.temporal_id.to_u16()) & 1u16) != 0
+                    let in_s = ((op_idc >> (obu.header.spatial_id.to_u16() + 8)) & 1u16) != 0
+                    if !in_t || !in_s { continue }
+                }
+            }
+        }
+        match obu.header.kind {
+            .TemporalDelimiter => {
+                if dec.seen_frame_header { abort_open_frame(mut dec) }
+                dec.pending_side_data = []
+            }
+            .SequenceHeader => {
+                let s = parse_sequence_header(payload, limits, dec.config.strict_conformance)?
+                let changed = match dec.seq { .Some(prev) => seq_coding_changed(prev, s), .None => false }
+                if dec.seen_frame_header && changed { abort_open_frame(mut dec); fail .Malformed }
+                commit_sequence_header(mut dec, move s)
+            }
+            .Metadata => {
+                let items = parse_metadata_obu(payload, limits)?
+                append_side_data(mut dec.pending_side_data, move items, limits)?
+            }
+            .RedundantFrameHeader => { if !dec.seen_frame_header { fail .Malformed } }
+            .FrameHeader => {
+                if !dec.seen_frame_header {
+                    let .Some(s_ref) = dec.seq else { fail .Malformed }
+                    let seq = clone_seq(s_ref)
+                    dec.frame_pool_snap = .Some(ref_pool_snap_meta(dec.pool))
+                    errdefer abort_open_frame(mut dec)
+                    let pos = media.bitstream.BitPos.new()
+                    let fh = parse_frame_header_at(payload, mut pos, seq, mut dec.pool, obu.header.temporal_id, obu.header.spatial_id, limits)?
+                    check_trailing_bits(payload, pos, dec.config.strict_conformance)?
+                    if fh.show_existing_frame {
+                        let out = wrapup_frame(mut dec, seq, mut fh, packet.timing, packet.side_data, pkt_sd_used, frames.len(), total_out_bytes)?
+                        if out is .Some(vf) { push_emitted_frame(mut frames, move vf, mut total_out_bytes, limits)?; pkt_sd_used = true }
+                        dec.current_fh = .Some(move fh); dec.seen_frame_header = false; dec.next_tile_idx = 0; dec.frame_pool_snap = .None
+                    } else {
+                        frame_state_prepare(mut dec.state, seq, fh, limits)?
+                        motion_field_estimation(seq, fh, dec.pool, mut dec.state)
+                        dec.current_fh = .Some(move fh); dec.seen_frame_header = true; dec.next_tile_idx = 0
+                    }
+                }
+            }
+            .TileGroup => {
+                if !dec.seen_frame_header { fail .Malformed }
+                let .Some(s_ref) = dec.seq else { fail .Malformed }
+                let .Some(fh_ref) = dec.current_fh else { fail .Malformed }
+                let seq = clone_seq(s_ref)
+                let fh = clone_fh(fh_ref)
+                errdefer abort_open_frame(mut dec)
+                let finished = decode_tile_group(payload, seq, fh, mut dec.pool, mut dec.state, mut dec.tile_cdf, mut dec.next_tile_idx, dec.config.strict_conformance)?
+                if finished {
+                    if !fh.disable_frame_end_update_cdf { cdf_copy_saved(mut dec.pool.frame_cdfs, dec.pool.saved_update_cdfs) }
+                    apply_loop_filter_par(seq, fh, mut dec.state, wpar)
+                    let out = wrapup_frame_impl(mut dec, seq, mut fh, packet.timing, packet.side_data, pkt_sd_used, frames.len(), total_out_bytes, true)?
+                    if out is .Some(vf) { push_emitted_frame(mut frames, move vf, mut total_out_bytes, limits)?; pkt_sd_used = true }
+                    dec.seen_frame_header = false; dec.next_tile_idx = 0; dec.frame_pool_snap = .None
+                }
+            }
+            .Frame => {
+                let .Some(s_ref) = dec.seq else { fail .Malformed }
+                let seq = clone_seq(s_ref)
+                if dec.seen_frame_header { abort_open_frame(mut dec) }
+                dec.frame_pool_snap = .Some(ref_pool_snap_meta(dec.pool))
+                errdefer abort_open_frame(mut dec)
+                let pos = media.bitstream.BitPos.new()
+                let fh = parse_frame_header_at(payload, mut pos, seq, mut dec.pool, obu.header.temporal_id, obu.header.spatial_id, limits)?
+                pos.align_byte()
+                let hdr_bytes = pos.bit_offset >> 3
+                if hdr_bytes > payload.len() { fail .Truncated }
+                if fh.show_existing_frame {
+                    let out = wrapup_frame(mut dec, seq, mut fh, packet.timing, packet.side_data, pkt_sd_used, frames.len(), total_out_bytes)?
+                    if out is .Some(vf) { push_emitted_frame(mut frames, move vf, mut total_out_bytes, limits)?; pkt_sd_used = true }
+                    dec.current_fh = .Some(move fh); dec.seen_frame_header = false; dec.next_tile_idx = 0; dec.frame_pool_snap = .None
+                } else {
+                    frame_state_prepare(mut dec.state, seq, fh, limits)?
+                    motion_field_estimation(seq, fh, dec.pool, mut dec.state)
+                    dec.next_tile_idx = 0
+                    let tg = payload[hdr_bytes..payload.len()]
+                    let finished = decode_tile_group(tg, seq, fh, mut dec.pool, mut dec.state, mut dec.tile_cdf, mut dec.next_tile_idx, dec.config.strict_conformance)?
+                    if finished {
+                        if !fh.disable_frame_end_update_cdf { cdf_copy_saved(mut dec.pool.frame_cdfs, dec.pool.saved_update_cdfs) }
+                        apply_loop_filter_par(seq, fh, mut dec.state, wpar)
+                        let out = wrapup_frame_impl(mut dec, seq, mut fh, packet.timing, packet.side_data, pkt_sd_used, frames.len(), total_out_bytes, true)?
+                        if out is .Some(vf) { push_emitted_frame(mut frames, move vf, mut total_out_bytes, limits)?; pkt_sd_used = true }
+                        dec.seen_frame_header = false; dec.next_tile_idx = 0; dec.frame_pool_snap = .None
+                    } else {
+                        dec.seen_frame_header = true
+                    }
+                    dec.current_fh = .Some(move fh)
+                }
+            }
+            .TileList => {
+                let tl = parse_tile_list(payload, limits)?
+                dec.last_tile_list = .Some(move tl)
+            }
+            .Padding | .Reserved { .. } => {}
+        }
+    }
+    frames
+}
+
 priv fn projected_pool_bytes_after(pool: RefPool, refresh_flags: u8, new_slot_bytes: u64) -> u64 fails { media.core.Error } {
     if refresh_flags == 0 {
         return ref_pool_bytes(pool)?
@@ -414,9 +603,6 @@ priv fn verify_slot_planes(slot: RefFrameSlot) fails { media.core.Error } {
     }
 }
 
-/// AV1 §7.4 `decode_frame_wrapup`, §7.20 `reference_frame_update`, §7.21 `reference_frame_load`,
-/// and §7.18 `output_process`. Performs all validation and output packing before committing
-/// `dec.pool.slots` or clearing `dec.pending_side_data`.
 priv fn wrapup_frame(
     mut dec: Decoder,
     seq: SequenceHeader,
@@ -426,6 +612,23 @@ priv fn wrapup_frame(
     pkt_sd_used: bool,
     out_count: u64,
     out_bytes_so_far: u64,
+) -> Option<media.core.VideoFrame> fails { media.core.Error } {
+    wrapup_frame_impl(mut dec, seq, mut fh, timing, pkt_side_data, pkt_sd_used, out_count, out_bytes_so_far, false)?
+}
+
+/// AV1 §7.4 `decode_frame_wrapup`, §7.20 `reference_frame_update`, §7.21 `reference_frame_load`,
+/// and §7.18 `output_process`. Performs all validation and output packing before committing
+/// `dec.pool.slots` or clearing `dec.pending_side_data`.
+priv fn wrapup_frame_impl(
+    mut dec: Decoder,
+    seq: SequenceHeader,
+    mut fh: FrameHeader,
+    timing: media.core.Timestamp,
+    pkt_side_data: [media.core.SideData],
+    pkt_sd_used: bool,
+    out_count: u64,
+    out_bytes_so_far: u64,
+    skip_lf: bool,
 ) -> Option<media.core.VideoFrame> fails { media.core.Error } {
     let limits = dec.config.limits
     let will_emit = fh.show_frame || fh.show_existing_frame
@@ -477,49 +680,64 @@ priv fn wrapup_frame(
     let staged_cdf: Vec<u16> = []
     if !fh.show_existing_frame {
         let _ = color_config_pixel_format(seq.color)?
-        apply_loop_filter(seq, fh, mut dec.state)
+        if !skip_lf {
+            apply_loop_filter(seq, fh, mut dec.state)
+        }
         let cdef_active = cdef_is_frame_active(seq, fh, dec.state)
+        let active_h = max_u64(fh.frame_height.to_u64(), fh.mi_rows * MI_SIZE)
+        let sy_u = seq.color.subsampling_y.to_u64()
+        let np_u = seq.color.num_planes.to_u64()
         if !cdef_active {
             if !fh.lr.uses_lr {
                 let raw_planes = std.mem.take(mut dec.state.planes)
                 staged_lr = upscale_frame_move(seq, fh, move raw_planes, dec.state.strides).0
+                if dec.recycled_planes.len() == 3 {
+                    dec.state.planes = std.mem.take(mut dec.recycled_planes)
+                }
             } else if !fh.use_superres {
-                let cdef_copy = clone_planes_3(dec.state.planes)
+                let cdef_copy = av1_take_recycled_cdef_planes(mut dec.recycled_planes, dec.state.planes, dec.state.strides, active_h, sy_u, np_u)
                 let up_cdef = upscale_frame_move(seq, fh, move cdef_copy, dec.state.strides)
-                staged_lr = apply_loop_restoration(seq, fh, dec.state, dec.state.planes, dec.state.strides, move up_cdef.0, up_cdef.1)
+                let lr_res = apply_loop_restoration_reuse(seq, fh, dec.state, dec.state.planes, dec.state.strides, move up_cdef.0, up_cdef.1, mut dec.recycled_lr_planes)
+                staged_lr = move lr_res.0
+                dec.recycled_lr_planes = move lr_res.1
             } else {
                 let up_both = upscale_frame(seq, fh, dec.state.planes, dec.state.strides)
                 let up_cdef = clone_planes_3(up_both.0)
                 staged_lr = apply_loop_restoration(seq, fh, dec.state, up_both.0, up_both.1, move up_cdef, up_both.1)
             }
         } else {
-            let cdef_planes = apply_cdef(seq, fh, dec.state)
+            let cdef_planes = av1_take_recycled_cdef_planes(mut dec.recycled_planes, dec.state.planes, dec.state.strides, active_h, sy_u, np_u)
+            apply_cdef_into_initialized(seq, fh, dec.state, mut cdef_planes)
             let up_cdef = upscale_frame_move(seq, fh, move cdef_planes, dec.state.strides)
             if !fh.lr.uses_lr {
                 staged_lr = move up_cdef.0
             } else if !fh.use_superres {
-                staged_lr = apply_loop_restoration(seq, fh, dec.state, dec.state.planes, dec.state.strides, move up_cdef.0, up_cdef.1)
+                let lr_res = apply_loop_restoration_reuse(seq, fh, dec.state, dec.state.planes, dec.state.strides, move up_cdef.0, up_cdef.1, mut dec.recycled_lr_planes)
+                staged_lr = move lr_res.0
+                dec.recycled_lr_planes = move lr_res.1
             } else {
                 let up_curr = upscale_frame(seq, fh, dec.state.planes, dec.state.strides)
-                staged_lr = apply_loop_restoration(seq, fh, dec.state, up_curr.0, up_curr.1, move up_cdef.0, up_cdef.1)
+                let lr_res = apply_loop_restoration_reuse(seq, fh, dec.state, up_curr.0, up_curr.1, move up_cdef.0, up_cdef.1, mut dec.recycled_lr_planes)
+                staged_lr = move lr_res.0
+                dec.recycled_lr_planes = move lr_res.1
             }
-        }
-        let mf = store_motion_field_mvs(seq, fh, dec.pool, dec.state)
-        staged_mf_refs = move mf.0
-        staged_mf_mvs = move mf.1
-        let n_mi = fh.mi_rows * fh.mi_cols
-        if fh.seg.enabled && !fh.seg.update_map {
-            staged_seg_ids = dec.pool.prev_segment_ids.clone()
-        } else {
-            let sids = Vec.filled<u8>(n_mi, 0)
-            for r in 0..fh.mi_rows {
-                for c in 0..fh.mi_cols {
-                    sids[r * fh.mi_cols + c] = dec.state.segment_ids[mi_idx(dec.state, r, c)]
-                }
-            }
-            staged_seg_ids = move sids
         }
         if fh.refresh_frame_flags != 0 {
+            let mf = store_motion_field_mvs(seq, fh, dec.pool, dec.state)
+            staged_mf_refs = move mf.0
+            staged_mf_mvs = move mf.1
+            let n_mi = fh.mi_rows * fh.mi_cols
+            if fh.seg.enabled && !fh.seg.update_map {
+                staged_seg_ids = dec.pool.prev_segment_ids.clone()
+            } else if fh.seg.enabled {
+                let sids = Vec.filled<u8>(n_mi, 0)
+                for r in 0..fh.mi_rows {
+                    sids.items.copy_from_slice(r * fh.mi_cols, dec.state.segment_ids, r * dec.state.mi_cols_pad, fh.mi_cols)
+                }
+                staged_seg_ids = move sids
+            } else {
+                staged_seg_ids = Vec.filled<u8>(n_mi, 0)
+            }
             staged_cdf = cdf_snapshot_saved(dec.pool.frame_cdfs)
         }
     } else if fh.frame_type is .Key {
@@ -716,12 +934,76 @@ priv fn wrapup_frame(
                         saved_seg_enabled: fh.seg.feature_enabled.clone()
                         saved_seg_data: fh.seg.feature_data.clone()
                     }
-                    dec.pool.slots[i] = move s
+                    let old_slot = std.mem.replace(mut dec.pool.slots[i], move s)
+                    if old_slot.valid && old_slot.planes.len() == 3 {
+                        if dec.recycled_planes.len() != 3 || dec.recycled_planes[0].len() <= old_slot.planes[0].len() {
+                            dec.recycled_planes = move old_slot.planes
+                        }
+                    }
                 }
+            }
+        }
+        if staged_lr.len() == 3 {
+            if dec.recycled_planes.len() != 3 || dec.recycled_planes[0].len() <= staged_lr[0].len() {
+                dec.recycled_planes = move staged_lr
             }
         }
     }
     out_frame
+}
+
+priv fn av1_take_recycled_cdef_planes(
+    mut rec: Vec<Vec<u16>>,
+    src: [Vec<u16>],
+    strides: [u64; 3],
+    active_h: u64,
+    sy: u64,
+    np: u64,
+) -> Vec<Vec<u16>> {
+    let out = std.mem.take(mut rec)
+    if out.len() != 3 {
+        let fresh = Vec.with_capacity<Vec<u16>>(3)
+        for p in 0u64..3 {
+            if p >= np {
+                fresh.push([])
+                continue
+            }
+            let psy: u64 = if p == 0 { 0 } else { sy }
+            let want = ((active_h + psy) >> psy) * strides[p]
+            let need = min_u64(want, src[p].len())
+            let v = Vec.filled<u16>(need, 0)
+            if need > 0 { v.items.copy_from_slice(0, src[p], 0, need) }
+            fresh.push(move v)
+        }
+        return fresh
+    }
+    for p in 0u64..3 {
+        if p >= np {
+            out[p] = []
+            continue
+        }
+        let psy: u64 = if p == 0 { 0 } else { sy }
+        let want = ((active_h + psy) >> psy) * strides[p]
+        let need = min_u64(want, src[p].len())
+        if !out[p].is_empty() && out[p].len() >= (need >> 1) {
+            if out[p].len() > need {
+                out[p].truncate(need)
+            } else if out[p].len() < need {
+                out[p].reserve(need - out[p].len())
+                while out[p].len() < need {
+                    out[p].push(0)
+                }
+            }
+            if need > 0 {
+                out[p].items.copy_from_slice(0, src[p], 0, need)
+            }
+        } else {
+            let v = Vec.filled<u16>(need, 0)
+            if need > 0 { v.items.copy_from_slice(0, src[p], 0, need) }
+            out[p] = move v
+        }
+    }
+    out
 }
 
 priv fn pack_video_frame(
@@ -752,7 +1034,7 @@ priv fn pack_video_frame(
         total_bytes = checked_add_u64(total_bytes, bytes)?
         media.core.check_byte_limit(total_bytes, limits.max_frame_bytes)?
         strides.push(checked_mul_u64(pw, bps)?)
-        let buf = Vec.filled<u8>(bytes, 0u8)
+        let buf = Vec.zeroed_u8(bytes)
         av1_pack_plane_simd(src[p], pw * ph, bd, mut buf)
         planes.push(move buf)
     }
