@@ -496,7 +496,8 @@ priv fn build_filter_plan(src_len: u64, dst_len: u64, step: f64, offset: f64, ke
     FilterPlan { offsets, counts, indices, weights }
 }
 
-priv fn resample_horiz(src: [f32], src_w: u64, h: u64, dst_w: u64, step_x: f64, off_x: f64, kernel: ScaleKernel) -> Vec<f32> {
+/// Scalar reference for horizontal `f32` resampling (used by SIMD parity tests).
+priv fn resample_horiz_scalar(src: [f32], src_w: u64, h: u64, dst_w: u64, step_x: f64, off_x: f64, kernel: ScaleKernel) -> Vec<f32> {
     let plan_x = build_filter_plan(src_w, dst_w, step_x, off_x, kernel)
     let buf: Vec<f32> = Vec.with_capacity(dst_w * h)
     for y in 0u64..h {
@@ -514,7 +515,8 @@ priv fn resample_horiz(src: [f32], src_w: u64, h: u64, dst_w: u64, step_x: f64, 
     buf
 }
 
-priv fn resample_vert(src: [f32], w: u64, src_h: u64, dst_h: u64, step_y: f64, off_y: f64, kernel: ScaleKernel) -> Vec<f32> {
+/// Scalar reference for vertical `f32` resampling (used by SIMD parity tests).
+priv fn resample_vert_scalar(src: [f32], w: u64, src_h: u64, dst_h: u64, step_y: f64, off_y: f64, kernel: ScaleKernel) -> Vec<f32> {
     let plan_y = build_filter_plan(src_h, dst_h, step_y, off_y, kernel)
     let out: Vec<f32> = Vec.with_capacity(w * dst_h)
     for y in 0u64..dst_h {
@@ -531,47 +533,625 @@ priv fn resample_vert(src: [f32], w: u64, src_h: u64, dst_h: u64, step_y: f64, o
     out
 }
 
-priv fn resample_plane(
+priv struct FixedPlan {
+    priv starts: Vec<u64>
+    priv weights: Vec<f32>
+    priv tap_stride: u64
+    priv is_nearest: bool
+}
+
+priv fn empty_fixed_plan() -> FixedPlan {
+    FixedPlan { starts: [], weights: [], tap_stride: 1, is_nearest: false }
+}
+
+priv fn work_budget(limits: media.core.Limits) -> u64 {
+    if limits.max_frame_bytes < limits.max_output_bytes {
+        limits.max_frame_bytes
+    } else {
+        limits.max_output_bytes
+    }
+}
+
+priv fn sub_budget(budget: u64, used: u64) -> u64 fails { media.core.Error } {
+    if used > budget {
+        fail .LimitExceeded
+    }
+    budget - used
+}
+
+priv fn check_side_data_limits(items: [media.core.SideData], limits: media.core.Limits) -> u64 fails { media.core.Error } {
+    if items.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let total: u64 = 0
+    for i in 0u64..items.len() {
+        total = add_checked_u64(total, items[i].tag.len())?
+        total = add_checked_u64(total, items[i].data.len())?
+        media.core.check_byte_limit(total, limits.max_side_data_bytes)?
+    }
+    total
+}
+
+priv fn frame_plane_bytes(lay: PixelLayout, w: u64, h: u64) -> u64 fails { media.core.Error } {
+    let total: u64 = 0
+    for pi in 0u64..lay.planes.to_u64() {
+        let g = plane_geometry(lay, w, h, pi.to_u8())
+        let pb = mul_checked_u64(g.0, g.1)?
+        total = add_checked_u64(total, pb)?
+    }
+    total
+}
+
+/// Builds a contiguous fixed-stride `f32` resampling plan directly (no intermediate `FilterPlan`),
+/// validating exact peak allocation bytes against `budget` before allocating. Returns `(plan, live_bytes)`.
+priv fn build_fixed_plan(
+    src_len: u64,
+    dst_len: u64,
+    step: f64,
+    offset: f64,
+    kernel: ScaleKernel,
+    budget: u64,
+) -> (FixedPlan, u64) fails { media.core.Error } {
+    if src_len == 0 || dst_len == 0 {
+        return (empty_fixed_plan(), 0u64)
+    }
+    let starts_b = mul_checked_u64(dst_len, 8)?
+    media.core.check_byte_limit(starts_b, budget)?
+    let max_idx = (src_len - 1).to_i64()
+    if kernel == .Nearest || src_len == 1 {
+        let starts: Vec<u64> = Vec.with_capacity(dst_len)
+        for i in 0u64..dst_len {
+            let center = i.to_f64() * step + offset
+            starts.push(clamp_idx(std.f64.round(center).to_i64(), max_idx))
+        }
+        return (FixedPlan { starts, weights: [], tap_stride: 1, is_nearest: true }, starts_b)
+    }
+
+    let filter_scale = if step > 1.0 { 1.0 / step } else { 1.0 }
+    let radius = kernel_radius(kernel) / filter_scale
+    if !std.f64.is_finite(radius) || radius < 0.0 || !std.f64.is_finite(step) || !std.f64.is_finite(offset) {
+        fail .InvalidArgument
+    }
+    // Fast O(1) lower-bound rejection before scanning taps for hostile high-ratio downscales.
+    let raw_min = std.f64.floor(radius) - 1.0
+    let est_min_taps: u64 = if raw_min <= 1.0 {
+        1u64
+    } else if raw_min >= src_len.to_f64() {
+        src_len
+    } else {
+        raw_min.to_u64()
+    }
+    let min_weights_b = mul_checked_u64(mul_checked_u64(dst_len, est_min_taps)?, 4)?
+    media.core.check_byte_limit(add_checked_u64(starts_b, min_weights_b)?, budget)?
+
+    // Pass 1 (zero heap allocation): find exact maximum clamped non-zero tap span.
+    let max_span: u64 = 1
+    for i in 0u64..dst_len {
+        let center = i.to_f64() * step + offset
+        let start = std.f64.floor(center - radius).to_i64()
+        let end = std.f64.ceil(center + radius).to_i64()
+        let lo = src_len
+        let hi: u64 = 0
+        let sum: f64 = 0.0
+        let cnt: u64 = 0
+        let k = start
+        while k <= end {
+            let w = eval_kernel(kernel, (k.to_f64() - center) * filter_scale)
+            if w != 0.0 {
+                let ci = clamp_idx(k, max_idx)
+                if ci < lo { lo = ci }
+                if ci > hi { hi = ci }
+                sum += w
+                cnt += 1
+            }
+            k += 1
+        }
+        if cnt > 0 && std.f64.abs(sum) >= 1e-12 {
+            let span = hi - lo + 1
+            if span > max_span { max_span = span }
+        }
+    }
+
+    let tap_stride: u64 = if max_span <= 2 {
+        if src_len >= 2 { 2 } else { 1 }
+    } else if max_span <= 4 {
+        if src_len >= 4 { 4 } else { max_span }
+    } else if max_span <= 6 {
+        if src_len >= 6 { 6 } else { max_span }
+    } else if max_span <= 8 {
+        if src_len >= 8 { 8 } else { max_span }
+    } else {
+        let aligned = ((max_span + 3) >> 2) << 2
+        if aligned <= src_len { aligned } else { src_len }
+    }
+    let weights_cnt = mul_checked_u64(dst_len, tap_stride)?
+    let weights_b = mul_checked_u64(weights_cnt, 4)?
+    let row_w_b = mul_checked_u64(tap_stride, 8)?
+    let live_b = add_checked_u64(starts_b, weights_b)?
+    let peak_b = add_checked_u64(live_b, row_w_b)?
+    media.core.check_byte_limit(peak_b, budget)?
+
+    // Pass 2: materialize `starts` and normalized `f32` tap weights.
+    let starts: Vec<u64> = Vec.with_capacity(dst_len)
+    let weights: Vec<f32> = Vec.filled(weights_cnt, 0.0f32)
+    let row_w: Vec<f64> = Vec.filled(tap_stride, 0.0)
+    for i in 0u64..dst_len {
+        let center = i.to_f64() * step + offset
+        let start = std.f64.floor(center - radius).to_i64()
+        let end = std.f64.ceil(center + radius).to_i64()
+        let lo = src_len
+        let sum: f64 = 0.0
+        let cnt: u64 = 0
+        let k = start
+        while k <= end {
+            let w = eval_kernel(kernel, (k.to_f64() - center) * filter_scale)
+            if w != 0.0 {
+                let ci = clamp_idx(k, max_idx)
+                if ci < lo { lo = ci }
+                sum += w
+                cnt += 1
+            }
+            k += 1
+        }
+        let wb = i * tap_stride
+        if cnt == 0 || std.f64.abs(sum) < 1e-12 {
+            let ci = clamp_idx(std.f64.round(center).to_i64(), max_idx)
+            let s0 = if ci + tap_stride > src_len { src_len - tap_stride } else { ci }
+            starts.push(s0)
+            weights[wb + (ci - s0)] = 1.0f32
+            continue
+        }
+        let s0 = if lo + tap_stride > src_len { src_len - tap_stride } else { lo }
+        starts.push(s0)
+        for t in 0u64..tap_stride {
+            row_w[t] = 0.0
+        }
+        let inv = 1.0 / sum
+        let k2 = start
+        while k2 <= end {
+            let w = eval_kernel(kernel, (k2.to_f64() - center) * filter_scale)
+            if w != 0.0 {
+                let slot = clamp_idx(k2, max_idx) - s0
+                row_w[slot] = row_w[slot] + w * inv
+            }
+            k2 += 1
+        }
+        let sum_f: f32 = 0.0f32
+        let best_t: u64 = 0
+        let best_abs: f32 = -1.0f32
+        for t in 0u64..tap_stride {
+            let wf = row_w[t].to_f32()
+            weights[wb + t] = wf
+            sum_f += wf
+            let af = std.f32.abs(wf)
+            if af > best_abs {
+                best_abs = af
+                best_t = t
+            }
+        }
+        // Keep `f32` tap weights summing strictly to `1.0` so constant planes stay exact.
+        weights[wb + best_t] = weights[wb + best_t] + (1.0f32 - sum_f)
+    }
+    (FixedPlan { starts, weights, tap_stride, is_nearest: false }, live_b)
+}
+
+priv fn resample_horiz_plan(src: [f32], src_w: u64, h: u64, dst_w: u64, plan: FixedPlan) -> Vec<f32> {
+    let buf: Vec<f32> = Vec.filled(dst_w * h, 0.0f32)
+    let bs = buf.view_of_mut()
+    let st = plan.starts.view_of()
+    let wt = plan.weights.view_of()
+    for y in 0u64..h {
+        sc_horiz_row_f32(src, y * src_w, mut bs, y * dst_w, dst_w, st, wt, plan.tap_stride, plan.is_nearest)
+    }
+    buf
+}
+
+priv fn resample_vert_plan(src: [f32], w: u64, dst_h: u64, plan: FixedPlan) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(w * dst_h, 0.0f32)
+    let os = out.view_of_mut()
+    let st = plan.starts.view_of()
+    if plan.is_nearest {
+        for y in 0u64..dst_h {
+            let srow = st[y] * w
+            let drow = y * w
+            let _ = std.slice.copy_from(mut os[drow..(drow + w)], src[srow..(srow + w)])
+        }
+        return out
+    }
+    let wt = plan.weights.view_of()
+    let ts = plan.tap_stride
+    for y in 0u64..dst_h {
+        sc_vert_row_f32_contig(src, st[y], w, wt, y * ts, ts, mut os, y * w)
+    }
+    out
+}
+
+priv fn resample_horiz(src: [f32], src_w: u64, h: u64, dst_w: u64, step_x: f64, off_x: f64, kernel: ScaleKernel, budget: u64) -> Vec<f32> fails { media.core.Error } {
+    let (plan_x, _) = build_fixed_plan(src_w, dst_w, step_x, off_x, kernel, budget)?
+    resample_horiz_plan(src, src_w, h, dst_w, plan_x)
+}
+
+priv fn resample_vert(src: [f32], w: u64, src_h: u64, dst_h: u64, step_y: f64, off_y: f64, kernel: ScaleKernel, budget: u64) -> Vec<f32> fails { media.core.Error } {
+    let (plan_y, _) = build_fixed_plan(src_h, dst_h, step_y, off_y, kernel, budget)?
+    resample_vert_plan(src, w, dst_h, plan_y)
+}
+
+priv fn axis_needs_resample(src_len: u64, dst_len: u64, step: f64, off: f64) -> bool {
+    src_len != dst_len || std.f64.abs(step - 1.0) > 1e-12 || std.f64.abs(off) > 1e-12
+}
+
+priv fn resample_plane_with_plans(
     src: [f32],
     src_w: u64,
     src_h: u64,
     dst_w: u64,
     dst_h: u64,
-    step_x: f64,
-    off_x: f64,
-    step_y: f64,
-    off_y: f64,
-    kernel: ScaleKernel
+    need_x: bool,
+    need_y: bool,
+    plan_x: FixedPlan,
+    plan_y: FixedPlan,
 ) -> Vec<f32> {
-    let need_x = src_w != dst_w || std.f64.abs(step_x - 1.0) > 1e-12 || std.f64.abs(off_x) > 1e-12
-    let need_y = src_h != dst_h || std.f64.abs(step_y - 1.0) > 1e-12 || std.f64.abs(off_y) > 1e-12
     if !need_x && !need_y {
-        let out: Vec<f32> = Vec.with_capacity(src.len())
-        for i in 0u64..src.len() {
-            out.push(src[i])
-        }
+        let out: Vec<f32> = Vec.filled(src.len(), 0.0f32)
+        let os = out.view_of_mut()
+        let _ = std.slice.copy_from(mut os, src)
         return out
     }
     if need_x && !need_y {
-        return resample_horiz(src, src_w, src_h, dst_w, step_x, off_x, kernel)
+        return resample_horiz_plan(src, src_w, src_h, dst_w, plan_x)
     }
     if !need_x {
-        return resample_vert(src, src_w, src_h, dst_h, step_y, off_y, kernel)
+        return resample_vert_plan(src, src_w, dst_h, plan_y)
     }
     // Pick the pass order with the smaller intermediate plane so aspect-ratio flips stay bounded.
     if src_w * dst_h < dst_w * src_h {
-        let tmp = resample_vert(src, src_w, src_h, dst_h, step_y, off_y, kernel)
-        resample_horiz(tmp.view_of(), src_w, dst_h, dst_w, step_x, off_x, kernel)
+        let tmp = resample_vert_plan(src, src_w, dst_h, plan_y)
+        resample_horiz_plan(tmp.view_of(), src_w, dst_h, dst_w, plan_x)
     } else {
-        let tmp = resample_horiz(src, src_w, src_h, dst_w, step_x, off_x, kernel)
-        resample_vert(tmp.view_of(), dst_w, src_h, dst_h, step_y, off_y, kernel)
+        let tmp = resample_horiz_plan(src, src_w, src_h, dst_w, plan_x)
+        resample_vert_plan(tmp.view_of(), dst_w, dst_h, plan_y)
     }
 }
 
-priv fn scale_plane(src: [f32], src_w: u64, src_h: u64, dst_w: u64, dst_h: u64, kernel: ScaleKernel) -> Vec<f32> {
-    let sx = src_w.to_f64() / dst_w.to_f64()
-    let sy = src_h.to_f64() / dst_h.to_f64()
-    resample_plane(src, src_w, src_h, dst_w, dst_h, sx, 0.5 * sx - 0.5, sy, 0.5 * sy - 0.5, kernel)
+/// Computes `(ring_eligible, single_band_scratch_bytes, twopass_scratch_bytes)` with overflow checks.
+priv fn raw_plane_scratch(
+    src_w: u64,
+    src_h: u64,
+    dst_w: u64,
+    dst_h: u64,
+    bps: u8,
+    need_x: bool,
+    need_y: bool,
+    plan_x: FixedPlan,
+    plan_y: FixedPlan,
+) -> (bool, u64, u64) fails { media.core.Error } {
+    if !need_x && !need_y {
+        return (true, 0, 0)
+    }
+    let px_nn = need_x && plan_x.is_nearest
+    let py_nn = need_y && plan_y.is_nearest
+    let src_row_b = mul_checked_u64(src_w, 4)?
+    let mid_row_b = mul_checked_u64(dst_w, 4)?
+    let (ring_eligible, band_b): (bool, u64) = if bps == 1 && px_nn && py_nn {
+        (true, 0)
+    } else if !need_y || py_nn {
+        (true, add_checked_u64(src_row_b, mid_row_b)?)
+    } else if plan_y.tap_stride <= 16 {
+        let ring_b = mul_checked_u64(mul_checked_u64(plan_y.tap_stride, dst_w)?, 4)?
+        (true, add_checked_u64(src_row_b, ring_b)?)
+    } else {
+        (false, 0)
+    }
+    let src_p = mul_checked_u64(src_w, src_h)?
+    let dst_p = mul_checked_u64(dst_w, dst_h)?
+    let inter_p: u64 = if !need_x || !need_y {
+        0u64
+    } else {
+        let ix = mul_checked_u64(dst_w, src_h)?
+        let iy = mul_checked_u64(src_w, dst_h)?
+        if iy < ix { iy } else { ix }
+    }
+    let twopass_b = mul_checked_u64(add_checked_u64(add_checked_u64(src_p, inter_p)?, dst_p)?, 4)?
+    (ring_eligible, band_b, twopass_b)
+}
+
+priv fn scale_plane_raw_u8_or_u16(
+    src: [u8],
+    src_stride: u64,
+    src_w: u64,
+    src_h: u64,
+    mut dst: [u8],
+    dst_stride: u64,
+    dst_w: u64,
+    dst_h: u64,
+    bps: u8,
+    max_f: f32,
+    shift: u32,
+    need_x: bool,
+    need_y: bool,
+    plan_x: FixedPlan,
+    plan_y: FixedPlan,
+    rem_budget: u64,
+) fails { media.core.Error } {
+    if !need_x && !need_y {
+        let rb = mul_checked_u64(dst_w, bps.to_u64())?
+        for y in 0u64..dst_h {
+            let sr = y * src_stride
+            let dr = y * dst_stride
+            let _ = std.slice.copy_bytes(mut dst[dr..(dr + rb)], src[sr..(sr + rb)])
+        }
+        return
+    }
+    let (ring_eligible, band_b, twopass_b) = raw_plane_scratch(src_w, src_h, dst_w, dst_h, bps, need_x, need_y, plan_x, plan_y)?
+    if ring_eligible && band_b <= rem_budget {
+        let pxs = plan_x.starts.view_of()
+        let pxw = plan_x.weights.view_of()
+        let pys = plan_y.starts.view_of()
+        let pyw = plan_y.weights.view_of()
+        let px_nn = need_x && plan_x.is_nearest
+        let py_nn = need_y && plan_y.is_nearest
+        if bps == 1 {
+            sc_scale_band_u8_ring(
+                src, src_stride, src_w, mut dst, dst_stride, dst_w, 0, dst_h,
+                need_x, need_y, pxs, pxw, plan_x.tap_stride, px_nn,
+                pys, pyw, plan_y.tap_stride, py_nn,
+            )
+        } else {
+            sc_scale_band_u16_ring(
+                src, src_stride, src_w, mut dst, dst_stride, dst_w, 0, dst_h,
+                max_f, shift, need_x, need_y, pxs, pxw, plan_x.tap_stride, px_nn,
+                pys, pyw, plan_y.tap_stride, py_nn,
+            )
+        }
+        return
+    }
+    // Two-pass fallback picks the smaller intermediate plane when `py.tap_stride > 16`.
+    media.core.check_byte_limit(twopass_b, rem_budget)?
+    let raw_f: Vec<f32> = Vec.filled(mul_checked_u64(src_w, src_h)?, 0.0f32)
+    let rs = raw_f.view_of_mut()
+    for y in 0u64..src_h {
+        if bps == 1 {
+            sc_unpack_row_u8_raw(src, y * src_stride, mut rs, y * src_w, src_w)
+        } else {
+            sc_unpack_row_u16_raw(src, y * src_stride, mut rs, y * src_w, src_w, shift)
+        }
+    }
+    let res = resample_plane_with_plans(raw_f.view_of(), src_w, src_h, dst_w, dst_h, need_x, need_y, plan_x, plan_y)
+    let rview = res.view_of()
+    for y in 0u64..dst_h {
+        if bps == 1 {
+            sc_pack_row_raw_u8(rview, y * dst_w, mut dst, y * dst_stride, dst_w)
+        } else {
+            sc_pack_row_raw_u16(rview, y * dst_w, mut dst, y * dst_stride, dst_w, max_f, shift)
+        }
+    }
+}
+
+priv fn scale_plane_raw_par(
+    src: [u8],
+    src_stride: u64,
+    src_w: u64,
+    src_h: u64,
+    mut dst: [u8],
+    dst_stride: u64,
+    dst_w: u64,
+    dst_h: u64,
+    bps: u8,
+    max_f: f32,
+    shift: u32,
+    need_x: bool,
+    need_y: bool,
+    plan_x: FixedPlan,
+    plan_y: FixedPlan,
+    rem_budget: u64,
+) needs { std.tasks.Tasks } fails { media.core.Error } {
+    if (!need_x && !need_y) || dst_h < 32 || dst_stride == 0 {
+        scale_plane_raw_u8_or_u16(
+            src, src_stride, src_w, src_h, mut dst, dst_stride, dst_w, dst_h,
+            bps, max_f, shift, need_x, need_y, plan_x, plan_y, rem_budget,
+        )?
+        return
+    }
+    let exact_dst_bytes = mul_checked_u64(dst_h, dst_stride)?
+    let (ring_eligible, band_b, _) = raw_plane_scratch(src_w, src_h, dst_w, dst_h, bps, need_x, need_y, plan_x, plan_y)?
+    let rows_per_band = (dst_h + 7) / 8
+    let bands = (dst_h + rows_per_band - 1) / rows_per_band
+    let par_scratch_b = mul_checked_u64(band_b, bands)?
+    if !ring_eligible || dst.len() != exact_dst_bytes || par_scratch_b > rem_budget {
+        scale_plane_raw_u8_or_u16(
+            src, src_stride, src_w, src_h, mut dst, dst_stride, dst_w, dst_h,
+            bps, max_f, shift, need_x, need_y, plan_x, plan_y, rem_budget,
+        )?
+        return
+    }
+    let band_bytes = mul_checked_u64(rows_per_band, dst_stride)?
+    let pxs = plan_x.starts.view_of()
+    let pxw = plan_x.weights.view_of()
+    let pys = plan_y.starts.view_of()
+    let pyw = plan_y.weights.view_of()
+    let px_tap = plan_x.tap_stride
+    let py_tap = plan_y.tap_stride
+    let px_nn = need_x && plan_x.is_nearest
+    let py_nn = need_y && plan_y.is_nearest
+    std.tasks.par_for_chunks_mut(mut dst, band_bytes) { bi, mut chunk =>
+        let y0 = bi * rows_per_band
+        let bh = chunk.len() / dst_stride
+        if bps == 1 {
+            sc_scale_band_u8_ring(
+                src, src_stride, src_w, mut chunk, dst_stride, dst_w, y0, bh,
+                need_x, need_y, pxs, pxw, px_tap, px_nn,
+                pys, pyw, py_tap, py_nn,
+            )
+        } else {
+            sc_scale_band_u16_ring(
+                src, src_stride, src_w, mut chunk, dst_stride, dst_w, y0, bh,
+                max_f, shift, need_x, need_y, pxs, pxw, px_tap, px_nn,
+                pys, pyw, py_tap, py_nn,
+            )
+        }
+    }
+}
+
+/// Scales a single tightly-or-strided `u8` plane in parallel across row bands via `std.tasks.Tasks`.
+pub fn scale_plane_u8_par(
+    src: [u8],
+    src_stride: u64,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    kernel: ScaleKernel,
+    limits: media.core.Limits,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { media.core.Error } {
+    let src_pixels = limits.check_dimensions(src_w, src_h)?
+    let dst_pixels = limits.check_dimensions(dst_w, dst_h)?
+    media.core.check_byte_limit(src_pixels, limits.max_frame_bytes)?
+    media.core.check_byte_limit(dst_pixels, limits.max_frame_bytes)?
+    media.core.check_byte_limit(dst_pixels, limits.max_output_bytes)?
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    if src_stride < sw {
+        fail .InvalidArgument
+    }
+    if sh > 0 {
+        let need = add_checked_u64(mul_checked_u64(src_stride, sh - 1)?, sw)?
+        if src.len() < need {
+            fail .Truncated
+        }
+    }
+    let sx = sw.to_f64() / dw.to_f64()
+    let sy = sh.to_f64() / dh.to_f64()
+    let ox = 0.5 * sx - 0.5
+    let oy = 0.5 * sy - 0.5
+    let need_x = axis_needs_resample(sw, dw, sx, ox)
+    let need_y = axis_needs_resample(sh, dh, sy, oy)
+    let rem = sub_budget(work_budget(limits), dst_pixels)?
+    let (px, px_b) = if need_x { build_fixed_plan(sw, dw, sx, ox, kernel, rem)? } else { (empty_fixed_plan(), 0u64) }
+    rem = sub_budget(rem, px_b)?
+    let (py, py_b) = if need_y { build_fixed_plan(sh, dh, sy, oy, kernel, rem)? } else { (empty_fixed_plan(), 0u64) }
+    rem = sub_budget(rem, py_b)?
+    let (ring_ok, band_b, twopass_b) = raw_plane_scratch(sw, sh, dw, dh, 1, need_x, need_y, px, py)?
+    if !(ring_ok && band_b <= rem) && twopass_b > rem {
+        fail .LimitExceeded
+    }
+    let out = Vec.zeroed_u8(dst_pixels)
+    let os = out.view_of_mut()
+    scale_plane_raw_par(src, src_stride, sw, sh, mut os, dw, dw, dh, 1, 255.0f32, 0, need_x, need_y, px, py, rem)?
+    out
+}
+
+/// Resizes `src` to `(width, height)` preserving its pixel format, parallelizing planar integer
+/// row bands across `std.tasks.Tasks` when eligible (bit-exact with `scale_frame`).
+pub fn scale_frame_par(
+    src: media.core.VideoFrame,
+    width: u32,
+    height: u32,
+    algorithm: ScaleAlgorithm,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame needs { std.tasks.Tasks } fails { media.core.Error } {
+    let lay = pixel_layout(src.format)?
+    let dst_w = if width == 0 { src.width } else { width }
+    let dst_h = if height == 0 { src.height } else { height }
+    validate_src_frame(src, lay, limits)?
+    let src_pixels = mul_checked_u64(src.width.to_u64(), src.height.to_u64())?
+    let dst_pixels = limits.check_dimensions(dst_w, dst_h)?
+    let max_pixels = if src_pixels > dst_pixels { src_pixels } else { dst_pixels }
+    media.core.check_byte_limit(mul_checked_u64(max_pixels, 16)?, limits.max_frame_bytes)?
+    let inter_x = mul_checked_u64(dst_w.to_u64(), src.height.to_u64())?
+    let inter_y = mul_checked_u64(src.width.to_u64(), dst_h.to_u64())?
+    let inter_pixels = if inter_y < inter_x { inter_y } else { inter_x }
+    media.core.check_byte_limit(mul_checked_u64(inter_pixels, 4)?, limits.max_frame_bytes)?
+    let sd_b = check_side_data_limits(src.side_data.view_of(), limits)?
+    let sw = src.width.to_u64()
+    let sh = src.height.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let out_b = frame_plane_bytes(lay, dw, dh)?
+    let rem = sub_budget(sub_budget(work_budget(limits), out_b)?, sd_b)?
+
+    if lay.packing != .Planar || lay.is_float || lay.has_alpha || (lay.bytes_per_sample != 1 && lay.bytes_per_sample != 2) {
+        return scale_frame(src, width, height, algorithm, limits)?
+    }
+    let col = resolve_color(src.color, media.core.ColorDescriptor {}, lay)
+    validate_space_supported(col.space)?
+    if lay.family == .Yuv && (col.space is .Ictcp | .IptC2 | .Bt2020Cl) {
+        return scale_frame(src, width, height, algorithm, limits)?
+    }
+
+    let k = algorithm.to_kernel()
+    let sx = sw.to_f64() / dw.to_f64()
+    let sy = sh.to_f64() / dh.to_f64()
+    let ox = 0.5 * sx - 0.5
+    let oy = 0.5 * sy - 0.5
+    let max_f = ((1u32 << lay.bit_depth.to_u32()) - 1u32).to_f32()
+    let shift = lay.shift.to_u32()
+    let need_lx = axis_needs_resample(sw, dw, sx, ox)
+    let need_ly = axis_needs_resample(sh, dh, sy, oy)
+    let (plx, plx_b) = if need_lx { build_fixed_plan(sw, dw, sx, ox, k, rem)? } else { (empty_fixed_plan(), 0u64) }
+    rem = sub_budget(rem, plx_b)?
+    let (ply, ply_b) = if need_ly { build_fixed_plan(sh, dh, sy, oy, k, rem)? } else { (empty_fixed_plan(), 0u64) }
+    rem = sub_budget(rem, ply_b)?
+
+    let has_sub = lay.family == .Yuv && (lay.sub_x > 1 || lay.sub_y > 1)
+    if !has_sub {
+        let (rok, bb, tpb) = raw_plane_scratch(sw, sh, dw, dh, lay.bytes_per_sample, need_lx, need_ly, plx, ply)?
+        if !(rok && bb <= rem) && tpb > rem {
+            fail .LimitExceeded
+        }
+        let out = allocate_frame(dst_w, dst_h, src.format, limits)?
+        copy_frame_meta(src, mut out, col)
+        for pi in 0u64..lay.planes.to_u64() {
+            let ds = out.strides[pi]
+            let dp = out.planes[pi].view_of_mut()
+            scale_plane_raw_par(
+                src.planes[pi].view_of(), src.strides[pi], sw, sh,
+                mut dp, ds, dw, dh, lay.bytes_per_sample, max_f, shift,
+                need_lx, need_ly, plx, ply, rem,
+            )?
+        }
+        return out
+    }
+    let scw = chroma_dim(sw, lay.sub_x)
+    let sch = chroma_dim(sh, lay.sub_y)
+    let dcw = chroma_dim(dw, lay.sub_x)
+    let dch = chroma_dim(dh, lay.sub_y)
+    let sit = chroma_siting_offset(col.chroma_location, lay.sub_x, lay.sub_y)
+    let cox = ((sit.0 + 0.5) * sx - 0.5 - sit.0) / lay.sub_x.to_f64()
+    let coy = ((sit.1 + 0.5) * sy - 0.5 - sit.1) / lay.sub_y.to_f64()
+    let need_cx = axis_needs_resample(scw, dcw, sx, cox)
+    let need_cy = axis_needs_resample(sch, dch, sy, coy)
+    let (pcx, pcx_b) = if need_cx { build_fixed_plan(scw, dcw, sx, cox, k, rem)? } else { (empty_fixed_plan(), 0u64) }
+    rem = sub_budget(rem, pcx_b)?
+    let (pcy, pcy_b) = if need_cy { build_fixed_plan(sch, dch, sy, coy, k, rem)? } else { (empty_fixed_plan(), 0u64) }
+    rem = sub_budget(rem, pcy_b)?
+    let (lrok, lbb, ltpb) = raw_plane_scratch(sw, sh, dw, dh, lay.bytes_per_sample, need_lx, need_ly, plx, ply)?
+    if !(lrok && lbb <= rem) && ltpb > rem { fail .LimitExceeded }
+    let (crok, cbb, ctpb) = raw_plane_scratch(scw, sch, dcw, dch, lay.bytes_per_sample, need_cx, need_cy, pcx, pcy)?
+    if !(crok && cbb <= rem) && ctpb > rem { fail .LimitExceeded }
+
+    let out = allocate_frame(dst_w, dst_h, src.format, limits)?
+    copy_frame_meta(src, mut out, col)
+    let dp0 = out.planes[0].view_of_mut()
+    scale_plane_raw_par(
+        src.planes[0].view_of(), src.strides[0], sw, sh,
+        mut dp0, out.strides[0], dw, dh, lay.bytes_per_sample, max_f, shift,
+        need_lx, need_ly, plx, ply, rem,
+    )?
+    let dp1 = out.planes[1].view_of_mut()
+    scale_plane_raw_par(
+        src.planes[1].view_of(), src.strides[1], scw, sch,
+        mut dp1, out.strides[1], dcw, dch, lay.bytes_per_sample, max_f, shift,
+        need_cx, need_cy, pcx, pcy, rem,
+    )?
+    let dp2 = out.planes[2].view_of_mut()
+    scale_plane_raw_par(
+        src.planes[2].view_of(), src.strides[2], scw, sch,
+        mut dp2, out.strides[2], dcw, dch, lay.bytes_per_sample, max_f, shift,
+        need_cx, need_cy, pcx, pcy, rem,
+    )?
+    out
 }
 
 priv const BAYER4: [u8; 16] = [
@@ -678,6 +1258,23 @@ priv fn unpack_single_plane(
     qp: QuantParams
 ) -> Vec<f32> {
     let bps = lay.bytes_per_sample.to_u64()
+    if !lay.is_float && (bps == 1 || bps == 2) {
+        let out: Vec<f32> = Vec.filled(w * h, 0.0f32)
+        let os = out.view_of_mut()
+        let inv_scale = (1.0 / qp.scale).to_f32()
+        let bias = (-qp.offset / qp.scale).to_f32()
+        let shift = lay.shift.to_u32()
+        if bps == 1 {
+            for y in 0u64..h {
+                sc_unpack_row_u8_norm(plane, y * stride, mut os, y * w, w, inv_scale, bias)
+            }
+        } else {
+            for y in 0u64..h {
+                sc_unpack_row_u16_norm(plane, y * stride, mut os, y * w, w, shift, inv_scale, bias)
+            }
+        }
+        return out
+    }
     let out: Vec<f32> = Vec.with_capacity(w * h)
     for y in 0u64..h {
         let row = y * stride
@@ -870,6 +1467,150 @@ priv fn pack_planar_f32(mut plane: [u8], stride: u64, w: u64, h: u64, vals: [f32
     }
 }
 
+priv fn pack_quantized_planar(
+    mut plane: [u8],
+    stride: u64,
+    w: u64,
+    h: u64,
+    vals: [f32],
+    qp: QuantParams,
+    dither: DitherMode,
+    lay: PixelLayout,
+) {
+    if dither == .None {
+        if lay.bytes_per_sample == 1 {
+            sc_quantize_pack_u8_simd(vals, w, h, mut plane, stride, qp.scale.to_f32(), qp.offset.to_f32())
+            return
+        }
+        if lay.bytes_per_sample == 2 {
+            sc_quantize_pack_u16_simd(
+                vals, w, h, mut plane, stride,
+                qp.scale.to_f32(), qp.offset.to_f32(),
+                qp.max_code.to_f32(), lay.shift.to_u32(),
+            )
+            return
+        }
+    }
+    let q = quantize_plane_u16(vals, w, h, qp, dither)
+    pack_planar_u16(mut plane, stride, w, h, q.view_of(), lay)
+}
+
+// Proof: caller validated `plane.len() >= (h - 1) * stride + w * pix_bytes` and `r/g/b/a.len() == w * h`.
+@overflow(wrap)
+priv fn unpack_packed_f32_rgba_into(
+    plane: [u8],
+    stride: u64,
+    w: u64,
+    h: u64,
+    has_alpha: bool,
+    mut r: [f32],
+    mut g: [f32],
+    mut b: [f32],
+    mut a: [f32],
+) {
+    if has_alpha {
+        for y in 0u64..h {
+            let srow = y * stride
+            let drow = y * w
+            for x in 0u64..w {
+                let at = srow + (x << 4)
+                let idx = drow + x
+                r[idx] = std.f32.from_bits(std.bytes.load_u32_le(plane, at))
+                g[idx] = std.f32.from_bits(std.bytes.load_u32_le(plane, at + 4))
+                b[idx] = std.f32.from_bits(std.bytes.load_u32_le(plane, at + 8))
+                a[idx] = std.f32.from_bits(std.bytes.load_u32_le(plane, at + 12))
+            }
+        }
+    } else {
+        for y in 0u64..h {
+            let srow = y * stride
+            let drow = y * w
+            for x in 0u64..w {
+                let at = srow + x * 12
+                let idx = drow + x
+                r[idx] = std.f32.from_bits(std.bytes.load_u32_le(plane, at))
+                g[idx] = std.f32.from_bits(std.bytes.load_u32_le(plane, at + 4))
+                b[idx] = std.f32.from_bits(std.bytes.load_u32_le(plane, at + 8))
+                a[idx] = 1.0f32
+            }
+        }
+    }
+}
+
+// Proof: caller validated `plane.len() >= (h - 1) * stride + w * pix_bytes` and `r/g/b.len() == w * h`.
+@overflow(wrap)
+priv fn pack_packed_f32_rgba(
+    r: [f32],
+    g: [f32],
+    b: [f32],
+    a: [f32],
+    w: u64,
+    h: u64,
+    has_alpha: bool,
+    mut plane: [u8],
+    stride: u64,
+) {
+    if has_alpha {
+        for y in 0u64..h {
+            let drow = y * stride
+            let srow = y * w
+            for x in 0u64..w {
+                let at = drow + (x << 4)
+                let idx = srow + x
+                std.bytes.store_u32_le_slice(mut plane, at, r[idx].to_bits())
+                std.bytes.store_u32_le_slice(mut plane, at + 4, g[idx].to_bits())
+                std.bytes.store_u32_le_slice(mut plane, at + 8, b[idx].to_bits())
+                std.bytes.store_u32_le_slice(mut plane, at + 12, a[idx].to_bits())
+            }
+        }
+    } else {
+        for y in 0u64..h {
+            let drow = y * stride
+            let srow = y * w
+            for x in 0u64..w {
+                let at = drow + x * 12
+                let idx = srow + x
+                std.bytes.store_u32_le_slice(mut plane, at, r[idx].to_bits())
+                std.bytes.store_u32_le_slice(mut plane, at + 4, g[idx].to_bits())
+                std.bytes.store_u32_le_slice(mut plane, at + 8, b[idx].to_bits())
+            }
+        }
+    }
+}
+
+priv fn build_range_lut_u8(src_qp: QuantParams, dst_qp: QuantParams) -> [u8; 256] {
+    let lut: [u8; 256] = [0u8; 256]
+    for c in 0u64..256u64 {
+        let norm = (c.to_f64() - src_qp.offset) / src_qp.scale
+        let mapped = media.dsp.clamp_f64(norm * dst_qp.scale + dst_qp.offset, 0.0, 255.0)
+        lut[c] = std.f64.round(mapped).to_u8()
+    }
+    lut
+}
+
+// Proof: caller validated `src` and `dst` bounds; `src[...]` is `u8` (`0..=255`).
+@overflow(wrap)
+priv fn apply_lut_u8_plane(src: [u8], ss: u64, mut dst: [u8], ds: u64, w: u64, h: u64, lut: [u8; 256]) {
+    for y in 0u64..h {
+        let srow = y * ss
+        let drow = y * ds
+        for x in 0u64..w {
+            dst[drow + x] = lut[src[srow + x].to_u64()]
+        }
+    }
+}
+
+priv fn copy_frame_meta(src: media.core.VideoFrame, mut out: media.core.VideoFrame, dst_col: media.core.ColorDescriptor) {
+    out.timing = src.timing
+    out.keyframe = src.keyframe
+    out.picture_type = src.picture_type
+    out.sample_aspect_ratio = src.sample_aspect_ratio
+    out.interlaced = src.interlaced
+    out.top_field_first = src.top_field_first
+    out.color = dst_col
+    out.side_data = clone_side_data(src.side_data.view_of())
+}
+
 /// Converts and/or scales `src` into a new `VideoFrame` configured by `config`.
 /// Enforces `limits` on dimensions, intermediate buffers, and output planes before allocating.
 /// Returns `Error.Unsupported` for unsupported pixel formats, transfers, primaries, or matrix coefficients.
@@ -918,6 +1659,155 @@ pub fn convert_frame(
     let src_qp_c = if src_lay.is_float { default_float_qp() } else { chroma_quant_params(src_lay.bit_depth, src_col.range)? }
     let src_qp_a = if src_lay.is_float { default_float_qp() } else { luma_quant_params(src_lay.bit_depth, .Full)? }
 
+    let src_is_linear_space = src_lay.family == .Yuv && (src_col.space is .Ictcp | .IptC2 | .Bt2020Cl)
+    let dst_needs_linear_space = dst_lay.family == .Yuv && (dst_col.space is .Ictcp | .IptC2 | .Bt2020Cl)
+    let need_primaries = src_col.primaries != .Unspecified && dst_col.primaries != .Unspecified && src_col.primaries != dst_col.primaries
+    let need_transfer = src_col.transfer != .Unspecified && dst_col.transfer != .Unspecified && src_col.transfer != dst_col.transfer
+    let need_scale = sw != dw || sh != dh
+    let do_linear_scale = need_scale && config.linear_light_scale && (src_is_linear_space || src_col.transfer != .Unspecified)
+    let need_linear = src_is_linear_space || dst_needs_linear_space || need_primaries || need_transfer || do_linear_scale
+
+    // Direct fast paths: bypass full-frame RGB/f32 round-trip when format, space, and transfer match.
+    let budget = work_budget(limits)
+    if src.format == dst_fmt && !need_linear && src_col.space == dst_col.space {
+        let same_alpha = !src_lay.has_alpha || config.src_alpha == config.dst_alpha
+        let is_sub = src_lay.family == .Yuv && (src_lay.sub_x > 1 || src_lay.sub_y > 1)
+        let same_siting = !is_sub || src_col.chroma_location == dst_col.chroma_location
+        if !need_scale && src_col.range == dst_col.range && same_alpha && same_siting {
+            let sd_b = check_side_data_limits(src.side_data.view_of(), limits)?
+            let out_b = frame_plane_bytes(dst_lay, dw, dh)?
+            let _ = sub_budget(sub_budget(budget, out_b)?, sd_b)?
+            let out = allocate_frame(dst_w, dst_h, dst_fmt, limits)?
+            copy_frame_meta(src, mut out, dst_col)
+            let pc = src_lay.planes.to_u64()
+            for pi in 0u64..pc {
+                let g = plane_geometry(src_lay, sw, sh, pi.to_u8())
+                let rb = g.0
+                let rows = g.1
+                let ss = src.strides[pi]
+                let ds = out.strides[pi]
+                let sp = src.planes[pi].view_of()
+                let dp = out.planes[pi].view_of_mut()
+                if ss == rb && ds == rb {
+                    let _ = std.slice.copy_bytes(mut dp[0..(rb * rows)], sp[0..(rb * rows)])
+                } else {
+                    for y in 0u64..rows {
+                        let _ = std.slice.copy_bytes(mut dp[(y * ds)..(y * ds + rb)], sp[(y * ss)..(y * ss + rb)])
+                    }
+                }
+            }
+            return out
+        }
+        if !need_scale && src_col.range != dst_col.range && same_alpha && same_siting
+            && src_lay.packing == .Planar && !src_lay.is_float && src_lay.bit_depth == 8 && config.dither == .None
+        {
+            let sd_b = check_side_data_limits(src.side_data.view_of(), limits)?
+            let out_b = frame_plane_bytes(dst_lay, dw, dh)?
+            let _ = sub_budget(sub_budget(budget, out_b)?, sd_b)?
+            let dst_qp_l = luma_quant_params(8, dst_col.range)?
+            let dst_qp_c = chroma_quant_params(8, dst_col.range)?
+            let lut_l = build_range_lut_u8(src_qp_l, dst_qp_l)
+            let lut_c = build_range_lut_u8(src_qp_c, dst_qp_c)
+            let out = allocate_frame(dst_w, dst_h, dst_fmt, limits)?
+            copy_frame_meta(src, mut out, dst_col)
+            let pc = src_lay.planes.to_u64()
+            for pi in 0u64..pc {
+                let p_u8 = pi.to_u8()
+                let g = plane_geometry(src_lay, sw, sh, p_u8)
+                let ss = src.strides[pi]
+                let ds = out.strides[pi]
+                let sp = src.planes[pi].view_of()
+                let dp = out.planes[pi].view_of_mut()
+                if src_lay.has_alpha && pi == 3 {
+                    for y in 0u64..g.1 {
+                        let _ = std.slice.copy_bytes(mut dp[(y * ds)..(y * ds + g.0)], sp[(y * ss)..(y * ss + g.0)])
+                    }
+                } else if src_lay.family == .Yuv && (pi == 1 || pi == 2) {
+                    apply_lut_u8_plane(sp, ss, mut dp, ds, g.0, g.1, lut_c)
+                } else {
+                    apply_lut_u8_plane(sp, ss, mut dp, ds, g.0, g.1, lut_l)
+                }
+            }
+            return out
+        }
+        if src_col.range == dst_col.range && src_lay.packing == .Planar && !src_lay.is_float
+            && !src_lay.has_alpha && config.dither == .None
+            && (src_lay.bytes_per_sample == 1 || src_lay.bytes_per_sample == 2)
+        {
+            let sd_b = check_side_data_limits(src.side_data.view_of(), limits)?
+            let out_b = frame_plane_bytes(dst_lay, dw, dh)?
+            let rem = sub_budget(sub_budget(budget, out_b)?, sd_b)?
+            let sx = sw.to_f64() / dw.to_f64()
+            let sy = sh.to_f64() / dh.to_f64()
+            let ox = 0.5 * sx - 0.5
+            let oy = 0.5 * sy - 0.5
+            let max_f = ((1u32 << src_lay.bit_depth.to_u32()) - 1u32).to_f32()
+            let shift = src_lay.shift.to_u32()
+            let need_lx = axis_needs_resample(sw, dw, sx, ox)
+            let need_ly = axis_needs_resample(sh, dh, sy, oy)
+            let (plx, plx_b) = if need_lx { build_fixed_plan(sw, dw, sx, ox, config.luma_kernel, rem)? } else { (empty_fixed_plan(), 0u64) }
+            rem = sub_budget(rem, plx_b)?
+            let (ply, ply_b) = if need_ly { build_fixed_plan(sh, dh, sy, oy, config.luma_kernel, rem)? } else { (empty_fixed_plan(), 0u64) }
+            rem = sub_budget(rem, ply_b)?
+            if !is_sub {
+                let (rok, bb, tpb) = raw_plane_scratch(sw, sh, dw, dh, src_lay.bytes_per_sample, need_lx, need_ly, plx, ply)?
+                if !(rok && bb <= rem) && tpb > rem { fail .LimitExceeded }
+                let out = allocate_frame(dst_w, dst_h, dst_fmt, limits)?
+                copy_frame_meta(src, mut out, dst_col)
+                for pi in 0u64..src_lay.planes.to_u64() {
+                    let ds = out.strides[pi]
+                    let dp = out.planes[pi].view_of_mut()
+                    scale_plane_raw_u8_or_u16(
+                        src.planes[pi].view_of(), src.strides[pi], sw, sh,
+                        mut dp, ds, dw, dh, src_lay.bytes_per_sample, max_f, shift,
+                        need_lx, need_ly, plx, ply, rem,
+                    )?
+                }
+                return out
+            } else {
+                let scw = chroma_dim(sw, src_lay.sub_x)
+                let sch = chroma_dim(sh, src_lay.sub_y)
+                let dcw = chroma_dim(dw, dst_lay.sub_x)
+                let dch = chroma_dim(dh, dst_lay.sub_y)
+                let s_sit = chroma_siting_offset(src_col.chroma_location, src_lay.sub_x, src_lay.sub_y)
+                let d_sit = chroma_siting_offset(dst_col.chroma_location, dst_lay.sub_x, dst_lay.sub_y)
+                let cox = ((d_sit.0 + 0.5) * sx - 0.5 - s_sit.0) / src_lay.sub_x.to_f64()
+                let coy = ((d_sit.1 + 0.5) * sy - 0.5 - s_sit.1) / src_lay.sub_y.to_f64()
+                let need_cx = axis_needs_resample(scw, dcw, sx, cox)
+                let need_cy = axis_needs_resample(sch, dch, sy, coy)
+                let (pcx, pcx_b) = if need_cx { build_fixed_plan(scw, dcw, sx, cox, config.chroma_kernel, rem)? } else { (empty_fixed_plan(), 0u64) }
+                rem = sub_budget(rem, pcx_b)?
+                let (pcy, pcy_b) = if need_cy { build_fixed_plan(sch, dch, sy, coy, config.chroma_kernel, rem)? } else { (empty_fixed_plan(), 0u64) }
+                rem = sub_budget(rem, pcy_b)?
+                let (lrok, lbb, ltpb) = raw_plane_scratch(sw, sh, dw, dh, src_lay.bytes_per_sample, need_lx, need_ly, plx, ply)?
+                if !(lrok && lbb <= rem) && ltpb > rem { fail .LimitExceeded }
+                let (crok, cbb, ctpb) = raw_plane_scratch(scw, sch, dcw, dch, src_lay.bytes_per_sample, need_cx, need_cy, pcx, pcy)?
+                if !(crok && cbb <= rem) && ctpb > rem { fail .LimitExceeded }
+                let out = allocate_frame(dst_w, dst_h, dst_fmt, limits)?
+                copy_frame_meta(src, mut out, dst_col)
+                let dp0 = out.planes[0].view_of_mut()
+                scale_plane_raw_u8_or_u16(
+                    src.planes[0].view_of(), src.strides[0], sw, sh,
+                    mut dp0, out.strides[0], dw, dh, src_lay.bytes_per_sample, max_f, shift,
+                    need_lx, need_ly, plx, ply, rem,
+                )?
+                let dp1 = out.planes[1].view_of_mut()
+                scale_plane_raw_u8_or_u16(
+                    src.planes[1].view_of(), src.strides[1], scw, sch,
+                    mut dp1, out.strides[1], dcw, dch, src_lay.bytes_per_sample, max_f, shift,
+                    need_cx, need_cy, pcx, pcy, rem,
+                )?
+                let dp2 = out.planes[2].view_of_mut()
+                scale_plane_raw_u8_or_u16(
+                    src.planes[2].view_of(), src.strides[2], scw, sch,
+                    mut dp2, out.strides[2], dcw, dch, src_lay.bytes_per_sample, max_f, shift,
+                    need_cx, need_cy, pcx, pcy, rem,
+                )?
+                return out
+            }
+        }
+    }
+
     // Step 1: unpack source planes into full-resolution (r, g, b, a) f32 buffers.
     let r_buf: Vec<f32> = []
     let g_buf: Vec<f32> = []
@@ -926,11 +1816,23 @@ pub fn convert_frame(
     let is_linear = false
 
     if src_lay.packing == .Packed {
-        let unpacked = unpack_packed_rgba(src.planes[0].view_of(), src.strides[0], sw, sh, src_lay, src_qp_l, src_qp_a)
-        r_buf = unpacked.0
-        g_buf = unpacked.1
-        b_buf = unpacked.2
-        a_buf = unpacked.3
+        if src_lay.is_float && src_lay.family == .Rgb && src_lay.bytes_per_sample == 4 {
+            r_buf = Vec.filled(src_pixels, 0.0f32)
+            g_buf = Vec.filled(src_pixels, 0.0f32)
+            b_buf = Vec.filled(src_pixels, 0.0f32)
+            a_buf = Vec.filled(src_pixels, 1.0f32)
+            let rs = r_buf.view_of_mut()
+            let gs = g_buf.view_of_mut()
+            let bs = b_buf.view_of_mut()
+            let as_ = a_buf.view_of_mut()
+            unpack_packed_f32_rgba_into(src.planes[0].view_of(), src.strides[0], sw, sh, src_lay.has_alpha, mut rs, mut gs, mut bs, mut as_)
+        } else {
+            let unpacked = unpack_packed_rgba(src.planes[0].view_of(), src.strides[0], sw, sh, src_lay, src_qp_l, src_qp_a)
+            r_buf = unpacked.0
+            g_buf = unpacked.1
+            b_buf = unpacked.2
+            a_buf = unpacked.3
+        }
     } else if src_lay.family == .Gray {
         let y_buf = unpack_single_plane(src.planes[0].view_of(), src.strides[0], sw, sh, src_lay, src_qp_l)
         r_buf = Vec.with_capacity(src_pixels)
@@ -973,19 +1875,23 @@ pub fn convert_frame(
         let sy = if src_lay.sub_y == 2 { 0.5 } else { 1.0 }
         let ox = if src_lay.sub_x == 2 { -siting.0 * 0.5 } else { 0.0 }
         let oy = if src_lay.sub_y == 2 { -siting.1 * 0.5 } else { 0.0 }
-        let u_full = resample_plane(u_raw.view_of(), cw, ch, sw, sh, sx, ox, sy, oy, config.chroma_kernel)
-        let v_full = resample_plane(v_raw.view_of(), cw, ch, sw, sh, sx, ox, sy, oy, config.chroma_kernel)
+        let need_ux = axis_needs_resample(cw, sw, sx, ox)
+        let need_uy = axis_needs_resample(ch, sh, sy, oy)
+        let (pux, pux_b) = if need_ux { build_fixed_plan(cw, sw, sx, ox, config.chroma_kernel, budget)? } else { (empty_fixed_plan(), 0u64) }
+        let (puy, _) = if need_uy { build_fixed_plan(ch, sh, sy, oy, config.chroma_kernel, sub_budget(budget, pux_b)?)? } else { (empty_fixed_plan(), 0u64) }
+        let u_full = if !need_ux && !need_uy { move u_raw } else { resample_plane_with_plans(u_raw.view_of(), cw, ch, sw, sh, need_ux, need_uy, pux, puy) }
+        let v_full = if !need_ux && !need_uy { move v_raw } else { resample_plane_with_plans(v_raw.view_of(), cw, ch, sw, sh, need_ux, need_uy, pux, puy) }
         a_buf = if src_lay.has_alpha {
             unpack_single_plane(src.planes[3].view_of(), src.strides[3], sw, sh, src_lay, src_qp_a)
         } else {
             Vec.filled(src_pixels, 1.0f32)
         }
 
-        r_buf = Vec.with_capacity(src_pixels)
-        g_buf = Vec.with_capacity(src_pixels)
-        b_buf = Vec.with_capacity(src_pixels)
         match src_col.space {
             .Ictcp => {
+                r_buf = Vec.with_capacity(src_pixels)
+                g_buf = Vec.with_capacity(src_pixels)
+                b_buf = Vec.with_capacity(src_pixels)
                 let variant: IctcpVariant = if src_col.transfer == .AribStdB67 { .Hlg } else { .Pq }
                 let inv_ipt = ictcp_lms_to_ictcp_matrix(variant).invert()?
                 let inv_lms = ictcp_rgb_to_lms_matrix().invert()?
@@ -1003,6 +1909,9 @@ pub fn convert_frame(
                 is_linear = true
             }
             .IptC2 => {
+                r_buf = Vec.with_capacity(src_pixels)
+                g_buf = Vec.with_capacity(src_pixels)
+                b_buf = Vec.with_capacity(src_pixels)
                 let inv_ipt = ipt_pq_c2_ipt_to_lms_matrix()?
                 let inv_lms = ipt_pq_c2_lms_to_rgb_matrix()?
                 for i in 0u64..src_pixels {
@@ -1016,6 +1925,9 @@ pub fn convert_frame(
                 is_linear = true
             }
             .Bt2020Cl => {
+                r_buf = Vec.with_capacity(src_pixels)
+                g_buf = Vec.with_capacity(src_pixels)
+                b_buf = Vec.with_capacity(src_pixels)
                 let use_12 = src_col.transfer == .Bt202012 || src_lay.bit_depth >= 12
                 for i in 0u64..src_pixels {
                     let rgb = bt2020_cl_to_linear_rgb(Vec3 { x: y_buf[i].to_f64(), y: u_full[i].to_f64(), z: v_full[i].to_f64() }, use_12)
@@ -1026,41 +1938,35 @@ pub fn convert_frame(
                 is_linear = true
             }
             .YCgCo => {
-                for i in 0u64..src_pixels {
-                    let rgb = ycgco_to_rgb(Vec3 { x: y_buf[i].to_f64(), y: u_full[i].to_f64(), z: v_full[i].to_f64() })
-                    r_buf.push(rgb.x.to_f32())
-                    g_buf.push(rgb.y.to_f32())
-                    b_buf.push(rgb.z.to_f32())
-                }
+                r_buf = move y_buf
+                g_buf = move u_full
+                b_buf = move v_full
+                let rs = r_buf.view_of_mut()
+                let gs = g_buf.view_of_mut()
+                let bs = b_buf.view_of_mut()
+                sc_mat3_inplace_f32x8(mut rs, mut gs, mut bs, src_pixels, [1.0, -1.0, 1.0, 1.0, 1.0, 0.0, 1.0, -1.0, -1.0])
             }
             .Rgb => {
-                for i in 0u64..src_pixels {
-                    r_buf.push(y_buf[i])
-                    g_buf.push(u_full[i])
-                    b_buf.push(v_full[i])
-                }
+                r_buf = move y_buf
+                g_buf = move u_full
+                b_buf = move v_full
             }
             .Unspecified | .Bt709 | .Fcc | .Bt470Bg | .Smpte170M | .Smpte240M | .Bt2020Ncl => {
                 let coeffs = LumaCoeffs.from_cicp(src_col.space)?
                 let mat = ycbcr_to_rgb_matrix(coeffs)
-                for i in 0u64..src_pixels {
-                    let rgb = mat.mul_vec(Vec3 { x: y_buf[i].to_f64(), y: u_full[i].to_f64(), z: v_full[i].to_f64() })
-                    r_buf.push(rgb.x.to_f32())
-                    g_buf.push(rgb.y.to_f32())
-                    b_buf.push(rgb.z.to_f32())
-                }
+                r_buf = move y_buf
+                g_buf = move u_full
+                b_buf = move v_full
+                let rs = r_buf.view_of_mut()
+                let gs = g_buf.view_of_mut()
+                let bs = b_buf.view_of_mut()
+                sc_mat3_inplace_f32x8(mut rs, mut gs, mut bs, src_pixels, mat.m)
             }
             .YCgCoRe | .YCgCoRo | .Smpte2085 | .ChromaDerivedNcl | .ChromaDerivedCl | .Unknown { .. } => fail .Unsupported
         }
     }
 
     // Step 2: transfer, primaries, alpha premultiply, and scaling.
-    let dst_needs_linear_space = dst_lay.family == .Yuv && (dst_col.space is .Ictcp | .IptC2 | .Bt2020Cl)
-    let need_primaries = src_col.primaries != .Unspecified && dst_col.primaries != .Unspecified && src_col.primaries != dst_col.primaries
-    let need_transfer = src_col.transfer != .Unspecified && dst_col.transfer != .Unspecified && src_col.transfer != dst_col.transfer
-    let need_scale = sw != dw || sh != dh
-    let do_linear_scale = need_scale && config.linear_light_scale && (is_linear || src_col.transfer != .Unspecified)
-    let need_linear = is_linear || dst_needs_linear_space || need_primaries || need_transfer || do_linear_scale
     let premul = src_lay.has_alpha && config.src_alpha == .Premultiplied
 
     // Unpremultiply before non-linear EOTF/OETF or when requested.
@@ -1076,13 +1982,21 @@ pub fn convert_frame(
 
     if need_linear && !is_linear {
         let tr: media.core.ColorTransfer = if src_col.transfer != .Unspecified { src_col.transfer } else { .Linear }
-        // Validate transfer once before entering the pixel loop.
         let _ = transfer_to_linear(tr, 0.0)?
         if tr != .Linear {
-            for i in 0u64..src_pixels {
-                r_buf[i] = transfer_to_linear(tr, r_buf[i].to_f64())?.to_f32()
-                g_buf[i] = transfer_to_linear(tr, g_buf[i].to_f64())?.to_f32()
-                b_buf[i] = transfer_to_linear(tr, b_buf[i].to_f64())?.to_f32()
+            if src_pixels >= 4_096 && tr != .Iec6196624 {
+                let lut = TransferLut.for_to_linear(tr, 1.0)?
+                for i in 0u64..src_pixels {
+                    r_buf[i] = lut.eval_uniform(r_buf[i].to_f64()).to_f32()
+                    g_buf[i] = lut.eval_uniform(g_buf[i].to_f64()).to_f32()
+                    b_buf[i] = lut.eval_uniform(b_buf[i].to_f64()).to_f32()
+                }
+            } else {
+                for i in 0u64..src_pixels {
+                    r_buf[i] = transfer_to_linear(tr, r_buf[i].to_f64())?.to_f32()
+                    g_buf[i] = transfer_to_linear(tr, g_buf[i].to_f64())?.to_f32()
+                    b_buf[i] = transfer_to_linear(tr, b_buf[i].to_f64())?.to_f32()
+                }
             }
         }
         is_linear = true
@@ -1092,22 +2006,29 @@ pub fn convert_frame(
         let sp = Primaries.from_cicp(src_col.primaries)?
         let dp = Primaries.from_cicp(dst_col.primaries)?
         let conv = primaries_convert_matrix(sp, dp, .Bradford)?
-        for i in 0u64..src_pixels {
-            let out_c = conv.mul_vec(Vec3 { x: r_buf[i].to_f64(), y: g_buf[i].to_f64(), z: b_buf[i].to_f64() })
-            r_buf[i] = out_c.x.to_f32()
-            g_buf[i] = out_c.y.to_f32()
-            b_buf[i] = out_c.z.to_f32()
-        }
+        let rs = r_buf.view_of_mut()
+        let gs = g_buf.view_of_mut()
+        let bs = b_buf.view_of_mut()
+        sc_mat3_inplace_f32x8(mut rs, mut gs, mut bs, src_pixels, conv.m)
     }
 
     if need_scale && is_linear && !config.linear_light_scale && dst_col.transfer != .Unspecified && !dst_needs_linear_space {
         let tr = dst_col.transfer
         let _ = transfer_from_linear(tr, 0.0)?
         if tr != .Linear {
-            for i in 0u64..src_pixels {
-                r_buf[i] = transfer_from_linear(tr, r_buf[i].to_f64())?.to_f32()
-                g_buf[i] = transfer_from_linear(tr, g_buf[i].to_f64())?.to_f32()
-                b_buf[i] = transfer_from_linear(tr, b_buf[i].to_f64())?.to_f32()
+            if src_pixels >= 4_096 && tr != .Iec6196624 {
+                let lut = TransferLut.for_from_linear(tr)?
+                for i in 0u64..src_pixels {
+                    r_buf[i] = lut.eval_log2(r_buf[i].to_f64()).to_f32()
+                    g_buf[i] = lut.eval_log2(g_buf[i].to_f64()).to_f32()
+                    b_buf[i] = lut.eval_log2(b_buf[i].to_f64()).to_f32()
+                }
+            } else {
+                for i in 0u64..src_pixels {
+                    r_buf[i] = transfer_from_linear(tr, r_buf[i].to_f64())?.to_f32()
+                    g_buf[i] = transfer_from_linear(tr, g_buf[i].to_f64())?.to_f32()
+                    b_buf[i] = transfer_from_linear(tr, b_buf[i].to_f64())?.to_f32()
+                }
             }
         }
         is_linear = false
@@ -1124,11 +2045,19 @@ pub fn convert_frame(
             }
             premul = true
         }
-        r_buf = scale_plane(r_buf.view_of(), sw, sh, dw, dh, config.luma_kernel)
-        g_buf = scale_plane(g_buf.view_of(), sw, sh, dw, dh, config.luma_kernel)
-        b_buf = scale_plane(b_buf.view_of(), sw, sh, dw, dh, config.luma_kernel)
+        let sx = sw.to_f64() / dw.to_f64()
+        let sy = sh.to_f64() / dh.to_f64()
+        let ox = 0.5 * sx - 0.5
+        let oy = 0.5 * sy - 0.5
+        let need_sx = axis_needs_resample(sw, dw, sx, ox)
+        let need_sy = axis_needs_resample(sh, dh, sy, oy)
+        let (psx, psx_b) = if need_sx { build_fixed_plan(sw, dw, sx, ox, config.luma_kernel, budget)? } else { (empty_fixed_plan(), 0u64) }
+        let (psy, _) = if need_sy { build_fixed_plan(sh, dh, sy, oy, config.luma_kernel, sub_budget(budget, psx_b)?)? } else { (empty_fixed_plan(), 0u64) }
+        r_buf = resample_plane_with_plans(r_buf.view_of(), sw, sh, dw, dh, need_sx, need_sy, psx, psy)
+        g_buf = resample_plane_with_plans(g_buf.view_of(), sw, sh, dw, dh, need_sx, need_sy, psx, psy)
+        b_buf = resample_plane_with_plans(b_buf.view_of(), sw, sh, dw, dh, need_sx, need_sy, psx, psy)
         if has_alpha {
-            a_buf = scale_plane(a_buf.view_of(), sw, sh, dw, dh, config.luma_kernel)
+            a_buf = resample_plane_with_plans(a_buf.view_of(), sw, sh, dw, dh, need_sx, need_sy, psx, psy)
         }
     }
 
@@ -1146,10 +2075,19 @@ pub fn convert_frame(
     if need_encode {
         let tr = dst_col.transfer
         let _ = transfer_from_linear(tr, 0.0)?
-        for i in 0u64..dst_pixels {
-            r_buf[i] = transfer_from_linear(tr, r_buf[i].to_f64())?.to_f32()
-            g_buf[i] = transfer_from_linear(tr, g_buf[i].to_f64())?.to_f32()
-            b_buf[i] = transfer_from_linear(tr, b_buf[i].to_f64())?.to_f32()
+        if dst_pixels >= 4_096 && tr != .Iec6196624 {
+            let lut = TransferLut.for_from_linear(tr)?
+            for i in 0u64..dst_pixels {
+                r_buf[i] = lut.eval_log2(r_buf[i].to_f64()).to_f32()
+                g_buf[i] = lut.eval_log2(g_buf[i].to_f64()).to_f32()
+                b_buf[i] = lut.eval_log2(b_buf[i].to_f64()).to_f32()
+            }
+        } else {
+            for i in 0u64..dst_pixels {
+                r_buf[i] = transfer_from_linear(tr, r_buf[i].to_f64())?.to_f32()
+                g_buf[i] = transfer_from_linear(tr, g_buf[i].to_f64())?.to_f32()
+                b_buf[i] = transfer_from_linear(tr, b_buf[i].to_f64())?.to_f32()
+            }
         }
         is_linear = false
     }
@@ -1215,21 +2153,9 @@ pub fn convert_frame(
         let stride0 = out.strides[0]
         let bps = dst_lay.bytes_per_sample.to_u64()
         let pix_bytes = dst_lay.channels.to_u64() * bps
-        if dst_lay.is_float {
-            for y in 0u64..dh {
-                let row = y * stride0
-                let srow = y * dw
-                for x in 0u64..dw {
-                    let at = row + x * pix_bytes
-                    let idx = srow + x
-                    write_sample_f32(mut out.planes[0].view_of_mut(), at, r_buf[idx])
-                    write_sample_f32(mut out.planes[0].view_of_mut(), at + 4, g_buf[idx])
-                    write_sample_f32(mut out.planes[0].view_of_mut(), at + 8, b_buf[idx])
-                    if dst_lay.has_alpha {
-                        write_sample_f32(mut out.planes[0].view_of_mut(), at + 12, a_buf[idx])
-                    }
-                }
-            }
+        if dst_lay.is_float && dst_lay.bytes_per_sample == 4 {
+            let dp0 = out.planes[0].view_of_mut()
+            pack_packed_f32_rgba(r_buf.view_of(), g_buf.view_of(), b_buf.view_of(), a_buf.view_of(), dw, dh, dst_lay.has_alpha, mut dp0, stride0)
         } else {
             let qr = quantize_plane_u16(r_buf.view_of(), dw, dh, dst_qp_l, config.dither)
             let qg = quantize_plane_u16(g_buf.view_of(), dw, dh, dst_qp_l, config.dither)
@@ -1239,6 +2165,7 @@ pub fn convert_frame(
             } else {
                 []
             }
+            let dp0 = out.planes[0].view_of_mut()
             for y in 0u64..dh {
                 let row = y * stride0
                 let srow = y * dw
@@ -1249,29 +2176,29 @@ pub fn convert_frame(
                     let gv = qg[idx]
                     let bv = qb[idx]
                     if dst_lay.order == 0 {
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at, rv, dst_lay)
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at + bps, gv, dst_lay)
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at + 2 * bps, bv, dst_lay)
+                        write_sample_u16(mut dp0, at, rv, dst_lay)
+                        write_sample_u16(mut dp0, at + bps, gv, dst_lay)
+                        write_sample_u16(mut dp0, at + 2 * bps, bv, dst_lay)
                         if dst_lay.has_alpha {
-                            write_sample_u16(mut out.planes[0].view_of_mut(), at + 3 * bps, qa[idx], dst_lay)
+                            write_sample_u16(mut dp0, at + 3 * bps, qa[idx], dst_lay)
                         }
                     } else if dst_lay.order == 1 {
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at, bv, dst_lay)
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at + bps, gv, dst_lay)
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at + 2 * bps, rv, dst_lay)
+                        write_sample_u16(mut dp0, at, bv, dst_lay)
+                        write_sample_u16(mut dp0, at + bps, gv, dst_lay)
+                        write_sample_u16(mut dp0, at + 2 * bps, rv, dst_lay)
                         if dst_lay.has_alpha {
-                            write_sample_u16(mut out.planes[0].view_of_mut(), at + 3 * bps, qa[idx], dst_lay)
+                            write_sample_u16(mut dp0, at + 3 * bps, qa[idx], dst_lay)
                         }
                     } else if dst_lay.order == 2 {
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at, qa[idx], dst_lay)
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at + bps, rv, dst_lay)
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at + 2 * bps, gv, dst_lay)
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at + 3 * bps, bv, dst_lay)
+                        write_sample_u16(mut dp0, at, qa[idx], dst_lay)
+                        write_sample_u16(mut dp0, at + bps, rv, dst_lay)
+                        write_sample_u16(mut dp0, at + 2 * bps, gv, dst_lay)
+                        write_sample_u16(mut dp0, at + 3 * bps, bv, dst_lay)
                     } else {
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at, qa[idx], dst_lay)
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at + bps, bv, dst_lay)
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at + 2 * bps, gv, dst_lay)
-                        write_sample_u16(mut out.planes[0].view_of_mut(), at + 3 * bps, rv, dst_lay)
+                        write_sample_u16(mut dp0, at, qa[idx], dst_lay)
+                        write_sample_u16(mut dp0, at + bps, bv, dst_lay)
+                        write_sample_u16(mut dp0, at + 2 * bps, gv, dst_lay)
+                        write_sample_u16(mut dp0, at + 3 * bps, rv, dst_lay)
                     }
                 }
             }
@@ -1286,24 +2213,23 @@ pub fn convert_frame(
                 pack_planar_f32(mut out.planes[3].view_of_mut(), out.strides[3], dw, dh, a_buf.view_of())
             }
         } else {
-            let qg = quantize_plane_u16(g_buf.view_of(), dw, dh, dst_qp_l, config.dither)
-            let qb = quantize_plane_u16(b_buf.view_of(), dw, dh, dst_qp_l, config.dither)
-            let qr = quantize_plane_u16(r_buf.view_of(), dw, dh, dst_qp_l, config.dither)
-            pack_planar_u16(mut out.planes[0].view_of_mut(), out.strides[0], dw, dh, qg.view_of(), dst_lay)
-            pack_planar_u16(mut out.planes[1].view_of_mut(), out.strides[1], dw, dh, qb.view_of(), dst_lay)
-            pack_planar_u16(mut out.planes[2].view_of_mut(), out.strides[2], dw, dh, qr.view_of(), dst_lay)
+            pack_quantized_planar(mut out.planes[0].view_of_mut(), out.strides[0], dw, dh, g_buf.view_of(), dst_qp_l, config.dither, dst_lay)
+            pack_quantized_planar(mut out.planes[1].view_of_mut(), out.strides[1], dw, dh, b_buf.view_of(), dst_qp_l, config.dither, dst_lay)
+            pack_quantized_planar(mut out.planes[2].view_of_mut(), out.strides[2], dw, dh, r_buf.view_of(), dst_qp_l, config.dither, dst_lay)
             if dst_lay.has_alpha {
-                let qa = quantize_plane_u16(a_buf.view_of(), dw, dh, dst_qp_a, config.dither)
-                pack_planar_u16(mut out.planes[3].view_of_mut(), out.strides[3], dw, dh, qa.view_of(), dst_lay)
+                pack_quantized_planar(mut out.planes[3].view_of_mut(), out.strides[3], dw, dh, a_buf.view_of(), dst_qp_a, config.dither, dst_lay)
             }
         }
     } else {
         // YUV output: convert RGB -> YUV, chroma-sited downsample, quantize & dither.
-        let y_out: Vec<f32> = Vec.with_capacity(dst_pixels)
-        let u_out: Vec<f32> = Vec.with_capacity(dst_pixels)
-        let v_out: Vec<f32> = Vec.with_capacity(dst_pixels)
+        let y_out: Vec<f32> = []
+        let u_out: Vec<f32> = []
+        let v_out: Vec<f32> = []
         match dst_col.space {
             .Ictcp => {
+                y_out = Vec.with_capacity(dst_pixels)
+                u_out = Vec.with_capacity(dst_pixels)
+                v_out = Vec.with_capacity(dst_pixels)
                 let variant: IctcpVariant = if dst_col.transfer == .AribStdB67 { .Hlg } else { .Pq }
                 let m_lms = ictcp_rgb_to_lms_matrix()
                 let m_ipt = ictcp_lms_to_ictcp_matrix(variant)
@@ -1320,6 +2246,9 @@ pub fn convert_frame(
                 }
             }
             .IptC2 => {
+                y_out = Vec.with_capacity(dst_pixels)
+                u_out = Vec.with_capacity(dst_pixels)
+                v_out = Vec.with_capacity(dst_pixels)
                 let m_lms = ipt_pq_c2_rgb_to_lms_matrix()
                 let m_ipt = ipt_pq_c2_lms_to_ipt_matrix()
                 for i in 0u64..dst_pixels {
@@ -1332,6 +2261,9 @@ pub fn convert_frame(
                 }
             }
             .Bt2020Cl => {
+                y_out = Vec.with_capacity(dst_pixels)
+                u_out = Vec.with_capacity(dst_pixels)
+                v_out = Vec.with_capacity(dst_pixels)
                 let use_12 = dst_col.transfer == .Bt202012 || dst_lay.bit_depth >= 12
                 for i in 0u64..dst_pixels {
                     let ycc = bt2020_cl_from_linear_rgb(Vec3 { x: r_buf[i].to_f64(), y: g_buf[i].to_f64(), z: b_buf[i].to_f64() }, use_12)
@@ -1341,29 +2273,29 @@ pub fn convert_frame(
                 }
             }
             .YCgCo => {
-                for i in 0u64..dst_pixels {
-                    let ycc = ycgco_from_rgb(Vec3 { x: r_buf[i].to_f64(), y: g_buf[i].to_f64(), z: b_buf[i].to_f64() })
-                    y_out.push(ycc.x.to_f32())
-                    u_out.push(ycc.y.to_f32())
-                    v_out.push(ycc.z.to_f32())
-                }
+                y_out = move r_buf
+                u_out = move g_buf
+                v_out = move b_buf
+                let ys = y_out.view_of_mut()
+                let us = u_out.view_of_mut()
+                let vs = v_out.view_of_mut()
+                sc_mat3_inplace_f32x8(mut ys, mut us, mut vs, dst_pixels, [0.25, 0.5, 0.25, -0.25, 0.5, -0.25, 0.5, 0.0, -0.5])
             }
             .Rgb => {
-                for i in 0u64..dst_pixels {
-                    y_out.push(r_buf[i])
-                    u_out.push(g_buf[i])
-                    v_out.push(b_buf[i])
-                }
+                y_out = move r_buf
+                u_out = move g_buf
+                v_out = move b_buf
             }
             .Unspecified | .Bt709 | .Fcc | .Bt470Bg | .Smpte170M | .Smpte240M | .Bt2020Ncl => {
                 let coeffs = LumaCoeffs.from_cicp(dst_col.space)?
                 let mat = rgb_to_ycbcr_matrix(coeffs)
-                for i in 0u64..dst_pixels {
-                    let ycc = mat.mul_vec(Vec3 { x: r_buf[i].to_f64(), y: g_buf[i].to_f64(), z: b_buf[i].to_f64() })
-                    y_out.push(ycc.x.to_f32())
-                    u_out.push(ycc.y.to_f32())
-                    v_out.push(ycc.z.to_f32())
-                }
+                y_out = move r_buf
+                u_out = move g_buf
+                v_out = move b_buf
+                let ys = y_out.view_of_mut()
+                let us = u_out.view_of_mut()
+                let vs = v_out.view_of_mut()
+                sc_mat3_inplace_f32x8(mut ys, mut us, mut vs, dst_pixels, mat.m)
             }
             .YCgCoRe | .YCgCoRo | .Smpte2085 | .ChromaDerivedNcl | .ChromaDerivedCl | .Unknown { .. } => fail .Unsupported
         }
@@ -1373,25 +2305,28 @@ pub fn convert_frame(
         let siting = chroma_siting_offset(dst_col.chroma_location, dst_lay.sub_x, dst_lay.sub_y)
         let sx = dst_lay.sub_x.to_f64()
         let sy = dst_lay.sub_y.to_f64()
-        let u_sub = resample_plane(u_out.view_of(), dw, dh, cw, ch, sx, siting.0, sy, siting.1, config.chroma_kernel)
-        let v_sub = resample_plane(v_out.view_of(), dw, dh, cw, ch, sx, siting.0, sy, siting.1, config.chroma_kernel)
+        let need_dx = axis_needs_resample(dw, cw, sx, siting.0)
+        let need_dy = axis_needs_resample(dh, ch, sy, siting.1)
+        let (pdx, pdx_b) = if need_dx { build_fixed_plan(dw, cw, sx, siting.0, config.chroma_kernel, budget)? } else { (empty_fixed_plan(), 0u64) }
+        let (pdy, _) = if need_dy { build_fixed_plan(dh, ch, sy, siting.1, config.chroma_kernel, sub_budget(budget, pdx_b)?)? } else { (empty_fixed_plan(), 0u64) }
+        let u_sub = if !need_dx && !need_dy { move u_out } else { resample_plane_with_plans(u_out.view_of(), dw, dh, cw, ch, need_dx, need_dy, pdx, pdy) }
+        let v_sub = if !need_dx && !need_dy { move v_out } else { resample_plane_with_plans(v_out.view_of(), dw, dh, cw, ch, need_dx, need_dy, pdx, pdy) }
 
-        let qy = quantize_plane_u16(y_out.view_of(), dw, dh, dst_qp_l, config.dither)
-        let qu = quantize_plane_u16(u_sub.view_of(), cw, ch, dst_qp_c, config.dither)
-        let qv = quantize_plane_u16(v_sub.view_of(), cw, ch, dst_qp_c, config.dither)
-        pack_planar_u16(mut out.planes[0].view_of_mut(), out.strides[0], dw, dh, qy.view_of(), dst_lay)
+        pack_quantized_planar(mut out.planes[0].view_of_mut(), out.strides[0], dw, dh, y_out.view_of(), dst_qp_l, config.dither, dst_lay)
 
         if dst_lay.packing == .Planar {
-            pack_planar_u16(mut out.planes[1].view_of_mut(), out.strides[1], cw, ch, qu.view_of(), dst_lay)
-            pack_planar_u16(mut out.planes[2].view_of_mut(), out.strides[2], cw, ch, qv.view_of(), dst_lay)
+            pack_quantized_planar(mut out.planes[1].view_of_mut(), out.strides[1], cw, ch, u_sub.view_of(), dst_qp_c, config.dither, dst_lay)
+            pack_quantized_planar(mut out.planes[2].view_of_mut(), out.strides[2], cw, ch, v_sub.view_of(), dst_qp_c, config.dither, dst_lay)
             if dst_lay.has_alpha {
-                let qa = quantize_plane_u16(a_buf.view_of(), dw, dh, dst_qp_a, config.dither)
-                pack_planar_u16(mut out.planes[3].view_of_mut(), out.strides[3], dw, dh, qa.view_of(), dst_lay)
+                pack_quantized_planar(mut out.planes[3].view_of_mut(), out.strides[3], dw, dh, a_buf.view_of(), dst_qp_a, config.dither, dst_lay)
             }
         } else {
+            let qu = quantize_plane_u16(u_sub.view_of(), cw, ch, dst_qp_c, config.dither)
+            let qv = quantize_plane_u16(v_sub.view_of(), cw, ch, dst_qp_c, config.dither)
             let stride1 = out.strides[1]
             let bps = dst_lay.bytes_per_sample.to_u64()
             let swap = dst_lay.order == 1
+            let dp1 = out.planes[1].view_of_mut()
             for y in 0u64..ch {
                 let row = y * stride1
                 let srow = y * cw
@@ -1400,11 +2335,11 @@ pub fn convert_frame(
                     let uv = qu[srow + x]
                     let vv = qv[srow + x]
                     if swap {
-                        write_sample_u16(mut out.planes[1].view_of_mut(), at, vv, dst_lay)
-                        write_sample_u16(mut out.planes[1].view_of_mut(), at + bps, uv, dst_lay)
+                        write_sample_u16(mut dp1, at, vv, dst_lay)
+                        write_sample_u16(mut dp1, at + bps, uv, dst_lay)
                     } else {
-                        write_sample_u16(mut out.planes[1].view_of_mut(), at, uv, dst_lay)
-                        write_sample_u16(mut out.planes[1].view_of_mut(), at + bps, vv, dst_lay)
+                        write_sample_u16(mut dp1, at, uv, dst_lay)
+                        write_sample_u16(mut dp1, at + bps, vv, dst_lay)
                     }
                 }
             }
