@@ -1,0 +1,333 @@
+/// AV2 v1.0.0 §8.2 multisymbol entropy decoder (with `Prob_Inc` scaling and PARA CDF adaptation)
+/// and §6.17 / §7.5 / §8.2.4 flat CDF arena (`CdfState`) with init, copy, blend, and tile averaging.
+///
+/// Unlike AV1's `media.bitstream.SymbolDecoder`, AV2 v1.0.0 uses:
+/// - `read_bool`: `cur = SymbolRange >> 1` (no `EC_MIN_PROB` offset, `SymbolRange` unchanged).
+/// - `read_symbol`: `pp = ((f >> 7) << 4) + Prob_Inc[N - 2][sym]`,
+///   `cur = (((SymbolRange >> 8) * pp) >> 7) << 3` (`N in 2..=8`).
+/// - `cdf[N - 1]`: PARA adaptation-rate index into `Para_Adjustment_List[125][3]`.
+/// - `cdf[N]`: symbol usage counter (`0..=32`).
+namespace media.video.av2
+
+priv const CDF_PROB_TOP: u32 = 32_768
+
+/// AV2 v1.0.0 §8.2 multisymbol range decoder state over a borrowed tile slice.
+@derive(Copy, Eq, Show)
+pub struct SymbolDecoder {
+    priv value: u32
+    priv range: u32
+    priv max_bits: i64
+    priv bit_pos: u64
+    priv disable_cdf_update: bool
+    priv symbol_count: u64
+}
+
+priv fn sym_read_bits(data: [u8], mut bit_pos: u64, count: u8) -> u32 fails { media.core.Error } {
+    if count == 0 { return 0 }
+    let total = data.len() * 8
+    let need = count.to_u64()
+    if bit_pos > total || need > total - bit_pos { fail .Truncated }
+    let acc: u32 = 0
+    for _ in 0..need {
+        let byte_idx = bit_pos >> 3
+        let shift = 7u64 - (bit_pos & 7u64)
+        let bit = ((data[byte_idx].to_u64() >> shift) & 1u64).to_u32()
+        acc = (acc << 1) | bit
+        bit_pos += 1
+    }
+    acc
+}
+
+priv fn sym_bit_at(data: [u8], bit_pos: u64) -> u8 {
+    let byte_idx = bit_pos >> 3
+    let shift = 7u64 - (bit_pos & 7u64)
+    ((data[byte_idx].to_u64() >> shift) & 1u64).to_u8()
+}
+
+/// Initializes an AV2 §8.2.2 symbol decoder over `data` (length `sz`).
+pub fn SymbolDecoder.from_bytes(data: [u8], disable_cdf_update: bool) -> SymbolDecoder fails { media.core.Error } {
+    if data.is_empty() { fail .Truncated }
+    if data.len() > std.u64.MAX / 8 { fail .LimitExceeded }
+    let total_bits = data.len() * 8
+    let num_bits: u8 = if total_bits < 15 { total_bits.to_u8() } else { 15 }
+    let bit_pos: u64 = 0
+    let buf = sym_read_bits(data, mut bit_pos, num_bits)?
+    let padded = buf << (15 - num_bits.to_u32())
+    SymbolDecoder {
+        value: 0x7FFFu32 ^ padded
+        range: 32_768
+        max_bits: total_bits.to_i64() - 15
+        bit_pos
+        disable_cdf_update
+        symbol_count: 0
+    }
+}
+
+/// Current `SymbolMaxBits` remaining (may drop to `-14` during trailing zero padding).
+pub fn SymbolDecoder.max_bits(d: SymbolDecoder) -> i64 { d.max_bits }
+
+/// Number of symbols / literal bits decoded so far (`FrameSymbolCount` increment).
+pub fn SymbolDecoder.symbol_count(d: SymbolDecoder) -> u64 { d.symbol_count }
+
+/// Decodes one equiprobable boolean per AV2 §8.2.3.
+pub fn SymbolDecoder.read_bool(mut d: SymbolDecoder, data: [u8]) -> bool fails { media.core.Error } {
+    if d.max_bits <= -15 { fail .Truncated }
+    let cur = d.range >> 1
+    let sym = d.value < cur
+    if !sym {
+        d.value -= cur
+    }
+    let num_bits: u8 = if d.max_bits <= 0 { 0 } else { 1 }
+    let new_data = sym_read_bits(data, mut d.bit_pos, num_bits)?
+    d.value = (d.value << 1) | (new_data ^ 1u32)
+    d.max_bits -= 1
+    sym
+}
+
+/// Decodes an unsigned `n`-bit (`0..=32`) literal per AV2 §8.2.5 (`L(n)`).
+pub fn SymbolDecoder.read_literal(mut d: SymbolDecoder, data: [u8], n: u8) -> u32 fails { media.core.Error } {
+    if n > 32 { fail .InvalidArgument }
+    d.symbol_count += n.to_u64()
+    let x: u32 = 0
+    for _ in 0..n {
+        let b = if d.read_bool(data)? { 1u32 } else { 0u32 }
+        x = (x << 1) | b
+    }
+    x
+}
+
+/// Decodes an unsigned arithmetic-coded non-symmetric integer `NS(n)` in `0..n` (§4.11.13).
+pub fn SymbolDecoder.read_ns(mut d: SymbolDecoder, data: [u8], n: u32) -> u32 fails { media.core.Error } {
+    if n == 0 { fail .InvalidArgument }
+    if n == 1 { return 0 }
+    let nu = n.to_u64()
+    let w = floor_log2_u64(nu) + 1
+    let m = (1u64 << w) - nu
+    let v = d.read_literal(data, (w - 1).to_u8())?.to_u64()
+    if v < m { return v.to_u32() }
+    let extra = d.read_literal(data, 1)?.to_u64()
+    ((v << 1) - m + extra).to_u32()
+}
+
+/// Decodes one adaptive symbol `0..N` using `cdf[0..N+1]` per AV2 §8.2.6 (`S`).
+pub fn SymbolDecoder.read_symbol(
+    mut d: SymbolDecoder,
+    data: [u8],
+    mut cdf: [u16],
+) -> u32 fails { media.core.Error } {
+    if d.max_bits <= -15 { fail .Truncated }
+    if cdf.len() < 3 || cdf.len() > 9 { fail .InvalidArgument }
+    let n = cdf.len() - 1
+    d.symbol_count += 1
+    let cur = d.range
+    let prev = d.range
+    let sym: u64 = 0
+    let prob_row = (n - 2) * 8
+    loop {
+        prev = cur
+        if sym == n - 1 {
+            cur = 0
+        } else {
+            let cval = cdf[sym].to_u32()
+            let f = if cval >= CDF_PROB_TOP { 0u32 } else { CDF_PROB_TOP - cval }
+            let pp = ((f >> EC_PROB_SHIFT) << 4) + TBL_PROB_INC[prob_row + sym].to_u32()
+            cur = (((d.range >> 8) * pp) >> 7) << 3
+        }
+        if d.value >= cur { break }
+        if sym + 1 >= n { break }
+        sym += 1
+    }
+    if prev <= cur { fail .Malformed }
+    let new_range = prev - cur
+    let new_value = d.value - cur
+    let bits = (15 - floor_log2_u64(new_range.to_u64())).to_u32()
+    d.range = new_range << bits
+    let num_bits_u32 = if d.max_bits <= 0 {
+        0u32
+    } else if d.max_bits.to_u64() < bits.to_u64() {
+        d.max_bits.to_u32()
+    } else {
+        bits
+    }
+    let new_data = sym_read_bits(data, mut d.bit_pos, num_bits_u32.to_u8())?
+    let padded_data = new_data << (bits - num_bits_u32)
+    let mask = if bits == 0 { 0u32 } else { (1u32 << bits) - 1 }
+    d.value = (new_value << bits) | (padded_data ^ mask)
+    d.max_bits -= bits.to_i64()
+
+    if !d.disable_cdf_update {
+        update_cdf_para(mut cdf, sym)
+    }
+    sym.to_u32()
+}
+
+/// Applies the AV2 §8.2.6 PARA CDF adaptation step to `cdf[0..N+1]` after decoding `sym`.
+priv fn update_cdf_para(mut cdf: [u16], sym: u64) {
+    let n = cdf.len() - 1
+    let count = cdf[n].to_u32()
+    let time_interval: u64 = if count > 31 { 2 } else if count > 15 { 1 } else { 0 }
+    let para_idx = cdf[n - 1].to_u64()
+    let adj: i32 = if para_idx < NUM_PARA_COMBINATIONS {
+        TBL_PARA_ADJUSTMENT_LIST[para_idx * NUM_PARA_INTERVALS + time_interval].to_i32()
+    } else {
+        0
+    }
+    let log_n = min_i32(floor_log2_u64(n).to_i32(), 2)
+    let rate_i = max_i32(0, 3 + time_interval.to_i32() + log_n + adj)
+    let rate = rate_i.to_u32()
+    for i in 0..(n - 1) {
+        let cur = cdf[i].to_u32()
+        if i < sym {
+            cdf[i] = (cur - (cur >> rate)).to_u16()
+        } else if cur < CDF_PROB_TOP {
+            cdf[i] = (cur + ((CDF_PROB_TOP - cur) >> rate)).to_u16()
+        } else {
+            cdf[i] = CDF_PROB_TOP.to_u16()
+        }
+    }
+    if count < 32 {
+        cdf[n] = (count + 1).to_u16()
+    }
+}
+
+/// Validates the AV2 §8.2.4 tile terminator bits (`trailingBitPosition` == 1, trailing zeros after).
+pub fn SymbolDecoder.exit_symbol(d: SymbolDecoder, data: [u8]) fails { media.core.Error } {
+    if d.max_bits < -14 { fail .Truncated }
+    let extra_bits = if d.max_bits > 0 { d.max_bits.to_u64() } else { 0u64 }
+    let total_bits = data.len() * 8
+    if d.bit_pos > total_bits || extra_bits > total_bits - d.bit_pos { fail .Truncated }
+    let padding_end = d.bit_pos + extra_bits
+    let window = d.max_bits + 15
+    let back = if window < 15 { window.to_u64() } else { 15u64 }
+    if back > d.bit_pos { fail .Malformed }
+    let trailing_pos = d.bit_pos - back
+    if trailing_pos >= padding_end { fail .Truncated }
+    if sym_bit_at(data, trailing_pos) != 1 { fail .Malformed }
+    for pos in (trailing_pos + 1)..padding_end {
+        if sym_bit_at(data, pos) != 0 { fail .Malformed }
+    }
+}
+
+/// Flat arena holding all 179 AV2 v1.0.0 CDF arrays (`CDF_TOTAL_LEN = 9495` `u16` entries).
+pub struct CdfState {
+    priv data: Vec<u16> = []
+}
+
+/// Creates an empty (uninitialized) `CdfState` (0 bytes allocated until populated).
+pub fn CdfState.empty() -> CdfState { CdfState {} }
+
+/// Ensures `data` has length `CDF_TOTAL_LEN`.
+priv fn cdf_ensure_len(mut s: CdfState) {
+    if s.data.len() != CDF_TOTAL_LEN {
+        s.data = Vec.filled<u16>(CDF_TOTAL_LEN, 0)
+    }
+}
+
+/// Clones `s` into an independent `CdfState`.
+priv fn cdf_clone(s: CdfState) -> CdfState {
+    if s.data.is_empty() { return CdfState {} }
+    CdfState { data: s.data.clone() }
+}
+
+/// Copies all CDF entries from `src` into `dst`.
+priv fn cdf_copy_from(mut dst: CdfState, src: CdfState) fails { media.core.Error } {
+    if src.data.len() != CDF_TOTAL_LEN { fail .Malformed }
+    cdf_ensure_len(mut dst)
+    dst.data.items.copy_from_slice(0, src.data, 0, CDF_TOTAL_LEN)
+}
+
+/// AV2 §6.17 `init_non_coeff_cdfs()` (respecting `reduced_tx_part_set`).
+priv fn cdf_init_non_coeff(mut dst: CdfState, tc: TableCache, reduced_tx_part_set: bool) fails { media.core.Error } {
+    if tc.cdfs.len() < CDF_BLOB_COEFF_OFF { fail .Malformed }
+    cdf_ensure_len(mut dst)
+    dst.data.items.copy_from_slice(0, tc.cdfs, 0, CDF_NON_COEFF_LEN)
+    if reduced_tx_part_set {
+        dst.data.items.copy_from_slice(CDF_TX_PART_OFF, tc.cdfs, CDF_BLOB_REDUCED_OFF, CDF_TX_PART_LEN)
+    }
+}
+
+/// AV2 §6.17 `init_coeff_cdfs()` for `base_q_idx` (`<=90 -> 0`, `<=140 -> 1`, `<=190 -> 2`, else `3`).
+priv fn cdf_init_coeff(mut dst: CdfState, tc: TableCache, base_q_idx: i32) fails { media.core.Error } {
+    let q_ctx: u64 = if base_q_idx <= 90 { 0 } else if base_q_idx <= 140 { 1 } else if base_q_idx <= 190 { 2 } else { 3 }
+    let src_off = CDF_BLOB_COEFF_OFF + q_ctx * CDF_COEFF_LEN
+    if tc.cdfs.len() < src_off + CDF_COEFF_LEN { fail .Malformed }
+    cdf_ensure_len(mut dst)
+    dst.data.items.copy_from_slice(CDF_NON_COEFF_LEN, tc.cdfs, src_off, CDF_COEFF_LEN)
+}
+
+/// AV2 §6.17 `blend_cdfs()`: blends `saved` into `dst` with weight `1/8` (`saved`) + `7/8` (`dst`).
+priv fn cdf_blend_from(mut dst: CdfState, saved: CdfState) fails { media.core.Error } {
+    if dst.data.len() != CDF_TOTAL_LEN || saved.data.len() != CDF_TOTAL_LEN { fail .Malformed }
+    for d in 0..CDF_DESC_COUNT {
+        let base = CDF_DESC[d * 3].to_u64()
+        let count = CDF_DESC[d * 3 + 1].to_u64()
+        let stride = CDF_DESC[d * 3 + 2].to_u64()
+        let n_probs = stride - 2
+        for k in 0..count {
+            let off = base + k * stride
+            for i in 0..n_probs {
+                let s_inv = CDF_PROB_TOP - saved.data[off + i].to_u32()
+                let c_inv = CDF_PROB_TOP - dst.data[off + i].to_u32()
+                dst.data[off + i] = (CDF_PROB_TOP - ((s_inv + 7 * c_inv + 4) >> 3)).to_u16()
+            }
+            let i2 = off + stride - 1
+            dst.data[i2] = ((saved.data[i2].to_u32() + 7 * dst.data[i2].to_u32() + 4) >> 3).to_u16()
+        }
+    }
+}
+
+/// AV2 §8.2.4 `avg_cdf()`: accumulates `tile_cdf` into `dst` across `1 << num_log2` tiles.
+priv fn cdf_avg_from(mut dst: CdfState, tile_cdf: CdfState, tile_num: u64, num_log2: u32) fails { media.core.Error } {
+    if tile_cdf.data.len() != CDF_TOTAL_LEN { fail .Malformed }
+    cdf_ensure_len(mut dst)
+    for d in 0..CDF_DESC_COUNT {
+        let base = CDF_DESC[d * 3].to_u64()
+        let count = CDF_DESC[d * 3 + 1].to_u64()
+        let stride = CDF_DESC[d * 3 + 2].to_u64()
+        let n_probs = stride - 2
+        for k in 0..count {
+            let off = base + k * stride
+            if tile_num == 0 {
+                for i in 0..n_probs {
+                    dst.data[off + i] = CDF_PROB_TOP.to_u16()
+                }
+                dst.data[off + stride - 2] = tile_cdf.data[off + stride - 2]
+                dst.data[off + stride - 1] = 0
+            }
+            for i in 0..n_probs {
+                let t_inv = CDF_PROB_TOP - tile_cdf.data[off + i].to_u32()
+                let cur = dst.data[off + i].to_u32()
+                let delta = t_inv >> num_log2
+                dst.data[off + i] = (if cur > delta { cur - delta } else { 0u32 }).to_u16()
+            }
+            let i2 = off + stride - 1
+            dst.data[i2] = (dst.data[i2].to_u32() + (tile_cdf.data[i2].to_u32() >> num_log2)).to_u16()
+        }
+    }
+}
+
+/// AV2 §7.5 `frame_end_update_cdf()`: copies `saved` into `dst` and scales each counter by `3/4`.
+priv fn cdf_frame_end_update_from(mut dst: CdfState, saved: CdfState) fails { media.core.Error } {
+    cdf_copy_from(mut dst, saved)?
+    for d in 0..CDF_DESC_COUNT {
+        let base = CDF_DESC[d * 3].to_u64()
+        let count = CDF_DESC[d * 3 + 1].to_u64()
+        let stride = CDF_DESC[d * 3 + 2].to_u64()
+        for k in 0..count {
+            let i2 = base + k * stride + stride - 1
+            dst.data[i2] = ((3 * dst.data[i2].to_u32()) >> 2).to_u16()
+        }
+    }
+}
+
+/// Reads one symbol from `state.data[off..off + stride]`.
+priv fn read_cdf_sym(
+    mut d: SymbolDecoder,
+    bytes: [u8],
+    mut state: CdfState,
+    off: u64,
+    stride: u64,
+) -> u32 fails { media.core.Error } {
+    let sl = state.data.items.slice_mut(off, off + stride)
+    d.read_symbol(bytes, mut sl)?
+}

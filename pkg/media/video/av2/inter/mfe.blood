@@ -1,0 +1,856 @@
+/// AV2 v1.0.0 §7.9 motion field estimation, §7.10 TIP motion field setup,
+/// and §7.22 motion field motion vector storage.
+namespace media.video.av2
+
+priv const TIP_DIRS: [i64; 10] = [-1, 0, 0, -1, 1, 0, 0, 1, 0, 0]
+priv const WEIGHT_DIV_MULT: [i64; 6] = [0, 65536, 32768, 21845, 16384, 13107]
+
+priv fn compression_mv(v: i32) -> i16 {
+    let a = abs_i32(v)
+    let sl2 = max_i32(0, get_msb_i64(a.to_i64()) - 4)
+    let c = (a >> sl2) + (sl2 << 4)
+    (if v < 0 { -c } else { c }).to_i16()
+}
+
+priv fn uncompression_mv(v: i16) -> i32 {
+    let vi = v.to_i32()
+    let c = abs_i32(vi)
+    let sl2 = max_i32(0, (c >> 4) - 1)
+    let a = (c - (sl2 << 4)) << sl2
+    if vi < 0 { -a } else { a }
+}
+
+priv fn to_fullmv(mv: i32) -> i32 {
+    (mv + 3 + (if mv >= 0 { 1 } else { 0 })) >> 3
+}
+
+priv fn get_mv_projection(mv: (i32, i32), num: i32, den: i32) -> (i32, i32) {
+    let cd = min_i32(MAX_FRAME_DISTANCE, max_i32(0, den)).to_u64()
+    let cn = clip3(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE, num).to_i64()
+    let dm = DIV_MULT[cd]
+    let r0 = clip3(MV_LOW + 1, MV_UPP - 1, round2_signed(mv.0.to_i64() * cn * dm, 14).to_i32())
+    let r1 = clip3(MV_LOW + 1, MV_UPP - 1, round2_signed(mv.1.to_i64() * cn * dm, 14).to_i32())
+    (r0, r1)
+}
+
+priv fn get_mv_projection_clamp(mv: (i32, i32), num: i32, den: i32) -> (i32, i32) {
+    let p = get_mv_projection(mv, num, den)
+    (clip3(-REFMVS_LIMIT, REFMVS_LIMIT, p.0), clip3(-REFMVS_LIMIT, REFMVS_LIMIT, p.1))
+}
+
+priv fn get_tmvp_shift(fh: FrameHeader) -> i64 {
+    if fh.sb_size == BLOCK_64X64 || fh.proj_step == 1 { 3 } else { 4 }
+}
+
+priv fn tmvp_avail(fh: FrameHeader, base8: i64, loc8: i64, max8: i64) -> bool {
+    if loc8 >= max8 { return false }
+    let sh = get_tmvp_shift(fh)
+    (base8 >> sh) == (loc8 >> sh)
+}
+
+priv fn calc_avg(n: i64, d: i64) -> i32 {
+    if d == 1 { n.to_i32() }
+    else if d == 2 { round2_signed(n, 1).to_i32() }
+    else if d == 3 { round2_signed(n * 85, 8).to_i32() }
+    else { round2_signed(n, 2).to_i32() }
+}
+
+priv fn get_sampled_position(fh: FrameHeader, x8: i64, y8: i64, dst_sign: i64, pmv: (i32, i32)) -> (bool, i64, i64) {
+    let w8 = (fh.mi_cols >> 1).to_i64()
+    let h8 = (fh.mi_rows >> 1).to_i64()
+    let d0 = pmv.0.to_i64()
+    let d1 = pmv.1.to_i64()
+    let oy = if d0 >= 0 { d0 >> 6 } else { -((-d0) >> 6) }
+    let ox = if d1 >= 0 { d1 >> 6 } else { -((-d1) >> 6) }
+    let py = y8 + dst_sign * oy
+    let px = x8 + dst_sign * ox
+    let ok = py >= 0 && py < h8 && px >= 0 && px < w8
+    if fh.proj_step == 2 {
+        px -= px & 1
+        py -= py & 1
+    }
+    (ok, px, py)
+}
+
+priv fn check_block_position(fh: FrameHeader, ok: bool, pos_x8: i64, pos_y8: i64, base_x8: i64, base_y8: i64) -> bool {
+    if !ok { return false }
+    let sh = get_tmvp_shift(fh)
+    let sb_off = 1i64 << sh
+    let max_x = if fh.proj_step > 1 { sb_off } else { sb_off >> 1 }
+    let by = (base_y8 >> sh) << sh
+    let bx = (base_x8 >> sh) << sh
+    pos_y8 >= by && pos_y8 < by + sb_off && pos_x8 >= bx - max_x && pos_x8 < bx + sb_off + max_x
+}
+
+priv fn is_ref_mf_eligible_type(slot: RefSlot) -> bool {
+    slot.valid && slot.frame_type != FRAME_INTRA_ONLY && slot.frame_type != FRAME_KEY
+}
+
+priv fn is_ref_mf_eligible_size(fh: FrameHeader, slot: RefSlot) -> bool {
+    slot.valid && slot.frame_width == fh.frame_width && slot.frame_height == fh.frame_height
+}
+
+priv fn is_ref_mf_eligible(fh: FrameHeader, slot: RefSlot) -> bool {
+    is_ref_mf_eligible_type(slot) && is_ref_mf_eligible_size(fh, slot)
+}
+
+priv fn is_ref_overlay(fh: FrameHeader, ctx: XLayerContext, rf: u64) -> bool {
+    let slot = ctx.refs[fh.ref_frame_idx[rf].to_u64()]
+    for i in 0..slot.num_total_refs {
+        if slot.saved_order_hints[i] == slot.order_hint { return true }
+    }
+    false
+}
+
+priv fn mfe_topo_sort(
+    fh: FrameHeader,
+    ctx: XLayerContext,
+    rf: u64,
+    mut visited: [bool; 7],
+    mut depth: [i32; 7],
+    mut stack: [u64; 7],
+    mut cnt: u64,
+) {
+    if visited[rf] { return }
+    visited[rf] = true
+    let slot = ctx.refs[fh.ref_frame_idx[rf].to_u64()]
+    if slot.frame_type == FRAME_INTER {
+        for i in 0..slot.num_total_refs {
+            let soh = slot.saved_order_hints[i]
+            if soh != RESTRICTED_OH {
+                for j in 0..fh.num_total_refs {
+                    if fh.order_hints[j] == soh && !is_ref_overlay(fh, ctx, j) {
+                        mfe_topo_sort(fh, ctx, j, mut visited, mut depth, mut stack, mut cnt)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    depth[rf] = cnt.to_i32()
+    stack[cnt] = rf
+    cnt += 1
+}
+
+priv fn get_tip_offsets(fh: FrameHeader, fw: FrameWork) -> (i32, i32, i32) {
+    let cp = fw.closest_past.to_u64()
+    let cf = fw.closest_future.to_u64()
+    let ro = if fh.num_future_refs > 0 && fh.num_past_refs > 0 {
+        get_relative_dist(fh.order_hints[cf], fh.order_hints[cp])
+    } else {
+        get_relative_dist(fh.order_hints[cp], fh.order_hints[cf])
+    }
+    let po = get_relative_dist(fh.order_hint, fh.order_hints[cp])
+    let fo = get_relative_dist(fh.order_hint, fh.order_hints[cf])
+    (min_i32(ro, MAX_FRAME_DISTANCE), po, fo)
+}
+
+priv fn get_tip_cand(fh: FrameHeader, fw: FrameWork, cand_row_in: u64, cand_col_in: u64) -> ((i32, i32), (i32, i32)) {
+    let idx0 = cand_row_in * fw.mi_cols + cand_col_in
+    let br = fw.mi_row_base[idx0].to_u64()
+    let bc = fw.mi_col_base[idx0].to_u64()
+    let sh = 1u64 + fw.tip_sizes_16x16[idx0].to_u64()
+    let cr = br + (((cand_row_in - br) >> sh) << sh)
+    let cc = bc + (((cand_col_in - bc) >> sh) << sh)
+    let w8 = fh.mi_cols >> 1
+    let h8 = fh.mi_rows >> 1
+    let rx8 = min_u64(w8 - 1, cc >> 1)
+    let ry8 = min_u64(h8 - 1, cr >> 1)
+    let m0 = (0i32, 0i32)
+    let m1 = (0i32, 0i32)
+    if fw.motion_field_valid.len() == h8 * w8 && fw.motion_field_valid[ry8 * w8 + rx8] != 0 {
+        let offs = get_tip_offsets(fh, fw)
+        let mfv = (fw.motion_field_mvs[(ry8 * w8 + rx8) * 2], fw.motion_field_mvs[(ry8 * w8 + rx8) * 2 + 1])
+        m0 = get_mv_projection(mfv, offs.1, offs.0)
+        m1 = get_mv_projection(mfv, offs.2, offs.0)
+    }
+    let ci = (cr * fw.mi_cols + cc) * 4
+    let dr = fw.mvs[ci]
+    let dc = fw.mvs[ci + 1]
+    (
+        (clip3(MV_LOW + 1, MV_UPP - 1, m0.0 + dr), clip3(MV_LOW + 1, MV_UPP - 1, m0.1 + dc)),
+        (clip3(MV_LOW + 1, MV_UPP - 1, m1.0 + dr), clip3(MV_LOW + 1, MV_UPP - 1, m1.1 + dc)),
+    )
+}
+
+priv fn get_motion_field_mv(fh: FrameHeader, fw: FrameWork, dst: u64, y8: u64, x8: u64) -> (i32, i32) {
+    let w8 = fh.mi_cols >> 1
+    let h8 = fh.mi_rows >> 1
+    let n8 = h8 * w8
+    let p = y8 * w8 + x8
+    if fw.traj_valid.len() == 7 * n8 && fw.traj_valid[dst * n8 + p] != 0 {
+        let ti = (dst * n8 + p) * 2
+        return (fw.traj_mv[ti], fw.traj_mv[ti + 1])
+    }
+    let mv = (fw.motion_field_mvs[p * 2], fw.motion_field_mvs[p * 2 + 1])
+    let ro = fw.motion_field_offset[p]
+    let r2d = get_relative_dist(fh.order_hint, fh.order_hints[dst])
+    get_mv_projection(mv, r2d, ro)
+}
+
+priv fn get_sub_block_warp_mv(fh: FrameHeader, wp: [i32; 6], plane: u64, x: i64, y: i64, w: i64, h: i64, rnd: bool) -> (i32, i32) {
+    let sx = if plane == 0 { 0i64 } else { fh.subsampling_x.to_i64() }
+    let sy = if plane == 0 { 0i64 } else { fh.subsampling_y.to_i64() }
+    let src_x = (x + (w >> 1)) << sx
+    let src_y = (y + (h >> 1)) << sy
+    let dst_x = wp[2].to_i64() * src_x + wp[3].to_i64() * src_y + wp[0].to_i64()
+    let dst_y = wp[4].to_i64() * src_x + wp[5].to_i64() * src_y + wp[1].to_i64()
+    let dy = dst_y - (src_y << WARPEDMODEL_PREC_BITS.to_i64())
+    let dx = dst_x - (src_x << WARPEDMODEL_PREC_BITS.to_i64())
+    let sh = (WARPEDMODEL_PREC_BITS - 3)
+    let r0 = if rnd { round2_signed(dy, sh.to_u32()).to_i32() } else { (dy >> sh.to_i64()).to_i32() }
+    let r1 = if rnd { round2_signed(dx, sh.to_u32()).to_i32() } else { (dx >> sh.to_i64()).to_i32() }
+    (clip3(MV_LOW + 1, MV_UPP - 1, r0), clip3(MV_LOW + 1, MV_UPP - 1, r1))
+}
+
+priv fn check_traj_intersect(
+    fh: FrameHeader,
+    mut fw: FrameWork,
+    src_f: u64,
+    x8: u64,
+    y8: u64,
+    end_f: i32,
+    mv: (i32, i32),
+    mut traj_pos_v: Vec<u8>,
+    mut traj_pos_y: Vec<u16>,
+    mut traj_pos_x: Vec<u16>,
+) {
+    if end_f == REF_NONE { return }
+    let ef = end_f.to_u64()
+    let w8 = fh.mi_cols >> 1
+    let h8 = fh.mi_rows >> 1
+    let n8 = h8 * w8
+    let sh = get_tmvp_shift(fh)
+    let p_cur = y8 * w8 + x8
+    for k in 0u64..3 {
+        let tpi = (k * 7 + src_f) * n8 + p_cur
+        if traj_pos_v[tpi] != 0 {
+            let ty8 = traj_pos_y[tpi].to_u64()
+            let tx8 = traj_pos_x[tpi].to_u64()
+            let ep = ef * n8 + ty8 * w8 + tx8
+            if fw.traj_valid[ep] == 0 {
+                let sp = (src_f * n8 + ty8 * w8 + tx8) * 2
+                let nm0 = clip3(-REFMVS_LIMIT, REFMVS_LIMIT, fw.traj_mv[sp] + mv.0)
+                let nm1 = clip3(-REFMVS_LIMIT, REFMVS_LIMIT, fw.traj_mv[sp + 1] + mv.1)
+                fw.traj_mv[ep * 2] = nm0
+                fw.traj_mv[ep * 2 + 1] = nm1
+                fw.traj_valid[ep] = 1
+                let sv = get_sampled_position(fh, tx8.to_i64(), ty8.to_i64(), 1, (nm0, nm1))
+                if check_block_position(fh, sv.0, sv.1, sv.2, tx8.to_i64(), ty8.to_i64()) {
+                    let ni = (k * 7 + ef) * n8 + sv.2.to_u64() * w8 + sv.1.to_u64()
+                    traj_pos_y[ni] = ty8.to_u16()
+                    traj_pos_x[ni] = tx8.to_u16()
+                    traj_pos_v[ni] = 1
+                }
+            }
+        }
+    }
+    let sv0 = get_sampled_position(fh, x8.to_i64(), y8.to_i64(), 1, mv)
+    if !sv0.0 { return }
+    let ex8 = sv0.1.to_u64()
+    let ey8 = sv0.2.to_u64()
+    for k in 0u64..3 {
+        let tpi = (k * 7 + ef) * n8 + ey8 * w8 + ex8
+        if traj_pos_v[tpi] != 0 {
+            let ty8 = traj_pos_y[tpi].to_u64()
+            let tx8 = traj_pos_x[tpi].to_u64()
+            let sp = src_f * n8 + ty8 * w8 + tx8
+            if check_block_position(fh, true, x8.to_i64(), y8.to_i64(), tx8.to_i64(), ty8.to_i64()) && fw.traj_valid[sp] == 0 {
+                let ep = (ef * n8 + ty8 * w8 + tx8) * 2
+                let nm0 = clip3(-REFMVS_LIMIT, REFMVS_LIMIT, fw.traj_mv[ep] - mv.0)
+                let nm1 = clip3(-REFMVS_LIMIT, REFMVS_LIMIT, fw.traj_mv[ep + 1] - mv.1)
+                fw.traj_mv[sp * 2] = nm0
+                fw.traj_mv[sp * 2 + 1] = nm1
+                fw.traj_valid[sp] = 1
+                let sv = get_sampled_position(fh, tx8.to_i64(), ty8.to_i64(), 1, (nm0, nm1))
+                if check_block_position(fh, sv.0, sv.1, sv.2, tx8.to_i64(), ty8.to_i64()) {
+                    let ni = (k * 7 + src_f) * n8 + sv.2.to_u64() * w8 + sv.1.to_u64()
+                    traj_pos_y[ni] = ty8.to_u16()
+                    traj_pos_x[ni] = tx8.to_u16()
+                    traj_pos_v[ni] = 1
+                }
+            }
+        }
+    }
+    let _ = sh
+}
+
+priv fn has_future_ref(fh: FrameHeader, ctx: XLayerContext, rf: u64) -> bool {
+    if fh.order_hints[rf] == RESTRICTED_OH { return false }
+    let slot = ctx.refs[fh.ref_frame_idx[rf].to_u64()]
+    for i in 0..slot.num_total_refs {
+        if slot.saved_order_hints[i] != RESTRICTED_OH && slot.saved_order_hints[i] > slot.order_hint { return true }
+    }
+    false
+}
+
+priv fn has_past_ref(fh: FrameHeader, ctx: XLayerContext, rf: u64) -> bool {
+    if fh.order_hints[rf] == RESTRICTED_OH { return false }
+    let slot = ctx.refs[fh.ref_frame_idx[rf].to_u64()]
+    for i in 0..slot.num_total_refs {
+        if slot.saved_order_hints[i] != RESTRICTED_OH && slot.saved_order_hints[i] < slot.order_hint { return true }
+    }
+    false
+}
+
+priv fn get_dist_closest_interp_ref(fh: FrameHeader, ctx: XLayerContext, sf: u64, find_fwd: bool) -> i32 {
+    let slot = ctx.refs[fh.ref_frame_idx[sf].to_u64()]
+    if !is_ref_mf_eligible(fh, slot) { return 0x7FFF_FFFF }
+    let best = 0x7FFF_FFFFi32
+    for rf in 0..slot.num_total_refs {
+        let ro = slot.saved_order_hints[rf]
+        if ro != RESTRICTED_OH {
+            let s2r = get_relative_dist(fh.order_hints[sf], ro)
+            let c2r = get_relative_dist(fh.order_hint, ro)
+            let two = if find_fwd { s2r > 0 && c2r > 0 } else { s2r < 0 && c2r < 0 }
+            if two { best = min_i32(best, abs_i32(s2r)) }
+        }
+    }
+    best
+}
+
+priv fn record_proj(
+    fh: FrameHeader,
+    ctx: XLayerContext,
+    doing_tip: bool,
+    rf: u64,
+    is_bwd_in: bool,
+    tgt: i32,
+    max_chk: u64,
+    mut checked: [bool; 14],
+    mut p_ref: [u64; 8],
+    mut p_bwd: [bool; 8],
+    mut p_tgt: [i32; 8],
+    mut cnt: u64,
+) {
+    let slot = ctx.refs[fh.ref_frame_idx[rf].to_u64()]
+    if !is_ref_mf_eligible(fh, slot) { return }
+    if abs_i32(get_relative_dist(fh.order_hints[rf], fh.order_hint)) > MAX_FRAME_DISTANCE { return }
+    if fh.use_bru {
+        if fh.bru_ref.to_u64() == rf || (doing_tip && fh.bru_ref.to_i32() == tgt) { return }
+    }
+    let is_bwd = if doing_tip { fh.order_hints[rf] < fh.order_hints[tgt.to_u64()] } else { is_bwd_in }
+    let bi: u64 = if is_bwd { 1 } else { 0 }
+    if cnt >= max_chk || checked[rf * 2 + bi] { return }
+    checked[rf * 2 + bi] = true
+    p_ref[cnt] = rf
+    p_bwd[cnt] = is_bwd
+    p_tgt[cnt] = tgt
+    cnt += 1
+}
+
+/// AV2 §7.9 `motion_field_estimation()` + §7.10.2–5 TIP motion field setup (minus `build_tip`).
+priv fn run_motion_field_estimation(
+    fh: FrameHeader,
+    seq: SequenceHeader,
+    ctx: XLayerContext,
+    mut fw: FrameWork,
+) {
+    fw.orig_closest_past = fh.closest_past
+    fw.orig_closest_future = fh.closest_future
+    fw.closest_past = fh.closest_past
+    fw.closest_future = fh.closest_future
+    if !fh.use_ref_frame_mvs { return }
+    let w8 = fh.mi_cols >> 1
+    let h8 = fh.mi_rows >> 1
+    let n8 = h8 * w8
+    fw.motion_field_valid = Vec.filled<u8>(n8, 0)
+    fw.motion_field_mvs = Vec.filled<i32>(n8 * 2, 0)
+    fw.motion_field_offset = Vec.filled<i32>(n8, 0)
+    if seq.enable_mv_traj {
+        fw.traj_valid = Vec.filled<u8>(7 * n8, 0)
+        fw.traj_mv = Vec.filled<i32>(7 * n8 * 2, 0)
+    }
+    let ntr = fh.num_total_refs
+    let sort_ref: [u64; 7] = [0, 1, 2, 3, 4, 5, 6]
+    for i in 0..ntr {
+        for j in (i + 1)..ntr {
+            if get_relative_dist(fh.order_hints[sort_ref[j]], fh.order_hints[sort_ref[i]]) < 0 {
+                let tmp = sort_ref[i]; sort_ref[i] = sort_ref[j]; sort_ref[j] = tmp
+            }
+        }
+    }
+    let cur_idx: i64 = -1
+    for i in 0..ntr {
+        if get_relative_dist(fh.order_hints[sort_ref[i]], fh.order_hint) < 0 {
+            cur_idx = i.to_i64()
+        } else {
+            break
+        }
+    }
+    let visited = [false; 7]
+    let depth = [-1i32; 7]
+    let stack = [0u64; 7]
+    let scnt: u64 = 0
+    for rf in 0..ntr {
+        if fh.order_hints[rf] != RESTRICTED_OH {
+            mfe_topo_sort(fh, ctx, rf, mut visited, mut depth, mut stack, mut scnt)
+        }
+    }
+    if scnt < 2 { return }
+    let checked = [false; 14]
+    let p_ref = [0u64; 8]
+    let p_bwd = [false; 8]
+    let p_tgt = [-1i32; 8]
+    let pcnt: u64 = 0
+    if seq.enable_tip && ((fh.num_future_refs > 0 && fh.num_past_refs > 0) || fh.num_past_refs >= 2) && cur_idx >= 0 {
+        let past = sort_ref[cur_idx.to_u64()]
+        let future = if fh.num_future_refs > 0 && fh.num_past_refs > 0 {
+            sort_ref[(cur_idx + 1).to_u64()]
+        } else {
+            sort_ref[(cur_idx - 1).to_u64()]
+        }
+        if depth[past] > depth[future] {
+            record_proj(fh, ctx, true, past, true, future.to_i32(), TIP_MFMV_STACK_SIZE, mut checked, mut p_ref, mut p_bwd, mut p_tgt, mut pcnt)
+        } else {
+            record_proj(fh, ctx, true, future, false, past.to_i32(), TIP_MFMV_STACK_SIZE, mut checked, mut p_ref, mut p_bwd, mut p_tgt, mut pcnt)
+        }
+        fw.closest_past = past.to_i32()
+        fw.closest_future = future.to_i32()
+    } else {
+        fw.closest_past = REF_NONE
+        fw.closest_future = REF_NONE
+    }
+    for gi in 0i64..2 {
+        let pi = if cur_idx >= gi { cur_idx - gi } else { -1 }
+        if pi >= 0 && !has_future_ref(fh, ctx, sort_ref[pi.to_u64()]) { pi = -1 }
+        let pd = if pi >= 0 { get_dist_closest_interp_ref(fh, ctx, sort_ref[pi.to_u64()], false) } else { -1 }
+        let fi = if cur_idx < ntr.to_i64() - gi - 1 { cur_idx + 1 + gi } else { -1 }
+        if fi >= 0 && !has_past_ref(fh, ctx, sort_ref[fi.to_u64()]) { fi = -1 }
+        let fd = if fi >= 0 { get_dist_closest_interp_ref(fh, ctx, sort_ref[fi.to_u64()], true) } else { -1 }
+        if fd < pd {
+            if fi >= 0 { record_proj(fh, ctx, false, sort_ref[fi.to_u64()], false, -1, TIP_MFMV_STACK_SIZE, mut checked, mut p_ref, mut p_bwd, mut p_tgt, mut pcnt) }
+            if pi >= 0 { record_proj(fh, ctx, false, sort_ref[pi.to_u64()], true, -1, TIP_MFMV_STACK_SIZE, mut checked, mut p_ref, mut p_bwd, mut p_tgt, mut pcnt) }
+        } else {
+            if pi >= 0 { record_proj(fh, ctx, false, sort_ref[pi.to_u64()], true, -1, TIP_MFMV_STACK_SIZE, mut checked, mut p_ref, mut p_bwd, mut p_tgt, mut pcnt) }
+            if fi >= 0 { record_proj(fh, ctx, false, sort_ref[fi.to_u64()], false, -1, TIP_MFMV_STACK_SIZE, mut checked, mut p_ref, mut p_bwd, mut p_tgt, mut pcnt) }
+        }
+    }
+    if cur_idx >= 0 { record_proj(fh, ctx, false, sort_ref[cur_idx.to_u64()], false, -1, TIP_MFMV_STACK_SIZE, mut checked, mut p_ref, mut p_bwd, mut p_tgt, mut pcnt) }
+    if cur_idx >= 1 { record_proj(fh, ctx, false, sort_ref[(cur_idx - 1).to_u64()], false, -1, TIP_MFMV_STACK_SIZE, mut checked, mut p_ref, mut p_bwd, mut p_tgt, mut pcnt) }
+    let ri = scnt.to_i64() - 1
+    while ri > 0 {
+        let rf = stack[ri.to_u64()]
+        let ib = fh.order_hints[rf] < fh.order_hint
+        for _ in 0u64..2 {
+            let bi: u64 = if ib { 1 } else { 0 }
+            if !checked[rf * 2 + bi] {
+                record_proj(fh, ctx, false, rf, ib, -1, MFMV_STACK_SIZE, mut checked, mut p_ref, mut p_bwd, mut p_tgt, mut pcnt)
+            }
+            ib = !ib
+        }
+        ri -= 1
+    }
+    if seq.reduced_ref_frame_mvs_mode { pcnt = min_u64(1, pcnt) }
+
+    let tp_v: Vec<u8> = if seq.enable_mv_traj { Vec.filled<u8>(3 * 7 * n8, 0) } else { [] }
+    let tp_y: Vec<u16> = if seq.enable_mv_traj { Vec.filled<u16>(3 * 7 * n8, 0) } else { [] }
+    let tp_x: Vec<u16> = if seq.enable_mv_traj { Vec.filled<u16>(3 * 7 * n8, 0) } else { [] }
+    let pstep = fh.proj_step.to_u64()
+    let tsh = get_tmvp_shift(fh)
+
+    for pi in 0..pcnt {
+        let src = p_ref[pi]
+        let is_bwd = p_bwd[pi]
+        let dst_sign: i32 = if is_bwd { -1 } else { 1 }
+        let tgt = p_tgt[pi]
+        let slot = ctx.refs[fh.ref_frame_idx[src].to_u64()]
+        if slot.saved_mf_refs.len() != n8 * 2 { continue }
+        let r2c = get_relative_dist(fh.order_hints[src], fh.order_hint)
+        let srm = [REF_NONE; 7]
+        for k in 0..slot.num_total_refs {
+            let soh = slot.saved_order_hints[k]
+            for rf in 0..ntr {
+                if soh == fh.order_hints[rf] && fh.order_hints[rf] != fh.order_hints[src]
+                    && soh != RESTRICTED_OH && fh.order_hints[rf] != RESTRICTED_OH {
+                    srm[k] = rf.to_i32()
+                    break
+                }
+            }
+        }
+        let list: u64 = if is_bwd { 1 } else { 0 }
+        let y8: u64 = 0
+        while y8 < h8 {
+            let x8: u64 = 0
+            while x8 < w8 {
+                let p = y8 * w8 + x8
+                let sref = slot.saved_mf_refs[p * 2 + list].to_i32()
+                if is_inter_ref_frame(sref) {
+                    let mv0 = uncompression_mv(slot.saved_mf_mvs[p * 4 + list * 2])
+                    let mv1 = uncompression_mv(slot.saved_mf_mvs[p * 4 + list * 2 + 1])
+                    let mv = (mv0, mv1)
+                    if seq.enable_mv_traj {
+                        check_traj_intersect(fh, mut fw, src, x8, y8, srm[sref.to_u64()], mv, mut tp_v, mut tp_y, mut tp_x)
+                    }
+                    let soh = slot.saved_order_hints[sref.to_u64()]
+                    let ro = if soh == RESTRICTED_OH { 0 } else { get_relative_dist(fh.order_hints[src], soh) }
+                    let ok_r = abs_i32(ro) <= MAX_FRAME_DISTANCE
+                    if is_bwd { ro = -ro }
+                    if ok_r && ro >= 0 {
+                        let pmv = get_mv_projection(mv, r2c * dst_sign, ro)
+                        let sp = get_sampled_position(fh, x8.to_i64(), y8.to_i64(), if is_bwd { 1 } else { dst_sign.to_i64() }, pmv)
+                        if check_block_position(fh, sp.0, sp.1, sp.2, x8.to_i64(), y8.to_i64()) {
+                            let dp = sp.2.to_u64() * w8 + sp.1.to_u64()
+                            if fw.motion_field_valid[dp] == 0
+                                || (tgt != -1 && tgt == srm[sref.to_u64()] && fw.motion_field_offset[dp] != ro) {
+                                if seq.enable_mv_traj {
+                                    let phase = ((sp.1 >> tsh) % 3).to_u64()
+                                    let ti0 = (phase * 7 + src) * n8 + p
+                                    tp_y[ti0] = sp.2.to_u16(); tp_x[ti0] = sp.1.to_u16(); tp_v[ti0] = 1
+                                    let sd = (src * n8 + dp) * 2
+                                    fw.traj_mv[sd] = clip3(-REFMVS_LIMIT, REFMVS_LIMIT, -pmv.0)
+                                    fw.traj_mv[sd + 1] = clip3(-REFMVS_LIMIT, REFMVS_LIMIT, -pmv.1)
+                                    fw.traj_valid[src * n8 + dp] = 1
+                                    let ef = srm[sref.to_u64()]
+                                    if ef != REF_NONE {
+                                        let efu = ef.to_u64()
+                                        let pmv2 = get_mv_projection(mv, ro - r2c * dst_sign, ro)
+                                        let ed = (efu * n8 + dp) * 2
+                                        fw.traj_mv[ed] = clip3(-REFMVS_LIMIT, REFMVS_LIMIT, pmv2.0)
+                                        fw.traj_mv[ed + 1] = clip3(-REFMVS_LIMIT, REFMVS_LIMIT, pmv2.1)
+                                        fw.traj_valid[efu * n8 + dp] = 1
+                                        let tp2 = get_sampled_position(fh, x8.to_i64(), y8.to_i64(), 1, mv)
+                                        if check_block_position(fh, tp2.0, tp2.1, tp2.2, sp.1, sp.2) {
+                                            let ti1 = (phase * 7 + efu) * n8 + tp2.2.to_u64() * w8 + tp2.1.to_u64()
+                                            tp_y[ti1] = sp.2.to_u16(); tp_x[ti1] = sp.1.to_u16(); tp_v[ti1] = 1
+                                        }
+                                    }
+                                }
+                                let smv = if is_bwd { (-mv.0, -mv.1) } else { mv }
+                                fw.motion_field_valid[dp] = 1
+                                fw.motion_field_mvs[dp * 2] = smv.0
+                                fw.motion_field_mvs[dp * 2 + 1] = smv.1
+                                fw.motion_field_offset[dp] = ro
+                            }
+                        }
+                    }
+                }
+                x8 += pstep
+            }
+            y8 += pstep
+        }
+    }
+
+    // §7.9.2 fill trajectory MV gaps when ProjStep == 2
+    if seq.enable_mv_traj && pstep == 2 {
+        for rf in 0..ntr {
+            let y8: u64 = 0
+            while y8 < h8 {
+                let x8: u64 = 0
+                while x8 < w8 {
+                    let base = rf * n8
+                    let p0 = base + y8 * w8 + x8
+                    if fw.traj_valid[p0] != 0 {
+                        for gi in 0u64..3 {
+                            let dy: u64 = if gi == 0 { 0 } else { 1 }
+                            let dx: u64 = if gi == 1 { 0 } else { 1 }
+                            if y8 + dy >= h8 || x8 + dx >= w8 { continue }
+                            let cnt: i64 = 1
+                            let a0 = fw.traj_mv[p0 * 2].to_i64()
+                            let a1 = fw.traj_mv[p0 * 2 + 1].to_i64()
+                            let ra = dx > 0 && tmvp_avail(fh, x8.to_i64(), (x8 + 2).to_i64(), w8.to_i64()) && fw.traj_valid[base + y8 * w8 + x8 + 2] != 0
+                            let ba = dy > 0 && tmvp_avail(fh, y8.to_i64(), (y8 + 2).to_i64(), h8.to_i64()) && fw.traj_valid[base + (y8 + 2) * w8 + x8] != 0
+                            let bra = dy > 0 && dx > 0 && tmvp_avail(fh, x8.to_i64(), (x8 + 2).to_i64(), w8.to_i64())
+                                && tmvp_avail(fh, y8.to_i64(), (y8 + 2).to_i64(), h8.to_i64())
+                                && fw.traj_valid[base + (y8 + 2) * w8 + x8 + 2] != 0
+                            if ra { let q = (base + y8 * w8 + x8 + 2) * 2; a0 += fw.traj_mv[q].to_i64(); a1 += fw.traj_mv[q + 1].to_i64(); cnt += 1 }
+                            if ba { let q = (base + (y8 + 2) * w8 + x8) * 2; a0 += fw.traj_mv[q].to_i64(); a1 += fw.traj_mv[q + 1].to_i64(); cnt += 1 }
+                            if bra { let q = (base + (y8 + 2) * w8 + x8 + 2) * 2; a0 += fw.traj_mv[q].to_i64(); a1 += fw.traj_mv[q + 1].to_i64(); cnt += 1 }
+                            let dp = base + (y8 + dy) * w8 + (x8 + dx)
+                            fw.traj_mv[dp * 2] = calc_avg(a0, cnt)
+                            fw.traj_mv[dp * 2 + 1] = calc_avg(a1, cnt)
+                            fw.traj_valid[dp] = 1
+                        }
+                    }
+                    x8 += 2
+                }
+                y8 += 2
+            }
+        }
+    }
+
+    // §7.10 setup_tip_motion_field
+    if fh.tip_frame_mode != TIP_FRAME_DISABLED && fw.closest_past != REF_NONE && fw.closest_future != REF_NONE {
+        let offs = get_tip_offsets(fh, fw)
+        let ro = offs.0
+        let y8: u64 = 0
+        while y8 < h8 {
+            let x8: u64 = 0
+            while x8 < w8 {
+                let p = y8 * w8 + x8
+                if fw.motion_field_valid[p] != 0 {
+                    let mv = (fw.motion_field_mvs[p * 2], fw.motion_field_mvs[p * 2 + 1])
+                    let pm = get_mv_projection_clamp(mv, ro, fw.motion_field_offset[p])
+                    fw.motion_field_mvs[p * 2] = pm.0
+                    fw.motion_field_mvs[p * 2 + 1] = pm.1
+                }
+                fw.motion_field_offset[p] = ro
+                x8 += pstep
+            }
+            y8 += pstep
+        }
+        if fh.allow_tip_hole_fill {
+            let sb8 = 1u64 << tsh.to_u64()
+            let sy: u64 = 0
+            while sy < h8 {
+                let sx: u64 = 0
+                while sx < w8 {
+                    let er = min_u64(sy + sb8, h8)
+                    let ec = min_u64(sx + sb8, w8)
+                    let r8 = sy
+                    while r8 < er {
+                        let c8 = sx
+                        while c8 < ec {
+                            let sp = r8 * w8 + c8
+                            for d in 0u64..4 {
+                                let dr = r8.to_i64() + TIP_DIRS[d * 2] * pstep.to_i64()
+                                let dc = c8.to_i64() + TIP_DIRS[d * 2 + 1] * pstep.to_i64()
+                                if dr >= sy.to_i64() && dr < er.to_i64() && dc >= sx.to_i64() && dc < ec.to_i64() {
+                                    let dp = dr.to_u64() * w8 + dc.to_u64()
+                                    if fw.motion_field_valid[dp] == 0 {
+                                        fw.motion_field_valid[dp] = fw.motion_field_valid[sp]
+                                        fw.motion_field_mvs[dp * 2] = fw.motion_field_mvs[sp * 2]
+                                        fw.motion_field_mvs[dp * 2 + 1] = fw.motion_field_mvs[sp * 2 + 1]
+                                        fw.motion_field_offset[dp] = fw.motion_field_offset[sp]
+                                    }
+                                }
+                            }
+                            c8 += pstep
+                        }
+                        r8 += pstep
+                    }
+                    sx += sb8
+                }
+                sy += sb8
+            }
+            let av_v = Vec.filled<u8>(n8, 0)
+            let av_m = Vec.filled<i32>(n8 * 2, 0)
+            sy = 0
+            while sy < h8 {
+                let sx: u64 = 0
+                while sx < w8 {
+                    let er = min_u64(sy + sb8, h8)
+                    let ec = min_u64(sx + sb8, w8)
+                    let r8 = sy
+                    while r8 < er {
+                        let c8 = sx
+                        while c8 < ec {
+                            let m0: i64 = 0; let m1: i64 = 0; let cnt: u64 = 0
+                            for d in 0u64..5 {
+                                let dr = r8.to_i64() + TIP_DIRS[d * 2] * pstep.to_i64()
+                                let dc = c8.to_i64() + TIP_DIRS[d * 2 + 1] * pstep.to_i64()
+                                if dr >= sy.to_i64() && dr < er.to_i64() && dc >= sx.to_i64() && dc < ec.to_i64() {
+                                    let dp = dr.to_u64() * w8 + dc.to_u64()
+                                    if fw.motion_field_valid[dp] != 0 {
+                                        m0 += fw.motion_field_mvs[dp * 2].to_i64()
+                                        m1 += fw.motion_field_mvs[dp * 2 + 1].to_i64()
+                                        cnt += 1
+                                    }
+                                }
+                            }
+                            let p = r8 * w8 + c8
+                            if cnt == 0 {
+                                av_v[p] = 0; av_m[p * 2] = -32768; av_m[p * 2 + 1] = -32768
+                            } else {
+                                av_v[p] = 1
+                                av_m[p * 2] = round2_signed(m0 * WEIGHT_DIV_MULT[cnt], 16).to_i32()
+                                av_m[p * 2 + 1] = round2_signed(m1 * WEIGHT_DIV_MULT[cnt], 16).to_i32()
+                            }
+                            c8 += pstep
+                        }
+                        r8 += pstep
+                    }
+                    sx += sb8
+                }
+                sy += sb8
+            }
+            let r8: u64 = 0
+            while r8 < h8 {
+                let c8: u64 = 0
+                while c8 < w8 {
+                    let p = r8 * w8 + c8
+                    fw.motion_field_valid[p] = av_v[p]
+                    fw.motion_field_mvs[p * 2] = av_m[p * 2]
+                    fw.motion_field_mvs[p * 2 + 1] = av_m[p * 2 + 1]
+                    c8 += pstep
+                }
+                r8 += pstep
+            }
+            if pstep == 2 {
+                let r9: u64 = 0
+                while r9 < h8 {
+                    let c9: u64 = 0
+                    while c9 < w8 {
+                        let p0 = r9 * w8 + c9
+                        if fw.motion_field_valid[p0] != 0 {
+                            let cur_o = fw.motion_field_offset[p0]
+                            for gi in 0u64..3 {
+                                let dy: u64 = if gi == 0 { 0 } else { 1 }
+                                let dx: u64 = if gi == 1 { 0 } else { 1 }
+                                if r9 + dy >= h8 || c9 + dx >= w8 { continue }
+                                let cnt: i64 = 0; let a0: i64 = 0; let a1: i64 = 0
+                                for i in 0u64..4 {
+                                    let cx = i & 1; let cy = i >> 1
+                                    if dy >= cy && dx >= cx
+                                        && tmvp_avail(fh, c9.to_i64(), (c9 + 2 * cx).to_i64(), w8.to_i64())
+                                        && tmvp_avail(fh, r9.to_i64(), (r9 + 2 * cy).to_i64(), h8.to_i64()) {
+                                        let q = (r9 + 2 * cy) * w8 + (c9 + 2 * cx)
+                                        if fw.motion_field_valid[q] != 0 {
+                                            let mv = (fw.motion_field_mvs[q * 2], fw.motion_field_mvs[q * 2 + 1])
+                                            let pm = if i == 0 { mv } else { get_mv_projection_clamp(mv, cur_o, fw.motion_field_offset[q]) }
+                                            a0 += pm.0.to_i64(); a1 += pm.1.to_i64(); cnt += 1
+                                        }
+                                    }
+                                }
+                                let dp = (r9 + dy) * w8 + (c9 + dx)
+                                fw.motion_field_offset[dp] = cur_o
+                                fw.motion_field_mvs[dp * 2] = calc_avg(a0, cnt)
+                                fw.motion_field_mvs[dp * 2 + 1] = calc_avg(a1, cnt)
+                                fw.motion_field_valid[dp] = 1
+                            }
+                        }
+                        c9 += 2
+                    }
+                    r9 += 2
+                }
+            }
+        }
+    }
+}
+
+/// AV2 §7.22 `motion_field_motion_vector_storage(r, c, bSize, mvMethod)`.
+priv fn store_mf_mvs(fh: FrameHeader, seq: SequenceHeader, mut fw: FrameWork, r: u64, c: u64, bsize: u8, mv_method: u8) {
+    if !seq.enable_ref_frame_mvs { return }
+    let w8 = fh.mi_cols >> 1
+    let h8 = fh.mi_rows >> 1
+    let n8 = h8 * w8
+    if fw.mf_ref_frames.len() != n8 * 2 {
+        fw.mf_ref_frames = Vec.filled<i8>(n8 * 2, REF_NONE.to_i8())
+        fw.mf_mvs = Vec.filled<i16>(n8 * 4, 0)
+    }
+    let bw4_0 = TBL_NUM_4X4_BLOCKS_WIDE[bsize.to_u64()].to_u64()
+    let bh4_0 = TBL_NUM_4X4_BLOCKS_HIGH[bsize.to_u64()].to_u64()
+    let n_opfl: u64 = if bw4_0 <= 2 && bh4_0 <= 2 && fh.tip_frame_mode != TIP_FRAME_AS_OUTPUT { 4 } else { 8 }
+    let bw4 = min_u64(fw.mi_cols - c, bw4_0)
+    let bh4 = min_u64(fw.mi_rows - r, bh4_0)
+    let r0 = fw.ref_frames[(r * fw.mi_cols + c) * 2].to_i32()
+    let r1 = fw.ref_frames[(r * fw.mi_cols + c) * 2 + 1].to_i32()
+    let is_wedge = is_inter_ref_frame(r0) && is_inter_ref_frame(r1) && r0 != TIP_FRAME && fw.compound_type == COMPOUND_WEDGE
+    let tip_pred = r0 == TIP_FRAME
+    if tip_pred { r0 = fw.closest_past; r1 = fw.closest_future }
+    if (tip_pred || fh.tip_frame_mode == TIP_FRAME_AS_OUTPUT) && TIP_WEIGHTING_FACTOR[fh.tip_global_wtd_index.to_u64()] == 16 {
+        r1 = REF_NONE
+    }
+    let nh8 = (bh4 + 1) >> 1
+    let nw8 = (bw4 + 1) >> 1
+    let luma_w = block_width(bsize)
+    let large = min_u64(block_width(bsize), block_height(bsize)) >= 8
+    for i8 in 0..nh8 {
+        for j8 in 0..nw8 {
+            let allow0 = true; let allow1 = true
+            if is_wedge && fw.mask.len() >= 65536 {
+                let c0: u64 = 0; let c1: u64 = 0
+                for i in 0u64..8 {
+                    for j in 0u64..8 {
+                        let m = fw.mask[(i8 * 8 + i) * luma_w + (j8 * 8 + j)]
+                        if m > 60 { c0 += 1 }
+                        if m < 4 { c1 += 1 }
+                    }
+                }
+                if c0 >= 60 { allow1 = false } else if c1 >= 60 { allow0 = false }
+            }
+            let x8 = (c >> 1) + j8
+            let y8 = (r >> 1) + i8
+            let row = r + (i8 << 1)
+            let col = c + (j8 << 1)
+            let refs = [REF_NONE, REF_NONE]
+            let mfmv = [0i32, 0i32, 0i32, 0i32]
+            for list in 0u64..2 {
+                let rfi = if list == 0 { r0 } else { r1 }
+                let allow = if list == 0 { allow0 } else { allow1 }
+                if is_inter_ref_frame(rfi) && allow {
+                    let mvr: i32 = 0
+                    let mvc: i32 = 0
+                    if mv_method > 0 {
+                        let base_mv = if fw.use_refinemv || tip_pred {
+                            let ri = ((i8 << 1) * 64 + (j8 << 1)) * 4 + list * 2
+                            (fw.refine_mvs[ri], fw.refine_mvs[ri + 1])
+                        } else {
+                            let mi = (row * fw.mi_cols + col) * 4 + list * 2
+                            (fw.mvs[mi], fw.mvs[mi + 1])
+                        }
+                        mvr = base_mv.0; mvc = base_mv.1
+                        if mv_method == 1 {
+                            if n_opfl == 4 && !tip_pred {
+                                let tr: i64 = 0; let tc: i64 = 0
+                                for a in 0u64..2 {
+                                    for b in 0u64..2 {
+                                        let di = (a * 64 + b) * 4 + list * 2
+                                        tr += fw.mv_deltas[di].to_i64()
+                                        tc += fw.mv_deltas[di + 1].to_i64()
+                                    }
+                                }
+                                mvr += round2_signed(tr, 3).to_i32()
+                                mvc += round2_signed(tc, 3).to_i32()
+                            } else {
+                                let di = ((i8 << 1) * 64 + (j8 << 1)) * 4 + list * 2
+                                mvr += round2_signed(fw.mv_deltas[di].to_i64(), 1).to_i32()
+                                mvc += round2_signed(fw.mv_deltas[di + 1].to_i64(), 1).to_i32()
+                            }
+                        }
+                    } else if tip_pred {
+                        let tc = get_tip_cand(fh, fw, row, col)
+                        let mv = if list == 0 { tc.0 } else { tc.1 }
+                        mvr = mv.0; mvc = mv.1
+                    } else if fw.motion_mode >= MOTION_LOCALWARP.to_u8() && !fh.force_integer_mv {
+                        let wp = [0i32; 6]
+                        for k in 0u64..6 { wp[k] = fw.local_warp_params[list * 6 + k] }
+                        let mv = get_sub_block_warp_mv(fh, wp, 0, (col * 4).to_i64(), (row * 4).to_i64(), 8, 8, true)
+                        mvr = mv.0; mvc = mv.1
+                    } else if (fw.y_mode == GLOBALMV || fw.y_mode == GLOBAL_GLOBALMV) && rfi < 7
+                        && fh.gm_type[rfi.to_u64()] > GM_IDENTITY && large && !fh.force_integer_mv {
+                        let wp = [0i32; 6]
+                        for k in 0u64..6 { wp[k] = fh.gm_params[rfi.to_u64() * 6 + k] }
+                        let mv = get_sub_block_warp_mv(fh, wp, 0, (col * 4).to_i64(), (row * 4).to_i64(), 8, 8, true)
+                        mvr = mv.0; mvc = mv.1
+                    } else {
+                        let mi = (row * fw.mi_cols + col) * 4 + list * 2
+                        mvr = fw.mvs[mi]; mvc = fw.mvs[mi + 1]
+                    }
+                    if abs_i32(mvr) <= REFMVS_LIMIT && abs_i32(mvc) <= REFMVS_LIMIT {
+                        refs[list] = rfi
+                        mfmv[list * 2] = mvr
+                        mfmv[list * 2 + 1] = mvc
+                    }
+                }
+            }
+            if refs[0] != REF_NONE && refs[1] == REF_NONE {
+                refs[1] = refs[0]; mfmv[2] = mfmv[0]; mfmv[3] = mfmv[1]
+            } else if refs[1] != REF_NONE && refs[0] == REF_NONE {
+                refs[0] = refs[1]; mfmv[0] = mfmv[2]; mfmv[1] = mfmv[3]
+            } else if refs[0] != REF_NONE && refs[1] != REF_NONE {
+                let o0 = fh.order_hints[refs[0].to_u64()]
+                let o1 = fh.order_hints[refs[1].to_u64()]
+                let d0 = get_relative_dist(o0, fh.order_hint)
+                let d1 = get_relative_dist(o1, fh.order_hint)
+                let sw = if (d0 < 0 && d1 < 0) || (d0 > 0 && d1 > 0) {
+                    get_relative_dist(o0, o1) < 0
+                } else {
+                    d0 > 0 && d1 < 0
+                }
+                if sw {
+                    let tr = refs[0]; refs[0] = refs[1]; refs[1] = tr
+                    let t0 = mfmv[0]; let t1 = mfmv[1]
+                    mfmv[0] = mfmv[2]; mfmv[1] = mfmv[3]; mfmv[2] = t0; mfmv[3] = t1
+                }
+            }
+            let dp = y8 * w8 + x8
+            fw.mf_ref_frames[dp * 2] = refs[0].to_i8()
+            fw.mf_ref_frames[dp * 2 + 1] = refs[1].to_i8()
+            fw.mf_mvs[dp * 4] = compression_mv(mfmv[0])
+            fw.mf_mvs[dp * 4 + 1] = compression_mv(mfmv[1])
+            fw.mf_mvs[dp * 4 + 2] = compression_mv(mfmv[2])
+            fw.mf_mvs[dp * 4 + 3] = compression_mv(mfmv[3])
+        }
+    }
+}
