@@ -1,0 +1,2730 @@
+/// Full multi-input, pure-Blood transcoding and single-image conversion engine (`caps: []`).
+///
+/// Orchestrates 1..N `FormatDemuxer` (or still-image) inputs, FFmpeg-compatible stream mapping,
+/// stream copy through `BsfChain`, decode -> filter graph (`media.filter.Executor` via generic
+/// `Handler`, with `BuiltinHandler` default ready for Wave 3b's `StandardHandler`) -> automatic
+/// audio/video format & sample-rate adaptation -> encode -> monotonic DTS synthesis -> interleaving
+/// -> `FormatMuxer` output, while preserving `SideData` per `SideDataPolicy`.
+namespace media.pipeline
+
+/// One input byte source (container or still image) with optional input-side trim.
+pub struct InputSpec {
+    pub data: Vec<u8>
+    /// Explicit container/image format; `.Unknown` probes magic bytes automatically.
+    pub format: media.core.ContainerId = .Unknown
+    /// Optional input-side start offset (`-ss`, microseconds).
+    pub start_time_us: Option<i64> = .None
+    /// Optional input-side maximum duration (`-t`, microseconds).
+    pub duration_us: Option<i64> = .None
+}
+
+/// Specification for one output elementary stream.
+pub struct OutputStreamSpec {
+    pub input_index: u32 = 0
+    pub stream_index: u32 = 0
+    /// `.None` selects stream copy (no decode/encode; runs directly through `bsfs`).
+    pub codec: Option<media.core.CodecId> = .None
+    pub pixel_format: media.core.PixelFormat = .Unknown
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps: media.core.Rational = media.core.Rational { num: 0, den: 1 }
+    pub sample_rate: u32 = 0
+    pub channels: u32 = 0
+    pub layout: Option<media.core.ChannelLayout> = .None
+    pub sample_format: media.core.SampleFormat = .Unknown
+    pub bitrate: Option<u64> = .None
+    pub crf: Option<u16> = .None
+    pub quality: Option<u8> = .None
+    pub compression_level: Option<u8> = .None
+    pub filter_spec: Option<str> = .None
+    pub bsfs: Vec<BitstreamFilterSpec> = []
+    /// Optional output pad label when sourcing frames from `TranscodeConfig.filter_complex`.
+    pub filter_output_label: Option<str> = .None
+    /// Optional stream-level start offset override (microseconds).
+    pub start_time_us: Option<i64> = .None
+    /// Optional stream-level duration override (microseconds).
+    pub duration_us: Option<i64> = .None
+}
+
+/// Full multi-input transcode job configuration.
+pub struct TranscodeConfig {
+    pub inputs: Vec<InputSpec>
+    pub output_format: media.core.ContainerId = .Unknown
+    /// Explicit output streams. When empty, streams are chosen from `maps` or FFmpeg-style defaults.
+    pub output_streams: Vec<OutputStreamSpec> = []
+    /// Optional `-map` selectors used when `output_streams` is empty.
+    pub maps: Vec<StreamMap> = []
+    pub disable_video: bool = false
+    pub disable_audio: bool = false
+    pub disable_subtitle: bool = false
+    pub filter_complex: Option<str> = .None
+    pub side_data_policy: SideDataPolicy = .PreserveBestEffort
+    pub fast_start: bool = false
+    pub fragmented: bool = false
+    pub interleave: bool = true
+    pub copy_chapters: bool = true
+    pub copy_attachments: bool = true
+    pub copy_tags: bool = true
+    pub metadata: Vec<media.core.Tag> = []
+    /// Output-level start offset (`-ss`, microseconds).
+    pub start_time_us: Option<i64> = .None
+    /// Output-level duration limit (`-t`, microseconds).
+    pub duration_us: Option<i64> = .None
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Execution counters emitted by `transcode` / `transcode_with_handler` (56 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct TranscodeStats {
+    pub packets_read: u64 = 0
+    pub packets_written: u64 = 0
+    pub frames_decoded: u64 = 0
+    pub frames_encoded: u64 = 0
+    pub bytes_written: u64 = 0
+    pub side_data_preserved: u64 = 0
+    pub streams_out: u32 = 0
+    pub side_data_dropped: u32 = 0
+}
+
+priv const TC_TB_US: media.core.Rational = media.core.Rational { num: 1, den: 1_000_000 }
+priv const TC_TB_MS: media.core.Rational = media.core.Rational { num: 1, den: 1_000 }
+priv const TC_DEFAULT_FPS: media.core.Rational = media.core.Rational { num: 25, den: 1 }
+
+/// Stream-kind disable switches for `resolve_default_streams` (matching `-vn`, `-an`, `-sn`).
+@derive(Copy, Eq, Show)
+pub struct StreamSelectionMask {
+    pub disable_video: bool = false
+    pub disable_audio: bool = false
+    pub disable_subtitle: bool = false
+}
+
+/// Selects FFmpeg-style default streams across 1..N inputs: highest-resolution video,
+/// highest-channel-count audio, and first subtitle stream.
+pub fn resolve_default_streams(
+    infos: [media.container.Info],
+    mask: StreamSelectionMask,
+) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if !mask.disable_video {
+        let best: Option<(u32, u32)> = .None
+        let best_pixels: u64 = 0
+        let best_is_video = false
+        for ii in 0..infos.len() {
+            let streams = infos[ii].streams
+            for si in 0..streams.len() {
+                let st = streams[si]
+                let is_vid = st.kind is .Video
+                let is_img = st.kind is .Image
+                if !is_vid && !is_img { continue }
+                let px: u64 = match st.params {
+                    .Video(vp) => vp.width.to_u64() * vp.height.to_u64()
+                    _ => 0
+                }
+                let take = match best {
+                    .None => true
+                    .Some(_) => {
+                        if is_vid && !best_is_video {
+                            true
+                        } else if !is_vid && best_is_video {
+                            false
+                        } else {
+                            px > best_pixels
+                        }
+                    }
+                }
+                if take {
+                    best = .Some((ii.to_u32(), si.to_u32()))
+                    best_pixels = px
+                    best_is_video = is_vid
+                }
+            }
+        }
+        if best is .Some(pair) {
+            out.push(pair)
+        }
+    }
+    if !mask.disable_audio {
+        let best: Option<(u32, u32)> = .None
+        let best_ch: u32 = 0
+        for ii in 0..infos.len() {
+            let streams = infos[ii].streams
+            for si in 0..streams.len() {
+                let st = streams[si]
+                if !(st.kind is .Audio) { continue }
+                let ch: u32 = match st.params {
+                    .Audio(ap) => ap.layout.channels_checked()
+                    _ => 0
+                }
+                if best.is_none() || ch > best_ch {
+                    best = .Some((ii.to_u32(), si.to_u32()))
+                    best_ch = ch
+                }
+            }
+        }
+        if best is .Some(pair) {
+            out.push(pair)
+        }
+    }
+    if !mask.disable_subtitle {
+        let found = false
+        for ii in 0..infos.len() {
+            if found { break }
+            let streams = infos[ii].streams
+            for si in 0..streams.len() {
+                if streams[si].kind is .Subtitle {
+                    out.push((ii.to_u32(), si.to_u32()))
+                    found = true
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolves `-map` specifications across 1..N inputs into ordered `(input_index, stream_index)` pairs.
+pub fn resolve_multi_stream_maps(
+    infos: [media.container.Info],
+    maps: [StreamMap],
+) -> Vec<(u32, u32)> fails { media.core.Error } {
+    if maps.is_empty() {
+        return resolve_default_streams(infos, StreamSelectionMask {})
+    }
+    let out: Vec<(u32, u32)> = []
+    for mi in 0..maps.len() {
+        let m = maps[mi]
+        let ii = m.input_index.to_u64()
+        if ii >= infos.len() {
+            if m.optional { continue }
+            fail .NotFound
+        }
+        let local_map = StreamMap {
+            input_index: 0
+            stream_spec: m.stream_spec.clone()
+            optional: m.optional
+        }
+        let matched = resolve_stream_maps(infos[ii].streams, [move local_map])?
+        for si in matched {
+            out.push((m.input_index, si))
+        }
+    }
+    out
+}
+
+/// Synthesizes strictly monotonic decoding timestamps (`dts`) for `packets` whenever any packet
+/// omits `dts` (such as Matroska `SimpleBlock`s remuxed to MP4) or emits a non-monotonic `dts`.
+///
+/// Uses sorted presentation timestamps minus the maximum reorder lag (`max(0, sorted[i] - pts[i])`)
+/// so `dts[i] <= pts[i]` holds even across B-frame pyramids, enabling clean `ctts` v0 generation.
+pub fn synthesize_monotonic_dts(
+    mut packets: Vec<media.core.Packet>,
+    default_step: i64,
+) {
+    let n = packets.len()
+    if n == 0 {
+        return
+    }
+    let step: i64 = if default_step > 0 { default_step } else { 1 }
+    let needs_fix = false
+    let prev_seen: Option<i64> = .None
+    for i in 0..n {
+        match packets[i].timing.dts {
+            .None => {
+                needs_fix = true
+                break
+            }
+            .Some(d) => {
+                if prev_seen is .Some(pd) && d <= pd {
+                    needs_fix = true
+                    break
+                }
+                prev_seen = .Some(d)
+            }
+        }
+    }
+    if !needs_fix {
+        return
+    }
+
+    // Build concrete presentation timestamps in decode order.
+    let raw_pts: Vec<i64> = Vec.with_capacity(n)
+    let fallback_ts: i64 = 0
+    for i in 0..n {
+        let p = match packets[i].timing.pts {
+            .Some(v) => v
+            .None => match packets[i].timing.dts {
+                .Some(d) => d
+                .None => fallback_ts
+            }
+        }
+        raw_pts.push(p)
+        let dur = match packets[i].timing.duration {
+            .Some(d) if d > 0 => d
+            _ => step
+        }
+        fallback_ts = tc_sat_add_i64(p, dur)
+    }
+
+    // Sort a copy of `raw_pts` to recover presentation order.
+    let sorted = raw_pts.clone()
+    sorted.sort()
+    // Ensure `sorted` is strictly increasing for duplicate timestamps.
+    for i in 1..n {
+        if sorted[i] <= sorted[i - 1] {
+            sorted[i] = tc_sat_add_i64(sorted[i - 1], 1)
+        }
+    }
+
+    let max_lag: i64 = 0
+    for i in 0..n {
+        let lag = tc_sat_sub_i64(sorted[i], raw_pts[i])
+        if lag > max_lag {
+            max_lag = lag
+        }
+    }
+
+    for i in 0..n {
+        let dts = tc_sat_sub_i64(sorted[i], max_lag)
+        let final_dts = if i > 0 {
+            match packets[i - 1].timing.dts {
+                .Some(pd) if dts <= pd => tc_sat_add_i64(pd, 1)
+                _ => dts
+            }
+        } else {
+            dts
+        }
+        packets[i].timing.dts = .Some(final_dts)
+        if packets[i].timing.pts.is_none() {
+            packets[i].timing.pts = .Some(if raw_pts[i] >= final_dts { raw_pts[i] } else { final_dts })
+        }
+    }
+}
+
+priv fn tc_sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn tc_sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b < 0 && a > std.i64.MAX + b {
+        std.i64.MAX
+    } else if b > 0 && a < std.i64.MIN + b {
+        std.i64.MIN
+    } else {
+        a - b
+    }
+}
+
+priv fn tc_add_dropped(mut stats: TranscodeStats, count: u64) {
+    let cur = stats.side_data_dropped.to_u64()
+    let total = if count > std.u32.MAX.to_u64() - cur { std.u32.MAX.to_u64() } else { cur + count }
+    stats.side_data_dropped = total.to_u32()
+}
+
+/// Runs `config` using `media.filter.BuiltinHandler` (Wave 3b will swap in `StandardHandler`).
+pub fn transcode(config: TranscodeConfig) -> (Vec<u8>, TranscodeStats) fails { media.core.Error } {
+    let handler = media.filter.BuiltinHandler {}
+    transcode_with_handler(config, mut handler)?
+}
+
+priv fn tc_spec_has_transforms(spec: OutputStreamSpec, kind: media.core.MediaKind) -> bool {
+    match kind {
+        .Video | .Image => !(spec.pixel_format is .Unknown) || spec.width > 0 || spec.height > 0 || spec.fps.is_positive()
+        .Audio => spec.sample_rate > 0 || spec.channels > 0 || spec.layout.is_some() || !(spec.sample_format is .Unknown)
+        _ => false
+    }
+}
+
+/// Probes and returns container/image `Info` records for `inputs` (for CLI `-map` resolution).
+pub fn probe_transcode_inputs(
+    inputs: [InputSpec],
+    limits: media.core.Limits,
+) -> Vec<media.container.Info> fails { media.core.Error } {
+    if inputs.len() > limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    let total_in: u64 = 0
+    let infos: Vec<media.container.Info> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() {
+        total_in = checked_add_limit_u64(total_in, inputs[i].data.len(), limits.max_output_bytes)?
+        let inp = tc_open_input(inputs[i], limits)?
+        infos.push(tc_open_input_info(inp))
+    }
+    infos
+}
+
+/// Runs `config` using a caller-supplied `media.filter.Handler` for `-vf`/`-af`/`-filter_complex`.
+pub fn transcode_with_handler<H: media.filter.Handler>(
+    config: TranscodeConfig,
+    mut handler: H,
+) -> (Vec<u8>, TranscodeStats) fails { media.core.Error } {
+    let limits = config.limits.clone()
+    if config.inputs.is_empty() {
+        fail .InvalidArgument
+    }
+    if config.inputs.len() > limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    if config.output_format is .Unknown {
+        fail .InvalidArgument
+    }
+
+    // Open all inputs (containers and still images), bounding cumulative input bytes.
+    let total_in: u64 = 0
+    let opened: Vec<TcOpenInput> = Vec.with_capacity(config.inputs.len())
+    let infos: Vec<media.container.Info> = Vec.with_capacity(config.inputs.len())
+    for i in 0..config.inputs.len() {
+        total_in = checked_add_limit_u64(total_in, config.inputs[i].data.len(), limits.max_output_bytes)?
+        let inp = tc_open_input(config.inputs[i], limits)?
+        infos.push(tc_open_input_info(inp))
+        opened.push(move inp)
+    }
+
+    let stats = TranscodeStats {}
+
+    // Single still-image output shortcut (png/jpg/gif/bmp/pnm/qoi).
+    if is_image_container(config.output_format) {
+        return tc_run_image_output(mut opened, infos, config, mut handler, mut stats, limits)?
+    }
+
+    if !can_mux(config.output_format) {
+        fail .Unsupported
+    }
+
+    // Resolve output stream list.
+    let specs: Vec<OutputStreamSpec> = if !config.output_streams.is_empty() {
+        let copied: Vec<OutputStreamSpec> = Vec.with_capacity(config.output_streams.len())
+        for i in 0..config.output_streams.len() {
+            copied.push(config.output_streams[i].clone())
+        }
+        copied
+    } else if !config.maps.is_empty() {
+        let pairs = resolve_multi_stream_maps(infos, config.maps)?
+        let out_specs: Vec<OutputStreamSpec> = Vec.with_capacity(pairs.len())
+        for p in pairs {
+            out_specs.push(OutputStreamSpec { input_index: p.0, stream_index: p.1, codec: .None })
+        }
+        out_specs
+    } else {
+        let mask = StreamSelectionMask {
+            disable_video: config.disable_video
+            disable_audio: config.disable_audio
+            disable_subtitle: config.disable_subtitle
+        }
+        let pairs = resolve_default_streams(infos, mask)
+        let out_specs: Vec<OutputStreamSpec> = Vec.with_capacity(pairs.len())
+        for p in pairs {
+            out_specs.push(OutputStreamSpec { input_index: p.0, stream_index: p.1, codec: .None })
+        }
+        out_specs
+    }
+
+    if specs.is_empty() {
+        fail .NotFound
+    }
+    if specs.len() > limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+
+    // Read all needed input packets (demuxing each input once).
+    let needed_inputs: Vec<bool> = Vec.with_capacity(opened.len())
+    for _ in 0..opened.len() { needed_inputs.push(false) }
+
+    // Validate & collect input references from `specs` and optional `filter_complex`.
+    let fc_outputs: Map<str, Vec<media.core.Frame>> = Map.new()
+    let fc_kinds: Map<str, media.core.MediaKind> = Map.new()
+    let fc_sources: Map<str, (u32, u32)> = Map.new()
+    let fc_resolved_opt: Option<TcFilterComplexPlan> = match config.filter_complex {
+        .Some(fc_str) if !fc_str.trim().is_empty() => {
+            let plan = tc_plan_filter_complex(fc_str, infos, limits)?
+            for b in plan.input_bindings {
+                needed_inputs[b.input_index.to_u64()] = true
+            }
+            for ob in plan.output_bindings {
+                fc_kinds.insert(ob.label.clone(), ob.kind)
+                if ob.source is .Some(sp) {
+                    fc_sources.insert(ob.label.clone(), sp)
+                }
+            }
+            .Some(move plan)
+        }
+        _ => .None
+    }
+
+    for i in 0..specs.len() {
+        if specs[i].filter_output_label.is_none() {
+            let ii = specs[i].input_index.to_u64()
+            if ii >= infos.len() { fail .NotFound }
+            if specs[i].stream_index.to_u64() >= infos[ii].streams.len() { fail .NotFound }
+            needed_inputs[ii] = true
+        }
+    }
+
+    let input_packets: Vec<Vec<media.core.Packet>> = Vec.with_capacity(opened.len())
+    let input_formats: Vec<media.core.ContainerId> = Vec.with_capacity(opened.len())
+    let read_bytes: u64 = 0
+    for ii in 0..opened.len() {
+        let fmt = tc_open_input_format(opened[ii])
+        input_formats.push(fmt)
+        if !needed_inputs[ii] {
+            input_packets.push([])
+            continue
+        }
+        let pkts = tc_read_input_packets(
+            mut opened,
+            ii,
+            infos[ii],
+            config.inputs[ii].start_time_us,
+            config.inputs[ii].duration_us,
+            mut stats,
+            mut read_bytes,
+            limits,
+        )?
+        input_packets.push(move pkts)
+    }
+
+    // Execute `-filter_complex` once if present.
+    if move fc_resolved_opt is .Some(fc_plan) {
+        fc_outputs = tc_exec_filter_complex(
+            move fc_plan,
+            infos,
+            input_formats,
+            input_packets,
+            mut handler,
+            mut stats,
+            limits,
+        )?
+    }
+
+    let out_fmt = config.output_format
+    let caps = container_capabilities(out_fmt)
+    let out_streams: Vec<media.core.StreamInfo> = Vec.with_capacity(specs.len())
+    let encoded_streams: Vec<Vec<media.core.Packet>> = Vec.with_capacity(specs.len())
+    let dst_tbs: Vec<media.core.Rational> = Vec.with_capacity(specs.len())
+    let all_positive_tb = true
+    let total_buffered_bytes: u64 = 0
+
+    for out_idx in 0..specs.len() {
+        let spec = specs[out_idx]
+        let out_idx_u32 = out_idx.to_u32()
+        let ss_out = tc_opt_or(spec.start_time_us, config.start_time_us)
+        let dur_out = tc_opt_or(spec.duration_us, config.duration_us)
+        let has_filter_spec = match spec.filter_spec {
+            .Some(fs) => !fs.trim().is_empty()
+            .None => false
+        }
+        let has_fc = spec.filter_output_label.is_some()
+
+        let (st_info, pkts, dst_tb, default_step) = if has_fc {
+            let .Some(raw_lbl) = spec.filter_output_label else { fail .InvalidArgument }
+            let lbl = tc_strip_brackets(raw_lbl)
+            let frames = match fc_outputs.remove(lbl) {
+                .Some(fs) => move fs
+                .None => fail .NotFound
+            }
+            let base_stream = match fc_sources.lookup(lbl) {
+                .Some(src_pair) => {
+                    let cand = infos[src_pair.0.to_u64()].streams[src_pair.1.to_u64()]
+                    let matches_frames = if frames.is_empty() {
+                        true
+                    } else {
+                        let fk = match frames[0] {
+                            .Video(_) => media.core.MediaKind.Video
+                            .Audio(_) => media.core.MediaKind.Audio
+                            .Subtitle(_) => media.core.MediaKind.Subtitle
+                        }
+                        tc_norm_media_kind(cand.kind) == fk
+                    }
+                    if matches_frames {
+                        cand.clone()
+                    } else {
+                        tc_synthetic_stream_from_frames(frames, out_idx_u32)?
+                    }
+                }
+                .None => if !frames.is_empty() {
+                    tc_synthetic_stream_from_frames(frames, out_idx_u32)?
+                } else {
+                    let .Some(fk) = fc_kinds.lookup(lbl) else { fail .NotFound }
+                    media.core.StreamInfo { index: out_idx_u32, kind: fk, extradata: [], tags: [], side_data: [] }
+                }
+            }
+            tc_encode_filtered_frames(
+                move frames,
+                base_stream,
+                spec,
+                out_idx_u32,
+                out_fmt,
+                caps,
+                config.side_data_policy,
+                ss_out,
+                dur_out,
+                mut stats,
+                mut total_buffered_bytes,
+                limits,
+            )?
+        } else if spec.codec.is_none() && !has_filter_spec {
+            // Stream copy path through BsfChain.
+            let ii = spec.input_index.to_u64()
+            let si = spec.stream_index.to_u64()
+            let src_stream = infos[ii].streams[si].clone()
+            if tc_spec_has_transforms(spec, src_stream.kind) {
+                fail .InvalidArgument
+            }
+            tc_copy_stream(
+                src_stream,
+                input_formats[ii],
+                input_packets[ii],
+                spec,
+                out_idx_u32,
+                out_fmt,
+                caps,
+                config.side_data_policy,
+                config.copy_tags,
+                ss_out,
+                dur_out,
+                mut stats,
+                mut total_buffered_bytes,
+                limits,
+            )?
+        } else {
+            // Full decode -> optional filter -> adapt -> encode path.
+            let ii = spec.input_index.to_u64()
+            let si = spec.stream_index.to_u64()
+            let src_stream = infos[ii].streams[si].clone()
+            let dst_codec = match spec.codec {
+                .Some(c) => c
+                .None => tc_default_codec_for_stream(src_stream.kind, out_fmt)?
+            }
+            tc_transcode_stream(
+                src_stream,
+                input_formats[ii],
+                input_packets[ii],
+                spec,
+                dst_codec,
+                out_idx_u32,
+                out_fmt,
+                caps,
+                config.side_data_policy,
+                config.copy_tags,
+                ss_out,
+                dur_out,
+                mut handler,
+                mut stats,
+                mut total_buffered_bytes,
+                limits,
+            )?
+        }
+
+        // Synthesize clean monotonic DTS whenever missing/non-monotonic (e.g. MKV -> MP4).
+        synthesize_monotonic_dts(mut pkts, default_step)
+        if !dst_tb.is_positive() {
+            all_positive_tb = false
+        }
+        out_streams.push(move st_info)
+        encoded_streams.push(move pkts)
+        dst_tbs.push(dst_tb)
+    }
+
+    // Assemble container-level metadata and side data from primary input.
+    let primary = infos[0]
+    let c_sd = filter_side_data_for_target(primary.side_data, caps, config.side_data_policy)?
+    stats.side_data_preserved += c_sd.1
+    tc_add_dropped(mut stats, c_sd.2)
+
+    let tags: Vec<media.core.Tag> = if config.copy_tags && caps.supports_tags {
+        primary.tags.clone()
+    } else {
+        []
+    }
+    for i in 0..config.metadata.len() {
+        tc_upsert_tag(mut tags, config.metadata[i], limits.max_tags)?
+    }
+
+    let out_info = media.container.Info {
+        format: out_fmt
+        format_name: container_name(out_fmt)
+        mime_type: container_mime(out_fmt)
+        duration_us: .None
+        start_time_us: .Some(0)
+        bit_rate: .None
+        seekable: true
+        streams: move out_streams
+        chapters: if config.copy_chapters && caps.supports_chapters { primary.chapters.clone() } else { [] }
+        tags: move tags
+        attachments: if config.copy_attachments && caps.supports_attachments { primary.attachments.clone() } else { [] }
+        side_data: move c_sd.0
+    }
+    media.container.validate_info(out_info, limits)?
+
+    let mux_opts = media.container.MuxOptions {
+        limits: limits.clone()
+        fragmented: config.fragmented
+        fast_start: config.fast_start
+        strict_side_data: config.side_data_policy is .StrictPreserve
+        write_chapters: config.copy_chapters && caps.supports_chapters
+        write_tags: (config.copy_tags || !config.metadata.is_empty()) && caps.supports_tags
+        write_attachments: config.copy_attachments && caps.supports_attachments
+    }
+    let muxer = create_format_muxer(out_fmt, mux_opts)?
+    muxer.write_header(out_info)?
+
+    let out_count = encoded_streams.len()
+    stats.streams_out = out_count.to_u32()
+
+    if out_count == 1 || !config.interleave || !all_positive_tb {
+        for si in 0..out_count {
+            let list: Vec<media.core.Packet> = try { std.Vec.replace(mut encoded_streams, si, [])? } catch { std.NotFound => fail .NotFound }
+            for pkt in move list {
+                stats.bytes_written += pkt.data.len()
+                muxer.write_packet(pkt)?
+                stats.packets_written += 1
+            }
+        }
+    } else {
+        // Multi-stream DTS-ordered interleaving using PacketInterleaver.
+        let il = media.container.PacketInterleaver.new(dst_tbs, media.container.DEFAULT_INTERLEAVE_MAX_DELAY_US, limits)?
+        let cursors: Vec<u64> = Vec.with_capacity(out_count)
+        let remaining: u64 = 0
+        for si in 0..out_count {
+            cursors.push(0)
+            remaining += encoded_streams[si].len()
+        }
+        // Round-robin push earliest head packet (by DTS in microseconds) into interleaver.
+        while remaining > 0 {
+            let best_si: Option<u64> = .None
+            let best_us: i64 = 0
+            for si in 0..out_count {
+                let c = cursors[si]
+                if c >= encoded_streams[si].len() { continue }
+                let ts_us = tc_packet_dts_us(encoded_streams[si][c], dst_tbs[si])?
+                if best_si.is_none() || ts_us < best_us {
+                    best_si = .Some(si)
+                    best_us = ts_us
+                }
+            }
+            let .Some(pick) = best_si else { break }
+            let idx = cursors[pick]
+            cursors[pick] = idx + 1
+            remaining -= 1
+            let empty_pkt = media.core.Packet { stream_index: 0, timing: media.core.Timestamp {}, data: [], side_data: [] }
+            let pkt = try { std.Vec.replace(mut encoded_streams[pick], idx, move empty_pkt)? } catch { std.NotFound => fail .NotFound }
+            il.push(move pkt)?
+            while il.pop_ready() is .Some(ready) {
+                stats.bytes_written += ready.data.len()
+                muxer.write_packet(ready)?
+                stats.packets_written += 1
+            }
+        }
+        let drained = il.flush()
+        for dp in move drained {
+            stats.bytes_written += dp.data.len()
+            muxer.write_packet(dp)?
+            stats.packets_written += 1
+        }
+    }
+
+    muxer.flush()?
+    muxer.write_trailer()?
+    let bytes = FormatMuxer.into_bytes(move muxer)
+    media.core.check_byte_limit(bytes.len(), limits.max_output_bytes)?
+    (move bytes, stats)
+}
+
+// --- Input opening & packet reading ---
+
+priv enum TcOpenInput {
+    Container {
+        demuxer: FormatDemuxer
+        format: media.core.ContainerId
+        info: media.container.Info
+    }
+    Image {
+        format: media.core.ContainerId
+        codec: media.core.CodecId
+        info: media.container.Info
+        data: Vec<u8>
+    }
+    Empty
+}
+
+priv fn tc_detect_input_format(spec: InputSpec) -> media.core.ContainerId {
+    if !(spec.format is .Unknown) {
+        return spec.format
+    }
+    let pr = probe_bytes(spec.data)
+    if !(pr.container is .Unknown) {
+        return pr.container
+    }
+    if media.image.detect_codec(spec.data) is .Some(ic) {
+        return image_codec_container(ic)
+    }
+    .Unknown
+}
+
+priv fn tc_open_input(spec: InputSpec, limits: media.core.Limits) -> TcOpenInput fails { media.core.Error } {
+    media.core.check_byte_limit(spec.data.len(), limits.max_output_bytes)?
+    if spec.data.is_empty() {
+        fail .Truncated
+    }
+    let fmt = tc_detect_input_format(spec)
+    if fmt is .Unknown {
+        fail .Unsupported
+    }
+    if is_image_container(fmt) {
+        let .Some(codec) = image_container_codec(fmt) else { fail .Unsupported }
+        if !can_decode_video(codec) {
+            fail .Unsupported
+        }
+        let iopts = media.image.DecodeOptions { limits: limits.clone() }
+        let frame = cd_decode_image_codec(codec, spec.data, iopts)?
+        let tb = TC_DEFAULT_FPS.invert()?
+        let st = media.core.StreamInfo {
+            index: 0
+            kind: .Video
+            codec
+            time_base: tb
+            start_time: .Some(0)
+            duration: .Some(1)
+            is_default: true
+            extradata: []
+            params: .Video(media.core.VideoParams {
+                width: frame.width
+                height: frame.height
+                format: frame.format
+                color: frame.color
+                sample_aspect_ratio: frame.sample_aspect_ratio
+                frame_rate: TC_DEFAULT_FPS
+            })
+            tags: []
+            side_data: frame.side_data.clone()
+        }
+        let info = media.container.Info.new(fmt, container_name(fmt), container_mime(fmt))
+        info.streams.push(move st)
+        info.duration_us = .Some(40_000)
+        info.seekable = true
+        return .Image {
+            format: fmt
+            codec
+            info: move info
+            data: spec.data.clone()
+        }
+    }
+    let dopts = media.container.DemuxOptions { limits: limits.clone() }
+    let demuxer = open_format_bytes_as(fmt, spec.data, dopts)?
+    if spec.start_time_us is .Some(ss) && ss > 0 {
+        let _ = try {
+            demuxer.seek(.None, ss, media.container.SeekFlags.backward())?
+            true
+        } catch {
+            media.core.Error.Unsupported | media.core.Error.NotFound | media.core.Error.InvalidArgument => false
+            e => fail e
+        }
+    }
+    let info: media.container.Info = demuxer.info().to_owned()
+    media.container.validate_info(info, limits)?
+    .Container { demuxer: move demuxer, format: fmt, info: move info }
+}
+
+priv fn tc_open_input_info(inp: TcOpenInput) -> media.container.Info {
+    match inp {
+        .Container { info, .. } => info.clone()
+        .Image { info, .. } => info.clone()
+        .Empty => media.container.Info.new(.Unknown, "unknown", "")
+    }
+}
+
+priv fn tc_open_input_format(inp: TcOpenInput) -> media.core.ContainerId {
+    match inp {
+        .Container { format, .. } => format
+        .Image { format, .. } => format
+        .Empty => .Unknown
+    }
+}
+
+priv fn tc_read_input_packets(
+    mut opened: Vec<TcOpenInput>,
+    idx: u64,
+    info: media.container.Info,
+    start_us: Option<i64>,
+    dur_us: Option<i64>,
+    mut stats: TranscodeStats,
+    mut total_bytes: u64,
+    limits: media.core.Limits,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    let slot = try { std.Vec.replace(mut opened, idx, .Empty)? } catch { std.NotFound => fail .NotFound }
+    match move slot {
+        .Image { format, codec, info: img_info, data } => {
+            let pkt = media.core.Packet {
+                stream_index: 0
+                timing: media.core.Timestamp {
+                    pts: .Some(0)
+                    dts: .Some(0)
+                    duration: .Some(1)
+                    time_base: TC_DEFAULT_FPS.invert()?
+                }
+                keyframe: true
+                data: data.clone()
+                side_data: []
+            }
+            stats.packets_read += 1
+            total_bytes = checked_add_limit_u64(total_bytes, data.len(), limits.max_output_bytes)?
+            opened[idx] = .Image { format, codec, info: move img_info, data: move data }
+            [move pkt]
+        }
+        .Container { demuxer, format, info: c_info } => {
+            let sc = info.streams.len().to_u32()
+            let max_pkts = limits.max_index_entries
+            let out: Vec<media.core.Packet> = []
+            let res: Result<(), media.core.Error> = try {
+                while demuxer.read_packet()? is .Some(pkt) {
+                    stats.packets_read += 1
+                    media.container.validate_packet(pkt, sc, limits)?
+                    if out.len() >= max_pkts {
+                        fail .LimitExceeded
+                    }
+                    let sd_b = tc_side_data_bytes(pkt.side_data, limits.max_output_bytes)?
+                    let pkt_b = checked_add_limit_u64(pkt.data.len(), sd_b, limits.max_output_bytes)?
+                    total_bytes = checked_add_limit_u64(total_bytes, pkt_b, limits.max_output_bytes)?
+                    // Tag with input-level start offset shift on stream copy via separate helper; here preserve raw timing.
+                    out.push(move pkt)
+                }
+            }
+            opened[idx] = .Container { demuxer: move demuxer, format, info: move c_info }
+            match move res {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+            if start_us is .Some(ss) && ss > 0 {
+                // Keep exact PTSs for downstream trim; record shift via caller combining ss_in + ss_out.
+                return tc_filter_and_shift_input_packets(move out, info, ss, dur_us)?
+            }
+            if dur_us is .Some(d) {
+                return tc_filter_and_shift_input_packets(move out, info, 0, .Some(d))?
+            }
+            out
+        }
+        .Empty => {
+            opened[idx] = .Empty
+            fail .InvalidArgument
+        }
+    }
+}
+
+priv fn tc_filter_and_shift_input_packets(
+    move pkts: Vec<media.core.Packet>,
+    info: media.container.Info,
+    start_us: i64,
+    dur_us: Option<i64>,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    let end_us: Option<i64> = match dur_us {
+        .Some(d) => .Some(tc_sat_add_i64(start_us, if d < 0 { 0 } else { d }))
+        .None => .None
+    }
+    let out: Vec<media.core.Packet> = Vec.with_capacity(pkts.len())
+    for p in move pkts {
+        let st = info.streams[p.stream_index.to_u64()]
+        let tb = if p.timing.time_base.is_positive() { p.timing.time_base } else { st.time_base }
+        let pu_opt = tc_packet_pts_us_opt(p, st.time_base)?
+        let keep = match pu_opt {
+            .Some(pu) => {
+                let after_end = match end_us {
+                    .Some(eu) => pu >= eu
+                    .None => false
+                }
+                let before_start = if start_us > 0 {
+                    let pkt_end = match p.timing.duration {
+                        .Some(d) if d > 0 && tb.is_positive() => {
+                            let du = media.core.rescale_ts(d, tb, TC_TB_US, .NearHalfUp)?
+                            tc_sat_add_i64(pu, du)
+                        }
+                        _ => pu
+                    }
+                    pkt_end < start_us
+                } else {
+                    false
+                }
+                !before_start && !after_end
+            }
+            .None => true
+        }
+        if !keep {
+            continue
+        }
+        if start_us > 0 && tb.is_positive() {
+            let shift = media.core.rescale_ts(start_us, TC_TB_US, tb, .NearHalfUp)?
+            if p.timing.pts is .Some(v) { p.timing.pts = .Some(tc_sat_sub_i64(v, shift)) }
+            if p.timing.dts is .Some(v) { p.timing.dts = .Some(tc_sat_sub_i64(v, shift)) }
+        }
+        out.push(move p)
+    }
+    out
+}
+
+// --- Single-image output path ---
+
+priv fn tc_run_image_output<H: media.filter.Handler>(
+    mut opened: Vec<TcOpenInput>,
+    infos: [media.container.Info],
+    config: TranscodeConfig,
+    mut handler: H,
+    mut stats: TranscodeStats,
+    limits: media.core.Limits,
+) -> (Vec<u8>, TranscodeStats) fails { media.core.Error } {
+    if config.filter_complex is .Some(fc_s) && !fc_s.trim().is_empty() {
+        fail .Unsupported
+    }
+    let .Some(img_codec) = image_container_codec(config.output_format) else { fail .Unsupported }
+    let (ii, si, spec) = if !config.output_streams.is_empty() {
+        let s0 = config.output_streams[0].clone()
+        if s0.filter_output_label.is_some() {
+            fail .Unsupported
+        }
+        (s0.input_index.to_u64(), s0.stream_index.to_u64(), move s0)
+    } else if !config.maps.is_empty() {
+        let pairs = resolve_multi_stream_maps(infos, config.maps)?
+        if pairs.is_empty() { fail .NotFound }
+        (pairs[0].0.to_u64(), pairs[0].1.to_u64(), OutputStreamSpec { input_index: pairs[0].0, stream_index: pairs[0].1 })
+    } else {
+        let pairs = resolve_default_streams(infos, StreamSelectionMask { disable_audio: true, disable_subtitle: true })
+        if pairs.is_empty() { fail .NotFound }
+        (pairs[0].0.to_u64(), pairs[0].1.to_u64(), OutputStreamSpec { input_index: pairs[0].0, stream_index: pairs[0].1 })
+    }
+    if ii >= infos.len() || si >= infos[ii].streams.len() {
+        fail .NotFound
+    }
+    let src_stream = infos[ii].streams[si].clone()
+    let dst_codec = spec.codec ?? img_codec
+    let has_filter = match spec.filter_spec {
+        .Some(fs) => !fs.trim().is_empty()
+        .None => false
+    }
+
+    // Fast path: identical image stream copy with no transformations.
+    if spec.codec.is_none() && src_stream.codec == img_codec && !has_filter
+        && spec.width == 0 && spec.height == 0 && (spec.pixel_format is .Unknown)
+        && !(config.side_data_policy is .Strip)
+    {
+        if opened[ii] is .Image { data, .. } {
+            let out = data.clone()
+            stats.packets_read = 1
+            stats.packets_written = 1
+            stats.bytes_written = out.len()
+            stats.streams_out = 1
+            return (move out, stats)
+        }
+    }
+
+    if !can_encode_video(dst_codec) {
+        fail .Unsupported
+    }
+    let read_bytes: u64 = 0
+    let pkts = tc_read_input_packets(
+        mut opened,
+        ii,
+        infos[ii],
+        config.inputs[ii].start_time_us,
+        config.inputs[ii].duration_us,
+        mut stats,
+        mut read_bytes,
+        limits,
+    )?
+    let dec = AnyVideoDecoder.from_stream(src_stream, media.video.DecodeConfig { limits: limits.clone() })?
+    let ss_out = tc_opt_or(spec.start_time_us, config.start_time_us)
+    let chosen: Option<media.core.VideoFrame> = .None
+    for p in move pkts {
+        if p.stream_index.to_u64() != si { continue }
+        let frames = dec.decode_packet(p)?
+        for f in move frames {
+            stats.frames_decoded += 1
+            let keep = match ss_out {
+                .Some(ss) if ss > 0 => match tc_ts_us_opt(f.timing.pts, f.timing.time_base, src_stream.time_base)? {
+                    .Some(pu) => pu >= ss
+                    .None => true
+                }
+                _ => true
+            }
+            if keep {
+                chosen = .Some(move f)
+                break
+            }
+        }
+        if chosen.is_some() { break }
+    }
+    let .Some(mut_frame) = move chosen else { fail .NotFound }
+
+    if has_filter {
+        let .Some(fs) = spec.filter_spec else { fail .InvalidArgument }
+        let filtered = tc_run_single_filter(fs, .Video, [.Video(move mut_frame)], mut handler, limits)?
+        let found: Option<media.core.VideoFrame> = .None
+        for ff in move filtered {
+            if ff is .Video(vf) {
+                found = .Some(move vf)
+                break
+            }
+        }
+        let .Some(vf2) = move found else { fail .NotFound }
+        mut_frame = move vf2
+    }
+
+    let adapted = tc_adapt_video_frame(move mut_frame, dst_codec, spec.width, spec.height, spec.pixel_format, limits)?
+    let caps = container_capabilities(config.output_format)
+    let sd_res = filter_side_data_for_target(adapted.side_data, caps, config.side_data_policy)?
+    adapted.side_data = move sd_res.0
+    stats.side_data_preserved += sd_res.1
+    tc_add_dropped(mut stats, sd_res.2)
+
+    let q_raw = spec.quality ?? 90u8
+    let q: u8 = if q_raw == 0 { 1 } else if q_raw > 100 { 100 } else { q_raw }
+    let eff = spec.compression_level ?? 6u8
+    let iopts = media.image.EncodeOptions {
+        quality: q
+        effort: if eff > 9 { 9 } else { eff }
+        lossless: !(dst_codec is .Jpeg | .Gif)
+    }
+    let encoded = media.image.encode(adapted, dst_codec, iopts)?
+    media.core.check_byte_limit(encoded.len(), limits.max_output_bytes)?
+    stats.frames_encoded = 1
+    stats.packets_written = 1
+    stats.bytes_written = encoded.len()
+    stats.streams_out = 1
+    (move encoded, stats)
+}
+
+// --- Stream copy path ---
+
+priv fn tc_copy_stream(
+    src_stream: media.core.StreamInfo,
+    src_format: media.core.ContainerId,
+    all_pkts: [media.core.Packet],
+    spec: OutputStreamSpec,
+    out_idx: u32,
+    out_fmt: media.core.ContainerId,
+    caps: ContainerCapabilities,
+    policy: SideDataPolicy,
+    copy_tags: bool,
+    ss_out: Option<i64>,
+    dur_out: Option<i64>,
+    mut stats: TranscodeStats,
+    mut total_bytes: u64,
+    limits: media.core.Limits,
+) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) fails { media.core.Error } {
+    let chain = BsfChain.init(src_stream, spec.bsfs, limits)?
+    let out_stream = src_stream.clone()
+    out_stream.index = out_idx
+    if chain.output_extradata() is .Some(ed) {
+        out_stream.extradata = move ed
+    }
+    out_stream.extradata = format_extradata_for_container(out_stream.codec, out_stream.extradata, out_fmt)
+
+    let sd_res = filter_side_data_for_target(out_stream.side_data, caps, policy)?
+    out_stream.side_data = move sd_res.0
+    stats.side_data_preserved += sd_res.1
+    tc_add_dropped(mut stats, sd_res.2)
+
+    let dst_tb = tc_choose_time_base(src_format, out_fmt, out_stream)
+    out_stream.start_time = rescale_opt_ts(out_stream.start_time, src_stream.time_base, dst_tb, .NearHalfUp)?
+    out_stream.duration = rescale_opt_ts(out_stream.duration, src_stream.time_base, dst_tb, .NearHalfUp)?
+    out_stream.time_base = dst_tb
+    if !copy_tags || !caps.supports_tags {
+        out_stream.tags = []
+    }
+
+    let ss_val = ss_out ?? 0
+    let end_us: Option<i64> = match dur_out {
+        .Some(d) => .Some(tc_sat_add_i64(if ss_val > 0 { ss_val } else { 0 }, if d < 0 { 0 } else { d }))
+        .None => .None
+    }
+    let out_pkts: Vec<media.core.Packet> = []
+    for i in 0..all_pkts.len() {
+        if all_pkts[i].stream_index != spec.stream_index { continue }
+        let emitted = chain.filter_packet(all_pkts[i].clone())?
+        for ep in move emitted {
+            tc_append_mux_packet(
+                mut out_pkts, move ep, out_idx, src_stream.time_base, dst_tb,
+                caps, policy, ss_val, end_us, mut stats, mut total_bytes, limits,
+            )?
+        }
+    }
+    let flushed = chain.flush()?
+    for ep in move flushed {
+        tc_append_mux_packet(
+            mut out_pkts, move ep, out_idx, src_stream.time_base, dst_tb,
+            caps, policy, ss_val, end_us, mut stats, mut total_bytes, limits,
+        )?
+    }
+    let step = tc_default_step_ticks(out_stream, dst_tb)
+    (move out_stream, move out_pkts, dst_tb, step)
+}
+
+priv fn tc_append_mux_packet(
+    mut out_pkts: Vec<media.core.Packet>,
+    move pkt: media.core.Packet,
+    out_idx: u32,
+    fallback_tb: media.core.Rational,
+    dst_tb: media.core.Rational,
+    caps: ContainerCapabilities,
+    policy: SideDataPolicy,
+    ss_us: i64,
+    end_us: Option<i64>,
+    mut stats: TranscodeStats,
+    mut total_bytes: u64,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    let src_tb = if pkt.timing.time_base.is_positive() { pkt.timing.time_base } else { fallback_tb }
+    let pu_opt = tc_ts_us_opt(tc_opt_or(pkt.timing.pts, pkt.timing.dts), src_tb, fallback_tb)?
+    if pu_opt is .Some(pu) {
+        if ss_us > 0 && pu < ss_us {
+            return
+        }
+        if end_us is .Some(eu) && pu >= eu {
+            return
+        }
+    }
+    let sd_res = filter_side_data_for_target(pkt.side_data, caps, policy)?
+    pkt.side_data = move sd_res.0
+    stats.side_data_preserved += sd_res.1
+    tc_add_dropped(mut stats, sd_res.2)
+
+    pkt.timing.pts = rescale_opt_ts(pkt.timing.pts, src_tb, dst_tb, .NearHalfUp)?
+    pkt.timing.dts = rescale_opt_ts(pkt.timing.dts, src_tb, dst_tb, .NearHalfUp)?
+    pkt.timing.duration = rescale_opt_ts(pkt.timing.duration, src_tb, dst_tb, .NearHalfUp)?
+    if ss_us > 0 && dst_tb.is_positive() {
+        let shift = media.core.rescale_ts(ss_us, TC_TB_US, dst_tb, .NearHalfUp)?
+        if pkt.timing.pts is .Some(v) { pkt.timing.pts = .Some(tc_sat_sub_i64(v, shift)) }
+        if pkt.timing.dts is .Some(v) { pkt.timing.dts = .Some(tc_sat_sub_i64(v, shift)) }
+    }
+    pkt.timing.time_base = dst_tb
+    pkt.stream_index = out_idx
+    if out_pkts.len() >= limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let sd_b = tc_side_data_bytes(pkt.side_data, limits.max_output_bytes)?
+    let pkt_b = checked_add_limit_u64(pkt.data.len(), sd_b, limits.max_output_bytes)?
+    total_bytes = checked_add_limit_u64(total_bytes, pkt_b, limits.max_output_bytes)?
+    out_pkts.push(move pkt)
+}
+
+// --- Full transcode stream path ---
+
+priv fn tc_default_codec_for_stream(kind: media.core.MediaKind, out_fmt: media.core.ContainerId) -> media.core.CodecId fails { media.core.Error } {
+    match kind {
+        .Video | .Image => match default_video_codec_for_container(out_fmt) {
+            .Some(c) => c
+            .None => fail .Unsupported
+        }
+        .Audio => match default_audio_codec_for_container(out_fmt) {
+            .Some(c) => c
+            .None => fail .Unsupported
+        }
+        .Subtitle => match out_fmt {
+            .Mp4 | .Mov | .Fmp4 | .ThreeGp => .Tx3g
+            .Webm => .WebVtt
+            .Matroska => .Srt
+            _ => fail .Unsupported
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn tc_transcode_stream<H: media.filter.Handler>(
+    src_stream: media.core.StreamInfo,
+    src_format: media.core.ContainerId,
+    all_pkts: [media.core.Packet],
+    spec: OutputStreamSpec,
+    dst_codec: media.core.CodecId,
+    out_idx: u32,
+    out_fmt: media.core.ContainerId,
+    caps: ContainerCapabilities,
+    policy: SideDataPolicy,
+    copy_tags: bool,
+    ss_out: Option<i64>,
+    dur_out: Option<i64>,
+    mut handler: H,
+    mut stats: TranscodeStats,
+    mut total_bytes: u64,
+    limits: media.core.Limits,
+) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) fails { media.core.Error } {
+    let dec = AnyDecoder.from_stream(src_stream, src_format, limits)?
+    let decoded: Vec<media.core.Frame> = []
+    let decoded_bytes: u64 = 0
+    let last_pkt_idx: Option<u64> = .None
+    for i in 0..all_pkts.len() {
+        if all_pkts[i].stream_index == spec.stream_index {
+            last_pkt_idx = .Some(i)
+        }
+    }
+    let trim_ogg_eos = (src_format is .Ogg) && (src_stream.codec is .Opus | .Vorbis)
+    for i in 0..all_pkts.len() {
+        if all_pkts[i].stream_index != spec.stream_index { continue }
+        let pkt_ref = all_pkts[i]
+        let is_last = match last_pkt_idx { .Some(li) => li == i, .None => false }
+        let fs = dec.decode_packet(pkt_ref)?
+        let fs_len = fs.len()
+        for f in move fs {
+            let frame_out = if is_last && trim_ogg_eos && fs_len == 1 {
+                match move f {
+                    .Audio(mut_af) => {
+                        let ptb = if pkt_ref.timing.time_base.is_positive() { pkt_ref.timing.time_base } else { src_stream.time_base }
+                        if pkt_ref.timing.duration is .Some(dur) && dur > 0
+                            && ptb.num == 1 && ptb.den == mut_af.sample_rate.to_i64()
+                            && dur < mut_af.sample_count.to_i64()
+                        {
+                            mut_af.sample_count = dur.to_u32()
+                        }
+                        media.core.Frame.Audio(move mut_af)
+                    }
+                    other => move other
+                }
+            } else {
+                move f
+            }
+            if decoded.len() >= limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            let fb = tc_frame_bytes(frame_out, limits.max_output_bytes)?
+            decoded_bytes = checked_add_limit_u64(decoded_bytes, fb, limits.max_output_bytes)?
+            stats.frames_decoded += 1
+            decoded.push(move frame_out)
+        }
+    }
+    let flushed = dec.flush()?
+    for f in move flushed {
+        if decoded.len() >= limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let fb = tc_frame_bytes(f, limits.max_output_bytes)?
+        decoded_bytes = checked_add_limit_u64(decoded_bytes, fb, limits.max_output_bytes)?
+        stats.frames_decoded += 1
+        decoded.push(move f)
+    }
+
+    // Run per-stream filter graph if configured.
+    let filtered = match spec.filter_spec {
+        .Some(fs) if !fs.trim().is_empty() => tc_run_single_filter(fs, dec.kind(), move decoded, mut handler, limits)?
+        _ => move decoded
+    }
+
+    let eff_spec = OutputStreamSpec { codec: .Some(dst_codec), ..spec.clone() }
+    let base = src_stream.clone()
+    if !copy_tags || !caps.supports_tags {
+        base.tags = []
+    }
+    tc_encode_filtered_frames(
+        move filtered,
+        base,
+        eff_spec,
+        out_idx,
+        out_fmt,
+        caps,
+        policy,
+        ss_out,
+        dur_out,
+        mut stats,
+        mut total_bytes,
+        limits,
+    )?
+}
+
+priv fn tc_encode_filtered_frames(
+    move frames: Vec<media.core.Frame>,
+    base_stream: media.core.StreamInfo,
+    spec: OutputStreamSpec,
+    out_idx: u32,
+    out_fmt: media.core.ContainerId,
+    caps: ContainerCapabilities,
+    policy: SideDataPolicy,
+    ss_out: Option<i64>,
+    dur_out: Option<i64>,
+    mut stats: TranscodeStats,
+    mut total_bytes: u64,
+    limits: media.core.Limits,
+) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) fails { media.core.Error } {
+    let dst_codec = match spec.codec {
+        .Some(c) => c
+        .None => tc_default_codec_for_stream(base_stream.kind, out_fmt)?
+    }
+    let kind = if base_stream.kind is .Image { media.core.MediaKind.Video } else { base_stream.kind }
+    let ss_val = ss_out ?? 0
+    let end_us: Option<i64> = match dur_out {
+        .Some(d) => .Some(tc_sat_add_i64(if ss_val > 0 { ss_val } else { 0 }, if d < 0 { 0 } else { d }))
+        .None => .None
+    }
+
+    match kind {
+        .Video => tc_encode_video_frames(
+            move frames, base_stream, spec, dst_codec, out_idx, out_fmt, caps, policy,
+            ss_val, end_us, mut stats, mut total_bytes, limits,
+        )?
+        .Audio => tc_encode_audio_frames(
+            move frames, base_stream, spec, dst_codec, out_idx, out_fmt, caps, policy,
+            ss_val, end_us, mut stats, mut total_bytes, limits,
+        )?
+        .Subtitle => tc_encode_subtitle_frames(
+            move frames, base_stream, spec, dst_codec, out_idx, out_fmt, caps, policy,
+            ss_val, end_us, mut stats, mut total_bytes, limits,
+        )?
+        _ => fail .Unsupported
+    }
+}
+
+priv fn tc_encode_video_frames(
+    move frames: Vec<media.core.Frame>,
+    base_stream: media.core.StreamInfo,
+    spec: OutputStreamSpec,
+    dst_codec: media.core.CodecId,
+    out_idx: u32,
+    out_fmt: media.core.ContainerId,
+    caps: ContainerCapabilities,
+    policy: SideDataPolicy,
+    ss_us: i64,
+    end_us: Option<i64>,
+    mut stats: TranscodeStats,
+    mut total_bytes: u64,
+    limits: media.core.Limits,
+) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) fails { media.core.Error } {
+    if !can_encode_video(dst_codec) {
+        fail .Unsupported
+    }
+    let src_vp = match base_stream.params {
+        .Video(vp) => vp
+        _ => media.core.VideoParams {}
+    }
+    let fps = if spec.fps.is_positive() {
+        spec.fps
+    } else if src_vp.frame_rate.is_positive() {
+        src_vp.frame_rate
+    } else {
+        TC_DEFAULT_FPS
+    }
+    let enc_opt: Option<AnyVideoEncoder> = .None
+    let final_w = src_vp.width
+    let final_h = src_vp.height
+    let final_fmt = src_vp.format
+    let final_color = src_vp.color
+    let final_sar = src_vp.sample_aspect_ratio
+    let raw_pkts: Vec<media.core.Packet> = []
+    let raw_bytes = total_bytes
+    let frame_idx: i64 = 0
+    let frame_tb = fps.invert()?
+
+    for f in move frames {
+        let .Video(vf) = move f else { continue }
+        let ts_tb = if vf.timing.time_base.is_positive() { vf.timing.time_base } else { base_stream.time_base }
+        let had_pts = vf.timing.pts.is_some()
+        if tc_ts_us_opt(vf.timing.pts, ts_tb, frame_tb)? is .Some(pu) {
+            if ss_us > 0 && pu < ss_us { continue }
+            if end_us is .Some(eu) && pu >= eu { break }
+        }
+        let adapted = tc_adapt_video_frame(move vf, dst_codec, spec.width, spec.height, spec.pixel_format, limits)?
+        if !had_pts {
+            adapted.timing.pts = .Some(frame_idx)
+            adapted.timing.dts = .Some(frame_idx)
+            adapted.timing.duration = .Some(1)
+            adapted.timing.time_base = frame_tb
+        } else {
+            if !adapted.timing.time_base.is_positive() {
+                adapted.timing.time_base = if base_stream.time_base.is_positive() { base_stream.time_base } else { frame_tb }
+            }
+            if ss_us > 0 && adapted.timing.time_base.is_positive() {
+                let shift = media.core.rescale_ts(ss_us, TC_TB_US, adapted.timing.time_base, .NearHalfUp)?
+                if adapted.timing.pts is .Some(v) { adapted.timing.pts = .Some(tc_sat_sub_i64(v, shift)) }
+                if adapted.timing.dts is .Some(v) { adapted.timing.dts = .Some(tc_sat_sub_i64(v, shift)) }
+            }
+        }
+        if enc_opt.is_none() {
+            final_w = adapted.width
+            final_h = adapted.height
+            final_fmt = adapted.format
+            final_color = adapted.color
+            final_sar = adapted.sample_aspect_ratio
+            let rc: media.video.RateControl = match spec.crf {
+                .Some(c) => .ConstantQuality { crf_q100: c }
+                .None => match spec.bitrate {
+                    .Some(br) => .AverageBitrate { kbps: (br / 1_000).to_u32() }
+                    .None => if dst_codec is .Ffv1 | .RawVideo { .Lossless } else { .ConstantQuality { crf_q100: 2300 } }
+                }
+            }
+            let ecfg = media.video.EncodeConfig {
+                width: final_w
+                height: final_h
+                format: final_fmt
+                color: final_color
+                time_base: frame_tb
+                frame_rate: fps
+                rate_control: rc
+            }
+            let vopts = VideoEncodeOptions {
+                quality: spec.quality
+                compression_level: spec.compression_level
+                stream_index: out_idx
+            }
+            enc_opt = .Some(AnyVideoEncoder.open(dst_codec, ecfg, vopts, limits)?)
+        }
+        let enc_state = std.mem.replace(mut enc_opt, .None)
+        let .Some(enc) = move enc_state else { fail .InvalidArgument }
+        let res = try enc.encode_frame(adapted)
+        enc_opt = .Some(move enc)
+        let emitted = cd_unwrap(move res)?
+        stats.frames_encoded += 1
+        frame_idx += 1
+        for ep in move emitted {
+            tc_push_raw_packet(mut raw_pkts, mut raw_bytes, move ep, limits)?
+        }
+    }
+
+    let extradata: Vec<u8> = match move std.mem.replace(mut enc_opt, .None) {
+        .Some(enc) => {
+            let flushed = enc.flush_encoder()?
+            for ep in move flushed { tc_push_raw_packet(mut raw_pkts, mut raw_bytes, move ep, limits)? }
+            enc.extradata() ?? []
+        }
+        .None => []
+    }
+
+    let out_stream = media.core.StreamInfo {
+        index: out_idx
+        id: base_stream.id
+        kind: .Video
+        codec: dst_codec
+        bit_rate: spec.bitrate
+        language: base_stream.language.clone()
+        is_default: base_stream.is_default
+        is_forced: base_stream.is_forced
+        extradata: format_extradata_for_container(dst_codec, extradata, out_fmt)
+        params: .Video(media.core.VideoParams {
+            width: final_w
+            height: final_h
+            format: final_fmt
+            color: final_color
+            sample_aspect_ratio: final_sar
+            frame_rate: fps
+        })
+        tags: base_stream.tags.clone()
+        side_data: base_stream.side_data.clone()
+    }
+    let sd_res = filter_side_data_for_target(out_stream.side_data, caps, policy)?
+    out_stream.side_data = move sd_res.0
+    stats.side_data_preserved += sd_res.1
+    tc_add_dropped(mut stats, sd_res.2)
+
+    let dst_tb = tc_choose_time_base(.Unknown, out_fmt, out_stream)
+    out_stream.time_base = dst_tb
+    let chain = BsfChain.init(out_stream, spec.bsfs, limits)?
+    if chain.output_extradata() is .Some(ed) {
+        out_stream.extradata = move ed
+    }
+    let out_pkts: Vec<media.core.Packet> = []
+    for rp in move raw_pkts {
+        let filtered = chain.filter_packet(move rp)?
+        for fp in move filtered {
+            tc_append_mux_packet(
+                mut out_pkts, move fp, out_idx, frame_tb, dst_tb,
+                caps, policy, 0, .None, mut stats, mut total_bytes, limits,
+            )?
+        }
+    }
+    for fp in move chain.flush()? {
+        tc_append_mux_packet(
+            mut out_pkts, move fp, out_idx, frame_tb, dst_tb,
+            caps, policy, 0, .None, mut stats, mut total_bytes, limits,
+        )?
+    }
+    let step = tc_default_step_ticks(out_stream, dst_tb)
+    (move out_stream, move out_pkts, dst_tb, step)
+}
+
+priv fn tc_encode_audio_frames(
+    move frames: Vec<media.core.Frame>,
+    base_stream: media.core.StreamInfo,
+    spec: OutputStreamSpec,
+    dst_codec: media.core.CodecId,
+    out_idx: u32,
+    out_fmt: media.core.ContainerId,
+    caps: ContainerCapabilities,
+    policy: SideDataPolicy,
+    ss_us: i64,
+    end_us: Option<i64>,
+    mut stats: TranscodeStats,
+    mut total_bytes: u64,
+    limits: media.core.Limits,
+) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) fails { media.core.Error } {
+    if !can_encode_audio(dst_codec) {
+        fail .Unsupported
+    }
+    let src_ap = match base_stream.params {
+        .Audio(ap) => ap
+        _ => media.core.AudioParams {}
+    }
+
+    // Collect decoded AudioFrames first so we know actual sample rate / format / layout if header omitted them.
+    let audio_frames: Vec<media.core.AudioFrame> = []
+    for f in move frames {
+        if f is .Audio(af) && af.sample_count > 0 {
+            audio_frames.push(move af)
+        }
+    }
+
+    let in_sr: u32 = if !audio_frames.is_empty() && audio_frames[0].sample_rate > 0 {
+        audio_frames[0].sample_rate
+    } else if src_ap.sample_rate > 0 {
+        src_ap.sample_rate
+    } else {
+        48_000
+    }
+    let in_layout: media.core.ChannelLayout = if !audio_frames.is_empty() && audio_frames[0].layout.channels_checked() > 0 {
+        audio_frames[0].layout
+    } else if src_ap.layout.channels_checked() > 0 {
+        src_ap.layout
+    } else {
+        .Stereo
+    }
+    let in_fmt: media.core.SampleFormat = if !audio_frames.is_empty() && !(audio_frames[0].format is .Unknown) {
+        audio_frames[0].format
+    } else {
+        src_ap.format
+    }
+
+    let out_sr: u32 = if spec.sample_rate > 0 { spec.sample_rate } else { in_sr }
+    let out_layout: media.core.ChannelLayout = match spec.layout {
+        .Some(l) => l
+        .None => if spec.channels > 0 { default_channel_layout(spec.channels) } else { in_layout }
+    }
+    let out_ch = out_layout.channels_checked()
+    if out_ch == 0 || out_sr == 0 { fail .InvalidArgument }
+    if out_ch > limits.max_channels.to_u32() || out_sr > limits.max_sample_rate { fail .LimitExceeded }
+    let out_sfmt: media.core.SampleFormat = if !(spec.sample_format is .Unknown) {
+        spec.sample_format
+    } else {
+        preferred_audio_sample_format(dst_codec, in_fmt, src_ap.bits_per_coded_sample)
+    }
+
+    let ecfg = media.audio.EncodeConfig {
+        sample_rate: out_sr
+        format: out_sfmt
+        layout: out_layout
+        bitrate_bps: match spec.bitrate {
+            .Some(br) => if br > std.u32.MAX.to_u64() { std.u32.MAX } else { br.to_u32() }
+            .None => 0
+        }
+        compression_level: spec.compression_level ?? 5u8
+    }
+    let aopts = AudioEncodeOptions {
+        compression_level: spec.compression_level
+        stream_index: out_idx
+    }
+    let enc = AnyAudioEncoder.open(dst_codec, ecfg, aopts, limits)?
+    let enc_sfmt = enc.sample_format()
+    let sample_tb = media.core.Rational { num: 1, den: out_sr.to_i64() }
+
+    let resampler_opt: Option<media.resample.Resampler> = if in_sr != out_sr {
+        .Some(media.resample.Resampler.new(in_sr, out_sr, out_ch.to_u16(), .High, .Linear, limits)?)
+    } else {
+        .None
+    }
+
+    let raw_pkts: Vec<media.core.Packet> = []
+    let raw_bytes = total_bytes
+    let cursor_samples: u64 = 0
+    let start_sample: u64 = if ss_us > 0 {
+        let s = media.core.rescale_ts(ss_us, TC_TB_US, sample_tb, .NearHalfUp)?
+        if s < 0 { 0 } else { s.to_u64() }
+    } else {
+        0
+    }
+    let end_sample_opt: Option<u64> = match end_us {
+        .Some(eu) if eu >= 0 => {
+            let e = media.core.rescale_ts(eu, TC_TB_US, sample_tb, .NearHalfUp)?
+            .Some(if e < 0 { 0 } else { e.to_u64() })
+        }
+        _ => .None
+    }
+
+    for af in move audio_frames {
+        if af.sample_rate == 0 { fail .InvalidArgument }
+        let adapted_opt: Option<media.core.AudioFrame> = if resampler_opt.is_some() || af.sample_rate != out_sr {
+            let planar = media.resample.frame_to_planar(af, .Little, limits)?
+            let remixed = if af.layout != out_layout {
+                media.resample.remix_channels(planar, af.layout, out_layout, media.resample.RemixOptions {}, limits)?
+            } else {
+                move planar
+            }
+            if resampler_opt.is_none() || af.sample_rate != in_sr {
+                in_sr = af.sample_rate
+                resampler_opt = .Some(media.resample.Resampler.new(af.sample_rate, out_sr, out_ch.to_u16(), .High, .Linear, limits)?)
+            }
+            let r_state = std.mem.replace(mut resampler_opt, .None)
+            let .Some(rs) = move r_state else { fail .InvalidArgument }
+            let out_planar: Vec<Vec<f64>> = []
+            let n_out_res = try rs.process(remixed, mut out_planar)
+            resampler_opt = .Some(move rs)
+            let n_out = cd_unwrap(move n_out_res)?
+            if n_out == 0 {
+                .None
+            } else {
+                let f2 = media.resample.frame_from_planar(
+                    out_planar, out_sr, enc_sfmt, out_layout, .Little, af.timing, af.side_data.clone(), limits,
+                )?
+                .Some(move f2)
+            }
+        } else if af.format != enc_sfmt || af.layout != out_layout {
+            .Some(media.resample.convert_frame(move af, enc_sfmt, out_layout, .Little, .Little, limits)?)
+        } else {
+            .Some(move af)
+        }
+
+        if move adapted_opt is .Some(mut_af) {
+            let n_in = mut_af.sample_count.to_u64()
+            let frame_start = cursor_samples
+            cursor_samples = checked_add_limit_u64(cursor_samples, n_in, std.i64.MAX.to_u64())?
+            if tc_trim_audio_frame(mut mut_af, frame_start, start_sample, end_sample_opt, limits)? {
+                let emitted_pts = (if frame_start > start_sample { frame_start - start_sample } else { 0 }).to_i64()
+                mut_af.timing = media.core.Timestamp {
+                    pts: .Some(emitted_pts)
+                    dts: .Some(emitted_pts)
+                    duration: .Some(mut_af.sample_count.to_i64())
+                    time_base: sample_tb
+                }
+                let pkts = enc.encode_frame(mut_af)?
+                stats.frames_encoded += 1
+                for ep in move pkts { tc_push_raw_packet(mut raw_pkts, mut raw_bytes, move ep, limits)? }
+            }
+        }
+    }
+
+    // Flush resampler delay line if resampling was active.
+    if move std.mem.replace(mut resampler_opt, .None) is .Some(rs) {
+        let out_planar: Vec<Vec<f64>> = []
+        let n_out = rs.flush(mut out_planar)?
+        if n_out > 0 {
+            let mut_af = media.resample.frame_from_planar(
+                out_planar, out_sr, enc_sfmt, out_layout, .Little, media.core.Timestamp {}, [], limits,
+            )?
+            let frame_start = cursor_samples
+            cursor_samples = checked_add_limit_u64(cursor_samples, mut_af.sample_count.to_u64(), std.i64.MAX.to_u64())?
+            if tc_trim_audio_frame(mut mut_af, frame_start, start_sample, end_sample_opt, limits)? {
+                let emitted_pts = (if frame_start > start_sample { frame_start - start_sample } else { 0 }).to_i64()
+                mut_af.timing = media.core.Timestamp {
+                    pts: .Some(emitted_pts)
+                    dts: .Some(emitted_pts)
+                    duration: .Some(mut_af.sample_count.to_i64())
+                    time_base: sample_tb
+                }
+                let pkts = enc.encode_frame(mut_af)?
+                stats.frames_encoded += 1
+                for ep in move pkts { tc_push_raw_packet(mut raw_pkts, mut raw_bytes, move ep, limits)? }
+            }
+        }
+    }
+
+    // Flush encoder block buffer (FLAC/ALAC trailing frame) BEFORE reading final extradata (MD5 / max_frame_bytes).
+    for ep in move enc.flush_encoder()? {
+        tc_push_raw_packet(mut raw_pkts, mut raw_bytes, move ep, limits)?
+    }
+    let raw_extra = enc.extradata() ?? []
+    let frame_size: u32 = if dst_codec is .Alac { 4_096 } else if dst_codec is .Flac {
+        if raw_extra.len() >= 4 { std.bytes.load_u16_be(raw_extra, 2).to_u32() } else { 4_096 }
+    } else {
+        0
+    }
+
+    let out_stream = media.core.StreamInfo {
+        index: out_idx
+        id: base_stream.id
+        kind: .Audio
+        codec: dst_codec
+        bit_rate: spec.bitrate
+        language: base_stream.language.clone()
+        is_default: base_stream.is_default
+        is_forced: base_stream.is_forced
+        extradata: format_extradata_for_container(dst_codec, raw_extra, out_fmt)
+        params: .Audio(media.core.AudioParams {
+            sample_rate: out_sr
+            format: enc_sfmt
+            layout: out_layout
+            bits_per_coded_sample: coded_bits_per_sample(dst_codec, enc_sfmt)
+            frame_size
+        })
+        tags: base_stream.tags.clone()
+        side_data: base_stream.side_data.clone()
+    }
+    let sd_res = filter_side_data_for_target(out_stream.side_data, caps, policy)?
+    out_stream.side_data = move sd_res.0
+    stats.side_data_preserved += sd_res.1
+    tc_add_dropped(mut stats, sd_res.2)
+
+    let dst_tb = tc_choose_time_base(.Unknown, out_fmt, out_stream)
+    out_stream.time_base = dst_tb
+    let chain = BsfChain.init(out_stream, spec.bsfs, limits)?
+    if chain.output_extradata() is .Some(ed) {
+        out_stream.extradata = move ed
+    }
+
+    let out_pkts: Vec<media.core.Packet> = []
+    for rp in move raw_pkts {
+        for fp in move chain.filter_packet(move rp)? {
+            tc_append_mux_packet(
+                mut out_pkts, move fp, out_idx, sample_tb, dst_tb,
+                caps, policy, 0, .None, mut stats, mut total_bytes, limits,
+            )?
+        }
+    }
+    for fp in move chain.flush()? {
+        tc_append_mux_packet(
+            mut out_pkts, move fp, out_idx, sample_tb, dst_tb,
+            caps, policy, 0, .None, mut stats, mut total_bytes, limits,
+        )?
+    }
+    let step = tc_default_step_ticks(out_stream, dst_tb)
+    (move out_stream, move out_pkts, dst_tb, step)
+}
+
+priv fn tc_trim_audio_frame(
+    mut frame: media.core.AudioFrame,
+    frame_start: u64,
+    start_sample: u64,
+    end_sample_opt: Option<u64>,
+    limits: media.core.Limits,
+) -> bool fails { media.core.Error } {
+    let n = frame.sample_count.to_u64()
+    if n == 0 { return false }
+    let frame_end = checked_add_limit_u64(frame_start, n, std.i64.MAX.to_u64())?
+    if frame_end <= start_sample {
+        return false
+    }
+    let lo = if start_sample > frame_start { start_sample - frame_start } else { 0 }
+    let hi = match end_sample_opt {
+        .Some(es) => {
+            if frame_start >= es { return false }
+            if es < frame_end { es - frame_start } else { n }
+        }
+        .None => n
+    }
+    if hi <= lo {
+        return false
+    }
+    if lo == 0 && hi == n {
+        return true
+    }
+    let bps = frame.format.bytes_per_sample().to_u64()
+    let ch = frame.layout.channels_checked().to_u64()
+    if bps == 0 || ch == 0 {
+        fail .Unsupported
+    }
+    if frame.format.is_planar() {
+        let byte_lo = checked_mul_limit_u64(lo, bps, limits.max_frame_bytes)?
+        let byte_hi = checked_mul_limit_u64(hi, bps, limits.max_frame_bytes)?
+        for c in 0..frame.planes.len() {
+            if frame.planes[c].len() < byte_hi { fail .Truncated }
+            frame.planes[c] = frame.planes[c].view_of()[byte_lo..byte_hi].to_vec()
+        }
+    } else {
+        let stride = checked_mul_limit_u64(ch, bps, limits.max_frame_bytes)?
+        let byte_lo = checked_mul_limit_u64(lo, stride, limits.max_frame_bytes)?
+        let byte_hi = checked_mul_limit_u64(hi, stride, limits.max_frame_bytes)?
+        if frame.planes.is_empty() || frame.planes[0].len() < byte_hi { fail .Truncated }
+        frame.planes[0] = frame.planes[0].view_of()[byte_lo..byte_hi].to_vec()
+    }
+    frame.sample_count = (hi - lo).to_u32()
+    true
+}
+
+priv fn tc_encode_subtitle_frames(
+    move frames: Vec<media.core.Frame>,
+    base_stream: media.core.StreamInfo,
+    spec: OutputStreamSpec,
+    dst_codec: media.core.CodecId,
+    out_idx: u32,
+    out_fmt: media.core.ContainerId,
+    caps: ContainerCapabilities,
+    policy: SideDataPolicy,
+    ss_us: i64,
+    end_us: Option<i64>,
+    mut stats: TranscodeStats,
+    mut total_bytes: u64,
+    limits: media.core.Limits,
+) -> (media.core.StreamInfo, Vec<media.core.Packet>, media.core.Rational, i64) fails { media.core.Error } {
+    let enc = AnySubtitleEncoder.open(dst_codec, out_idx)?
+    let sub_fmt: media.core.SubtitleFormat = match media.subtitle.Format.from_codec(dst_codec) {
+        .Some(f) => f.to_core_format()
+        .None => .PlainText
+    }
+    let out_stream = media.core.StreamInfo {
+        index: out_idx
+        id: base_stream.id
+        kind: .Subtitle
+        codec: dst_codec
+        language: base_stream.language.clone()
+        is_default: base_stream.is_default
+        is_forced: base_stream.is_forced
+        extradata: []
+        params: .Subtitle(sub_fmt)
+        tags: base_stream.tags.clone()
+        side_data: base_stream.side_data.clone()
+    }
+    let sd_res = filter_side_data_for_target(out_stream.side_data, caps, policy)?
+    out_stream.side_data = move sd_res.0
+    stats.side_data_preserved += sd_res.1
+    tc_add_dropped(mut stats, sd_res.2)
+    let dst_tb = tc_choose_time_base(.Unknown, out_fmt, out_stream)
+    out_stream.time_base = dst_tb
+
+    let out_pkts: Vec<media.core.Packet> = []
+    for f in move frames {
+        let .Subtitle(sf) = move f else { continue }
+        for ep in move enc.encode_frame(sf)? {
+            stats.frames_encoded += 1
+            tc_append_mux_packet(
+                mut out_pkts, move ep, out_idx, TC_TB_MS, dst_tb,
+                caps, policy, ss_us, end_us, mut stats, mut total_bytes, limits,
+            )?
+        }
+    }
+    (move out_stream, move out_pkts, dst_tb, 1)
+}
+
+// --- Filter-graph execution helpers ---
+
+priv fn tc_run_single_filter<H: media.filter.Handler>(
+    spec: str,
+    kind: media.core.MediaKind,
+    move frames: Vec<media.core.Frame>,
+    mut handler: H,
+    limits: media.core.Limits,
+) -> Vec<media.core.Frame> fails { media.core.Error } {
+    let parsed = media.filter.parse_filter_graph(spec, limits)?
+    let resolved = parsed.resolve(limits)?
+    let graph = move resolved.graph
+    if graph.nodes.is_empty() {
+        fail .Malformed
+    }
+    // Find unlinked input pad (prefer explicit external input, else first unlinked node input).
+    let (in_node, in_pad) = if !resolved.inputs.is_empty() {
+        (resolved.inputs[0].node_id, resolved.inputs[0].pad_index)
+    } else {
+        let .Some(pair) = tc_find_unlinked_pad(graph, .Input) else { fail .InvalidArgument }
+        pair
+    }
+    let (out_node, out_pad) = if !resolved.outputs.is_empty() {
+        (resolved.outputs[0].node_id, resolved.outputs[0].pad_index)
+    } else {
+        let .Some(pair) = tc_find_unlinked_pad(graph, .Output) else { fail .InvalidArgument }
+        pair
+    }
+    // Align polymorphic/custom node pad kinds to the stream kind when they defaulted to Video.
+    for ni in 0..graph.nodes.len() {
+        let name = graph.nodes[ni].filter_name
+        if name == "metadata_strip" || media.filter.Handler.supports(handler, name) {
+            for pi in 0..graph.nodes[ni].inputs.len() {
+                graph.nodes[ni].inputs[pi].kind = kind
+            }
+            for po in 0..graph.nodes[ni].outputs.len() {
+                graph.nodes[ni].outputs[po].kind = kind
+            }
+        }
+    }
+    let ex = media.filter.Executor.new(graph, limits)?
+    let out: Vec<media.core.Frame> = []
+    let out_bytes: u64 = 0
+    for f in move frames {
+        ex.push_frame(in_node, in_pad, move f)?
+        let _ = ex.run_with(mut handler, ex.max_steps)?
+        while ex.pull_frame(out_node, out_pad) is .Some(pf) {
+            tc_push_frame_checked(mut out, mut out_bytes, move pf, limits)?
+        }
+    }
+    ex.push_eof(in_node, in_pad)?
+    let _ = ex.flush_with(mut handler)?
+    while ex.pull_frame(out_node, out_pad) is .Some(pf) {
+        tc_push_frame_checked(mut out, mut out_bytes, move pf, limits)?
+    }
+    out
+}
+
+priv fn tc_push_frame_checked(
+    mut out: Vec<media.core.Frame>,
+    mut bytes: u64,
+    move frame: media.core.Frame,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if out.len() >= limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let fb = tc_frame_bytes(frame, limits.max_output_bytes)?
+    bytes = checked_add_limit_u64(bytes, fb, limits.max_output_bytes)?
+    out.push(move frame)
+}
+
+priv fn tc_push_raw_packet(
+    mut pkts: Vec<media.core.Packet>,
+    mut bytes: u64,
+    move pkt: media.core.Packet,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if pkts.len() >= limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let sd_b = tc_side_data_bytes(pkt.side_data, limits.max_output_bytes)?
+    let pb = checked_add_limit_u64(pkt.data.len(), sd_b, limits.max_output_bytes)?
+    bytes = checked_add_limit_u64(bytes, pb, limits.max_output_bytes)?
+    pkts.push(move pkt)
+}
+
+priv fn tc_find_unlinked_pad(graph: media.filter.Graph, dir: media.filter.PadDirection) -> Option<(u32, u32)> {
+    for ni in 0..graph.nodes.len() {
+        let node = graph.nodes[ni]
+        let count = match dir {
+            .Input => node.inputs.len()
+            .Output => node.outputs.len()
+        }
+        for pi in 0..count {
+            let pi_u32 = pi.to_u32()
+            let linked = for li in 0..graph.links.len() {
+                let lk = graph.links[li]
+                let hit = match dir {
+                    .Input => lk.dst_node == node.id && lk.dst_pad == pi_u32
+                    .Output => lk.src_node == node.id && lk.src_pad == pi_u32
+                }
+                if hit { break true }
+            } else {
+                false
+            }
+            if !linked {
+                return .Some((node.id, pi_u32))
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+priv struct TcFcInputBinding {
+    pub input_index: u32
+    pub stream_index: u32
+    pub node_id: u32
+    pub pad_index: u32
+}
+
+priv struct TcFcOutputBinding {
+    pub label: str
+    pub node_id: u32
+    pub pad_index: u32
+    pub kind: media.core.MediaKind
+    pub source: Option<(u32, u32)>
+}
+
+priv struct TcFilterComplexPlan {
+    pub graph: media.filter.Graph
+    pub input_bindings: Vec<TcFcInputBinding>
+    pub output_bindings: Vec<TcFcOutputBinding>
+}
+
+priv fn tc_norm_media_kind(kind: media.core.MediaKind) -> media.core.MediaKind {
+    if kind is .Image { .Video } else { kind }
+}
+
+priv fn tc_fc_trace_source(
+    graph: media.filter.Graph,
+    in_bindings: [TcFcInputBinding],
+    infos: [media.container.Info],
+    start_node: u32,
+    want_kind: media.core.MediaKind,
+) -> Option<(u32, u32)> {
+    let want = tc_norm_media_kind(want_kind)
+    let visited: Set<u32> = Set.new()
+    let queue: Vec<u32> = [start_node]
+    let head: u64 = 0
+    while head < queue.len() && visited.len() <= graph.nodes.len() {
+        let cur = queue[head]
+        head += 1
+        if !visited.insert(cur) { continue }
+        for bi in 0..in_bindings.len() {
+            let b = in_bindings[bi]
+            if b.node_id == cur {
+                let sk = tc_norm_media_kind(infos[b.input_index.to_u64()].streams[b.stream_index.to_u64()].kind)
+                if sk == want {
+                    return .Some((b.input_index, b.stream_index))
+                }
+            }
+        }
+        for li in 0..graph.links.len() {
+            let lk = graph.links[li]
+            if lk.dst_node == cur && !visited.contains(lk.src_node) {
+                queue.push(lk.src_node)
+            }
+        }
+    }
+    .None
+}
+
+/// Parses and validates a `-filter_complex` spec and returns a map of output pad label to `MediaKind`.
+pub fn probe_filter_complex_output_kinds(
+    spec: str,
+    infos: [media.container.Info],
+    limits: media.core.Limits,
+) -> Map<str, media.core.MediaKind> fails { media.core.Error } {
+    let plan = tc_plan_filter_complex(spec, infos, limits)?
+    let out: Map<str, media.core.MediaKind> = Map.new()
+    for ob in plan.output_bindings {
+        out.insert(ob.label.clone(), ob.kind)
+    }
+    out
+}
+
+priv fn tc_plan_filter_complex(
+    spec: str,
+    infos: [media.container.Info],
+    limits: media.core.Limits,
+) -> TcFilterComplexPlan fails { media.core.Error } {
+    let parsed = media.filter.parse_filter_graph(spec, limits)?
+    let resolved = parsed.resolve(limits)?
+    let graph = move resolved.graph
+    let in_bindings: Vec<TcFcInputBinding> = []
+    for ext in resolved.inputs {
+        let clean = tc_strip_brackets(ext.label)
+        if clean.is_empty() { fail .InvalidArgument }
+        let sm = parse_stream_map(clean)?
+        let matched = resolve_multi_stream_maps(infos, [move sm])?
+        if matched.is_empty() { fail .NotFound }
+        let src_kind = tc_norm_media_kind(infos[matched[0].0.to_u64()].streams[matched[0].1.to_u64()].kind)
+        // Align polymorphic `metadata_strip` nodes directly attached to an external input.
+        for ni in 0..graph.nodes.len() {
+            if graph.nodes[ni].id == ext.node_id && graph.nodes[ni].filter_name == "metadata_strip" {
+                for pi in 0..graph.nodes[ni].inputs.len() { graph.nodes[ni].inputs[pi].kind = src_kind }
+                for po in 0..graph.nodes[ni].outputs.len() { graph.nodes[ni].outputs[po].kind = src_kind }
+            }
+        }
+        in_bindings.push(TcFcInputBinding {
+            input_index: matched[0].0
+            stream_index: matched[0].1
+            node_id: ext.node_id
+            pad_index: ext.pad_index
+        })
+    }
+    let out_bindings: Vec<TcFcOutputBinding> = []
+    let seen_labels: Set<str> = Set.new()
+    for ext in resolved.outputs {
+        let lbl = tc_strip_brackets(ext.label)
+        if lbl.is_empty() || !seen_labels.insert(lbl.clone()) {
+            fail .InvalidArgument
+        }
+        let pad_kind = for ni in 0..graph.nodes.len() {
+            let node = graph.nodes[ni]
+            if node.id == ext.node_id && ext.pad_index.to_u64() < node.outputs.len() {
+                break tc_norm_media_kind(node.outputs[ext.pad_index.to_u64()].kind)
+            }
+        } else {
+            media.core.MediaKind.Video
+        }
+        let src = tc_fc_trace_source(graph, in_bindings, infos, ext.node_id, pad_kind)
+        out_bindings.push(TcFcOutputBinding {
+            label: move lbl
+            node_id: ext.node_id
+            pad_index: ext.pad_index
+            kind: pad_kind
+            source: src
+        })
+    }
+    TcFilterComplexPlan {
+        graph: move graph
+        input_bindings: move in_bindings
+        output_bindings: move out_bindings
+    }
+}
+
+priv fn tc_exec_filter_complex<H: media.filter.Handler>(
+    move plan: TcFilterComplexPlan,
+    infos: [media.container.Info],
+    input_formats: [media.core.ContainerId],
+    input_packets: [Vec<media.core.Packet>],
+    mut handler: H,
+    mut stats: TranscodeStats,
+    limits: media.core.Limits,
+) -> Map<str, Vec<media.core.Frame>> fails { media.core.Error } {
+    let ex = media.filter.Executor.new(plan.graph, limits)?
+    let results: Map<str, Vec<media.core.Frame>> = Map.new()
+    for ob in plan.output_bindings {
+        results.insert(ob.label.clone(), [])
+    }
+    let fc_frames: u64 = 0
+    let fc_bytes: u64 = 0
+    for b in plan.input_bindings {
+        let ii = b.input_index.to_u64()
+        let si = b.stream_index.to_u64()
+        let dec = AnyDecoder.from_stream(infos[ii].streams[si], input_formats[ii], limits)?
+        for pi in 0..input_packets[ii].len() {
+            if input_packets[ii][pi].stream_index != b.stream_index { continue }
+            for f in move dec.decode_packet(input_packets[ii][pi])? {
+                stats.frames_decoded += 1
+                ex.push_frame(b.node_id, b.pad_index, move f)?
+                let _ = ex.run_with(mut handler, ex.max_steps)?
+                tc_drain_fc_outputs(mut ex, plan.output_bindings, mut results, mut fc_frames, mut fc_bytes, limits)?
+            }
+        }
+        for f in move dec.flush()? {
+            stats.frames_decoded += 1
+            ex.push_frame(b.node_id, b.pad_index, move f)?
+            let _ = ex.run_with(mut handler, ex.max_steps)?
+            tc_drain_fc_outputs(mut ex, plan.output_bindings, mut results, mut fc_frames, mut fc_bytes, limits)?
+        }
+        ex.push_eof(b.node_id, b.pad_index)?
+    }
+    let _ = ex.flush_with(mut handler)?
+    tc_drain_fc_outputs(mut ex, plan.output_bindings, mut results, mut fc_frames, mut fc_bytes, limits)?
+    results
+}
+
+priv fn tc_drain_fc_outputs(
+    mut ex: media.filter.Executor,
+    bindings: [TcFcOutputBinding],
+    mut results: Map<str, Vec<media.core.Frame>>,
+    mut total_frames: u64,
+    mut total_bytes: u64,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    for i in 0..bindings.len() {
+        let ob = bindings[i]
+        while ex.pull_frame(ob.node_id, ob.pad_index) is .Some(pf) {
+            if total_frames >= limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            let fb = tc_frame_bytes(pf, limits.max_output_bytes)?
+            total_bytes = checked_add_limit_u64(total_bytes, fb, limits.max_output_bytes)?
+            total_frames += 1
+            let cur = results.remove(ob.label) ?? []
+            cur.push(move pf)
+            results.insert(ob.label.clone(), move cur)
+        }
+    }
+}
+
+priv fn tc_strip_brackets(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.byte(0) == '[' && t.byte(t.len() - 1) == ']' {
+        t[1..t.len() - 1].clone()
+    } else {
+        t
+    }
+}
+
+priv fn tc_synthetic_stream_from_frames(frames: [media.core.Frame], idx: u32) -> media.core.StreamInfo fails { media.core.Error } {
+    if frames.is_empty() {
+        fail .NotFound
+    }
+    let kind: media.core.MediaKind = match frames[0] {
+        .Video(_) => .Video
+        .Audio(_) => .Audio
+        .Subtitle(_) => .Subtitle
+    }
+    let params: media.core.StreamParams = match frames[0] {
+        .Video(vf) => .Video(media.core.VideoParams {
+            width: vf.width
+            height: vf.height
+            format: vf.format
+            color: vf.color
+            sample_aspect_ratio: vf.sample_aspect_ratio
+            frame_rate: TC_DEFAULT_FPS
+        })
+        .Audio(af) => .Audio(media.core.AudioParams {
+            sample_rate: af.sample_rate
+            format: af.format
+            layout: af.layout
+        })
+        .Subtitle(sf) => .Subtitle(sf.format)
+    }
+    let tb = match frames[0] {
+        .Video(vf) => if vf.timing.time_base.is_positive() { vf.timing.time_base } else { TC_DEFAULT_FPS.invert()? }
+        .Audio(af) => if af.sample_rate > 0 { media.core.Rational { num: 1, den: af.sample_rate.to_i64() } } else { media.core.Rational { num: 1, den: 48_000 } }
+        .Subtitle(_) => TC_TB_MS
+    }
+    media.core.StreamInfo {
+        index: idx
+        kind
+        time_base: tb
+        is_default: true
+        extradata: []
+        params
+        tags: []
+        side_data: []
+    }
+}
+
+// --- Video pixel-format & size adaptation (no media.color dependency) ---
+
+priv fn tc_preferred_video_format(
+    dst_codec: media.core.CodecId,
+    src_fmt: media.core.PixelFormat,
+) -> media.core.PixelFormat {
+    match dst_codec {
+        .Mjpeg => match src_fmt {
+            .Gray8 | .Yuv444p | .Yuv422p | .Yuv420p | .Yuv440p => src_fmt
+            _ => .Yuv420p
+        }
+        .Png | .Apng => match src_fmt {
+            .Gray8 | .Gray16Le | .Ya8 | .Ya16Le | .Rgb24 | .Rgb48Le | .Rgba | .Rgba64Le => src_fmt
+            .Bgra | .Argb | .Abgr => .Rgba
+            _ => .Rgb24
+        }
+        .Qoi | .Bmp | .Gif => match src_fmt {
+            .Rgb24 | .Rgba | .Bgr24 | .Bgra | .Gray8 => src_fmt
+            _ => .Rgb24
+        }
+        .Pnm => match src_fmt {
+            .Gray8 | .Gray16Le | .Rgb24 | .Rgb48Le | .Ya8 | .Ya16Le | .Rgba | .Rgba64Le | .GrayF32Le | .RgbF32Le => src_fmt
+            _ => .Rgb24
+        }
+        .Jpeg => match src_fmt {
+            .Gray8 | .Rgb24 | .Rgba | .Bgr24 | .Bgra | .Yuv420p | .Yuv422p | .Yuv444p => src_fmt
+            _ => .Rgb24
+        }
+        _ => src_fmt
+    }
+}
+
+priv fn tc_adapt_video_frame(
+    move frame: media.core.VideoFrame,
+    dst_codec: media.core.CodecId,
+    req_w: u32,
+    req_h: u32,
+    req_fmt: media.core.PixelFormat,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let target_fmt = if !(req_fmt is .Unknown) {
+        req_fmt
+    } else {
+        tc_preferred_video_format(dst_codec, frame.format)
+    }
+    let cur = move frame
+    if (req_w > 0 && req_w != cur.width) || (req_h > 0 && req_h != cur.height) {
+        let tw: u32 = if req_w > 0 { req_w } else if cur.height > 0 {
+            let scaled = (cur.width.to_u64() * req_h.to_u64()) / cur.height.to_u64()
+            if scaled == 0 { 1 } else if scaled > limits.max_width.to_u64() { fail .LimitExceeded } else { scaled.to_u32() }
+        } else { fail .InvalidArgument }
+        let th: u32 = if req_h > 0 { req_h } else if cur.width > 0 {
+            let scaled = (cur.height.to_u64() * req_w.to_u64()) / cur.width.to_u64()
+            if scaled == 0 { 1 } else if scaled > limits.max_height.to_u64() { fail .LimitExceeded } else { scaled.to_u32() }
+        } else { fail .InvalidArgument }
+        cur = tc_resize_video_frame(move cur, tw, th, limits)?
+    }
+    if cur.format != target_fmt {
+        cur = tc_convert_pixel_format(move cur, target_fmt, limits)?
+    }
+    cur
+}
+
+priv fn tc_clamp_u8(v: i32) -> u8 {
+    if v <= 0 { 0 } else if v >= 255 { 255 } else { v.to_u8() }
+}
+
+priv fn tc_frame_to_rgba(frame: media.core.VideoFrame, limits: media.core.Limits) -> Vec<u8> fails { media.core.Error } {
+    let _ = limits.check_dimensions(frame.width, frame.height)?
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let total = checked_mul_limit_u64(w * h, 4, limits.max_frame_bytes)?
+    let out = std.bytes.Bytes.with_capacity(total)
+    match frame.format {
+        .Rgba | .Rgb24 | .Bgr24 | .Bgra | .Gray8 => {
+            if frame.planes.is_empty() { fail .Truncated }
+            let bpp: u64 = match frame.format {
+                .Gray8 => 1
+                .Rgb24 | .Bgr24 => 3
+                _ => 4
+            }
+            let row = w * bpp
+            let stride = if !frame.strides.is_empty() && frame.strides[0] > 0 { frame.strides[0] } else { row }
+            if stride < row { fail .Truncated }
+            let need0 = try { checked_mul_limit_u64(h, stride, frame.planes[0].len())? } catch { media.core.Error.LimitExceeded => fail .Truncated, e => fail e }
+            let _ = need0
+            let p = frame.planes[0].view_of()
+            for y in 0..h {
+                let base = y * stride
+                for x in 0..w {
+                    let o = base + x * bpp
+                    match frame.format {
+                        .Gray8 => { let g = p[o]; out.push_byte(g); out.push_byte(g); out.push_byte(g); out.push_byte(255) }
+                        .Rgb24 => { out.push_byte(p[o]); out.push_byte(p[o + 1]); out.push_byte(p[o + 2]); out.push_byte(255) }
+                        .Bgr24 => { out.push_byte(p[o + 2]); out.push_byte(p[o + 1]); out.push_byte(p[o]); out.push_byte(255) }
+                        .Rgba => { out.push_byte(p[o]); out.push_byte(p[o + 1]); out.push_byte(p[o + 2]); out.push_byte(p[o + 3]) }
+                        _ => { out.push_byte(p[o + 2]); out.push_byte(p[o + 1]); out.push_byte(p[o]); out.push_byte(p[o + 3]) }
+                    }
+                }
+            }
+        }
+        .Yuv420p | .Yuv422p | .Yuv444p => {
+            if frame.planes.len() < 3 { fail .Truncated }
+            let h_shift: u64 = if frame.format is .Yuv444p { 0 } else { 1 }
+            let v_shift: u64 = if frame.format is .Yuv420p { 1 } else { 0 }
+            let cw = (w + h_shift) >> h_shift
+            let ch = (h + v_shift) >> v_shift
+            let sy = if !frame.strides.is_empty() && frame.strides[0] > 0 { frame.strides[0] } else { w }
+            let su = if frame.strides.len() > 1 && frame.strides[1] > 0 { frame.strides[1] } else { cw }
+            let sv = if frame.strides.len() > 2 && frame.strides[2] > 0 { frame.strides[2] } else { cw }
+            if sy < w || su < cw || sv < cw { fail .Truncated }
+            let _ = try { checked_mul_limit_u64(h, sy, frame.planes[0].len())? } catch { media.core.Error.LimitExceeded => fail .Truncated, e => fail e }
+            let _ = try { checked_mul_limit_u64(ch, su, frame.planes[1].len())? } catch { media.core.Error.LimitExceeded => fail .Truncated, e => fail e }
+            let _ = try { checked_mul_limit_u64(ch, sv, frame.planes[2].len())? } catch { media.core.Error.LimitExceeded => fail .Truncated, e => fail e }
+            let py = frame.planes[0].view_of()
+            let pu = frame.planes[1].view_of()
+            let pv = frame.planes[2].view_of()
+            let is_full = frame.color.range is .Full
+            let is_709 = frame.color.space is .Bt709
+            for y in 0..h {
+                let cy = y >> v_shift
+                for x in 0..w {
+                    let cx = x >> h_shift
+                    let yv = py[y * sy + x].to_i32()
+                    let cb = pu[cy * su + cx].to_i32() - 128
+                    let cr = pv[cy * sv + cx].to_i32() - 128
+                    let yf = if is_full { yv.to_f64() } else { (yv - 16).to_f64() * (255.0 / 219.0) }
+                    let u_f = if is_full { cb.to_f64() } else { cb.to_f64() * (255.0 / 224.0) }
+                    let v_f = if is_full { cr.to_f64() } else { cr.to_f64() * (255.0 / 224.0) }
+                    let (r, g, b) = if is_709 {
+                        (
+                            std.f64.round(yf + 1.5748 * v_f).to_i32(),
+                            std.f64.round(yf - 0.187324 * u_f - 0.468124 * v_f).to_i32(),
+                            std.f64.round(yf + 1.8556 * u_f).to_i32(),
+                        )
+                    } else {
+                        (
+                            std.f64.round(yf + 1.402 * v_f).to_i32(),
+                            std.f64.round(yf - 0.344136 * u_f - 0.714136 * v_f).to_i32(),
+                            std.f64.round(yf + 1.772 * u_f).to_i32(),
+                        )
+                    }
+                    out.push_byte(tc_clamp_u8(r))
+                    out.push_byte(tc_clamp_u8(g))
+                    out.push_byte(tc_clamp_u8(b))
+                    out.push_byte(255)
+                }
+            }
+        }
+        _ => fail .Unsupported
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn tc_rgba_to_frame(
+    rgba: [u8],
+    move src: media.core.VideoFrame,
+    width: u32,
+    height: u32,
+    target: media.core.PixelFormat,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    match target {
+        .Rgba => {
+            let stride = w * 4
+            let out_color = media.core.ColorDescriptor { space: .Rgb, range: .Full, ..src.color }
+            media.core.VideoFrame {
+                width, height, format: .Rgba
+                color: out_color
+                planes: [rgba.to_vec()]
+                strides: [stride]
+                ..src
+            }
+        }
+        .Rgb24 | .Bgr24 | .Bgra | .Gray8 => {
+            let bpp: u64 = match target {
+                .Gray8 => 1
+                .Rgb24 | .Bgr24 => 3
+                _ => 4
+            }
+            let total = checked_mul_limit_u64(w * h, bpp, limits.max_frame_bytes)?
+            let out = std.bytes.Bytes.with_capacity(total)
+            for i in 0..(w * h) {
+                let o = i * 4
+                let r = rgba[o]
+                let g = rgba[o + 1]
+                let b = rgba[o + 2]
+                let a = rgba[o + 3]
+                match target {
+                    .Gray8 => out.push_byte(((77 * r.to_i32() + 150 * g.to_i32() + 29 * b.to_i32() + 128) >> 8).to_u8())
+                    .Rgb24 => { out.push_byte(r); out.push_byte(g); out.push_byte(b) }
+                    .Bgr24 => { out.push_byte(b); out.push_byte(g); out.push_byte(r) }
+                    _ => { out.push_byte(b); out.push_byte(g); out.push_byte(r); out.push_byte(a) }
+                }
+            }
+            let out_color = media.core.ColorDescriptor { space: .Rgb, range: .Full, ..src.color }
+            media.core.VideoFrame {
+                width, height, format: target
+                color: out_color
+                planes: [std.bytes.Bytes.into_vec(move out)]
+                strides: [w * bpp]
+                ..src
+            }
+        }
+        .Yuv420p | .Yuv422p | .Yuv444p => {
+            let h_shift: u64 = if target is .Yuv444p { 0 } else { 1 }
+            let v_shift: u64 = if target is .Yuv420p { 1 } else { 0 }
+            let cw = (w + h_shift) >> h_shift
+            let ch = (h + v_shift) >> v_shift
+            let c2 = checked_mul_limit_u64(cw * ch, 2, limits.max_frame_bytes)?
+            let _ = checked_add_limit_u64(w * h, c2, limits.max_frame_bytes)?
+            let py = std.bytes.Bytes.with_capacity(w * h)
+            let pu = std.bytes.Bytes.with_capacity(cw * ch)
+            let pv = std.bytes.Bytes.with_capacity(cw * ch)
+            let is_full = src.color.range is .Full
+            let is_709 = src.color.space is .Bt709
+            for y in 0..h {
+                for x in 0..w {
+                    let o = (y * w + x) * 4
+                    let r = rgba[o].to_f64()
+                    let g = rgba[o + 1].to_f64()
+                    let b = rgba[o + 2].to_f64()
+                    let yf = if is_709 {
+                        0.2126 * r + 0.7152 * g + 0.0722 * b
+                    } else {
+                        0.299 * r + 0.587 * g + 0.114 * b
+                    }
+                    let yv = if is_full { std.f64.round(yf).to_i32() } else { std.f64.round(16.0 + yf * (219.0 / 255.0)).to_i32() }
+                    py.push_byte(tc_clamp_u8(yv))
+                }
+            }
+            for cy in 0..ch {
+                let y0 = cy << v_shift
+                let y1 = if y0 + 1 < h && v_shift == 1 { y0 + 1 } else { y0 }
+                for cx in 0..cw {
+                    let x0 = cx << h_shift
+                    let x1 = if x0 + 1 < w && h_shift == 1 { x0 + 1 } else { x0 }
+                    let sr: f64 = 0.0
+                    let sg: f64 = 0.0
+                    let sb: f64 = 0.0
+                    let cnt: f64 = 0.0
+                    for yy in y0..=y1 {
+                        for xx in x0..=x1 {
+                            let o = (yy * w + xx) * 4
+                            sr += rgba[o].to_f64()
+                            sg += rgba[o + 1].to_f64()
+                            sb += rgba[o + 2].to_f64()
+                            cnt += 1.0
+                        }
+                    }
+                    let r = sr / cnt
+                    let g = sg / cnt
+                    let b = sb / cnt
+                    let (cb, cr) = if is_709 {
+                        (-0.114572 * r - 0.385428 * g + 0.5 * b, 0.5 * r - 0.454153 * g - 0.045847 * b)
+                    } else {
+                        (-0.168736 * r - 0.331264 * g + 0.5 * b, 0.5 * r - 0.418688 * g - 0.081312 * b)
+                    }
+                    let uv = if is_full { std.f64.round(128.0 + cb).to_i32() } else { std.f64.round(128.0 + cb * (224.0 / 255.0)).to_i32() }
+                    let vv = if is_full { std.f64.round(128.0 + cr).to_i32() } else { std.f64.round(128.0 + cr * (224.0 / 255.0)).to_i32() }
+                    pu.push_byte(tc_clamp_u8(uv))
+                    pv.push_byte(tc_clamp_u8(vv))
+                }
+            }
+            let out_color = media.core.ColorDescriptor {
+                space: if is_709 { .Bt709 } else { .Smpte170M }
+                range: if is_full { .Full } else { .Limited }
+                ..src.color
+            }
+            media.core.VideoFrame {
+                width, height, format: target
+                color: out_color
+                planes: [
+                    std.bytes.Bytes.into_vec(move py),
+                    std.bytes.Bytes.into_vec(move pu),
+                    std.bytes.Bytes.into_vec(move pv),
+                ]
+                strides: [w, cw, cw]
+                ..src
+            }
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn tc_convert_pixel_format(
+    move frame: media.core.VideoFrame,
+    target: media.core.PixelFormat,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    if frame.format == target {
+        return frame
+    }
+    let w = frame.width
+    let h = frame.height
+    let rgba = tc_frame_to_rgba(frame, limits)?
+    tc_rgba_to_frame(rgba, move frame, w, h, target, limits)?
+}
+
+priv fn tc_resize_video_frame(
+    move frame: media.core.VideoFrame,
+    dst_w: u32,
+    dst_h: u32,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    if frame.width == dst_w && frame.height == dst_h {
+        return frame
+    }
+    let _ = limits.check_dimensions(dst_w, dst_h)?
+    let sw = frame.width.to_u64()
+    let sh = frame.height.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let rgba = tc_frame_to_rgba(frame, limits)?
+    let total = checked_mul_limit_u64(dw * dh, 4, limits.max_frame_bytes)?
+    let scaled = std.bytes.Bytes.with_capacity(total)
+    for y in 0..dh {
+        let sy_f = ((y.to_f64() + 0.5) * sh.to_f64() / dh.to_f64()) - 0.5
+        let sy0 = if sy_f <= 0.0 { 0u64 } else if sy_f >= (sh - 1).to_f64() { sh - 1 } else { sy_f.to_u64() }
+        let sy1 = if sy0 + 1 < sh { sy0 + 1 } else { sy0 }
+        let fy = if sy_f <= 0.0 { 0.0 } else if sy_f >= (sh - 1).to_f64() { 0.0 } else { sy_f - sy0.to_f64() }
+        for x in 0..dw {
+            let sx_f = ((x.to_f64() + 0.5) * sw.to_f64() / dw.to_f64()) - 0.5
+            let sx0 = if sx_f <= 0.0 { 0u64 } else if sx_f >= (sw - 1).to_f64() { sw - 1 } else { sx_f.to_u64() }
+            let sx1 = if sx0 + 1 < sw { sx0 + 1 } else { sx0 }
+            let fx = if sx_f <= 0.0 { 0.0 } else if sx_f >= (sw - 1).to_f64() { 0.0 } else { sx_f - sx0.to_f64() }
+            let o00 = (sy0 * sw + sx0) * 4
+            let o10 = (sy0 * sw + sx1) * 4
+            let o01 = (sy1 * sw + sx0) * 4
+            let o11 = (sy1 * sw + sx1) * 4
+            for c in 0..4u64 {
+                let top = rgba[o00 + c].to_f64() * (1.0 - fx) + rgba[o10 + c].to_f64() * fx
+                let bot = rgba[o01 + c].to_f64() * (1.0 - fx) + rgba[o11 + c].to_f64() * fx
+                let val = std.f64.round(top * (1.0 - fy) + bot * fy).to_i32()
+                scaled.push_byte(tc_clamp_u8(val))
+            }
+        }
+    }
+    let fmt = frame.format
+    let s_vec = std.bytes.Bytes.into_vec(move scaled)
+    tc_rgba_to_frame(s_vec, move frame, dst_w, dst_h, fmt, limits)?
+}
+
+// --- Timing & metadata helpers ---
+
+priv fn tc_choose_time_base(
+    src_format: media.core.ContainerId,
+    target_format: media.core.ContainerId,
+    stream: media.core.StreamInfo,
+) -> media.core.Rational {
+    if target_format is .MpegTs | .M2ts | .MpegPs {
+        return media.core.Rational { num: 1, den: 90_000 }
+    }
+    if target_format is .Matroska | .Webm {
+        return TC_TB_MS
+    }
+    if target_format is .Avi {
+        if stream.params is .Video(vp) && vp.frame_rate.is_positive() {
+            if (try vp.frame_rate.invert()) is .Ok(inv) {
+                return inv
+            }
+        }
+    }
+    match stream.params {
+        .Audio(ap) => {
+            if ap.sample_rate > 0 {
+                return media.core.Rational { num: 1, den: ap.sample_rate.to_i64() }
+            }
+        }
+        _ => {}
+    }
+    choose_target_time_base(src_format, target_format, stream)
+}
+
+priv fn tc_default_step_ticks(stream: media.core.StreamInfo, tb: media.core.Rational) -> i64 {
+    if !tb.is_positive() { return 1 }
+    match stream.params {
+        .Video(vp) => {
+            if vp.frame_rate.is_positive() {
+                if (try vp.frame_rate.invert()) is .Ok(ftb) {
+                    if (try media.core.rescale_ts(1, ftb, tb, .NearHalfUp)) is .Ok(t) && t > 0 {
+                        return t
+                    }
+                }
+            }
+            if (try media.core.rescale_ts(40_000, TC_TB_US, tb, .NearHalfUp)) is .Ok(t) && t > 0 {
+                return t
+            }
+            1
+        }
+        .Audio(ap) => {
+            if ap.sample_rate > 0 && ap.frame_size > 0 {
+                let stb = media.core.Rational { num: 1, den: ap.sample_rate.to_i64() }
+                if (try media.core.rescale_ts(ap.frame_size.to_i64(), stb, tb, .NearHalfUp)) is .Ok(t) && t > 0 {
+                    return t
+                }
+            }
+            1
+        }
+        _ => 1
+    }
+}
+
+priv fn tc_ts_us_opt(
+    ts: Option<i64>,
+    tb: media.core.Rational,
+    fallback_tb: media.core.Rational,
+) -> Option<i64> fails { media.core.Error } {
+    let .Some(v) = ts else { return .None }
+    let eff = if tb.is_positive() { tb } else { fallback_tb }
+    if !eff.is_positive() { return .None }
+    .Some(media.core.rescale_ts(v, eff, TC_TB_US, .NearHalfUp)?)
+}
+
+priv fn tc_opt_or<T: std.Copy>(a: Option<T>, b: Option<T>) -> Option<T> {
+    if a is .Some(_) { a } else { b }
+}
+
+priv fn tc_packet_pts_us_opt(pkt: media.core.Packet, fallback_tb: media.core.Rational) -> Option<i64> fails { media.core.Error } {
+    tc_ts_us_opt(tc_opt_or(pkt.timing.pts, pkt.timing.dts), pkt.timing.time_base, fallback_tb)?
+}
+
+priv fn tc_packet_dts_us(pkt: media.core.Packet, fallback_tb: media.core.Rational) -> i64 fails { media.core.Error } {
+    let .Some(u) = tc_ts_us_opt(tc_opt_or(pkt.timing.dts, pkt.timing.pts), pkt.timing.time_base, fallback_tb)? else {
+        return 0
+    }
+    u
+}
+
+priv fn tc_upsert_tag(mut tags: Vec<media.core.Tag>, tag: media.core.Tag, max_tags: u64) fails { media.core.Error } {
+    for i in 0..tags.len() {
+        if std.text.eq_ignore_ascii_case(tags[i].key, tag.key) {
+            tags[i] = tag.clone()
+            return
+        }
+    }
+    if tags.len() >= max_tags {
+        fail .LimitExceeded
+    }
+    tags.push(tag.clone())
+}
+
+priv fn tc_side_data_bytes(items: [media.core.SideData], limit: u64) -> u64 fails { media.core.Error } {
+    let sum: u64 = 0
+    for i in 0..items.len() {
+        sum = checked_add_limit_u64(sum, items[i].data.len(), limit)?
+    }
+    sum
+}
+
+priv fn tc_frame_bytes(frame: media.core.Frame, limit: u64) -> u64 fails { media.core.Error } {
+    match frame {
+        .Video(vf) => {
+            let sum = tc_side_data_bytes(vf.side_data, limit)?
+            for i in 0..vf.planes.len() {
+                sum = checked_add_limit_u64(sum, vf.planes[i].len(), limit)?
+            }
+            sum
+        }
+        .Audio(af) => {
+            let sum = tc_side_data_bytes(af.side_data, limit)?
+            for i in 0..af.planes.len() {
+                sum = checked_add_limit_u64(sum, af.planes[i].len(), limit)?
+            }
+            sum
+        }
+        .Subtitle(sf) => {
+            let sum = tc_side_data_bytes(sf.side_data, limit)?
+            let sum2 = checked_add_limit_u64(sum, sf.bitmap.len(), limit)?
+            checked_add_limit_u64(sum2, sf.text.len(), limit)?
+        }
+    }
+}
