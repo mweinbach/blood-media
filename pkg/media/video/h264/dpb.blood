@@ -1,0 +1,959 @@
+/// H.264 / AVC Decoded Picture Buffer (DPB), reference picture list construction,
+/// MMCO / sliding-window marking, non-existing gap handling, POC bumping, and frame packing
+/// (ITU-T H.264 §8.2.4, §8.2.5, Annex C.4.5).
+namespace media.video.h264
+
+/// Reference marking state constants for `Picture.ref_kind`.
+priv const REF_UNUSED: u8 = 0
+priv const REF_SHORT_TERM: u8 = 1
+priv const REF_LONG_TERM: u8 = 2
+
+/// Decoded progressive picture stored in the DPB with colocated motion vectors for `B_Direct`.
+priv struct Picture {
+    pub pic_id: u64
+    pub seq_order: u64
+    pub mb_w: u32
+    pub mb_h: u32
+    pub chroma_format_idc: u8
+    pub bit_depth_y: u8
+    pub bit_depth_c: u8
+    pub coded_w: u32
+    pub coded_h: u32
+    pub chroma_w: u32
+    pub chroma_h: u32
+    pub y: Vec<u16>
+    pub cb: Vec<u16>
+    pub cr: Vec<u16>
+    pub frame_num: u32
+    pub pic_num: i32
+    pub long_term_frame_idx: i32
+    pub poc: i32
+    pub ref_kind: u8
+    pub needed_for_output: bool
+    pub non_existing: bool
+    pub keyframe: bool
+    pub picture_type: media.core.PictureType
+    pub timing: media.core.Timestamp
+    pub color: media.core.ColorDescriptor
+    pub sar: media.core.Rational
+    pub side_data: Vec<media.core.SideData>
+    pub crop_left: u32
+    pub crop_top: u32
+    pub crop_width: u32
+    pub crop_height: u32
+    pub format: media.core.PixelFormat
+    // Colocated motion information at 4x4 luma block granularity (`mb_w * 4 * mb_h * 4`).
+    pub b4_stride: u32
+    pub mv_l0_x: Vec<i16>
+    pub mv_l0_y: Vec<i16>
+    pub mv_l1_x: Vec<i16>
+    pub mv_l1_y: Vec<i16>
+    pub ref_l0: Vec<i8>
+    pub ref_l1: Vec<i8>
+    pub mb_is_intra: Vec<bool>
+    pub mb_slice_id: Vec<u16>
+    // Per-slice reference snapshot (`slice_id * 16 + ref_idx`) for temporal/spatial `B_Direct`.
+    pub slice_ref_pic_id_l0: Vec<u64>
+    pub slice_ref_poc_l0: Vec<i32>
+    pub slice_ref_lt_l0: Vec<bool>
+    pub slice_ref_pic_id_l1: Vec<u64>
+    pub slice_ref_poc_l1: Vec<i32>
+    pub slice_ref_lt_l1: Vec<bool>
+    pub mem_bytes: u64 = 0
+}
+
+/// Returns `(pic_bytes, total_with_fs_bytes)` accounting for 2-byte `u16` plane buffers,
+/// colocated MV/ref tables, and `FrameState` scratchpad using overflow-checked `u64` math.
+priv fn pic_memory_footprint(sps: Sps, side_data_bytes: u64) -> (u64, u64) fails { media.core.Error } {
+    let mb_w = sps.mb_width().to_u64()
+    let mb_h = sps.mb_height().to_u64()
+    let cw = sps.coded_width().to_u64()
+    let ch = sps.coded_height().to_u64()
+    let chroma_w: u64 = match sps.chroma_format_idc {
+        0 => 0
+        1 | 2 => cw / 2
+        _ => cw
+    }
+    let chroma_h: u64 = match sps.chroma_format_idc {
+        0 => 0
+        1 => ch / 2
+        _ => ch
+    }
+    let y_samples = checked_mul_u64(cw, ch)?
+    let c_samples = checked_mul_u64(chroma_w, chroma_h)?
+    let c_both = checked_mul_u64(c_samples, 2)?
+    let total_samples = checked_add_u64(y_samples, c_both)?
+    let plane_bytes = checked_mul_u64(total_samples, 2)?
+
+    let num_mbs = checked_mul_u64(mb_w, mb_h)?
+    let num_b4 = checked_mul_u64(num_mbs, 16)?
+    let mv_bytes = checked_add_u64(checked_mul_u64(num_b4, 10)?, checked_mul_u64(num_mbs, 3)?)?
+    let pic_bytes = checked_add_u64(checked_add_u64(plane_bytes, mv_bytes)?, side_data_bytes)?
+
+    let cat = sps.chroma_array_type()
+    let cb4_w: u64 = match cat { 1 | 2 => checked_mul_u64(mb_w, 2)?, 3 => checked_mul_u64(mb_w, 4)?, _ => 0 }
+    let cb4_h: u64 = match cat { 1 => checked_mul_u64(mb_h, 2)?, 2 | 3 => checked_mul_u64(mb_h, 4)?, _ => 0 }
+    let num_cb4 = checked_mul_u64(cb4_w, cb4_h)?
+    let fs_mb = checked_mul_u64(num_mbs, 27)?
+    let fs_b4 = checked_mul_u64(num_b4, 15)?
+    let fs_cb4 = checked_mul_u64(num_cb4, 4)?
+    let fs_bytes = checked_add_u64(checked_add_u64(fs_mb, fs_b4)?, fs_cb4)?
+    let total_bytes = checked_add_u64(pic_bytes, fs_bytes)?
+    (pic_bytes, total_bytes)
+}
+
+/// Returns the sum of live allocated `Picture.mem_bytes` held across `dpb.slots`.
+priv fn dpb_live_bytes(dpb: Dpb) -> u64 {
+    let total: u64 = 0
+    for i in 0..dpb.slots.len() {
+        let m = dpb.slots[i].mem_bytes
+        if m > std.u64.MAX - total {
+            return std.u64.MAX
+        }
+        total += m
+    }
+    total
+}
+
+/// Returns the exact packed output plane byte count produced by `pic_to_video_frame(pic)`.
+priv fn pic_packed_bytes(pic: Picture) -> u64 {
+    let w = pic.crop_width.to_u64()
+    let h = pic.crop_height.to_u64()
+    let bps: u64 = if pic.bit_depth_y > 8 { 2 } else { 1 }
+    let total = w * h * bps
+    if pic.chroma_format_idc != 0 {
+        let sx: u64 = if pic.chroma_format_idc == 3 { 1 } else { 2 }
+        let sy: u64 = if pic.chroma_format_idc == 1 { 2 } else { 1 }
+        let c_bps: u64 = if pic.bit_depth_c > 8 { 2 } else { 1 }
+        total += 2 * (w / sx) * (h / sy) * c_bps
+    }
+    total
+}
+
+/// Validates SPS dimensions, cropping, pixel format, and real `Picture + FrameState` footprint against `limits`.
+priv fn pic_check_sps_limits(sps: Sps, side_data_bytes: u64, limits: media.core.Limits) -> u64 fails { media.core.Error } {
+    if sps.separate_colour_plane_flag {
+        fail .Unsupported
+    }
+    let _ = limits.check_dimensions(sps.coded_width(), sps.coded_height())?
+    let _ = sps.cropped_dimensions()?
+    let _ = sps.pixel_format()?
+    let fp = pic_memory_footprint(sps, side_data_bytes)?
+    media.core.check_byte_limit(fp.1, limits.max_frame_bytes)?
+    fp.0
+}
+
+/// Allocates a blank `Picture` sized for `sps`, checking real `limits` and cumulative DPB bytes before allocating.
+priv fn pic_alloc(
+    sps: Sps,
+    pic_id: u64,
+    seq_order: u64,
+    timing: media.core.Timestamp,
+    color: media.core.ColorDescriptor,
+    move side_data: Vec<media.core.SideData>,
+    dpb_bytes: u64,
+    limits: media.core.Limits,
+) -> Picture fails { media.core.Error } {
+    let sd_bytes = side_data_used_bytes(side_data.view_of(), limits.max_side_data_bytes)?
+    let pic_bytes = pic_check_sps_limits(sps, sd_bytes, limits)?
+    let combined = checked_add_u64(dpb_bytes, pic_bytes)?
+    media.core.check_byte_limit(combined, limits.max_output_bytes)?
+    let mb_w = sps.mb_width()
+    let mb_h = sps.mb_height()
+    let cw = sps.coded_width()
+    let ch = sps.coded_height()
+    let crop = sps.cropped_dimensions()?
+    let fmt = sps.pixel_format()?
+    let bdy = 8 + sps.bit_depth_luma_minus8
+    let bdc = 8 + sps.bit_depth_chroma_minus8
+    let chroma_w: u32 = match sps.chroma_format_idc {
+        0 => 0
+        1 | 2 => cw / 2
+        _ => cw
+    }
+    let chroma_h: u32 = match sps.chroma_format_idc {
+        0 => 0
+        1 => ch / 2
+        _ => ch
+    }
+    let y_samples = cw.to_u64() * ch.to_u64()
+    let c_samples = chroma_w.to_u64() * chroma_h.to_u64()
+    let num_mbs = mb_w.to_u64() * mb_h.to_u64()
+    let b4_stride = mb_w * 4
+    let num_b4 = num_mbs * 16
+    Picture {
+        pic_id
+        seq_order
+        mb_w
+        mb_h
+        chroma_format_idc: sps.chroma_format_idc
+        bit_depth_y: bdy
+        bit_depth_c: bdc
+        coded_w: cw
+        coded_h: ch
+        chroma_w
+        chroma_h
+        y: Vec.filled(y_samples, 0u16)
+        cb: Vec.filled(c_samples, 0u16)
+        cr: Vec.filled(c_samples, 0u16)
+        frame_num: 0
+        pic_num: 0
+        long_term_frame_idx: -1
+        poc: 0
+        ref_kind: REF_UNUSED
+        needed_for_output: false
+        non_existing: false
+        keyframe: false
+        picture_type: .None
+        timing
+        color
+        sar: sps.sample_aspect_ratio()
+        side_data
+        crop_left: crop.0
+        crop_top: crop.1
+        crop_width: crop.2
+        crop_height: crop.3
+        format: fmt
+        b4_stride
+        mv_l0_x: Vec.filled(num_b4, 0i16)
+        mv_l0_y: Vec.filled(num_b4, 0i16)
+        mv_l1_x: Vec.filled(num_b4, 0i16)
+        mv_l1_y: Vec.filled(num_b4, 0i16)
+        ref_l0: Vec.filled(num_b4, -1i8)
+        ref_l1: Vec.filled(num_b4, -1i8)
+        mb_is_intra: Vec.filled(num_mbs, false)
+        mb_slice_id: Vec.filled(num_mbs, 0u16)
+        slice_ref_pic_id_l0: []
+        slice_ref_poc_l0: []
+        slice_ref_lt_l0: []
+        slice_ref_pic_id_l1: []
+        slice_ref_poc_l1: []
+        slice_ref_lt_l1: []
+        mem_bytes: pic_bytes
+    }
+}
+
+/// Allocates a minimal non-existing placeholder picture for a `frame_num` gap (§8.2.5.2).
+priv fn pic_alloc_non_existing(sps: Sps, pic_id: u64, seq_order: u64, frame_num: u32, poc: i32) -> Picture {
+    Picture {
+        pic_id
+        seq_order
+        mb_w: sps.mb_width()
+        mb_h: sps.mb_height()
+        chroma_format_idc: sps.chroma_format_idc
+        bit_depth_y: 8 + sps.bit_depth_luma_minus8
+        bit_depth_c: 8 + sps.bit_depth_chroma_minus8
+        coded_w: sps.coded_width()
+        coded_h: sps.coded_height()
+        chroma_w: 0
+        chroma_h: 0
+        y: []
+        cb: []
+        cr: []
+        frame_num
+        pic_num: frame_num.to_i32()
+        long_term_frame_idx: -1
+        poc
+        ref_kind: REF_SHORT_TERM
+        needed_for_output: false
+        non_existing: true
+        keyframe: false
+        picture_type: .None
+        timing: media.core.Timestamp {}
+        color: media.core.ColorDescriptor.unspecified()
+        sar: media.core.Rational.one()
+        side_data: []
+        crop_left: 0
+        crop_top: 0
+        crop_width: 0
+        crop_height: 0
+        format: .Unknown
+        b4_stride: 0
+        mv_l0_x: []
+        mv_l0_y: []
+        mv_l1_x: []
+        mv_l1_y: []
+        ref_l0: []
+        ref_l1: []
+        mb_is_intra: []
+        mb_slice_id: []
+        slice_ref_pic_id_l0: []
+        slice_ref_poc_l0: []
+        slice_ref_lt_l0: []
+        slice_ref_pic_id_l1: []
+        slice_ref_poc_l1: []
+        slice_ref_lt_l1: []
+    }
+}
+
+/// Decoded Picture Buffer holding up to 16 active reference/reordering pictures (plus current).
+priv struct Dpb {
+    pub slots: Vec<Picture> = []
+    pub max_long_term_frame_idx: i32 = -1
+    pub next_pic_id: u64 = 1
+    pub next_seq_order: u64 = 1
+    pub prev_ref_frame_num: u32 = 0
+    pub has_prev_ref: bool = false
+}
+
+priv fn dpb_new() -> Dpb { Dpb {} }
+
+priv fn dpb_reset(mut dpb: Dpb) {
+    dpb.slots.clear()
+    dpb.max_long_term_frame_idx = -1
+    dpb.has_prev_ref = false
+    dpb.prev_ref_frame_num = 0
+}
+
+priv fn dpb_prune_unused(mut dpb: Dpb) {
+    let i: u64 = 0
+    while i < dpb.slots.len() {
+        if dpb.slots[i].ref_kind == REF_UNUSED && !dpb.slots[i].needed_for_output {
+            let _ = try { let _ = dpb.slots.swap_remove(i)?; true }
+                catch { std.NotFound { .. } => { break } }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn dpb_update_pic_nums(mut dpb: Dpb, cur_frame_num: u32, max_frame_num: u32) {
+    let mfn = max_frame_num.to_i32()
+    for i in 0..dpb.slots.len() {
+        if dpb.slots[i].ref_kind == REF_SHORT_TERM {
+            let fn_i = dpb.slots[i].frame_num.to_i32()
+            dpb.slots[i].pic_num = if dpb.slots[i].frame_num > cur_frame_num {
+                fn_i - mfn
+            } else {
+                fn_i
+            }
+        }
+    }
+}
+
+/// Inserts non-existing placeholder frames when `frame_num` advances by more than 1 (§8.2.5.2).
+priv fn dpb_handle_gaps(
+    mut dpb: Dpb,
+    mut poc_state: PocState,
+    hdr: SliceHeader,
+    sps: Sps,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) fails { media.core.Error } {
+    if hdr.idr_pic_flag || !dpb.has_prev_ref {
+        return
+    }
+    let max_fn: u32 = 1u32 << (sps.log2_max_frame_num_minus4.to_u32() + 4)
+    let expected = (dpb.prev_ref_frame_num + 1) % max_fn
+    if hdr.frame_num == dpb.prev_ref_frame_num || hdr.frame_num == expected {
+        return
+    }
+    if !sps.gaps_in_frame_num_value_allowed_flag {
+        return
+    }
+    let unused = expected
+    let inserted: u32 = 0
+    while unused != hdr.frame_num && inserted <= max_fn && inserted < 64 {
+        let gap_poc = poc_compute_gap(mut poc_state, unused, sps)
+        dpb_update_pic_nums(mut dpb, unused, max_fn)
+        dpb_sliding_window(mut dpb, sps.max_num_ref_frames)
+        dpb_bump_for_capacity(mut dpb, sps, mut out, mut out_budget)?
+        let pid = dpb.next_pic_id
+        dpb.next_pic_id += 1
+        let seq = dpb.next_seq_order
+        dpb.next_seq_order += 1
+        dpb.slots.push(pic_alloc_non_existing(sps, pid, seq, unused, gap_poc))
+        dpb.prev_ref_frame_num = unused
+        unused = (unused + 1) % max_fn
+        inserted += 1
+    }
+}
+
+priv fn dpb_sliding_window(mut dpb: Dpb, max_num_ref_frames: u32) {
+    let limit = if max_num_ref_frames == 0 { 1u32 } else { max_num_ref_frames }
+    let ref_count: u32 = 0
+    let min_idx: Option<u64> = .None
+    let min_pn: i32 = 2_147_483_647
+    for i in 0..dpb.slots.len() {
+        let rk = dpb.slots[i].ref_kind
+        if rk != REF_UNUSED {
+            ref_count += 1
+            if rk == REF_SHORT_TERM {
+                if min_idx.is_none() || dpb.slots[i].pic_num < min_pn {
+                    min_pn = dpb.slots[i].pic_num
+                    min_idx = .Some(i)
+                }
+            }
+        }
+    }
+    if ref_count >= limit {
+        if min_idx is .Some(idx) {
+            dpb.slots[idx].ref_kind = REF_UNUSED
+        }
+    }
+    dpb_prune_unused(mut dpb)
+}
+
+/// Applies `ref_pic_list_modification()` to an initial reference slot index list (§8.2.4.3.1).
+priv fn dpb_apply_rplm(
+    dpb: Dpb,
+    init_list: Vec<u64>,
+    mods: [RefPicListMod],
+    cur_frame_num: u32,
+    max_frame_num: u32,
+    num_active: u64,
+) -> Vec<i32> {
+    let list: Vec<i32> = Vec.filled(num_active, -1i32)
+    let copy_n = if init_list.len() < num_active { init_list.len() } else { num_active }
+    for i in 0..copy_n {
+        list[i] = init_list[i].to_i32()
+    }
+    if mods.is_empty() || num_active == 0 {
+        return list
+    }
+    let mfn = max_frame_num.to_i64()
+    let cur_pn = cur_frame_num.to_i64()
+    let pic_num_pred = cur_pn
+    let ref_idx: u64 = 0
+    for mi in 0..mods.len() {
+        let op = mods[mi].op
+        let found: i32 = -1
+        if op == 0 || op == 1 {
+            let diff = mods[mi].value.to_i64() + 1
+            let no_wrap = if op == 0 {
+                if pic_num_pred - diff < 0 { pic_num_pred - diff + mfn } else { pic_num_pred - diff }
+            } else {
+                if pic_num_pred + diff >= mfn { pic_num_pred + diff - mfn } else { pic_num_pred + diff }
+            }
+            pic_num_pred = no_wrap
+            let target_pn = (if no_wrap > cur_pn { no_wrap - mfn } else { no_wrap }).to_i32()
+            for si in 0..dpb.slots.len() {
+                if dpb.slots[si].ref_kind == REF_SHORT_TERM && dpb.slots[si].pic_num == target_pn {
+                    found = si.to_i32()
+                    break
+                }
+            }
+        } else if op == 2 {
+            let target_lt = mods[mi].value.to_i32()
+            for si in 0..dpb.slots.len() {
+                if dpb.slots[si].ref_kind == REF_LONG_TERM && dpb.slots[si].long_term_frame_idx == target_lt {
+                    found = si.to_i32()
+                    break
+                }
+            }
+        }
+        if found >= 0 && ref_idx < num_active {
+            // Insert `found` at `ref_idx`, shifting remaining entries right and deduplicating.
+            let next: Vec<i32> = Vec.filled(num_active, -1i32)
+            for k in 0..ref_idx {
+                next[k] = list[k]
+            }
+            next[ref_idx] = found
+            let dst = ref_idx + 1
+            for k in ref_idx..list.len() {
+                if list[k] != found && dst < num_active {
+                    next[dst] = list[k]
+                    dst += 1
+                }
+            }
+            list = next
+            ref_idx += 1
+        }
+    }
+    list
+}
+
+/// Builds `RefPicList0` and `RefPicList1` (slot indices into `dpb.slots`, `-1` if missing) for `hdr`.
+priv fn dpb_build_ref_lists(mut dpb: Dpb, hdr: SliceHeader, sps: Sps) -> (Vec<i32>, Vec<i32>) {
+    if hdr.slice_type is .I | .Si {
+        return ([], [])
+    }
+    let max_fn: u32 = 1u32 << (sps.log2_max_frame_num_minus4.to_u32() + 4)
+    dpb_update_pic_nums(mut dpb, hdr.frame_num, max_fn)
+
+    let lt: Vec<u64> = []
+    for i in 0..dpb.slots.len() {
+        if dpb.slots[i].ref_kind == REF_LONG_TERM {
+            lt.push(i)
+        }
+    }
+    // Sort long-term ascending by `long_term_frame_idx`.
+    dpb_sort_by_key_asc(mut lt, dpb.slots.view_of(), true)
+
+    let init_l0: Vec<u64> = []
+    let init_l1: Vec<u64> = []
+
+    if hdr.slice_type is .P | .Sp {
+        let st: Vec<u64> = []
+        for i in 0..dpb.slots.len() {
+            if dpb.slots[i].ref_kind == REF_SHORT_TERM {
+                st.push(i)
+            }
+        }
+        // Sort short-term descending by `pic_num`.
+        dpb_sort_st_by_pic_num_desc(mut st, dpb.slots.view_of())
+        for i in 0..st.len() { init_l0.push(st[i]) }
+        for i in 0..lt.len() { init_l0.push(lt[i]) }
+    } else {
+        let before: Vec<u64> = []
+        let after: Vec<u64> = []
+        for i in 0..dpb.slots.len() {
+            if dpb.slots[i].ref_kind == REF_SHORT_TERM {
+                if dpb.slots[i].poc < hdr.poc {
+                    before.push(i)
+                } else {
+                    after.push(i)
+                }
+            }
+        }
+        // `before`: descending POC; `after`: ascending POC.
+        dpb_sort_st_by_poc(mut before, dpb.slots.view_of(), true)
+        dpb_sort_st_by_poc(mut after, dpb.slots.view_of(), false)
+        for i in 0..before.len() { init_l0.push(before[i]) }
+        for i in 0..after.len() { init_l0.push(after[i]) }
+        for i in 0..lt.len() { init_l0.push(lt[i]) }
+
+        for i in 0..after.len() { init_l1.push(after[i]) }
+        for i in 0..before.len() { init_l1.push(before[i]) }
+        for i in 0..lt.len() { init_l1.push(lt[i]) }
+
+        // If `init_l1.len() > 1` and identical to `init_l0`, swap first two entries (§8.2.4.2.4).
+        if init_l1.len() > 1 && init_l1.len() == init_l0.len() {
+            let same = for i in 0..init_l1.len() {
+                if init_l1[i] != init_l0[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if same {
+                let t = init_l1[0]
+                init_l1[0] = init_l1[1]
+                init_l1[1] = t
+            }
+        }
+    }
+
+    let l0 = dpb_apply_rplm(dpb, init_l0, hdr.rplm_l0.view_of(), hdr.frame_num, max_fn, hdr.num_ref_idx_l0_active.to_u64())
+    let l1 = if hdr.slice_type is .B {
+        dpb_apply_rplm(dpb, init_l1, hdr.rplm_l1.view_of(), hdr.frame_num, max_fn, hdr.num_ref_idx_l1_active.to_u64())
+    } else {
+        []
+    }
+    (move l0, move l1)
+}
+
+priv fn dpb_sort_by_key_asc(mut idxs: Vec<u64>, slots: [Picture], _is_lt: bool) {
+    for i in 1..idxs.len() {
+        let j = i
+        while j > 0 && slots[idxs[j - 1]].long_term_frame_idx > slots[idxs[j]].long_term_frame_idx {
+            let t = idxs[j - 1]
+            idxs[j - 1] = idxs[j]
+            idxs[j] = t
+            j -= 1
+        }
+    }
+}
+
+priv fn dpb_sort_st_by_pic_num_desc(mut idxs: Vec<u64>, slots: [Picture]) {
+    for i in 1..idxs.len() {
+        let j = i
+        while j > 0 && slots[idxs[j - 1]].pic_num < slots[idxs[j]].pic_num {
+            let t = idxs[j - 1]
+            idxs[j - 1] = idxs[j]
+            idxs[j] = t
+            j -= 1
+        }
+    }
+}
+
+priv fn dpb_sort_st_by_poc(mut idxs: Vec<u64>, slots: [Picture], desc: bool) {
+    for i in 1..idxs.len() {
+        let j = i
+        while j > 0 {
+            let a = slots[idxs[j - 1]].poc
+            let b = slots[idxs[j]].poc
+            let swap = if desc { a < b } else { a > b }
+            if !swap { break }
+            let t = idxs[j - 1]
+            idxs[j - 1] = idxs[j]
+            idxs[j] = t
+            j -= 1
+        }
+    }
+}
+
+/// Returns the effective DPB slot limit clamped to `1..=16`.
+priv fn dpb_effective_max(sps: Sps) -> u64 {
+    let m = sps_max_dpb_frames(sps).to_u64()
+    if m < 1 { 1 } else if m > 16 { 16 } else { m }
+}
+
+/// Inserts a newly decoded picture into the DPB, applying `dec_ref_pic_marking`, bumping output frames
+/// within `out_budget`, and enforcing `dpb.slots.len() <= max_dpb <= 16`.
+priv fn dpb_insert_picture(
+    mut dpb: Dpb,
+    move pic: Picture,
+    hdr: SliceHeader,
+    sps: Sps,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) fails { media.core.Error } {
+    let cur = move pic
+    let cur_id = cur.pic_id
+    cur.needed_for_output = true
+    let max_fn: u32 = 1u32 << (sps.log2_max_frame_num_minus4.to_u32() + 4)
+
+    if hdr.idr_pic_flag {
+        // Flush or discard prior pictures on IDR.
+        if hdr.marking.no_output_of_prior_pics_flag {
+            dpb.slots.clear()
+        } else {
+            for slot in mut dpb.slots {
+                slot.ref_kind = REF_UNUSED
+            }
+            dpb_flush_budgeted(mut dpb, mut out, mut out_budget)?
+        }
+        if hdr.marking.long_term_reference_flag {
+            cur.ref_kind = REF_LONG_TERM
+            cur.long_term_frame_idx = 0
+            dpb.max_long_term_frame_idx = 0
+        } else {
+            cur.ref_kind = REF_SHORT_TERM
+            dpb.max_long_term_frame_idx = -1
+        }
+    } else if hdr.nal_ref_idc != 0 {
+        dpb_update_pic_nums(mut dpb, hdr.frame_num, max_fn)
+        let marked_as_lt = false
+        let has_mmco5 = false
+        if !hdr.marking.adaptive_flag {
+            dpb_sliding_window(mut dpb, sps.max_num_ref_frames)
+        } else {
+            for oi in 0..hdr.marking.ops.len() {
+                let op = hdr.marking.ops[oi]
+                if op.op == 1 {
+                    let target = hdr.frame_num.to_i64() - (op.arg1.to_i64() + 1)
+                    for si in 0..dpb.slots.len() {
+                        if dpb.slots[si].ref_kind == REF_SHORT_TERM && dpb.slots[si].pic_num.to_i64() == target {
+                            dpb.slots[si].ref_kind = REF_UNUSED
+                            break
+                        }
+                    }
+                } else if op.op == 2 {
+                    let target = op.arg1.to_i64()
+                    for si in 0..dpb.slots.len() {
+                        if dpb.slots[si].ref_kind == REF_LONG_TERM && dpb.slots[si].long_term_frame_idx.to_i64() == target {
+                            dpb.slots[si].ref_kind = REF_UNUSED
+                            break
+                        }
+                    }
+                } else if op.op == 3 {
+                    let target_pn = hdr.frame_num.to_i64() - (op.arg1.to_i64() + 1)
+                    let lt_idx = op.arg2.to_i32()
+                    for si in 0..dpb.slots.len() {
+                        if dpb.slots[si].ref_kind == REF_LONG_TERM && dpb.slots[si].long_term_frame_idx == lt_idx {
+                            dpb.slots[si].ref_kind = REF_UNUSED
+                        }
+                    }
+                    for si in 0..dpb.slots.len() {
+                        if dpb.slots[si].ref_kind == REF_SHORT_TERM && dpb.slots[si].pic_num.to_i64() == target_pn {
+                            dpb.slots[si].ref_kind = REF_LONG_TERM
+                            dpb.slots[si].long_term_frame_idx = lt_idx
+                            break
+                        }
+                    }
+                } else if op.op == 4 {
+                    dpb.max_long_term_frame_idx = (op.arg1.to_i64() - 1).to_i32()
+                    for si in 0..dpb.slots.len() {
+                        if dpb.slots[si].ref_kind == REF_LONG_TERM && dpb.slots[si].long_term_frame_idx > dpb.max_long_term_frame_idx {
+                            dpb.slots[si].ref_kind = REF_UNUSED
+                        }
+                    }
+                } else if op.op == 5 {
+                    has_mmco5 = true
+                    dpb.max_long_term_frame_idx = -1
+                    for slot in mut dpb.slots {
+                        slot.ref_kind = REF_UNUSED
+                    }
+                } else if op.op == 6 {
+                    let lt_idx = op.arg2.to_i32()
+                    for si in 0..dpb.slots.len() {
+                        if dpb.slots[si].ref_kind == REF_LONG_TERM && dpb.slots[si].long_term_frame_idx == lt_idx {
+                            dpb.slots[si].ref_kind = REF_UNUSED
+                        }
+                    }
+                    cur.ref_kind = REF_LONG_TERM
+                    cur.long_term_frame_idx = lt_idx
+                    marked_as_lt = true
+                }
+            }
+        }
+        if has_mmco5 {
+            dpb_flush_budgeted(mut dpb, mut out, mut out_budget)?
+            cur.frame_num = 0
+            cur.pic_num = 0
+            cur.poc = 0
+            dpb.prev_ref_frame_num = 0
+        }
+        if !marked_as_lt {
+            cur.ref_kind = REF_SHORT_TERM
+        }
+    } else {
+        cur.ref_kind = REF_UNUSED
+    }
+
+    if hdr.nal_ref_idc != 0 {
+        dpb.prev_ref_frame_num = cur.frame_num
+        dpb.has_prev_ref = true
+    }
+
+    dpb_prune_unused(mut dpb)
+    dpb.slots.push(move cur)
+    dpb_bump_for_output(mut dpb, sps, cur_id, mut out, mut out_budget)?
+}
+
+priv fn dpb_try_emit_slot(
+    mut dpb: Dpb,
+    idx: u64,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) -> bool {
+    if dpb.slots[idx].needed_for_output && !dpb.slots[idx].non_existing {
+        let need = pic_packed_bytes(dpb.slots[idx])
+        if need > out_budget {
+            return false
+        }
+        out_budget -= need
+        out.push(pic_to_video_frame(dpb.slots[idx]))
+    }
+    dpb.slots[idx].needed_for_output = false
+    true
+}
+
+priv fn dpb_emit_slot(
+    mut dpb: Dpb,
+    idx: u64,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) fails { media.core.Error } {
+    if !dpb_try_emit_slot(mut dpb, idx, mut out, mut out_budget) {
+        fail .LimitExceeded
+    }
+}
+
+priv fn dpb_bump_one_budgeted(
+    mut dpb: Dpb,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) -> bool fails { media.core.Error } {
+    let best: Option<u64> = .None
+    let best_poc: i32 = 2_147_483_647
+    let best_seq: u64 = std.u64.MAX
+    for i in 0..dpb.slots.len() {
+        if dpb.slots[i].needed_for_output && !dpb.slots[i].non_existing {
+            let p = dpb.slots[i].poc
+            let s = dpb.slots[i].seq_order
+            if best.is_none() || p < best_poc || (p == best_poc && s < best_seq) {
+                best = .Some(i)
+                best_poc = p
+                best_seq = s
+            }
+        }
+    }
+    let .Some(idx) = best else { return false }
+    dpb_emit_slot(mut dpb, idx, mut out, mut out_budget)?
+    dpb_prune_unused(mut dpb)
+    true
+}
+
+/// Evicts the oldest reference slot (excluding `keep_id`; lowest `pic_num` short-term, else lowest
+/// `seq_order` long-term/unused), emitting it first if `needed_for_output`.
+priv fn dpb_evict_one_ref(
+    mut dpb: Dpb,
+    keep_id: u64,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) -> bool fails { media.core.Error } {
+    let victim: Option<u64> = .None
+    let best_pn: i32 = 2_147_483_647
+    for i in 0..dpb.slots.len() {
+        if dpb.slots[i].pic_id == keep_id { continue }
+        if dpb.slots[i].ref_kind == REF_SHORT_TERM {
+            if victim.is_none() || dpb.slots[i].pic_num < best_pn {
+                victim = .Some(i)
+                best_pn = dpb.slots[i].pic_num
+            }
+        }
+    }
+    if victim.is_none() {
+        let best_seq: u64 = std.u64.MAX
+        for i in 0..dpb.slots.len() {
+            if dpb.slots[i].pic_id == keep_id { continue }
+            if victim.is_none() || dpb.slots[i].seq_order < best_seq {
+                victim = .Some(i)
+                best_seq = dpb.slots[i].seq_order
+            }
+        }
+    }
+    let .Some(idx) = victim else { return false }
+    dpb_emit_slot(mut dpb, idx, mut out, mut out_budget)?
+    dpb.slots[idx].ref_kind = REF_UNUSED
+    dpb_prune_unused(mut dpb)
+    true
+}
+
+priv fn dpb_bump_for_capacity(
+    mut dpb: Dpb,
+    sps: Sps,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) fails { media.core.Error } {
+    let max_dpb = dpb_effective_max(sps)
+    dpb_prune_unused(mut dpb)
+    while dpb.slots.len() >= max_dpb {
+        if !dpb_bump_one_budgeted(mut dpb, mut out, mut out_budget)? {
+            if !dpb_evict_one_ref(mut dpb, 0, mut out, mut out_budget)? {
+                break
+            }
+        }
+    }
+}
+
+priv fn dpb_bump_for_output(
+    mut dpb: Dpb,
+    sps: Sps,
+    keep_id: u64,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) fails { media.core.Error } {
+    let max_dpb = dpb_effective_max(sps)
+    let max_reorder = sps_max_reorder_frames(sps).to_u64()
+    loop {
+        let need_count: u64 = 0
+        for i in 0..dpb.slots.len() {
+            if dpb.slots[i].needed_for_output && !dpb.slots[i].non_existing {
+                need_count += 1
+            }
+        }
+        if need_count > max_reorder || dpb.slots.len() > max_dpb {
+            if !dpb_bump_one_budgeted(mut dpb, mut out, mut out_budget)? {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    while dpb.slots.len() > max_dpb {
+        if !dpb_evict_one_ref(mut dpb, keep_id, mut out, mut out_budget)? {
+            break
+        }
+    }
+}
+
+priv fn dpb_flush_budgeted(
+    mut dpb: Dpb,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) fails { media.core.Error } {
+    while dpb_bump_one_budgeted(mut dpb, mut out, mut out_budget)? {}
+    dpb_prune_unused(mut dpb)
+}
+
+/// Drains all remaining `needed_for_output` pictures in ascending POC order (used by `Decoder.flush`,
+/// where every live slot was already accounted against `limits.max_output_bytes` on allocation).
+priv fn dpb_flush(mut dpb: Dpb, mut out: Vec<media.core.VideoFrame>) {
+    loop {
+        let best: Option<u64> = .None
+        let best_poc: i32 = 2_147_483_647
+        let best_seq: u64 = std.u64.MAX
+        for i in 0..dpb.slots.len() {
+            if dpb.slots[i].needed_for_output && !dpb.slots[i].non_existing {
+                let p = dpb.slots[i].poc
+                let s = dpb.slots[i].seq_order
+                if best.is_none() || p < best_poc || (p == best_poc && s < best_seq) {
+                    best = .Some(i)
+                    best_poc = p
+                    best_seq = s
+                }
+            }
+        }
+        let .Some(idx) = best else { break }
+        out.push(pic_to_video_frame(dpb.slots[idx]))
+        dpb.slots[idx].needed_for_output = false
+        dpb_prune_unused(mut dpb)
+    }
+    dpb_prune_unused(mut dpb)
+}
+
+/// Packs a decoded, cropped `Picture` into a `media.core.VideoFrame` (8-bit `u8` or 10/12-bit `u16le`).
+priv fn pic_to_video_frame(pic: Picture) -> media.core.VideoFrame {
+    let w = pic.crop_width.to_u64()
+    let h = pic.crop_height.to_u64()
+    let x0 = pic.crop_left.to_u64()
+    let y0 = pic.crop_top.to_u64()
+    let high_bd = pic.bit_depth_y > 8
+    let bps: u64 = if high_bd { 2 } else { 1 }
+    let planes: Vec<Vec<u8>> = []
+    let strides: Vec<u64> = []
+
+    planes.push(pic_pack_plane(pic.y.view_of(), pic.coded_w.to_u64(), x0, y0, w, h, high_bd))
+    strides.push(w * bps)
+
+    if pic.chroma_format_idc != 0 {
+        let sx: u64 = if pic.chroma_format_idc == 3 { 1 } else { 2 }
+        let sy: u64 = if pic.chroma_format_idc == 1 { 2 } else { 1 }
+        let cw = w / sx
+        let ch = h / sy
+        let cx0 = x0 / sx
+        let cy0 = y0 / sy
+        let c_stride = pic.chroma_w.to_u64()
+        let c_high = pic.bit_depth_c > 8
+        let c_bps: u64 = if c_high { 2 } else { 1 }
+        planes.push(pic_pack_plane(pic.cb.view_of(), c_stride, cx0, cy0, cw, ch, c_high))
+        strides.push(cw * c_bps)
+        planes.push(pic_pack_plane(pic.cr.view_of(), c_stride, cx0, cy0, cw, ch, c_high))
+        strides.push(cw * c_bps)
+    }
+
+    media.core.VideoFrame {
+        width: pic.crop_width
+        height: pic.crop_height
+        format: pic.format
+        planes
+        strides
+        timing: pic.timing
+        keyframe: pic.keyframe
+        picture_type: pic.picture_type
+        sample_aspect_ratio: pic.sar
+        interlaced: false
+        top_field_first: false
+        color: pic.color
+        side_data: clone_side_data_list(pic.side_data.view_of())
+    }
+}
+
+priv fn pic_pack_plane(
+    src: [u16],
+    src_stride: u64,
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+    high_bd: bool,
+) -> Vec<u8> {
+    let bps: u64 = if high_bd { 2 } else { 1 }
+    let out = std.bytes.Bytes.with_capacity(w * h * bps)
+    for r in 0..h {
+        let row = (y0 + r) * src_stride + x0
+        if high_bd {
+            for c in 0..w {
+                out.push_u16_le(src[row + c])
+            }
+        } else {
+            for c in 0..w {
+                out.push_byte(src[row + c].to_u8())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
