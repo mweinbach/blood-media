@@ -1,0 +1,1617 @@
+/// Canonical container demuxer/muxer contracts, metadata helpers, seek indexing,
+/// multi-stream packet interleaving, and stream/packet validation.
+///
+/// # Pure traits vs. streaming services in Blood 0.0.19
+///
+/// Blood trait methods are strictly pure and cannot declare `needs { ... }`.
+/// Accordingly, this package exposes two complementary layers:
+/// - `Demuxer` and `Muxer` (plus `MemoryDemuxer` and `MemoryMuxer`): pure traits for
+///   self-contained, buffer- or `media.io.MemoryCursor`-backed containers.
+/// - `StreamDemuxer` and `StreamMuxer`: capability-bearing `service`s for containers
+///   implemented as `layer`s backed by `media.io.Source` and `media.io.Sink`.
+///   In Blood 0.0.19, fallible or `move`-chaining `let` steps inside a `layer` are rejected
+///   (`layer_step`), so pass a pre-opened `std.sync.Shared<std.sync.Mutex<State>>` into the
+///   layer (and release it with `defer std.sync.Shared.release_mutex(move state)`), and return
+///   `Option<Packet>` from `state.with_mutex { ... }` without a trailing `?` (which would
+///   unwrap the `Option` instead of only forwarding `fails`).
+///   Streaming containers that must coexist with multiple concurrent instances (such as
+///   multi-input transcoding) should also provide inherent companion methods
+///   `open(options) needs { media.io.Source }`, `read_packet(mut d) needs { media.io.Source }`,
+///   and `seek(mut d, ...) needs { media.io.Source }`.
+///
+/// # End-of-stream convention
+///
+/// `read_packet` returns `Option.None` on a clean end-of-stream and fails with
+/// `media.core.Error.Truncated` on unexpected mid-record EOF (or `.Malformed`,
+/// `.LimitExceeded`, `.Unsupported`, `.ChecksumMismatch`, `.Io`). Normal EOF never
+/// uses `fail .Eof`, allowing callers to loop with `while d.read_packet()? is .Some(pkt)`.
+namespace media.container
+
+/// Microsecond timebase (`1 / 1_000_000`) used for container-level durations,
+/// start times, interleave delay bounds, and stream-agnostic seeks.
+pub const TIME_BASE_US: media.core.Rational = media.core.Rational { num: 1, den: 1_000_000 }
+
+/// Default maximum interleaving spread (10 seconds, matching standard muxer defaults).
+pub const DEFAULT_INTERLEAVE_MAX_DELAY_US: u64 = 10_000_000
+
+/// Default upper bound on queued packet count inside `PacketInterleaver` (guards against
+/// unbounded queues of zero-byte packets even when `Limits.max_frame_bytes` is large).
+pub const DEFAULT_MAX_INTERLEAVE_PACKETS: u64 = 262_144
+
+/// Upper bound on total `SideData` items accepted on a single stream, packet, or container.
+pub const MAX_SIDE_DATA_ITEMS: u64 = 4_096
+
+/// Per-entry memory budget (40-byte `SeekEntry` + 8-byte keyframe index slot) used when
+/// deriving `SeekTable`'s entry cap from `media.core.Limits.max_packet_bytes`.
+pub const SEEK_ENTRY_ACCOUNTING_BYTES: u64 = 48
+
+/// Demuxer options shared across all container implementations.
+@derive(Eq, Show)
+pub struct DemuxOptions {
+    pub limits: media.core.Limits = media.core.Limits {}
+    pub parse_all_headers: bool = true
+    pub preserve_unknown_side_data: bool = true
+    pub read_chapters: bool = true
+    pub read_attachments: bool = true
+    pub read_tags: bool = true
+    pub build_index: bool = true
+}
+
+/// Conservative default demuxer options.
+pub fn DemuxOptions.default() -> DemuxOptions {
+    DemuxOptions {}
+}
+
+/// Tighter demuxer options backed by `media.core.Limits.strict()`.
+pub fn DemuxOptions.strict() -> DemuxOptions {
+    DemuxOptions { limits: media.core.Limits.strict() }
+}
+
+/// Returns a copy of `options` with `limits` replaced.
+pub fn DemuxOptions.with_limits(move options: DemuxOptions, move limits: media.core.Limits) -> DemuxOptions {
+    DemuxOptions { limits: move limits, ..options }
+}
+
+/// Muxer options shared across all container implementations.
+/// Not `Copy` because `media.core.Limits` exceeds 64 bytes.
+@derive(Eq, Show)
+pub struct MuxOptions {
+    pub limits: media.core.Limits = media.core.Limits {}
+    pub fragmented: bool = false
+    pub fast_start: bool = false
+    pub interleave_max_delay_us: u64 = DEFAULT_INTERLEAVE_MAX_DELAY_US
+    pub strict_side_data: bool = true
+    pub strict_spec: bool = false
+    pub write_chapters: bool = true
+    pub write_tags: bool = true
+    pub write_attachments: bool = true
+}
+
+/// Conservative default muxer options (`strict_side_data = true` prevents silent metadata loss).
+pub fn MuxOptions.default() -> MuxOptions {
+    MuxOptions {}
+}
+
+/// Tighter muxer options backed by `media.core.Limits.strict()`.
+pub fn MuxOptions.strict() -> MuxOptions {
+    MuxOptions {
+        limits: media.core.Limits.strict()
+        strict_side_data: true
+        strict_spec: true
+    }
+}
+
+/// Returns a copy of `options` with `limits` replaced.
+pub fn MuxOptions.with_limits(move options: MuxOptions, move limits: media.core.Limits) -> MuxOptions {
+    MuxOptions { limits: move limits, ..options }
+}
+
+/// Parsed container-level header metadata and stream catalog.
+///
+/// Named `Info` (qualified as `media.container.Info`) to avoid namespace stutter.
+pub struct Info {
+    pub format: media.core.ContainerId
+    pub format_name: str
+    pub mime_type: str = ""
+    pub duration_us: Option<i64> = .None
+    pub start_time_us: Option<i64> = .None
+    pub bit_rate: Option<u64> = .None
+    pub seekable: bool = false
+    pub streams: Vec<media.core.StreamInfo>
+    pub chapters: Vec<media.core.Chapter>
+    pub tags: Vec<media.core.Tag>
+    pub attachments: Vec<media.core.Attachment>
+    pub side_data: Vec<media.core.SideData>
+}
+
+/// Creates an empty `Info` record for `format`.
+pub fn Info.new(format: media.core.ContainerId, format_name: str, mime_type: str) -> Info {
+    Info {
+        format
+        format_name: format_name.clone()
+        mime_type: mime_type.clone()
+        streams: []
+        chapters: []
+        tags: []
+        attachments: []
+        side_data: []
+    }
+}
+
+/// Looks up the first stream whose `index == stream_index`.
+pub fn Info.stream_by_index(info: Info, stream_index: u32) -> Option<view media.core.StreamInfo> {
+    let idx = stream_index.to_u64()
+    if idx < info.streams.len() && info.streams[idx].index == stream_index {
+        return .Some(info.streams[idx])
+    }
+    for i in 0..info.streams.len() {
+        if info.streams[i].index == stream_index {
+            return .Some(info.streams[i])
+        }
+    }
+    .None
+}
+
+/// Looks up the first stream with `kind`.
+pub fn Info.first_stream_of_kind(info: Info, kind: media.core.MediaKind) -> Option<view media.core.StreamInfo> {
+    for i in 0..info.streams.len() {
+        if info.streams[i].kind == kind {
+            return .Some(info.streams[i])
+        }
+    }
+    .None
+}
+
+/// Looks up the first container-level tag with exact key `key`.
+pub fn Info.find_tag(info: Info, key: str) -> Option<view str> {
+    media.container.find_tag(info.tags, key)
+}
+
+/// Looks up the first container-level side-data entry matching `kind`.
+pub fn Info.find_side_data(info: Info, kind: media.core.SideDataKind) -> Option<view media.core.SideData> {
+    media.container.find_side_data(info.side_data, kind)
+}
+
+/// Converts `info` into an owned `media.core.ProbeResult` with detection `score` (`0..=100`).
+pub fn Info.to_probe_result(info: Info, score: u8, size_bytes: Option<u64>) -> media.core.ProbeResult {
+    media.core.ProbeResult {
+        container: info.format
+        container_name: info.format_name.clone()
+        mime_type: info.mime_type.clone()
+        score
+        duration_us: info.duration_us
+        bit_rate: info.bit_rate
+        size_bytes
+        is_seekable: info.seekable
+        streams: info.streams.clone()
+        chapters: info.chapters.clone()
+        attachments: info.attachments.clone()
+        tags: info.tags.clone()
+        side_data: info.side_data.clone()
+    }
+}
+
+/// Orthogonal options controlling how a demuxer or `SeekTable` resolves a seek target.
+///
+/// With all fields `false` (`SeekFlags.default()`), seeks forward to the earliest keyframe
+/// at or after the target timestamp.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SeekFlags {
+    /// Seek to the latest matching entry at or before the target (instead of at or after).
+    pub backward: bool = false
+    /// Allow landing on non-keyframe entries.
+    pub any_frame: bool = false
+    /// Interpret the target as a byte offset instead of a presentation timestamp.
+    pub byte_offset: bool = false
+    /// Require an exact match on the target timestamp (or byte offset).
+    pub exact: bool = false
+}
+
+/// Default forward keyframe seek flags (all fields `false`).
+pub fn SeekFlags.default() -> SeekFlags { SeekFlags {} }
+
+/// Backward keyframe seek (`backward = true`).
+pub fn SeekFlags.backward() -> SeekFlags { SeekFlags { backward: true } }
+
+/// Forward seek permitting non-keyframe entries (`any_frame = true`).
+pub fn SeekFlags.any_frame() -> SeekFlags { SeekFlags { any_frame: true } }
+
+/// Byte-offset seek (`byte_offset = true`).
+pub fn SeekFlags.byte_offset() -> SeekFlags { SeekFlags { byte_offset: true } }
+
+/// Exact keyframe match seek (`exact = true`).
+pub fn SeekFlags.exact() -> SeekFlags { SeekFlags { exact: true } }
+
+/// Returns `flags` with `backward` enabled.
+pub fn SeekFlags.with_backward(flags: SeekFlags) -> SeekFlags {
+    SeekFlags { backward: true, ..flags }
+}
+
+/// Returns `flags` with `any_frame` enabled.
+pub fn SeekFlags.with_any_frame(flags: SeekFlags) -> SeekFlags {
+    SeekFlags { any_frame: true, ..flags }
+}
+
+/// Returns `flags` with `byte_offset` enabled.
+pub fn SeekFlags.with_byte_offset(flags: SeekFlags) -> SeekFlags {
+    SeekFlags { byte_offset: true, ..flags }
+}
+
+/// Returns `flags` with `exact` enabled.
+pub fn SeekFlags.with_exact(flags: SeekFlags) -> SeekFlags {
+    SeekFlags { exact: true, ..flags }
+}
+
+/// Bitwise union of two `SeekFlags` values.
+pub fn SeekFlags.union(a: SeekFlags, b: SeekFlags) -> SeekFlags {
+    SeekFlags {
+        backward: a.backward || b.backward
+        any_frame: a.any_frame || b.any_frame
+        byte_offset: a.byte_offset || b.byte_offset
+        exact: a.exact || b.exact
+    }
+}
+
+/// Pure, self-contained demuxer contract (typically backed by `media.io.MemoryCursor`
+/// or an owned byte buffer).
+///
+/// For `media.io.Source`-backed streaming demuxers, implement `StreamDemuxer` via a `layer`.
+pub trait Demuxer {
+    /// Borrows the parsed container metadata and stream catalog.
+    fn info(d: Self) -> view Info
+
+    /// Reads the next packet, returning `.None` at clean EOF.
+    /// Unexpected mid-record EOF fails with `media.core.Error.Truncated`.
+    fn read_packet(mut d: Self) -> Option<media.core.Packet> fails { media.core.Error }
+
+    /// Seeks to `timestamp`.
+    /// - When `flags.byte_offset` is `false` and `stream_index` is `.Some(i)`, `timestamp`
+    ///   is expressed in stream `i`'s `time_base`.
+    /// - When `flags.byte_offset` is `false` and `stream_index` is `.None`, `timestamp`
+    ///   is expressed in `TIME_BASE_US` (microseconds).
+    /// - When `flags.byte_offset` is `true`, `timestamp` is a non-negative byte offset.
+    ///
+    /// Non-seekable inputs fail with `.Unsupported`; unknown stream indices or negative
+    /// byte offsets fail with `.InvalidArgument`; unsatisfied targets fail with `.NotFound`.
+    fn seek(mut d: Self, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error }
+}
+
+/// Pure, self-contained muxer contract (typically writing into an owned byte buffer).
+///
+/// For `media.io.Sink`-backed streaming muxers, implement `StreamMuxer` via a `layer`.
+pub trait Muxer {
+    /// Validates and emits the container header from `info`. Must be called once before
+    /// `write_packet`.
+    fn write_header(mut m: Self, info: Info) fails { media.core.Error }
+
+    /// Appends one packet to the container without silently dropping unsupported `SideData`
+    /// when `MuxOptions.strict_side_data` is `true`.
+    fn write_packet(mut m: Self, packet: media.core.Packet) fails { media.core.Error }
+
+    /// Flushes any internally buffered packets or fragments.
+    fn flush(mut m: Self) fails { media.core.Error }
+
+    /// Finalizes the container (writes trailer/index and patches header sizes if seekable).
+    /// Subsequent `write_packet` or `write_trailer` calls fail with `.InvalidArgument`.
+    fn write_trailer(mut m: Self) fails { media.core.Error }
+}
+
+/// Slice-friendly constructor contract for `Demuxer` implementations that open from bytes.
+/// Accepts `[u8]`, `[u8; N]`, `Vec<u8>`, and `std.bytes.Bytes` via Blood's slice auto-borrow.
+pub trait MemoryDemuxer {
+    /// Parses the container header from `data` while enforcing `options.limits`.
+    fn from_bytes(data: [u8], options: DemuxOptions) -> Self fails { media.core.Error }
+}
+
+/// In-memory buffer contract for `Muxer` implementations that accumulate encoded bytes.
+pub trait MemoryMuxer {
+    /// Creates an empty muxer configured with `options`.
+    fn from_options(options: MuxOptions) -> Self fails { media.core.Error }
+
+    /// Borrows the encoded bytes written so far.
+    fn as_bytes(m: Self) -> [u8]
+
+    /// Consumes the muxer and returns its owned encoded byte buffer.
+    fn into_bytes(move m: Self) -> Vec<u8>
+}
+
+/// Capability-bearing streaming demuxer service for `media.io.Source`-backed layers.
+pub service StreamDemuxer {
+    /// Returns a cloned snapshot of the container metadata and stream catalog.
+    fn info() -> Info
+
+    /// Reads the next packet from the underlying `Source`, returning `.None` at clean EOF.
+    fn read_packet() -> Option<media.core.Packet> fails { media.core.Error }
+
+    /// Seeks using the same contract as `Demuxer.seek`.
+    fn seek(stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error }
+}
+
+/// Capability-bearing streaming muxer service for `media.io.Sink`-backed layers.
+pub service StreamMuxer {
+    /// Validates and emits the container header to the underlying `Sink`.
+    fn write_header(info: Info) fails { media.core.Error }
+
+    /// Writes one packet to the underlying `Sink`.
+    fn write_packet(packet: media.core.Packet) fails { media.core.Error }
+
+    /// Flushes any internally buffered data and the underlying `Sink`.
+    fn flush() fails { media.core.Error }
+
+    /// Finalizes the container trailer/index and flushes the underlying `Sink`.
+    fn write_trailer() fails { media.core.Error }
+}
+
+/// Copies a byte slice into an owned `media.io.MemoryCursor` after checking `max_bytes`.
+pub fn cursor_from_slice(data: [u8], max_bytes: u64) -> media.io.MemoryCursor fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), max_bytes)?
+    let out = Vec.with_capacity_u8(data.len())
+    out.push_bytes(data)
+    media.io.MemoryCursor.from_bytes(move out)
+}
+
+/// Reads up to `max_packets` remaining packets from `demuxer`, validating each packet
+/// against `demuxer.info().streams.len()` and `limits`.
+///
+/// Fails with `.LimitExceeded` if the stream yields more than `max_packets` packets or if
+/// cumulative packet payload bytes exceed `limits.max_frame_bytes`.
+pub fn read_all_packets<D: Demuxer>(mut demuxer: D, max_packets: u64, limits: media.core.Limits) -> Vec<media.core.Packet> fails { media.core.Error } {
+    let stream_count_u64 = demuxer.info().streams.len()
+    if stream_count_u64 > limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    let stream_count = stream_count_u64.to_u32()
+    let packets: Vec<media.core.Packet> = []
+    let total_bytes: u64 = 0
+    while demuxer.read_packet()? is .Some(pkt) {
+        if packets.len() >= max_packets {
+            fail .LimitExceeded
+        }
+        validate_packet(pkt, stream_count, limits)?
+        total_bytes = checked_add_limit(total_bytes, pkt.data.len(), limits.max_frame_bytes)?
+        packets.push(move pkt)
+    }
+    packets
+}
+
+/// Remuxes header, all validated packets, and trailer from `demuxer` into `muxer`.
+/// Returns the number of packets copied.
+pub fn copy_container<D: Demuxer, M: Muxer>(mut demuxer: D, mut muxer: M, limits: media.core.Limits) -> u64 fails { media.core.Error } {
+    let header: Info = demuxer.info().to_owned()
+    validate_info(header, limits)?
+    let stream_count = header.streams.len().to_u32()
+    muxer.write_header(header)?
+    let count: u64 = 0
+    while demuxer.read_packet()? is .Some(pkt) {
+        validate_packet(pkt, stream_count, limits)?
+        muxer.write_packet(pkt)?
+        count += 1
+    }
+    muxer.write_trailer()?
+    count
+}
+
+/// Remuxes header, all validated packets, and trailer between active `StreamDemuxer` and
+/// `StreamMuxer` layers. Returns the number of packets copied.
+pub fn copy_stream(limits: media.core.Limits) -> u64 needs { StreamDemuxer, StreamMuxer } fails { media.core.Error } {
+    let header = StreamDemuxer.info()
+    validate_info(header, limits)?
+    let stream_count = header.streams.len().to_u32()
+    StreamMuxer.write_header(header)?
+    let count: u64 = 0
+    while StreamDemuxer.read_packet()? is .Some(pkt) {
+        validate_packet(pkt, stream_count, limits)?
+        StreamMuxer.write_packet(pkt)?
+        count += 1
+    }
+    StreamMuxer.write_trailer()?
+    count
+}
+
+/// Opens a `MemoryDemuxer` from `data` and returns its `Info` plus up to `max_packets`
+/// validated packets.
+pub fn demux_bytes<D: MemoryDemuxer + Demuxer>(data: [u8], options: DemuxOptions, max_packets: u64) -> (Info, Vec<media.core.Packet>) fails { media.core.Error } {
+    let demuxer: D = MemoryDemuxer.from_bytes(data, options)?
+    let info: Info = demuxer.info().to_owned()
+    let packets = read_all_packets(mut demuxer, max_packets, options.limits)?
+    (move info, move packets)
+}
+
+/// Encodes validated `info` and `packets` using a `MemoryMuxer` and returns the finalized bytes.
+pub fn mux_bytes<M: MemoryMuxer + Muxer>(info: Info, packets: [media.core.Packet], options: MuxOptions) -> Vec<u8> fails { media.core.Error } {
+    validate_info(info, options.limits)?
+    let stream_count = info.streams.len().to_u32()
+    let muxer: M = MemoryMuxer.from_options(options)?
+    muxer.write_header(info)?
+    for i in 0..packets.len() {
+        validate_packet(packets[i], stream_count, options.limits)?
+        muxer.write_packet(packets[i])?
+    }
+    muxer.write_trailer()?
+    MemoryMuxer.into_bytes(move muxer)
+}
+
+/// One indexed packet or cue point inside a container (40 bytes).
+@derive(Copy, Eq, Ord, Show)
+pub struct SeekEntry {
+    pub stream_index: u32
+    pub pts: i64
+    pub dts: i64
+    pub pos: u64
+    pub size: u32
+    pub is_keyframe: bool
+}
+
+/// Bounded packet/cue seek index supporting O(log n) `find_by_pts` lookup (including over
+/// duplicate timestamps and sparse keyframes via a parallel keyframe index) and `find_by_pos`.
+///
+/// Entries are ordered by `(stream_index, pts, pos, dts)`. Call `sort` before `find_by_pts`
+/// whenever entries may have been pushed out of order.
+pub struct SeekTable {
+    priv entries: Vec<SeekEntry>
+    priv keyframes: Vec<u64>
+    priv max_entries: u64
+    priv sorted: bool = true
+}
+
+/// Creates a `SeekTable` bounded by `limits.max_packet_bytes / SEEK_ENTRY_ACCOUNTING_BYTES`.
+pub fn SeekTable.from_limits(limits: media.core.Limits) -> SeekTable {
+    SeekTable.with_max_entries(limits.max_packet_bytes / SEEK_ENTRY_ACCOUNTING_BYTES)
+}
+
+/// Creates a `SeekTable` holding at most `max_entries` entries.
+pub fn SeekTable.with_max_entries(max_entries: u64) -> SeekTable {
+    SeekTable {
+        entries: []
+        keyframes: []
+        max_entries
+        sorted: true
+    }
+}
+
+/// Maximum number of entries allowed in `table`.
+pub fn SeekTable.max_entries(table: SeekTable) -> u64 { table.max_entries }
+
+/// Number of entries currently stored in `table`.
+pub fn SeekTable.len(table: SeekTable) -> u64 { table.entries.len() }
+
+/// True when `table` holds no entries.
+pub fn SeekTable.is_empty(table: SeekTable) -> bool { table.entries.is_empty() }
+
+/// True when `table` is already sorted for `find_by_pts`.
+pub fn SeekTable.is_sorted(table: SeekTable) -> bool { table.sorted }
+
+/// Borrows the underlying slice of entries.
+pub fn SeekTable.entries(table: SeekTable) -> [SeekEntry] { table.entries }
+
+/// Removes all entries without changing `max_entries`.
+pub fn SeekTable.clear(mut table: SeekTable) {
+    table.entries.clear()
+    table.keyframes.clear()
+    table.sorted = true
+}
+
+/// Appends `entry` if `table.len() < table.max_entries`; otherwise fails `.LimitExceeded`.
+pub fn SeekTable.push(mut table: SeekTable, entry: SeekEntry) fails { media.core.Error } {
+    if table.entries.len() >= table.max_entries {
+        fail .LimitExceeded
+    }
+    let idx = table.entries.len()
+    if table.sorted && idx > 0 {
+        if cmp_seek_entry(entry, table.entries[idx - 1]) is .Less {
+            table.sorted = false
+        }
+    }
+    table.entries.push(entry)
+    if table.sorted && entry.is_keyframe {
+        table.keyframes.push(idx)
+    }
+}
+
+/// Sorts entries by `(stream_index, pts, pos, dts)` and rebuilds the keyframe index.
+/// No-op when `table` is already sorted.
+pub fn SeekTable.sort(mut table: SeekTable) {
+    if table.sorted {
+        return
+    }
+    table.entries.sort_by { a, b => cmp_seek_entry(a, b) }
+    table.keyframes.clear()
+    for i in 0..table.entries.len() {
+        if table.entries[i].is_keyframe {
+            table.keyframes.push(i)
+        }
+    }
+    table.sorted = true
+}
+
+/// Binary-searches `stream_index` for `target_pts` according to `flags`.
+///
+/// - When `flags.byte_offset` is `true`, delegates to `find_by_pos` (returning `.None` for
+///   negative `target_pts`).
+/// - Otherwise fails with `.InvalidArgument` if `!table.is_sorted()`.
+/// - On duplicate timestamps matching the chosen target PTS, returns the earliest matching
+///   entry (lowest `pos`, then lowest `dts`).
+/// - Returns `.None` when no matching entry satisfies `flags`.
+pub fn SeekTable.find_by_pts(table: SeekTable, stream_index: u32, target_pts: i64, flags: SeekFlags) -> Option<SeekEntry> fails { media.core.Error } {
+    if flags.byte_offset {
+        if target_pts < 0 {
+            return .None
+        }
+        return table.find_by_pos(.Some(stream_index), target_pts.to_u64(), flags)
+    }
+    if !table.sorted {
+        fail .InvalidArgument
+    }
+    let use_all = flags.any_frame
+    let total = if use_all { table.entries.len() } else { table.keyframes.len() }
+    if total == 0 {
+        return .None
+    }
+    let stream_lo = seek_lower_bound_stream(table, use_all, 0, total, stream_index)
+    let stream_hi = seek_upper_bound_stream(table, use_all, stream_lo, total, stream_index)
+    if stream_lo == stream_hi {
+        return .None
+    }
+    let lb = seek_lower_bound_pts(table, use_all, stream_lo, stream_hi, target_pts)
+    let ub = seek_upper_bound_pts(table, use_all, lb, stream_hi, target_pts)
+    if flags.exact {
+        if lb < ub {
+            return .Some(seek_entry_at(table, use_all, lb))
+        }
+        return .None
+    }
+    if flags.backward {
+        if ub == stream_lo {
+            return .None
+        }
+        let best_pts = seek_entry_at(table, use_all, ub - 1).pts
+        let first = seek_lower_bound_pts(table, use_all, stream_lo, ub, best_pts)
+        return .Some(seek_entry_at(table, use_all, first))
+    }
+    if lb < stream_hi {
+        return .Some(seek_entry_at(table, use_all, lb))
+    }
+    .None
+}
+
+/// Finds the best matching entry by byte offset `target_pos`, optionally restricted to
+/// `stream_index`. Works whether or not `table` has been sorted by PTS.
+///
+/// Ties on `pos` prefer the lowest `(stream_index, pts, dts)`.
+pub fn SeekTable.find_by_pos(table: SeekTable, stream_index: Option<u32>, target_pos: u64, flags: SeekFlags) -> Option<SeekEntry> {
+    let best: Option<SeekEntry> = .None
+    for i in 0..table.entries.len() {
+        let e = table.entries[i]
+        if stream_index is .Some(want_si) && e.stream_index != want_si {
+            continue
+        }
+        if !flags.any_frame && !e.is_keyframe {
+            continue
+        }
+        let matches = if flags.exact {
+            e.pos == target_pos
+        } else if flags.backward {
+            e.pos <= target_pos
+        } else {
+            e.pos >= target_pos
+        }
+        if !matches {
+            continue
+        }
+        best = match best {
+            .None => .Some(e)
+            .Some(cur) => {
+                let better = if flags.exact {
+                    cmp_seek_entry(e, cur) is .Less
+                } else if flags.backward {
+                    e.pos > cur.pos || (e.pos == cur.pos && cmp_seek_entry(e, cur) is .Less)
+                } else {
+                    e.pos < cur.pos || (e.pos == cur.pos && cmp_seek_entry(e, cur) is .Less)
+                }
+                if better { .Some(e) } else { .Some(cur) }
+            }
+        }
+    }
+    best
+}
+
+priv struct QueuedPacket {
+    pub sort_ts: i64
+    pub ts_us: i64
+    pub stream_index: u32
+    pub seq: u64
+    pub bytes: u64
+    pub packet: media.core.Packet
+}
+
+/// Merges packets from multiple streams ordered by normalized DTS (falling back to PTS, then
+/// the stream's previous timestamp, then `0`) in a common timebase using `media.core.rescale_ts`.
+///
+/// Ties are broken deterministically by `(stream_index, insertion_seq)`. Memory usage is
+/// bounded by `max_buffered_bytes` (default `limits.max_frame_bytes`) and
+/// `max_buffered_packets` (default `min(limits.max_frame_bytes, DEFAULT_MAX_INTERLEAVE_PACKETS)`).
+pub struct PacketInterleaver {
+    priv common_time_base: media.core.Rational
+    priv stream_time_bases: Vec<media.core.Rational>
+    priv queues: Vec<std.VecDeque<QueuedPacket>>
+    priv last_sort_ts: Vec<i64>
+    priv last_ts_us: Vec<i64>
+    priv max_delay_us: u64
+    priv limits: media.core.Limits
+    priv max_buffered_bytes: u64
+    priv max_buffered_packets: u64
+    priv queued_count: u64 = 0
+    priv buffered_bytes: u64 = 0
+    priv non_empty_streams: u32 = 0
+    priv next_seq: u64 = 0
+    priv max_ts_us: Option<i64> = .None
+}
+
+/// Creates a `PacketInterleaver` using `TIME_BASE_US` as the common comparison timebase.
+pub fn PacketInterleaver.new(stream_time_bases: [media.core.Rational], max_delay_us: u64, limits: media.core.Limits) -> PacketInterleaver fails { media.core.Error } {
+    PacketInterleaver.with_time_base(stream_time_bases, TIME_BASE_US, max_delay_us, limits)?
+}
+
+/// Creates a `PacketInterleaver` from a slice of `StreamInfo` records and `MuxOptions`.
+pub fn PacketInterleaver.from_streams(streams: [media.core.StreamInfo], options: MuxOptions) -> PacketInterleaver fails { media.core.Error } {
+    if streams.len() > options.limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    let tbs: Vec<media.core.Rational> = Vec.with_capacity(streams.len())
+    for i in 0..streams.len() {
+        tbs.push(streams[i].time_base)
+    }
+    PacketInterleaver.with_time_base(tbs, TIME_BASE_US, options.interleave_max_delay_us, options.limits)?
+}
+
+/// Creates a `PacketInterleaver` comparing packets in `common_time_base`.
+/// Every stream timebase and `common_time_base` must be strictly positive (`num > 0 && den > 0`).
+pub fn PacketInterleaver.with_time_base(
+    stream_time_bases: [media.core.Rational],
+    common_time_base: media.core.Rational,
+    max_delay_us: u64,
+    limits: media.core.Limits,
+) -> PacketInterleaver fails { media.core.Error } {
+    if !common_time_base.is_positive() {
+        fail .InvalidArgument
+    }
+    if stream_time_bases.len() > limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    let n = stream_time_bases.len()
+    let tbs: Vec<media.core.Rational> = Vec.with_capacity(n)
+    let queues: Vec<std.VecDeque<QueuedPacket>> = Vec.with_capacity(n)
+    let last_sort: Vec<i64> = Vec.with_capacity(n)
+    let last_us: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let tb = stream_time_bases[i]
+        if !tb.is_positive() {
+            fail .InvalidArgument
+        }
+        tbs.push(tb)
+        queues.push(std.VecDeque.new())
+        last_sort.push(0)
+        last_us.push(0)
+    }
+    let max_bytes = limits.max_frame_bytes
+    let max_pkts = if max_bytes < DEFAULT_MAX_INTERLEAVE_PACKETS { max_bytes } else { DEFAULT_MAX_INTERLEAVE_PACKETS }
+    PacketInterleaver {
+        common_time_base
+        stream_time_bases: move tbs
+        queues: move queues
+        last_sort_ts: move last_sort
+        last_ts_us: move last_us
+        max_delay_us
+        limits: limits.clone()
+        max_buffered_bytes: max_bytes
+        max_buffered_packets: max_pkts
+    }
+}
+
+/// Overrides the maximum buffered payload + side-data bytes (cannot exceed `limits.max_frame_bytes`).
+pub fn PacketInterleaver.with_max_bytes(move interleaver: PacketInterleaver, max_bytes: u64) -> PacketInterleaver {
+    let clamped = if max_bytes < interleaver.limits.max_frame_bytes { max_bytes } else { interleaver.limits.max_frame_bytes }
+    PacketInterleaver { max_buffered_bytes: clamped, ..interleaver }
+}
+
+/// Overrides the maximum number of queued packets.
+pub fn PacketInterleaver.with_max_packets(move interleaver: PacketInterleaver, max_packets: u64) -> PacketInterleaver {
+    PacketInterleaver { max_buffered_packets: max_packets, ..interleaver }
+}
+
+/// Number of registered streams.
+pub fn PacketInterleaver.stream_count(interleaver: PacketInterleaver) -> u32 {
+    interleaver.queues.len().to_u32()
+}
+
+/// Number of packets currently queued across all streams.
+pub fn PacketInterleaver.len(interleaver: PacketInterleaver) -> u64 {
+    interleaver.queued_count
+}
+
+/// True when no packets are currently queued.
+pub fn PacketInterleaver.is_empty(interleaver: PacketInterleaver) -> bool {
+    interleaver.queued_count == 0
+}
+
+/// Total payload + side-data bytes currently queued across all streams.
+pub fn PacketInterleaver.buffered_bytes(interleaver: PacketInterleaver) -> u64 {
+    interleaver.buffered_bytes
+}
+
+/// Drops all queued packets and resets timing state.
+pub fn PacketInterleaver.clear(mut interleaver: PacketInterleaver) {
+    for q in mut interleaver.queues {
+        q.clear()
+    }
+    for i in 0..interleaver.last_sort_ts.len() {
+        interleaver.last_sort_ts[i] = 0
+        interleaver.last_ts_us[i] = 0
+    }
+    interleaver.queued_count = 0
+    interleaver.buffered_bytes = 0
+    interleaver.non_empty_streams = 0
+    interleaver.max_ts_us = .None
+}
+
+/// Validates and enqueues `packet`. On failure, `interleaver` is left unchanged.
+pub fn PacketInterleaver.push(mut interleaver: PacketInterleaver, move packet: media.core.Packet) fails { media.core.Error } {
+    let stream_count = interleaver.queues.len().to_u32()
+    validate_packet(packet, stream_count, interleaver.limits)?
+    let si = packet.stream_index.to_u64()
+    let src_tb = if packet.timing.time_base.is_positive() {
+        packet.timing.time_base
+    } else {
+        interleaver.stream_time_bases[si]
+    }
+    let chosen_raw: Option<i64> = match packet.timing.dts {
+        .Some(d) => .Some(d)
+        .None => packet.timing.pts
+    }
+    let sort_ts: i64 = match chosen_raw {
+        .Some(raw) => media.core.rescale_ts(raw, src_tb, interleaver.common_time_base, .Down)?
+        .None => interleaver.last_sort_ts[si]
+    }
+    let ts_us: i64 = match chosen_raw {
+        .Some(raw) => {
+            if interleaver.common_time_base == TIME_BASE_US {
+                sort_ts
+            } else {
+                media.core.rescale_ts(raw, src_tb, TIME_BASE_US, .Down)?
+            }
+        }
+        .None => interleaver.last_ts_us[si]
+    }
+    let sd_bytes = side_data_bytes_checked(packet.side_data)?
+    let pkt_bytes = checked_add_limit(packet.data.len(), sd_bytes, interleaver.max_buffered_bytes)?
+    if interleaver.queued_count >= interleaver.max_buffered_packets {
+        fail .LimitExceeded
+    }
+    let _ = checked_add_limit(interleaver.buffered_bytes, pkt_bytes, interleaver.max_buffered_bytes)?
+
+    let seq = interleaver.next_seq
+    interleaver.next_seq += 1
+    let item = QueuedPacket {
+        sort_ts
+        ts_us
+        stream_index: packet.stream_index
+        seq
+        bytes: pkt_bytes
+        packet: move packet
+    }
+    let was_empty = interleaver.queues[si].is_empty()
+    insert_sorted_deque(mut interleaver.queues[si], move item)
+    if was_empty {
+        interleaver.non_empty_streams += 1
+    }
+    interleaver.last_sort_ts[si] = sort_ts
+    interleaver.last_ts_us[si] = ts_us
+    interleaver.max_ts_us = match interleaver.max_ts_us {
+        .None => .Some(ts_us)
+        .Some(cur_max) => if ts_us > cur_max { .Some(ts_us) } else { .Some(cur_max) }
+    }
+    interleaver.queued_count += 1
+    interleaver.buffered_bytes += pkt_bytes
+}
+
+/// Pops the earliest queued packet when either every registered stream has at least one
+/// buffered packet, or the spread between the newest queued microsecond timestamp and the
+/// earliest front packet exceeds `max_delay_us`. Returns `.None` otherwise.
+pub fn PacketInterleaver.pop_ready(mut interleaver: PacketInterleaver) -> Option<media.core.Packet> {
+    if interleaver.queued_count == 0 {
+        return .None
+    }
+    let best_si = find_min_front_stream(interleaver)
+    let all_streams_ready = interleaver.non_empty_streams == interleaver.queues.len().to_u32()
+    let delay_exceeded = if !all_streams_ready {
+        if interleaver.max_ts_us is .Some(hi) {
+            if interleaver.queues[best_si].front() is .Some(front) {
+                hi > front.ts_us && unsigned_diff_i64(hi, front.ts_us) > interleaver.max_delay_us
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !all_streams_ready && !delay_exceeded {
+        return .None
+    }
+    pop_stream_front(mut interleaver, best_si)
+}
+
+/// Drains all remaining queued packets in ascending `(sort_ts, stream_index, seq)` order.
+pub fn PacketInterleaver.flush(mut interleaver: PacketInterleaver) -> Vec<media.core.Packet> {
+    let out: Vec<media.core.Packet> = Vec.with_capacity(interleaver.queued_count)
+    while interleaver.queued_count > 0 {
+        let best_si = find_min_front_stream(interleaver)
+        if pop_stream_front(mut interleaver, best_si) is .Some(pkt) {
+            out.push(move pkt)
+        }
+    }
+    out
+}
+
+/// Returns the first tag value matching `key` exactly (case-sensitive).
+pub fn find_tag(tags: [media.core.Tag], key: str) -> Option<view str> {
+    for i in 0..tags.len() {
+        if tags[i].key == key {
+            return .Some(tags[i].value)
+        }
+    }
+    .None
+}
+
+/// Returns the first tag value matching `key` ASCII case-insensitively.
+pub fn find_tag_ci(tags: [media.core.Tag], key: str) -> Option<view str> {
+    for i in 0..tags.len() {
+        if std.text.eq_ignore_ascii_case(tags[i].key, key) {
+            return .Some(tags[i].value)
+        }
+    }
+    .None
+}
+
+/// Replaces the first tag with exact key `key`, or appends a new `Tag` if absent.
+pub fn upsert_tag(mut tags: Vec<media.core.Tag>, key: str, value: str) {
+    for i in 0..tags.len() {
+        if tags[i].key == key {
+            tags[i].value = value.clone()
+            return
+        }
+    }
+    tags.push(media.core.Tag { key: key.clone(), value: value.clone() })
+}
+
+/// Removes all tags matching `key` exactly (preserving order) and returns how many were removed.
+pub fn remove_tag(mut tags: Vec<media.core.Tag>, key: str) -> u64 {
+    let before = tags.len()
+    tags.retain { t => t.key != key }
+    before - tags.len()
+}
+
+/// Returns a view of the first `SideData` entry with `kind`.
+pub fn find_side_data(items: [media.core.SideData], kind: media.core.SideDataKind) -> Option<view media.core.SideData> {
+    for i in 0..items.len() {
+        if items[i].kind == kind {
+            return .Some(items[i])
+        }
+    }
+    .None
+}
+
+/// Returns owned clones of all `SideData` entries with `kind`, preserving order.
+pub fn find_all_side_data(items: [media.core.SideData], kind: media.core.SideDataKind) -> Vec<media.core.SideData> {
+    let out: Vec<media.core.SideData> = []
+    for i in 0..items.len() {
+        if items[i].kind == kind {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+/// Replaces the first `SideData` entry matching `(item.kind, item.tag)`, or appends `item`.
+pub fn upsert_side_data(mut items: Vec<media.core.SideData>, move item: media.core.SideData) {
+    for i in 0..items.len() {
+        if items[i].kind == item.kind && items[i].tag == item.tag {
+            items[i] = move item
+            return
+        }
+    }
+    items.push(move item)
+}
+
+/// Merges `src` into `dst` without dropping existing entries absent from `src` and while
+/// preserving unknown or multi-instance critical side data (`.Opaque`, `.ItuTT35`,
+/// `.EncryptionInfo`, `.Cea608`, `.Cea708`).
+///
+/// - Multi-instance entries with distinct payloads are appended rather than overwritten;
+///   exact `(kind, tag, data)` duplicates are skipped.
+/// - Typed singleton entries matching `(kind, tag)` are updated in place with the latest
+///   value from `src`.
+/// - Atomic on error: validates `MAX_SIDE_DATA_ITEMS` and `limits.max_side_data_bytes`
+///   before mutating `dst`.
+pub fn merge_side_data(mut dst: Vec<media.core.SideData>, src: [media.core.SideData], limits: media.core.Limits) fails { media.core.Error } {
+    if dst.len() > MAX_SIDE_DATA_ITEMS {
+        fail .LimitExceeded
+    }
+    // Plan: 0 = skip, 1 = append, 2 = replace existing dst[targets[i]], 3 = replace planned append targets[i].
+    let actions: Vec<u8> = Vec.with_capacity(src.len())
+    let targets: Vec<u64> = Vec.with_capacity(src.len())
+    let dst_lens: Vec<u64> = Vec.with_capacity(dst.len())
+    let running_bytes: u64 = 0
+    for i in 0..dst.len() {
+        let n = dst[i].data.len()
+        dst_lens.push(n)
+        running_bytes = checked_add_u64(running_bytes, n)?
+    }
+    let planned_appends: Vec<u64> = []
+    let appended_lens: Vec<u64> = []
+
+    for si in 0..src.len() {
+        let item = src[si]
+        if is_multi_instance_side_data(item.kind) {
+            let in_dst = for di in 0..dst.len() {
+                if dst[di].kind == item.kind && dst[di].tag == item.tag && std.bytes.eq(dst[di].data, item.data) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let dup = in_dst || for pi in 0..planned_appends.len() {
+                let prev = src[planned_appends[pi]]
+                if prev.kind == item.kind && prev.tag == item.tag && std.bytes.eq(prev.data, item.data) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if dup {
+                actions.push(0)
+                targets.push(0)
+            } else {
+                if dst.len() + planned_appends.len() >= MAX_SIDE_DATA_ITEMS {
+                    fail .LimitExceeded
+                }
+                running_bytes = checked_add_u64(running_bytes, item.data.len())?
+                planned_appends.push(si)
+                appended_lens.push(item.data.len())
+                actions.push(1)
+                targets.push(0)
+            }
+        } else {
+            let found_dst: Option<u64> = for di in 0..dst.len() {
+                if dst[di].kind == item.kind && dst[di].tag == item.tag {
+                    break .Some(di)
+                }
+            } else {
+                .None
+            }
+            if found_dst is .Some(di) {
+                running_bytes -= dst_lens[di]
+                let new_len = item.data.len()
+                running_bytes = checked_add_u64(running_bytes, new_len)?
+                dst_lens[di] = new_len
+                actions.push(2)
+                targets.push(di)
+            } else {
+                let found_app: Option<u64> = for pi in 0..planned_appends.len() {
+                    let prev = src[planned_appends[pi]]
+                    if prev.kind == item.kind && prev.tag == item.tag {
+                        break .Some(pi)
+                    }
+                } else {
+                    .None
+                }
+                if found_app is .Some(pi) {
+                    running_bytes -= appended_lens[pi]
+                    let new_len = item.data.len()
+                    running_bytes = checked_add_u64(running_bytes, new_len)?
+                    appended_lens[pi] = new_len
+                    actions.push(3)
+                    targets.push(pi)
+                } else {
+                    if dst.len() + planned_appends.len() >= MAX_SIDE_DATA_ITEMS {
+                        fail .LimitExceeded
+                    }
+                    running_bytes = checked_add_u64(running_bytes, item.data.len())?
+                    planned_appends.push(si)
+                    appended_lens.push(item.data.len())
+                    actions.push(1)
+                    targets.push(0)
+                }
+            }
+        }
+    }
+    media.core.check_byte_limit(running_bytes, limits.max_side_data_bytes)?
+
+    let orig_dst_len = dst.len()
+    for si in 0..src.len() {
+        let act = actions[si]
+        if act == 1 {
+            dst.push(src[si].clone())
+        } else if act == 2 {
+            dst[targets[si]] = src[si].clone()
+        } else if act == 3 {
+            dst[orig_dst_len + targets[si]] = src[si].clone()
+        }
+    }
+}
+
+/// Validates side-data entry count and cumulative payload byte length against `limits`.
+pub fn validate_side_data(items: [media.core.SideData], limits: media.core.Limits) fails { media.core.Error } {
+    if items.len() > MAX_SIDE_DATA_ITEMS {
+        fail .LimitExceeded
+    }
+    let total: u64 = 0
+    for i in 0..items.len() {
+        total = checked_add_limit(total, items[i].data.len(), limits.max_side_data_bytes)?
+    }
+}
+
+/// Sorts `chapters` in place by exact `(start, end, id)` across mixed chapter timebases.
+/// Fails with `.InvalidArgument` if any chapter has a non-positive `time_base`.
+pub fn sort_chapters(mut chapters: Vec<media.core.Chapter>) fails { media.core.Error } {
+    for i in 0..chapters.len() {
+        if !chapters[i].time_base.is_positive() {
+            fail .InvalidArgument
+        }
+    }
+    chapters.sort_by { a, b => cmp_chapters(a, b) }
+}
+
+/// Returns the first chapter covering `time` (expressed in `time_base`).
+///
+/// Chapters use half-open `[start, end)` intervals; zero-length marker chapters (`start == end`)
+/// match when `time == start`. Fails with `.InvalidArgument` on any non-positive timebase.
+pub fn chapter_at_time(chapters: [media.core.Chapter], time: i64, time_base: media.core.Rational) -> Option<view media.core.Chapter> fails { media.core.Error } {
+    if !time_base.is_positive() {
+        fail .InvalidArgument
+    }
+    for i in 0..chapters.len() {
+        let ch = chapters[i]
+        if !ch.time_base.is_positive() {
+            fail .InvalidArgument
+        }
+        let cmp_start = cmp_rational_ts(time, time_base, ch.start, ch.time_base)
+        if ch.end == ch.start {
+            if cmp_start is .Equal {
+                return .Some(chapters[i])
+            }
+        } else if ch.end > ch.start {
+            if !(cmp_start is .Less) && cmp_rational_ts(time, time_base, ch.end, ch.time_base) is .Less {
+                return .Some(chapters[i])
+            }
+        }
+    }
+    .None
+}
+
+/// Returns a view of the first attachment whose `name` equals `name`.
+pub fn find_attachment_by_name(attachments: [media.core.Attachment], name: str) -> Option<view media.core.Attachment> {
+    for i in 0..attachments.len() {
+        if attachments[i].name == name {
+            return .Some(attachments[i])
+        }
+    }
+    .None
+}
+
+/// Appends `attachment` after verifying:
+/// - `attachments.len() < limits.max_attachments`
+/// - `attachment.data.len() <= limits.max_side_data_bytes`
+/// - cumulative bytes across all attachments `<= limits.max_frame_bytes`
+///
+/// Leaves `attachments` unchanged on `.LimitExceeded`.
+pub fn add_attachment(mut attachments: Vec<media.core.Attachment>, move attachment: media.core.Attachment, limits: media.core.Limits) fails { media.core.Error } {
+    if attachments.len() >= limits.max_attachments.to_u64() {
+        fail .LimitExceeded
+    }
+    media.core.check_byte_limit(attachment.data.len(), limits.max_side_data_bytes)?
+    let total: u64 = 0
+    for i in 0..attachments.len() {
+        total = checked_add_limit(total, attachments[i].data.len(), limits.max_frame_bytes)?
+    }
+    let _ = checked_add_limit(total, attachment.data.len(), limits.max_frame_bytes)?
+    attachments.push(move attachment)
+}
+
+/// Fluent builder for `media.core.StreamInfo`.
+pub struct StreamBuilder {
+    priv stream: media.core.StreamInfo
+}
+
+/// Starts building a `StreamInfo` for `index`, `kind`, and `codec`.
+pub fn StreamBuilder.new(index: u32, kind: media.core.MediaKind, codec: media.core.CodecId) -> StreamBuilder {
+    StreamBuilder {
+        stream: media.core.StreamInfo {
+            index
+            kind
+            codec
+            extradata: []
+            tags: []
+            side_data: []
+        }
+    }
+}
+
+/// Sets the container-native stream identifier.
+pub fn StreamBuilder.with_id(move b: StreamBuilder, id: i64) -> StreamBuilder {
+    b.stream.id = id
+    b
+}
+
+/// Sets the packed codec tag (e.g. FourCC).
+pub fn StreamBuilder.with_codec_tag(move b: StreamBuilder, codec_tag: u32) -> StreamBuilder {
+    b.stream.codec_tag = codec_tag
+    b
+}
+
+/// Sets the human-readable profile name.
+pub fn StreamBuilder.with_profile(move b: StreamBuilder, profile: str) -> StreamBuilder {
+    b.stream.profile = profile.clone()
+    b
+}
+
+/// Sets the human-readable level name.
+pub fn StreamBuilder.with_level(move b: StreamBuilder, level: str) -> StreamBuilder {
+    b.stream.level = level.clone()
+    b
+}
+
+/// Sets the stream timestamp `time_base`.
+pub fn StreamBuilder.with_time_base(move b: StreamBuilder, time_base: media.core.Rational) -> StreamBuilder {
+    b.stream.time_base = time_base
+    b
+}
+
+/// Sets the stream start time in stream `time_base` units.
+pub fn StreamBuilder.with_start_time(move b: StreamBuilder, start_time: i64) -> StreamBuilder {
+    b.stream.start_time = .Some(start_time)
+    b
+}
+
+/// Sets the stream duration in stream `time_base` units.
+pub fn StreamBuilder.with_duration(move b: StreamBuilder, duration: i64) -> StreamBuilder {
+    b.stream.duration = .Some(duration)
+    b
+}
+
+/// Sets the stream average bit rate in bits per second.
+pub fn StreamBuilder.with_bit_rate(move b: StreamBuilder, bit_rate: u64) -> StreamBuilder {
+    b.stream.bit_rate = .Some(bit_rate)
+    b
+}
+
+/// Sets the stream ISO 639 / BCP 47 language code.
+pub fn StreamBuilder.with_language(move b: StreamBuilder, language: str) -> StreamBuilder {
+    b.stream.language = language.clone()
+    b
+}
+
+/// Marks whether the stream is selected by default.
+pub fn StreamBuilder.with_default(move b: StreamBuilder, is_default: bool) -> StreamBuilder {
+    b.stream.is_default = is_default
+    b
+}
+
+/// Marks whether the stream is forced (e.g. forced subtitles).
+pub fn StreamBuilder.with_forced(move b: StreamBuilder, is_forced: bool) -> StreamBuilder {
+    b.stream.is_forced = is_forced
+    b
+}
+
+/// Sets codec-private extradata bytes (e.g. `avcC`, `hvcC`, `av1C`, `OpusHead`).
+pub fn StreamBuilder.with_extradata(move b: StreamBuilder, move extradata: Vec<u8>) -> StreamBuilder {
+    b.stream.extradata = move extradata
+    b
+}
+
+/// Sets video stream parameters.
+pub fn StreamBuilder.with_video(move b: StreamBuilder, params: media.core.VideoParams) -> StreamBuilder {
+    b.stream.params = .Video(params)
+    b
+}
+
+/// Sets audio stream parameters.
+pub fn StreamBuilder.with_audio(move b: StreamBuilder, params: media.core.AudioParams) -> StreamBuilder {
+    b.stream.params = .Audio(params)
+    b
+}
+
+/// Sets subtitle format parameters.
+pub fn StreamBuilder.with_subtitle(move b: StreamBuilder, format: media.core.SubtitleFormat) -> StreamBuilder {
+    b.stream.params = .Subtitle(format)
+    b
+}
+
+/// Upserts a metadata tag on the stream.
+pub fn StreamBuilder.with_tag(move b: StreamBuilder, key: str, value: str) -> StreamBuilder {
+    upsert_tag(mut b.stream.tags, key, value)
+    b
+}
+
+/// Upserts a `SideData` entry on the stream.
+pub fn StreamBuilder.with_side_data(move b: StreamBuilder, move side_data: media.core.SideData) -> StreamBuilder {
+    upsert_side_data(mut b.stream.side_data, move side_data)
+    b
+}
+
+/// Finishes and returns the constructed `StreamInfo`.
+pub fn StreamBuilder.finish(move b: StreamBuilder) -> media.core.StreamInfo {
+    b.stream
+}
+
+/// Validates the constructed `StreamInfo` against `limits` and returns it.
+pub fn StreamBuilder.finish_checked(move b: StreamBuilder, limits: media.core.Limits) -> media.core.StreamInfo fails { media.core.Error } {
+    validate_stream_info(b.stream, limits)?
+    b.stream
+}
+
+/// Validates a `StreamInfo` against `limits` and structural invariants.
+pub fn validate_stream_info(stream: media.core.StreamInfo, limits: media.core.Limits) fails { media.core.Error } {
+    if stream.index >= limits.max_streams {
+        fail .LimitExceeded
+    }
+    if !stream.time_base.is_valid() || stream.time_base.num < 0 {
+        fail .InvalidArgument
+    }
+    if stream.duration is .Some(d) && d < 0 {
+        fail .InvalidArgument
+    }
+    media.core.check_byte_limit(stream.extradata.len(), limits.max_extradata_bytes)?
+    validate_side_data(stream.side_data, limits)?
+    match stream.params {
+        .None => {}
+        .Video(vp) => {
+            if !(stream.kind is .Video | .Image) {
+                fail .InvalidArgument
+            }
+            if vp.width > 0 || vp.height > 0 {
+                let _ = limits.check_dimensions(vp.width, vp.height)?
+            }
+            if !is_valid_optional_rate(vp.frame_rate) || !is_valid_optional_rate(vp.sample_aspect_ratio) {
+                fail .InvalidArgument
+            }
+        }
+        .Audio(ap) => {
+            if !(stream.kind is .Audio) {
+                fail .InvalidArgument
+            }
+            if ap.layout.channels() > limits.max_channels {
+                fail .LimitExceeded
+            }
+            if ap.sample_rate > limits.max_sample_rate {
+                fail .LimitExceeded
+            }
+        }
+        .Subtitle(_) => {
+            if !(stream.kind is .Subtitle) {
+                fail .InvalidArgument
+            }
+        }
+    }
+}
+
+/// Validates a `Packet` against `stream_count` and `limits`.
+pub fn validate_packet(packet: media.core.Packet, stream_count: u32, limits: media.core.Limits) fails { media.core.Error } {
+    if packet.stream_index >= limits.max_streams {
+        fail .LimitExceeded
+    }
+    if packet.stream_index >= stream_count {
+        fail .InvalidArgument
+    }
+    if !packet.timing.time_base.is_valid() || packet.timing.time_base.num < 0 {
+        fail .InvalidArgument
+    }
+    if packet.timing.duration is .Some(d) && d < 0 {
+        fail .InvalidArgument
+    }
+    media.core.check_byte_limit(packet.data.len(), limits.max_packet_bytes)?
+    validate_side_data(packet.side_data, limits)?
+}
+
+/// Validates container-level metadata (`streams`, `chapters`, `attachments`, `side_data`,
+/// and `duration_us`) against `limits`.
+pub fn validate_info(info: Info, limits: media.core.Limits) fails { media.core.Error } {
+    if info.duration_us is .Some(d) && d < 0 {
+        fail .InvalidArgument
+    }
+    if info.streams.len() > limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    for i in 0..info.streams.len() {
+        if info.streams[i].index != i.to_u32() {
+            fail .InvalidArgument
+        }
+        validate_stream_info(info.streams[i], limits)?
+    }
+    if info.chapters.len() > limits.max_chapters.to_u64() {
+        fail .LimitExceeded
+    }
+    for i in 0..info.chapters.len() {
+        if !info.chapters[i].time_base.is_positive() {
+            fail .InvalidArgument
+        }
+    }
+    if info.attachments.len() > limits.max_attachments.to_u64() {
+        fail .LimitExceeded
+    }
+    let att_total: u64 = 0
+    for i in 0..info.attachments.len() {
+        let n = info.attachments[i].data.len()
+        media.core.check_byte_limit(n, limits.max_side_data_bytes)?
+        att_total = checked_add_limit(att_total, n, limits.max_frame_bytes)?
+    }
+    validate_side_data(info.side_data, limits)?
+}
+
+// --- Internal helpers ---
+
+priv fn is_valid_optional_rate(r: media.core.Rational) -> bool {
+    if r.num == 0 && r.den == 0 {
+        return true
+    }
+    r.num >= 0 && r.den > 0
+}
+
+priv fn is_multi_instance_side_data(kind: media.core.SideDataKind) -> bool {
+    kind is .Opaque | .ItuTT35 | .EncryptionInfo | .Cea608 | .Cea708
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn checked_add_limit(a: u64, b: u64, limit: u64) -> u64 fails { media.core.Error } {
+    if b > limit || a > limit - b {
+        fail .LimitExceeded
+    }
+    a + b
+}
+
+priv fn side_data_bytes_checked(items: [media.core.SideData]) -> u64 fails { media.core.Error } {
+    let total: u64 = 0
+    for i in 0..items.len() {
+        total = checked_add_u64(total, items[i].data.len())?
+    }
+    total
+}
+
+@overflow(wrap)
+priv fn wrapping_add_u64(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn wrapping_sub_u64(a: u64, b: u64) -> u64 { a - b }
+
+priv fn unsigned_diff_i64(hi: i64, lo: i64) -> u64 {
+    wrapping_sub_u64(hi.to_u64(), lo.to_u64())
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_seek_entry(a: SeekEntry, b: SeekEntry) -> Ordering {
+    let c0 = cmp_u32(a.stream_index, b.stream_index)
+    if !(c0 is .Equal) { return c0 }
+    let c1 = cmp_i64(a.pts, b.pts)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = cmp_u64(a.pos, b.pos)
+    if !(c2 is .Equal) { return c2 }
+    cmp_i64(a.dts, b.dts)
+}
+
+priv fn seek_entry_at(table: SeekTable, use_all: bool, idx: u64) -> SeekEntry {
+    if use_all {
+        table.entries[idx]
+    } else {
+        table.entries[table.keyframes[idx]]
+    }
+}
+
+priv fn seek_lower_bound_stream(table: SeekTable, use_all: bool, start: u64, end: u64, stream_index: u32) -> u64 {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if seek_entry_at(table, use_all, mid).stream_index < stream_index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn seek_upper_bound_stream(table: SeekTable, use_all: bool, start: u64, end: u64, stream_index: u32) -> u64 {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if seek_entry_at(table, use_all, mid).stream_index <= stream_index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn seek_lower_bound_pts(table: SeekTable, use_all: bool, start: u64, end: u64, target_pts: i64) -> u64 {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if seek_entry_at(table, use_all, mid).pts < target_pts {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn seek_upper_bound_pts(table: SeekTable, use_all: bool, start: u64, end: u64, target_pts: i64) -> u64 {
+    let lo = start
+    let hi = end
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if seek_entry_at(table, use_all, mid).pts <= target_pts {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn insert_sorted_deque(mut q: std.VecDeque<QueuedPacket>, move item: QueuedPacket) {
+    let in_order = match q.back() {
+        .None => true
+        .Some(last) => last.sort_ts <= item.sort_ts
+    }
+    if in_order {
+        q.push_back(move item)
+        return
+    }
+    let tail: Vec<QueuedPacket> = []
+    while q.back() is .Some(last) && last.sort_ts > item.sort_ts {
+        if q.pop_back() is .Some(moved) {
+            tail.push(move moved)
+        }
+    }
+    q.push_back(move item)
+    while tail.try_pop() is .Some(moved) {
+        q.push_back(move moved)
+    }
+}
+
+priv fn find_min_front_stream(interleaver: PacketInterleaver) -> u64 {
+    let best_si: u64 = 0
+    let best_ts: i64 = 0
+    let best_seq: u64 = 0
+    let have_best = false
+    for i in 0..interleaver.queues.len() {
+        if interleaver.queues[i].front() is .Some(front) {
+            let take = if !have_best {
+                true
+            } else if front.sort_ts < best_ts {
+                true
+            } else if front.sort_ts == best_ts {
+                let si_u32 = i.to_u32()
+                let best_u32 = best_si.to_u32()
+                si_u32 < best_u32 || (si_u32 == best_u32 && front.seq < best_seq)
+            } else {
+                false
+            }
+            if take {
+                have_best = true
+                best_si = i
+                best_ts = front.sort_ts
+                best_seq = front.seq
+            }
+        }
+    }
+    best_si
+}
+
+priv fn pop_stream_front(mut interleaver: PacketInterleaver, si: u64) -> Option<media.core.Packet> {
+    let .Some(item) = interleaver.queues[si].pop_front() else {
+        return .None
+    }
+    if interleaver.queues[si].is_empty() {
+        interleaver.non_empty_streams -= 1
+    }
+    interleaver.queued_count -= 1
+    interleaver.buffered_bytes -= item.bytes
+    if interleaver.queued_count == 0 {
+        interleaver.max_ts_us = .None
+    }
+    .Some(item.packet)
+}
+
+priv fn cmp_chapters(a: media.core.Chapter, b: media.core.Chapter) -> Ordering {
+    let c0 = cmp_rational_ts(a.start, a.time_base, b.start, b.time_base)
+    if !(c0 is .Equal) { return c0 }
+    let c1 = cmp_rational_ts(a.end, a.time_base, b.end, b.time_base)
+    if !(c1 is .Equal) { return c1 }
+    cmp_i64(a.id, b.id)
+}
+
+/// Exact comparison of `a_val * a_tb` vs `b_val * b_tb` for positive `a_tb` and `b_tb`.
+priv fn cmp_rational_ts(a_val: i64, a_tb: media.core.Rational, b_val: i64, b_tb: media.core.Rational) -> Ordering {
+    let a_neg = a_val < 0
+    let b_neg = b_val < 0
+    if a_val == 0 && b_val == 0 { return .Equal }
+    if a_neg && !b_neg { return .Less }
+    if !a_neg && b_neg { return .Greater }
+    if a_val == 0 { return .Less }
+    if b_val == 0 { return .Greater }
+    let lhs = mul3_u64(a_val.unsigned_abs(), a_tb.num.to_u64(), b_tb.den.to_u64())
+    let rhs = mul3_u64(b_val.unsigned_abs(), b_tb.num.to_u64(), a_tb.den.to_u64())
+    let mag = cmp_u192(lhs, rhs)
+    if a_neg {
+        match mag {
+            .Less => .Greater
+            .Equal => .Equal
+            .Greater => .Less
+        }
+    } else {
+        mag
+    }
+}
+
+priv fn add_carry_u64(a: u64, b: u64) -> (u64, u64) {
+    if a > std.u64.MAX - b {
+        (wrapping_add_u64(a, b), 1)
+    } else {
+        (a + b, 0)
+    }
+}
+
+priv fn mul2_u64(x: u64, y: u64) -> (u64, u64) {
+    let mask: u64 = 0xFFFF_FFFF
+    let x_lo = x & mask
+    let x_hi = x >> 32
+    let y_lo = y & mask
+    let y_hi = y >> 32
+    let p0 = x_lo * y_lo
+    let p1 = x_lo * y_hi
+    let p2 = x_hi * y_lo
+    let p3 = x_hi * y_hi
+    let mid = (p0 >> 32) + (p1 & mask) + (p2 & mask)
+    let lo = (p0 & mask) | ((mid & mask) << 32)
+    let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+    (hi, lo)
+}
+
+priv fn mul3_u64(x: u64, y: u64, z: u64) -> (u64, u64, u64) {
+    let xy = mul2_u64(x, y)
+    let lo_p = mul2_u64(xy.1, z)
+    let hi_p = mul2_u64(xy.0, z)
+    let c = add_carry_u64(lo_p.0, hi_p.1)
+    (hi_p.0 + c.1, c.0, lo_p.1)
+}
+
+priv fn cmp_u192(a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering {
+    let c0 = cmp_u64(a.0, b.0)
+    if !(c0 is .Equal) { return c0 }
+    let c1 = cmp_u64(a.1, b.1)
+    if !(c1 is .Equal) { return c1 }
+    cmp_u64(a.2, b.2)
+}
