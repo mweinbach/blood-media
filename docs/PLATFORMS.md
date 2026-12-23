@@ -6,38 +6,41 @@ Because the entire `media.*` core is pure Blood with zero `unsafe`, zero C libra
 
 | Target (`--target`) | LLVM Triple | Supported `--emit` | Notes |
 |---|---|---|---|
-| `linux-x64` | `x86_64-unknown-linux-gnu` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | **Verified locally** (CLI, `cdylib` + header, `staticlib`). Requires glibc 2.27+, AVX2/BMI2 (or `BLOOD_CPU=generic`), Clang 16+, and `lld` on Blood `0.0.19` (`anomalyco/blood#59`). |
-| `linux-arm64` | `aarch64-unknown-linux-gnu` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | glibc 2.27+, Clang 16+; `BLOOD_CPU=generic` drops Armv8.2 dotprod requirement. |
-| `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` | same | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | Needs `musl-dev` or `BLOOD_MUSL_SYSROOT`. |
-| `macos-arm64` | `aarch64-apple-darwin` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | macOS 15+, Xcode Command Line Tools. |
+| `linux-x64` | `x86_64-unknown-linux-gnu` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | **Verified locally** (CLI, `cdylib` + C11 header, `staticlib`; both `.so` and `.a` pass strict C11 smoke test). Requires glibc 2.27+, AVX2/BMI2 (or `BLOOD_CPU=generic`), Clang 16+, and `lld` on Blood `0.0.19` (`anomalyco/blood#59`). `--lto thin` works smoothly (`--lto off` is faster for iteration). |
+| `linux-arm64` | `aarch64-unknown-linux-gnu` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | **Verified cross-compiled & emulated** (`exe`, `cdylib`, `staticlib`; bit-exact `wav -> flac -> wav`, `png -> qoi -> png`, and NEON `scale`/`bwdif` parity vs `linux-x64` under `qemu-aarch64`). glibc 2.27+, Clang 16+, `aarch64-linux-gnu` sysroot; `BLOOD_CPU=generic` drops Armv8.2 dotprod requirement. |
+| `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` | same | `exe`, `ir` | IR/codegen verified for `blood_media.main` and `media.cabi`. On Blood `0.0.19`, musl targets support static executables only (no `cdylib`) and require `musl-dev` or `BLOOD_MUSL_SYSROOT` to link. |
+| `macos-arm64` | `aarch64-apple-darwin` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | IR/codegen verified from Linux; linking requires macOS 15+, Xcode Command Line Tools, and Apple `ld64`. |
 | `macos-x64` | `x86_64-apple-darwin` | `exe`, `cdylib`, `dylib`, `ir` | Cross-compile only (no `staticlib`). |
-| `windows-x64` / `windows-arm64` | `*-pc-windows-msvc` | `exe`, `cdylib`, `dylib`, `ir` | Experimental in Blood `0.x` (no `staticlib`). |
-| `wasm32-unknown-unknown` | `wasm32-unknown-unknown` | `exe`, `cdylib`, `ir` | Needs `wasm-ld` **and Clang 19+** (verified on `0.0.19`: Blood emits LLVM 19's `getelementptr nuw`, which Ubuntu 24.04's default Clang 18.1.3 rejects). SIMD128 enabled by default (`BLOOD_CPU=-mno-simd128` disables it). |
-| `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos-*`, `visionos-*`, `watchos-*` | Apple SDK triples | `staticlib`, `ir` | Cross-compile on macOS with Xcode SDK (`BLOOD_IOS_SDK`, etc.). |
-| `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | Android NDK API 28+ (`ANDROID_NDK_HOME` or `BLOOD_CC`; no `staticlib`). |
+| `windows-x64` / `windows-arm64` | `*-pc-windows-msvc` | `exe`, `cdylib`, `dylib`, `ir` | IR/codegen verified from Linux; linking requires MSVC CRT / Windows SDK (`ucrt.lib`, `vcruntime.lib`). Experimental in Blood `0.x` (no `staticlib`). |
+| `wasm32-unknown-unknown` | `wasm32-unknown-unknown` | `exe`, `cdylib`, `ir` | **Verified `media.cabi` `--release --opt s` in Node.js** (zero host imports, all `bmedia_*` exports callable). Needs `wasm-ld-19`, **Clang 19+** (Blood emits LLVM 19's `getelementptr nuw`, rejected by Clang 18), and `libclang_rt.builtins-wasm32.a` passed via `BLOOD_WASM_LD` for `__udivti3`. Release Wasm always uses ThinLTO (`--lto off` is rejected). On Blood `0.0.19`, `--dev` emits an `i64.load` validation error in `std.rt.str_block_take`; use `--release`. SIMD128 enabled by default (`BLOOD_CPU=-mno-simd128` disables it). |
+| `wasm32-wasip1` | `wasm32-wasip1` | `exe`, `cdylib`, `ir` | `media.cabi` (`caps: []`) compiles and links (`cdylib`); `blood_media.main` cannot target `wasm32-wasip1` because `std.tasks.PoolTasks` pulls in `pthread_self` (`linux`/`macos` only). |
+| `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos-*`, `visionos-*`, `watchos-*` | Apple SDK triples | `staticlib`, `ir` | Cross-compile on macOS with Xcode SDK (`BLOOD_IOS_SDK`, etc.; fails before IR without SDK). |
+| `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | IR/codegen verified from Linux; linking requires Android NDK API 28+ (`ANDROID_NDK_HOME` or `BLOOD_CC`; no `staticlib`). |
 
 ## Build commands
 
 ```sh
-# 1. Native CLI binary
-blood build blood_media.main -o build/blood-media
+# 1. Native CLI binary (pass --release --opt 3 --lto thin for best cross-shard throughput)
+BLOOD_CC=clang-19 blood build blood_media.main --release --opt 3 --lto off -o build/blood-media
 
 # 2. C11 shared library + auto-generated header
-blood build media.cabi --emit cdylib \
+BLOOD_CC=clang-19 blood build media.cabi --release --opt 3 --lto off --emit cdylib \
   --emit-header include/generated/blood_media.h \
   -o build/libblood_media.so
 
 # 3. Static archive (Linux ELF / Apple arm64)
-blood build media.cabi --emit staticlib -o build/libblood_media.a
+BLOOD_CC=clang-19 blood build media.cabi --release --opt 3 --lto off --emit staticlib \
+  -o build/libblood_media.a
 
 # 4. Shared library with custom runtime symbol prefix (when linking multiple Blood libs)
-blood build media.cabi --emit cdylib --rt-prefix bmedia_rt_ \
-  --emit-header include/generated/blood_media.h \
+BLOOD_CC=clang-19 blood build media.cabi --release --opt 3 --lto off --emit cdylib \
+  --rt-prefix bmedia_rt_ --emit-header include/generated/blood_media.h \
   -o build/libblood_media.so
 
-# 5. WebAssembly (requires Clang 19+ and wasm-ld)
-BLOOD_CC=clang-19 blood build media.cabi \
-  --target wasm32-unknown-unknown --emit cdylib \
+# 5. WebAssembly release (requires Clang 19+, wasm-ld-19, and compiler-rt wasm32 builtins)
+# Wrap wasm-ld to append libclang_rt.builtins-wasm32.a (for __udivti3) and point BLOOD_WASM_LD at it.
+BLOOD_CC=clang-19 BLOOD_WASM_LD=/path/to/wasm-ld-wrap blood build media.cabi \
+  --target wasm32-unknown-unknown --emit cdylib --release --opt s \
   -o build/blood_media.wasm
 ```
 
