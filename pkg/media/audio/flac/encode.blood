@@ -1,0 +1,1125 @@
+/// Bit-exact FLAC (RFC 9639) encoder supporting compression levels `0..=8`,
+/// 8/16/24-bit (plus 4..=32-bit exact integer samples), 1..8 channels,
+/// CONSTANT/VERBATIM/FIXED/LPC subframes, stereo decorrelation, Rice partition
+/// search, and running MD5 calculation.
+namespace media.audio
+
+/// Configuration options for `FlacEncoder`.
+@derive(Copy, Eq, Show)
+pub struct FlacEncodeOptions {
+    pub sample_rate: u32 = 48_000
+    pub channels: u8 = 2
+    pub bits_per_sample: u8 = 16
+    /// Compression level `0..=8` (values above `8` are clamped to `8`).
+    pub compression_level: u8 = 5
+    /// Fixed target block size (`16..=65535`). `0` selects the level default (`1152` for `0..=2`, `4096` for `3..=8`).
+    pub block_size: u16 = 0
+    /// When true, emits variable-blocksize frame headers (`0xFFF9`) with sample-number coding.
+    pub variable_block_size: bool = false
+}
+
+/// Complete encoded native `.flac` byte stream plus its final `FlacStreamInfo`.
+pub struct FlacEncodedStream {
+    pub stream_info: FlacStreamInfo
+    pub data: Vec<u8>
+}
+
+/// Stateful FLAC encoder emitting individual frames or full native `.flac` streams.
+pub struct FlacEncoder {
+    priv options: FlacEncodeOptions
+    priv block_size: u16
+    priv limits: media.core.Limits
+    priv md5: AflacMd5
+    priv frame_index: u64
+    priv total_samples: u64
+    priv min_frame_size: u32
+    priv max_frame_size: u32
+    priv min_block_seen: u16
+    priv max_block_seen: u16
+    priv has_prev_block: bool
+    priv prev_block_size: u16
+    priv scratch_pcm: std.bytes.Bytes
+}
+
+@derive(Copy, Eq, Show)
+priv struct AflacLevelProfile {
+    priv max_lpc_order: u8
+    priv max_porder: u8
+    priv stereo_mode: u8
+    priv qlp_precision: u8
+}
+
+priv struct AflacResidualPlan {
+    priv method: u8
+    priv part_order: u8
+    priv params: Vec<u8>
+    priv raw_bits: Vec<u8>
+    priv total_bits: u64
+}
+
+priv struct AflacSubframePlan {
+    /// 0 = constant, 1 = verbatim, 2 = fixed, 3 = lpc
+    priv kind: u8
+    priv order: u8
+    priv wasted: u8
+    priv qlp_precision: u8
+    priv qlp_shift: u8
+    priv coeffs: Vec<i64>
+    priv residuals: Vec<i64>
+    priv residual_plan: AflacResidualPlan
+    priv total_bits: u64
+}
+
+priv struct AflacEncodedSub {
+    priv bytes: Vec<u8>
+    priv bit_len: u64
+}
+
+/// Opens a `FlacEncoder` from `FlacEncodeOptions`, validating against `limits`.
+pub fn FlacEncoder.with_options(
+    options: FlacEncodeOptions,
+    limits: media.core.Limits,
+) -> FlacEncoder fails { media.core.Error } {
+    if options.sample_rate == 0 || options.sample_rate > 0x0F_FFFF {
+        fail .InvalidArgument
+    }
+    if options.channels < 1 || options.channels > 8 {
+        fail .InvalidArgument
+    }
+    if options.bits_per_sample < 4 || options.bits_per_sample > 32 {
+        fail .InvalidArgument
+    }
+    if options.sample_rate > limits.max_sample_rate || options.channels.to_u16() > limits.max_channels {
+        fail .LimitExceeded
+    }
+    let level = if options.compression_level > 8 { 8u8 } else { options.compression_level }
+    let block_size: u16 = if options.block_size == 0 {
+        if level <= 2 { 1_152 } else { 4_096 }
+    } else if options.block_size < 16 {
+        fail .InvalidArgument
+    } else {
+        options.block_size
+    }
+    let norm = FlacEncodeOptions { compression_level: level, block_size, ..options }
+    FlacEncoder {
+        options: norm
+        block_size
+        limits: aflac_clone_limits(limits)
+        md5: aflac_md5_new()
+        frame_index: 0
+        total_samples: 0
+        min_frame_size: 0
+        max_frame_size: 0
+        min_block_seen: block_size
+        max_block_seen: block_size
+        has_prev_block: false
+        prev_block_size: block_size
+        scratch_pcm: std.bytes.Bytes.new()
+    }
+}
+
+/// Opens a `FlacEncoder` from the shared `EncodeConfig` contract.
+pub fn FlacEncoder.new(
+    config: EncodeConfig,
+    limits: media.core.Limits,
+) -> FlacEncoder fails { media.core.Error } {
+    let ch = config.layout.channels_checked()
+    if ch < 1 || ch > 8 {
+        fail .InvalidArgument
+    }
+    let bps: u8 = match config.format {
+        .U8 | .U8p => 8
+        .S16 | .S16p => 16
+        .S24 | .S24p => 24
+        .S32 | .S32p => 32
+        _ => fail .Unsupported
+    }
+    FlacEncoder.with_options(
+        FlacEncodeOptions {
+            sample_rate: config.sample_rate
+            channels: ch.to_u8()
+            bits_per_sample: bps
+            compression_level: config.compression_level
+        },
+        limits,
+    )?
+}
+
+/// Returns the current `FlacStreamInfo` reflecting frames encoded so far (including finalized MD5).
+pub fn FlacEncoder.stream_info(e: FlacEncoder) -> FlacStreamInfo {
+    let min_bs = if e.options.variable_block_size { e.min_block_seen } else { e.block_size }
+    let max_bs = if e.options.variable_block_size { e.max_block_seen } else { e.block_size }
+    FlacStreamInfo {
+        min_block_size: if min_bs < 16 { 16 } else { min_bs }
+        max_block_size: if max_bs < 16 { 16 } else if max_bs < min_bs { min_bs } else { max_bs }
+        min_frame_size: e.min_frame_size
+        max_frame_size: e.max_frame_size
+        sample_rate: e.options.sample_rate
+        channels: e.options.channels
+        bits_per_sample: e.options.bits_per_sample
+        total_samples: e.total_samples
+        md5: aflac_md5_finish(e.md5)
+    }
+}
+
+/// Serializes the current 34-byte `STREAMINFO` extradata block.
+pub fn FlacEncoder.extradata(e: FlacEncoder) -> Vec<u8> fails { media.core.Error } {
+    flac_write_streaminfo(e.stream_info())?
+}
+
+/// Resets frame counters, block/frame size bounds, and running MD5 state.
+pub fn FlacEncoder.reset(mut e: FlacEncoder) {
+    e.md5 = aflac_md5_new()
+    e.frame_index = 0
+    e.total_samples = 0
+    e.min_frame_size = 0
+    e.max_frame_size = 0
+    e.min_block_seen = e.block_size
+    e.max_block_seen = e.block_size
+    e.has_prev_block = false
+    e.prev_block_size = e.block_size
+}
+
+/// Encodes one block of exact planar signed integer samples (`1..=65535` samples per channel)
+/// into a single RFC 9639 FLAC frame (including CRC-8 and CRC-16).
+pub fn FlacEncoder.encode_samples(
+    mut e: FlacEncoder,
+    channels: Vec<Vec<i32>>,
+) -> Vec<u8> fails { media.core.Error } {
+    let ch = e.options.channels.to_u64()
+    if channels.len() != ch {
+        fail .InvalidArgument
+    }
+    let bs = channels[0].len()
+    if bs == 0 || bs > 65_535 {
+        fail .InvalidArgument
+    }
+    for c in 1u64..ch {
+        if channels[c].len() != bs {
+            fail .InvalidArgument
+        }
+    }
+    let bps = e.options.bits_per_sample
+    let wide: Vec<Vec<i64>> = Vec.with_capacity(ch)
+    for c in 0u64..ch {
+        let row: Vec<i64> = Vec.with_capacity(bs)
+        let src = channels[c].view_of()
+        for i in 0u64..bs {
+            let v = src[i].to_i64()
+            if !aflac_fits_signed_bits(v, bps) {
+                fail .InvalidArgument
+            }
+            row.push(v)
+        }
+        wide.push(move row)
+    }
+    if e.total_samples > 0x0F_FFFF_FFFF - bs {
+        fail .LimitExceeded
+    }
+    let coded_num = if e.options.variable_block_size { e.total_samples } else { e.frame_index }
+    if !e.options.variable_block_size && coded_num > 0x7FFF_FFFF {
+        fail .LimitExceeded
+    }
+
+    let profile = aflac_level_profile(e.options.compression_level, e.options.sample_rate)
+    let (assignment, encoded_subs) = aflac_encode_channels(wide, bs, bps, profile)?
+
+    let frame_bytes = std.bytes.Bytes.new()
+    aflac_write_frame_header(
+        mut frame_bytes,
+        e.options.variable_block_size,
+        bs.to_u32(),
+        e.options.sample_rate,
+        assignment,
+        bps,
+        coded_num,
+    )?
+    let body = media.bitstream.BitWriter.new()
+    for c in 0u64..encoded_subs.len() {
+        aflac_append_bits(mut body, encoded_subs[c].bytes.view_of(), encoded_subs[c].bit_len)?
+    }
+    let body_vec = media.bitstream.BitWriter.into_bytes(move body)
+    frame_bytes.push_bytes(body_vec.view_of())
+    let crc16 = media.bitstream.crc16_flac(frame_bytes.view_of())
+    frame_bytes.push_u16_be(crc16)
+    let out = std.bytes.Bytes.into_vec(move frame_bytes)
+    let flen = out.len()
+    media.core.check_byte_limit(flen, e.limits.max_packet_bytes)?
+    if flen > 0x00FF_FFFF {
+        fail .LimitExceeded
+    }
+
+    // Update running MD5 and STREAMINFO tracking.
+    e.scratch_pcm.clear()
+    aflac_pack_md5_pcm(channels, ch, bs, bps, mut e.scratch_pcm)
+    aflac_md5_update(mut e.md5, e.scratch_pcm.view_of())
+    let flen_u32 = flen.to_u32()
+    if e.min_frame_size == 0 || flen_u32 < e.min_frame_size {
+        e.min_frame_size = flen_u32
+    }
+    if flen_u32 > e.max_frame_size {
+        e.max_frame_size = flen_u32
+    }
+    let bs_u16 = bs.to_u16()
+    if e.options.variable_block_size {
+        if !e.has_prev_block {
+            e.min_block_seen = bs_u16
+            e.max_block_seen = bs_u16
+        } else {
+            // Track min excluding last block per RFC 9639 §8.2 when updated at next frame.
+            if e.prev_block_size < e.min_block_seen {
+                e.min_block_seen = e.prev_block_size
+            }
+            if bs_u16 > e.max_block_seen {
+                e.max_block_seen = bs_u16
+            }
+        }
+        e.prev_block_size = bs_u16
+        e.has_prev_block = true
+    }
+    e.frame_index += 1
+    e.total_samples += bs
+    out
+}
+
+/// Encodes one `AudioFrame` into a FLAC `Packet`, preserving `timing` and `side_data`.
+pub fn FlacEncoder.encode_frame(
+    mut e: FlacEncoder,
+    stream_index: u32,
+    frame: media.core.AudioFrame,
+) -> media.core.Packet fails { media.core.Error } {
+    if frame.sample_rate != e.options.sample_rate
+        || frame.layout.channels_checked() != e.options.channels.to_u32()
+        || frame.sample_count == 0
+        || frame.sample_count > 65_535
+    {
+        fail .InvalidArgument
+    }
+    let expected_fmt = flac_sample_format(e.options.bits_per_sample)?
+    let samples = aflac_frame_to_samples(frame, expected_fmt, e.options.channels.to_u64())?
+    let side_data = aflac_clone_side_data(frame.side_data.view_of(), e.limits)?
+    let data = e.encode_samples(samples)?
+    media.core.Packet {
+        stream_index
+        timing: frame.timing
+        keyframe: true
+        data: move data
+        side_data: move side_data
+    }
+}
+
+/// Encodes an entire planar integer buffer into a self-contained native `.flac` stream
+/// (`fLaC` marker, finalized `STREAMINFO` with MD5 via `std.crypto.md5`, and all frames).
+pub fn FlacEncoder.encode_stream(
+    mut e: FlacEncoder,
+    channels: Vec<Vec<i32>>,
+) -> FlacEncodedStream fails { media.core.Error } {
+    e.reset()
+    let ch = e.options.channels.to_u64()
+    if channels.len() != ch {
+        fail .InvalidArgument
+    }
+    let total = channels[0].len()
+    for c in 1u64..ch {
+        if channels[c].len() != total {
+            fail .InvalidArgument
+        }
+    }
+    media.core.check_byte_limit(42, e.limits.max_output_bytes)?
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(['f', 'L', 'a', 'C'])
+    // Placeholder last-metadata-block header (type 0 = STREAMINFO, length 34) + 34 zero bytes.
+    stream.push_byte(0x80)
+    stream.push_u24_be(34)
+    for _ in 0u64..34 {
+        stream.push_byte(0)
+    }
+
+    let step = e.block_size.to_u64()
+    let off: u64 = 0
+    while off < total {
+        let take = if total - off < step { total - off } else { step }
+        let chunk: Vec<Vec<i32>> = Vec.with_capacity(ch)
+        for c in 0u64..ch {
+            let row: Vec<i32> = Vec.with_capacity(take)
+            let src = channels[c].view_of()
+            for i in 0u64..take {
+                row.push(src[off + i])
+            }
+            chunk.push(move row)
+        }
+        let encoded = e.encode_samples(chunk)?
+        if encoded.len() > e.limits.max_output_bytes - stream.len() {
+            fail .LimitExceeded
+        }
+        stream.push_bytes(encoded.view_of())
+        off += take
+    }
+
+    let md5_width = flac_md5_bytes_per_sample(e.options.bits_per_sample).to_u64()
+    let pcm_len = aflac_mul_u64(aflac_mul_u64(total, ch)?, md5_width)?
+    media.core.check_byte_limit(pcm_len, e.limits.max_output_bytes)?
+    let pcm = std.bytes.Bytes.with_capacity(pcm_len)
+    aflac_pack_md5_pcm(channels, ch, total, e.options.bits_per_sample, mut pcm)
+    let digest = std.crypto.md5(pcm.view_of())
+    let base_info = e.stream_info()
+    let final_info = FlacStreamInfo { md5: digest, ..base_info }
+    let si_bytes = flac_write_streaminfo(final_info)?
+    let out = std.bytes.Bytes.into_vec(move stream)
+    for i in 0u64..34 {
+        out[8 + i] = si_bytes[i]
+    }
+    FlacEncodedStream {
+        stream_info: final_info
+        data: move out
+    }
+}
+
+priv fn aflac_level_profile(level: u8, sample_rate: u32) -> AflacLevelProfile {
+    let subset_cap: u8 = if sample_rate <= 48_000 { 12 } else { 32 }
+    let prof = match level {
+        0 => AflacLevelProfile { max_lpc_order: 0, max_porder: 2, stereo_mode: 0, qlp_precision: 12 }
+        1 => AflacLevelProfile { max_lpc_order: 0, max_porder: 3, stereo_mode: 1, qlp_precision: 12 }
+        2 => AflacLevelProfile { max_lpc_order: 0, max_porder: 3, stereo_mode: 2, qlp_precision: 12 }
+        3 => AflacLevelProfile { max_lpc_order: 6, max_porder: 4, stereo_mode: 1, qlp_precision: 12 }
+        4 => AflacLevelProfile { max_lpc_order: 8, max_porder: 4, stereo_mode: 2, qlp_precision: 12 }
+        5 => AflacLevelProfile { max_lpc_order: 8, max_porder: 5, stereo_mode: 2, qlp_precision: 12 }
+        6 => AflacLevelProfile { max_lpc_order: 8, max_porder: 6, stereo_mode: 2, qlp_precision: 12 }
+        7 => AflacLevelProfile { max_lpc_order: 10, max_porder: 6, stereo_mode: 2, qlp_precision: 14 }
+        _ => AflacLevelProfile { max_lpc_order: 12, max_porder: 6, stereo_mode: 2, qlp_precision: 15 }
+    }
+    let cap_lpc = if prof.max_lpc_order > subset_cap { subset_cap } else { prof.max_lpc_order }
+    AflacLevelProfile { max_lpc_order: cap_lpc, ..prof }
+}
+
+priv fn aflac_encode_channels(
+    wide: Vec<Vec<i64>>,
+    bs: u64,
+    bps: u8,
+    profile: AflacLevelProfile,
+) -> (FlacChannelAssignment, Vec<AflacEncodedSub>) fails { media.core.Error } {
+    let ch = wide.len()
+    if ch != 2 || profile.stereo_mode == 0 {
+        let subs: Vec<AflacEncodedSub> = Vec.with_capacity(ch)
+        for c in 0u64..ch {
+            subs.push(aflac_encode_subframe(wide[c].view_of(), bps, profile)?)
+        }
+        return (.Independent { channels: ch.to_u8() }, move subs)
+    }
+
+    let l_src = wide[0].view_of()
+    let r_src = wide[1].view_of()
+    let mid_vec: Vec<i64> = Vec.with_capacity(bs)
+    let side_vec: Vec<i64> = Vec.with_capacity(bs)
+    for i in 0u64..bs {
+        let l = l_src[i]
+        let r = r_src[i]
+        mid_vec.push((l + r) >> 1)
+        side_vec.push(l - r)
+    }
+    let sub_l = aflac_encode_subframe(l_src, bps, profile)?
+    let sub_r = aflac_encode_subframe(r_src, bps, profile)?
+    let sub_m = aflac_encode_subframe(mid_vec.view_of(), bps, profile)?
+    let sub_s = aflac_encode_subframe(side_vec.view_of(), bps + 1, profile)?
+
+    let best_mode: u8 = 0
+    let best_bits = sub_l.bit_len + sub_r.bit_len
+    let ms_bits = sub_m.bit_len + sub_s.bit_len
+    if ms_bits < best_bits {
+        best_bits = ms_bits
+        best_mode = 3
+    }
+    if profile.stereo_mode >= 2 {
+        let ls_bits = sub_l.bit_len + sub_s.bit_len
+        if ls_bits < best_bits {
+            best_bits = ls_bits
+            best_mode = 1
+        }
+        let rs_bits = sub_s.bit_len + sub_r.bit_len
+        if rs_bits < best_bits {
+            best_mode = 2
+        }
+    }
+    if best_mode == 0 {
+        (.Independent { channels: 2 }, [move sub_l, move sub_r])
+    } else if best_mode == 1 {
+        (.LeftSide, [move sub_l, move sub_s])
+    } else if best_mode == 2 {
+        (.RightSide, [move sub_s, move sub_r])
+    } else {
+        (.MidSide, [move sub_m, move sub_s])
+    }
+}
+
+priv fn aflac_encode_subframe(
+    raw_samples: [i64],
+    sub_bps: u8,
+    profile: AflacLevelProfile,
+) -> AflacEncodedSub fails { media.core.Error } {
+    let n = raw_samples.len()
+    // Check CONSTANT first (always optimal; no wasted-bit overhead needed).
+    let first = raw_samples[0]
+    let all_same = for i in 1u64..n {
+        if raw_samples[i] != first {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_same {
+        let w = media.bitstream.BitWriter.new()
+        w.write_bits_be(0, 8)?
+        w.write_bits_be(first.cast_unsigned(), sub_bps)?
+        return AflacEncodedSub {
+            bytes: media.bitstream.BitWriter.into_bytes(move w)
+            bit_len: 8 + sub_bps.to_u64()
+        }
+    }
+
+    // Detect wasted trailing zero bits.
+    let or_mask: u64 = 0
+    for i in 0u64..n {
+        or_mask |= raw_samples[i].cast_unsigned()
+    }
+    let wasted: u8 = if or_mask == 0 {
+        0
+    } else {
+        let tz = or_mask.trailing_zeros().to_u8()
+        if tz >= sub_bps { sub_bps - 1 } else { tz }
+    }
+    let bps = sub_bps - wasted
+    let waste_bits: u64 = if wasted > 0 { wasted.to_u64() } else { 0 }
+    let shifted: Vec<i64> = Vec.with_capacity(n)
+    if wasted > 0 {
+        let ws = wasted.to_i64()
+        for i in 0u64..n {
+            shifted.push(raw_samples[i] >> ws)
+        }
+    } else {
+        for i in 0u64..n {
+            shifted.push(raw_samples[i])
+        }
+    }
+    let s = shifted.view_of()
+
+    // Baseline: VERBATIM.
+    let best = AflacSubframePlan {
+        kind: 1
+        order: 0
+        wasted
+        qlp_precision: 0
+        qlp_shift: 0
+        coeffs: []
+        residuals: []
+        residual_plan: AflacResidualPlan { method: 0, part_order: 0, params: [], raw_bits: [], total_bits: 0 }
+        total_bits: 8 + waste_bits + n * bps.to_u64()
+    }
+
+    // FIXED orders 0..=4.
+    let max_fixed: u64 = if n < 4 { n } else { 4 }
+    for order in 0u64..=max_fixed {
+        let res_len = n - order
+        let res: Vec<i64> = Vec.with_capacity(res_len)
+        let in_range = for i in order..n {
+            let pred: i64 = if order == 0 {
+                0
+            } else if order == 1 {
+                s[i - 1]
+            } else if order == 2 {
+                2 * s[i - 1] - s[i - 2]
+            } else if order == 3 {
+                3 * s[i - 1] - 3 * s[i - 2] + s[i - 3]
+            } else {
+                4 * s[i - 1] - 6 * s[i - 2] + 4 * s[i - 3] - s[i - 4]
+            }
+            let r = s[i] - pred
+            // RFC 9639 §9.2.7: residuals stay within [-2^31 + 1, 2^31 - 1] (accepted by flac and ffmpeg).
+            if r < -2_147_483_647 || r > 2_147_483_647 {
+                break false
+            }
+            res.push(r)
+        } else {
+            true
+        }
+        if !in_range {
+            continue
+        }
+        let rplan = aflac_plan_residuals(res.view_of(), n, order, profile.max_porder)
+        if rplan.total_bits < std.u64.MAX / 2 {
+            let cost = 8 + waste_bits + order * bps.to_u64() + rplan.total_bits
+            if cost < best.total_bits {
+                best = AflacSubframePlan {
+                    kind: 2
+                    order: order.to_u8()
+                    wasted
+                    qlp_precision: 0
+                    qlp_shift: 0
+                    coeffs: []
+                    residuals: move res
+                    residual_plan: move rplan
+                    total_bits: cost
+                }
+            }
+        }
+    }
+
+    // LPC orders 1..=max_lpc_order via Hann-windowed autocorrelation + Levinson-Durbin.
+    let max_lpc = profile.max_lpc_order.to_u64()
+    if max_lpc > 0 && n > 4 {
+        let capped_lpc = if max_lpc >= n { n - 1 } else { max_lpc }
+        let auto = aflac_autocorrelation(s, capped_lpc)
+        if auto[0] > 1.0e-12 {
+            let a_cur: Vec<f64> = Vec.with_capacity(capped_lpc)
+            let a_next: Vec<f64> = Vec.with_capacity(capped_lpc)
+            for _ in 0u64..capped_lpc {
+                a_cur.push(0.0)
+                a_next.push(0.0)
+            }
+            let err = auto[0]
+            for order in 1u64..=capped_lpc {
+                let acc = auto[order]
+                for j in 0u64..(order - 1) {
+                    acc -= a_cur[j] * auto[order - 1 - j]
+                }
+                if !(err > 1.0e-12) {
+                    break
+                }
+                let k = acc / err
+                if !(std.f64.abs(k) < 0.99999) {
+                    break
+                }
+                a_next[order - 1] = k
+                for j in 0u64..(order - 1) {
+                    a_next[j] = a_cur[j] - k * a_cur[order - 2 - j]
+                }
+                for j in 0u64..order {
+                    a_cur[j] = a_next[j]
+                }
+                err *= 1.0 - k * k
+
+                let q = aflac_quantize_lpc(a_cur.view_of(), order, profile.qlp_precision)
+                if q.0 {
+                    let shift = q.1
+                    let qcoeffs = move q.2
+                    let res_len = n - order
+                    let res: Vec<i64> = Vec.with_capacity(res_len)
+                    let ok = true
+                    let shift_i = shift.to_i64()
+                    for i in order..n {
+                        let sum: i64 = 0
+                        for j in 0u64..order {
+                            sum += qcoeffs[j] * s[i - 1 - j]
+                        }
+                        let pred = sum >> shift_i
+                        let r = s[i] - pred
+                        // Stay safely within RFC 9639 / libFLAC residual bounds.
+                        if r < -1_073_741_824 || r > 1_073_741_823 {
+                            ok = false
+                            break
+                        }
+                        res.push(r)
+                    }
+                    if ok {
+                        let rplan = aflac_plan_residuals(res.view_of(), n, order, profile.max_porder)
+                        if rplan.total_bits < std.u64.MAX / 2 {
+                            let cost = 8 + waste_bits + order * bps.to_u64() + 9
+                                + order * profile.qlp_precision.to_u64() + rplan.total_bits
+                            if cost < best.total_bits {
+                                best = AflacSubframePlan {
+                                    kind: 3
+                                    order: order.to_u8()
+                                    wasted
+                                    qlp_precision: profile.qlp_precision
+                                    qlp_shift: shift
+                                    coeffs: move qcoeffs
+                                    residuals: move res
+                                    residual_plan: move rplan
+                                    total_bits: cost
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Emit the winning subframe plan.
+    let w = media.bitstream.BitWriter.new()
+    let kind_bits: u64 = if best.kind == 1 {
+        1
+    } else if best.kind == 2 {
+        8 + best.order.to_u64()
+    } else {
+        31 + best.order.to_u64()
+    }
+    let waste_flag: u64 = if best.wasted > 0 { 1 } else { 0 }
+    w.write_bits_be((kind_bits << 1) | waste_flag, 8)?
+    if best.wasted > 0 {
+        for _ in 0u64..(best.wasted - 1).to_u64() {
+            w.write_bits_be(0, 1)?
+        }
+        w.write_bits_be(1, 1)?
+    }
+    if best.kind == 1 {
+        for i in 0u64..n {
+            w.write_bits_be(s[i].cast_unsigned(), bps)?
+        }
+    } else {
+        let ord = best.order.to_u64()
+        for i in 0u64..ord {
+            w.write_bits_be(s[i].cast_unsigned(), bps)?
+        }
+        if best.kind == 3 {
+            w.write_bits_be((best.qlp_precision - 1).to_u64(), 4)?
+            w.write_bits_be(best.qlp_shift.to_u64(), 5)?
+            for j in 0u64..ord {
+                w.write_bits_be(best.coeffs[j].cast_unsigned(), best.qlp_precision)?
+            }
+        }
+        aflac_write_residuals(mut w, best.residuals.view_of(), n, ord, best.residual_plan)?
+    }
+    AflacEncodedSub {
+        bytes: media.bitstream.BitWriter.into_bytes(move w)
+        bit_len: best.total_bits
+    }
+}
+
+priv fn aflac_autocorrelation(s: [i64], max_order: u64) -> Vec<f64> {
+    let n = s.len()
+    let win: Vec<f64> = Vec.with_capacity(n)
+    let denom = if n > 1 { (n - 1).to_f64() } else { 1.0 }
+    for i in 0u64..n {
+        let weight = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / denom)
+        win.push(s[i].to_f64() * weight)
+    }
+    let auto: Vec<f64> = Vec.with_capacity(max_order + 1)
+    let wv = win.view_of()
+    for lag in 0u64..=max_order {
+        let sum = 0.0
+        for i in lag..n {
+            sum += wv[i] * wv[i - lag]
+        }
+        auto.push(sum)
+    }
+    auto
+}
+
+priv fn aflac_quantize_lpc(coeffs: [f64], order: u64, precision: u8) -> (bool, u8, Vec<i64>) {
+    let max_abs = 0.0
+    for j in 0u64..order {
+        let a = std.f64.abs(coeffs[j])
+        if a > max_abs {
+            max_abs = a
+        }
+    }
+    if max_abs <= 1.0e-12 || !std.f64.is_finite(max_abs) {
+        return (false, 0, [])
+    }
+    let ilog = std.f64.floor(std.f64.log2(max_abs)).to_i64()
+    let raw_shift = (precision.to_i64() - 2) - ilog
+    let shift_i = if raw_shift < 0 { 0i64 } else if raw_shift > 15 { 15i64 } else { raw_shift }
+    let shift = shift_i.to_u8()
+    let scale = (1u64 << shift.to_u64()).to_f64()
+    let qmax = (1i64 << (precision - 1).to_i64()) - 1
+    let qmin = -qmax - 1
+    let out: Vec<i64> = Vec.with_capacity(order)
+    for j in 0u64..order {
+        let q = std.f64.round(coeffs[j] * scale).to_i64()
+        let clamped = if q < qmin { qmin } else if q > qmax { qmax } else { q }
+        out.push(clamped)
+    }
+    (true, shift, move out)
+}
+
+priv fn aflac_plan_residuals(
+    residuals: [i64],
+    block_size: u64,
+    order: u64,
+    max_porder: u8,
+) -> AflacResidualPlan {
+    let best = AflacResidualPlan {
+        method: 0
+        part_order: 0
+        params: []
+        raw_bits: []
+        total_bits: std.u64.MAX
+    }
+    for po in 0u64..=max_porder.to_u64() {
+        let parts = 1u64 << po
+        if block_size % parts != 0 {
+            continue
+        }
+        let plen = block_size / parts
+        if po == 0 {
+            if plen < order { continue }
+        } else {
+            if plen <= order { continue }
+        }
+        for method in 0u8..=1u8 {
+            let max_k: u8 = if method == 0 { 14 } else { 30 }
+            let escape: u8 = if method == 0 { 15 } else { 31 }
+            let param_bits: u64 = if method == 0 { 4 } else { 5 }
+            let params: Vec<u8> = Vec.with_capacity(parts)
+            let raw_bits: Vec<u8> = Vec.with_capacity(parts)
+            let total: u64 = 6
+            let off: u64 = 0
+            let valid = for p in 0u64..parts {
+                let count = if p == 0 { plen - order } else { plen }
+                let (pk, prb, pcost) = aflac_best_partition(residuals, off, count, max_k, escape)
+                if pcost >= std.u64.MAX / 4 {
+                    break false
+                }
+                params.push(pk)
+                raw_bits.push(prb)
+                total += param_bits + pcost
+                off += count
+            } else {
+                true
+            }
+            if valid && total < best.total_bits {
+                best = AflacResidualPlan {
+                    method
+                    part_order: po.to_u8()
+                    params: move params
+                    raw_bits: move raw_bits
+                    total_bits: total
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn aflac_best_partition(
+    residuals: [i64],
+    off: u64,
+    count: u64,
+    max_k: u8,
+    escape: u8,
+) -> (u8, u8, u64) {
+    if count == 0 {
+        return (escape, 0, 5)
+    }
+    let sum_u: u64 = 0
+    let max_u: u64 = 0
+    let min_r: i64 = 0
+    let max_r: i64 = 0
+    for i in 0u64..count {
+        let r = residuals[off + i]
+        if r < min_r { min_r = r }
+        if r > max_r { max_r = r }
+        let u = aflac_zigzag_encode(r)
+        if u > max_u { max_u = u }
+        sum_u = sum_u.saturating_add(u)
+    }
+    let best_k: u8 = escape
+    let best_rb: u8 = 0
+    let best_cost: u64 = std.u64.MAX
+
+    // Consider unencoded escape partition when signed residuals fit in 0..=31 bits.
+    let rb: u8 = if min_r == 0 && max_r == 0 {
+        0
+    } else {
+        let found: u8 = 32
+        for bits in 1u8..=31u8 {
+            if aflac_fits_signed_bits(min_r, bits) && aflac_fits_signed_bits(max_r, bits) {
+                found = bits
+                break
+            }
+        }
+        found
+    }
+    if rb <= 31 {
+        let esc_cost = 5 + count * rb.to_u64()
+        best_cost = esc_cost
+        best_k = escape
+        best_rb = rb
+    }
+
+    // Estimate Rice parameter from mean folded magnitude, then evaluate neighborhood + extremes.
+    let mean = sum_u / count
+    let est_k: u8 = if mean == 0 {
+        0
+    } else {
+        let lg = (63 - mean.leading_zeros()).to_u8()
+        if lg > max_k { max_k } else { lg }
+    }
+    let lo: u8 = if est_k >= 2 { est_k - 2 } else { 0 }
+    let hi: u8 = if est_k + 2 <= max_k { est_k + 2 } else { max_k }
+    for k in lo..=hi {
+        let c = aflac_rice_partition_cost(residuals, off, count, k, max_u)
+        if c < best_cost {
+            best_cost = c
+            best_k = k
+            best_rb = 0
+        }
+    }
+    if lo > 0 {
+        let c0 = aflac_rice_partition_cost(residuals, off, count, 0, max_u)
+        if c0 < best_cost {
+            best_cost = c0
+            best_k = 0
+            best_rb = 0
+        }
+    }
+    if hi < max_k {
+        let cm = aflac_rice_partition_cost(residuals, off, count, max_k, max_u)
+        if cm < best_cost {
+            best_cost = cm
+            best_k = max_k
+            best_rb = 0
+        }
+    }
+    (best_k, best_rb, best_cost)
+}
+
+priv fn aflac_rice_partition_cost(
+    residuals: [i64],
+    off: u64,
+    count: u64,
+    k: u8,
+    max_u: u64,
+) -> u64 {
+    let ku = k.to_u64()
+    if (max_u >> ku) > 65_536 {
+        return std.u64.MAX
+    }
+    let total: u64 = count * (1 + ku)
+    for i in 0u64..count {
+        let q = aflac_zigzag_encode(residuals[off + i]) >> ku
+        total = total.saturating_add(q)
+    }
+    total
+}
+
+priv fn aflac_write_residuals(
+    mut w: media.bitstream.BitWriter,
+    residuals: [i64],
+    block_size: u64,
+    order: u64,
+    plan: AflacResidualPlan,
+) fails { media.core.Error } {
+    w.write_bits_be(plan.method.to_u64(), 2)?
+    w.write_bits_be(plan.part_order.to_u64(), 4)?
+    let param_bits: u8 = if plan.method == 0 { 4 } else { 5 }
+    let escape: u8 = if plan.method == 0 { 15 } else { 31 }
+    let parts = 1u64 << plan.part_order.to_u64()
+    let plen = block_size / parts
+    let off: u64 = 0
+    for p in 0u64..parts {
+        let count = if p == 0 { plen - order } else { plen }
+        let pk = plan.params[p]
+        w.write_bits_be(pk.to_u64(), param_bits)?
+        if pk == escape {
+            let rb = plan.raw_bits[p]
+            w.write_bits_be(rb.to_u64(), 5)?
+            if rb > 0 {
+                for i in 0u64..count {
+                    w.write_bits_be(residuals[off + i].cast_unsigned(), rb)?
+                }
+            }
+        } else {
+            for i in 0u64..count {
+                media.bitstream.write_rice_signed(mut w, residuals[off + i], pk)?
+            }
+        }
+        off += count
+    }
+}
+
+priv fn aflac_zigzag_encode(v: i64) -> u64 {
+    if v >= 0 {
+        v.to_u64() << 1
+    } else {
+        let mag = 0u64.wrapping_sub(v.cast_unsigned())
+        ((mag - 1) << 1) | 1
+    }
+}
+
+priv fn aflac_write_frame_header(
+    mut out: std.bytes.Bytes,
+    variable_block_size: bool,
+    block_size: u32,
+    sample_rate: u32,
+    assignment: FlacChannelAssignment,
+    bits_per_sample: u8,
+    coded_number: u64,
+) fails { media.core.Error } {
+    let start = out.len()
+    out.push_byte(0xFF)
+    out.push_byte(if variable_block_size { 0xF9 } else { 0xF8 })
+
+    let bs_code: u8 = if block_size == 192 {
+        1
+    } else if block_size == 576 {
+        2
+    } else if block_size == 1_152 {
+        3
+    } else if block_size == 2_304 {
+        4
+    } else if block_size == 4_608 {
+        5
+    } else if block_size == 256 {
+        8
+    } else if block_size == 512 {
+        9
+    } else if block_size == 1_024 {
+        10
+    } else if block_size == 2_048 {
+        11
+    } else if block_size == 4_096 {
+        12
+    } else if block_size == 8_192 {
+        13
+    } else if block_size == 16_384 {
+        14
+    } else if block_size == 32_768 {
+        15
+    } else if block_size <= 256 {
+        6
+    } else {
+        7
+    }
+
+    let sr_code: u8 = match sample_rate {
+        88_200 => 1
+        176_400 => 2
+        192_000 => 3
+        8_000 => 4
+        16_000 => 5
+        22_050 => 6
+        24_000 => 7
+        32_000 => 8
+        44_100 => 9
+        48_000 => 10
+        96_000 => 11
+        _ => if sample_rate % 1_000 == 0 && sample_rate / 1_000 <= 255 {
+            12
+        } else if sample_rate <= 65_535 {
+            13
+        } else if sample_rate % 10 == 0 && sample_rate / 10 <= 65_535 {
+            14
+        } else {
+            0
+        }
+    }
+    out.push_byte((bs_code << 4) | sr_code)
+
+    let ch_code: u8 = match assignment {
+        .Independent { channels } => channels - 1
+        .LeftSide => 8
+        .RightSide => 9
+        .MidSide => 10
+    }
+    let ss_code: u8 = match bits_per_sample {
+        8 => 1
+        12 => 2
+        16 => 4
+        20 => 5
+        24 => 6
+        32 => 7
+        _ => 0
+    }
+    out.push_byte((ch_code << 4) | (ss_code << 1))
+    aflac_write_utf8_number(mut out, coded_number)?
+
+    if bs_code == 6 {
+        out.push_byte((block_size - 1).to_u8())
+    } else if bs_code == 7 {
+        out.push_u16_be((block_size - 1).to_u16())
+    }
+    if sr_code == 12 {
+        out.push_byte((sample_rate / 1_000).to_u8())
+    } else if sr_code == 13 {
+        out.push_u16_be(sample_rate.to_u16())
+    } else if sr_code == 14 {
+        out.push_u16_be((sample_rate / 10).to_u16())
+    }
+    let header_slice = out.view_of()[start..out.len()]
+    let crc8 = media.bitstream.crc8_flac(header_slice)
+    out.push_byte(crc8)
+}
+
+priv fn aflac_append_bits(
+    mut dst: media.bitstream.BitWriter,
+    src: [u8],
+    bit_len: u64,
+) fails { media.core.Error } {
+    let full_bytes = bit_len >> 3
+    let rem_bits = (bit_len & 7).to_u8()
+    for i in 0u64..full_bytes {
+        dst.write_bits_be(src[i].to_u64(), 8)?
+    }
+    if rem_bits > 0 {
+        let shift = (8 - rem_bits).to_u64()
+        dst.write_bits_be(src[full_bytes].to_u64() >> shift, rem_bits)?
+    }
+}
+
+priv fn aflac_frame_to_samples(
+    frame: media.core.AudioFrame,
+    expected_interleaved: media.core.SampleFormat,
+    channels: u64,
+) -> Vec<Vec<i32>> fails { media.core.Error } {
+    let n = frame.sample_count.to_u64()
+    let is_planar = frame.format.is_planar()
+    let matched = match expected_interleaved {
+        .U8 => frame.format is .U8 | .U8p
+        .S16 => frame.format is .S16 | .S16p
+        .S24 => frame.format is .S24 | .S24p
+        .S32 => frame.format is .S32 | .S32p
+        _ => false
+    }
+    if !matched {
+        fail .InvalidArgument
+    }
+    let width = expected_interleaved.bytes_per_sample().to_u64()
+    let out: Vec<Vec<i32>> = Vec.with_capacity(channels)
+    if is_planar {
+        if frame.planes.len() != channels {
+            fail .InvalidArgument
+        }
+        let need = aflac_mul_u64(n, width)?
+        for c in 0u64..channels {
+            let plane = frame.planes[c].view_of()
+            if plane.len() < need {
+                fail .Truncated
+            }
+            let row: Vec<i32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                row.push(aflac_read_pcm_i32(plane, i * width, expected_interleaved))
+            }
+            out.push(move row)
+        }
+    } else {
+        if frame.planes.len() != 1 {
+            fail .InvalidArgument
+        }
+        let need = aflac_mul_u64(aflac_mul_u64(n, channels)?, width)?
+        let plane = frame.planes[0].view_of()
+        if plane.len() < need {
+            fail .Truncated
+        }
+        let stride = channels * width
+        for c in 0u64..channels {
+            let row: Vec<i32> = Vec.with_capacity(n)
+            let ch_off = c * width
+            for i in 0u64..n {
+                row.push(aflac_read_pcm_i32(plane, i * stride + ch_off, expected_interleaved))
+            }
+            out.push(move row)
+        }
+    }
+    out
+}
+
+priv fn aflac_read_pcm_i32(bytes: [u8], at: u64, fmt: media.core.SampleFormat) -> i32 {
+    match fmt {
+        .U8 => bytes[at].to_i32() - 128
+        .S16 => std.bytes.load_i16_le(bytes, at).to_i32()
+        .S24 => std.bytes.load_i24_le(bytes, at)
+        .S32 => std.bytes.load_i32_le(bytes, at)
+        _ => 0
+    }
+}

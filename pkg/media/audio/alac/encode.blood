@@ -1,0 +1,647 @@
+/// Bit-exact Apple Lossless Audio Codec (ALAC) encoder supporting 16-bit and 24-bit
+/// PCM, 1..8 channels, mid-side stereo mixing, LPC/difference adaptive prediction,
+/// adaptive Golomb-Rice coding, and automatic uncompressed escape fallback.
+namespace media.audio
+
+/// Configuration options for `AlacEncoder`.
+@derive(Copy, Eq, Show)
+pub struct AlacEncodeOptions {
+    pub sample_rate: u32 = 48_000
+    pub channels: u8 = 2
+    /// Supported encoder bit depths: `16` or `24`.
+    pub bit_depth: u8 = 16
+    /// Nominal frame length written into `ALACSpecificConfig` (default `4096`).
+    pub frame_length: u32 = 4_096
+    /// Compression level `0..=2` (`0` = uncompressed, `1` = delta/fast, `2` = LPC + stereo mix).
+    pub compression_level: u8 = 2
+}
+
+/// Stateful ALAC packet encoder.
+pub struct AlacEncoder {
+    priv options: AlacEncodeOptions
+    priv cookie: AlacMagicCookie
+    priv limits: media.core.Limits
+    priv max_frame_bytes: u32
+}
+
+priv struct AalacBitBuf {
+    priv bytes: Vec<u8>
+    priv bit_len: u64
+}
+
+priv struct AalacPredChoice {
+    priv num_active: u8
+    priv den_shift: u8
+    priv coefs: Vec<i16>
+    priv residuals: Vec<i32>
+}
+
+/// Opens an `AlacEncoder` from `AlacEncodeOptions`.
+pub fn AlacEncoder.with_options(
+    options: AlacEncodeOptions,
+    limits: media.core.Limits,
+) -> AlacEncoder fails { media.core.Error } {
+    if options.bit_depth != 16 && options.bit_depth != 24 {
+        fail .Unsupported
+    }
+    let level = if options.compression_level > 2 { 2u8 } else { options.compression_level }
+    let avg_br_u64 = aalac_mul_u64(
+        aalac_mul_u64(options.sample_rate.to_u64(), options.channels.to_u64())?,
+        options.bit_depth.to_u64(),
+    )?
+    let avg_bit_rate = if avg_br_u64 > std.u32.MAX_U64 { 0 } else { avg_br_u64.to_u32() }
+    let cookie = AlacMagicCookie {
+        frame_length: options.frame_length
+        compatible_version: 0
+        bit_depth: options.bit_depth
+        pb: 40
+        mb: 10
+        kb: 14
+        num_channels: options.channels
+        max_run: 255
+        max_frame_bytes: 0
+        avg_bit_rate
+        sample_rate: options.sample_rate
+    }
+    aalac_validate_cookie(cookie, limits)?
+    AlacEncoder {
+        options: AlacEncodeOptions { compression_level: level, ..options }
+        cookie
+        limits: aalac_clone_limits(limits)
+        max_frame_bytes: 0
+    }
+}
+
+/// Opens an `AlacEncoder` from the shared `EncodeConfig` contract.
+pub fn AlacEncoder.new(
+    config: EncodeConfig,
+    limits: media.core.Limits,
+) -> AlacEncoder fails { media.core.Error } {
+    let ch = config.layout.channels_checked()
+    if ch < 1 || ch > 8 {
+        fail .InvalidArgument
+    }
+    let bit_depth: u8 = match config.format {
+        .S16 | .S16p => 16
+        .S24 | .S24p => 24
+        _ => fail .Unsupported
+    }
+    let level: u8 = if config.compression_level == 0 {
+        0
+    } else if config.compression_level <= 2 {
+        1
+    } else {
+        2
+    }
+    AlacEncoder.with_options(
+        AlacEncodeOptions {
+            sample_rate: config.sample_rate
+            channels: ch.to_u8()
+            bit_depth
+            compression_level: level
+        },
+        limits,
+    )?
+}
+
+/// Returns the current `AlacMagicCookie` (with updated `max_frame_bytes`).
+pub fn AlacEncoder.cookie(e: AlacEncoder) -> AlacMagicCookie {
+    AlacMagicCookie { max_frame_bytes: e.max_frame_bytes, ..e.cookie }
+}
+
+/// Returns the bare 24-byte `ALACSpecificConfig` extradata.
+pub fn AlacEncoder.extradata(e: AlacEncoder) -> Vec<u8> fails { media.core.Error } {
+    alac_write_magic_cookie(e.cookie())?
+}
+
+/// Returns the 36-byte MP4 `alac` fullbox extradata expected by ISOBMFF/FFmpeg.
+pub fn AlacEncoder.extradata_box(e: AlacEncoder) -> Vec<u8> fails { media.core.Error } {
+    alac_write_magic_cookie_box(e.cookie())?
+}
+
+/// Encodes one block of exact planar signed integer samples (in standard WAV/FFmpeg channel order)
+/// into a single ALAC frame terminated by `ID_END`.
+pub fn AlacEncoder.encode_samples(
+    mut e: AlacEncoder,
+    channels: Vec<Vec<i32>>,
+) -> Vec<u8> fails { media.core.Error } {
+    let ch = e.cookie.num_channels.to_u64()
+    if channels.len() != ch {
+        fail .InvalidArgument
+    }
+    let n = channels[0].len()
+    if n == 0 || n > e.cookie.frame_length.to_u64() {
+        fail .InvalidArgument
+    }
+    let min_v: i32 = -(1i32 << (e.cookie.bit_depth - 1).to_i32())
+    let max_v: i32 = (1i32 << (e.cookie.bit_depth - 1).to_i32()) - 1
+    for c in 0u64..ch {
+        if channels[c].len() != n {
+            fail .InvalidArgument
+        }
+        let src = channels[c].view_of()
+        for i in 0u64..n {
+            if src[i] < min_v || src[i] > max_v {
+                fail .InvalidArgument
+            }
+        }
+    }
+
+    // Reorder standard WAV/FFmpeg channels into ALAC bitstream element order.
+    let map = alac_channel_map_from_standard(e.cookie.num_channels)
+    let w = media.bitstream.BitWriter.new()
+    let has_size = n != e.cookie.frame_length.to_u64()
+    let ns_u32 = n.to_u32()
+
+    match e.cookie.num_channels {
+        1 => aalac_emit_sce(mut w, 0, 0, channels[map[0]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+        2 => aalac_emit_cpe(mut w, 0, channels[map[0]].view_of(), channels[map[1]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+        3 => {
+            aalac_emit_sce(mut w, 0, 0, channels[map[0]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 0, channels[map[1]].view_of(), channels[map[2]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+        }
+        4 => {
+            aalac_emit_sce(mut w, 0, 0, channels[map[0]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 0, channels[map[1]].view_of(), channels[map[2]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_sce(mut w, 0, 1, channels[map[3]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+        }
+        5 => {
+            aalac_emit_sce(mut w, 0, 0, channels[map[0]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 0, channels[map[1]].view_of(), channels[map[2]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 1, channels[map[3]].view_of(), channels[map[4]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+        }
+        6 => {
+            aalac_emit_sce(mut w, 0, 0, channels[map[0]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 0, channels[map[1]].view_of(), channels[map[2]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 1, channels[map[3]].view_of(), channels[map[4]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_sce(mut w, 3, 0, channels[map[5]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+        }
+        7 => {
+            aalac_emit_sce(mut w, 0, 0, channels[map[0]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 0, channels[map[1]].view_of(), channels[map[2]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 1, channels[map[3]].view_of(), channels[map[4]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_sce(mut w, 0, 1, channels[map[5]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_sce(mut w, 3, 0, channels[map[6]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+        }
+        8 => {
+            aalac_emit_sce(mut w, 0, 0, channels[map[0]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 0, channels[map[1]].view_of(), channels[map[2]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 1, channels[map[3]].view_of(), channels[map[4]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_cpe(mut w, 2, channels[map[5]].view_of(), channels[map[6]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+            aalac_emit_sce(mut w, 3, 0, channels[map[7]].view_of(), e.cookie, e.options.compression_level, has_size, ns_u32)?
+        }
+        _ => fail .Unsupported
+    }
+    // ID_END (3 bits = 0b111)
+    w.write_bits_be(7, 3)?
+    let out = media.bitstream.BitWriter.into_bytes(move w)
+    media.core.check_byte_limit(out.len(), e.limits.max_packet_bytes)?
+    if out.len() <= std.u32.MAX_U64 && out.len().to_u32() > e.max_frame_bytes {
+        e.max_frame_bytes = out.len().to_u32()
+    }
+    out
+}
+
+/// Encodes one `AudioFrame` (`S16`/`S16p`/`S24`/`S24p`) into an ALAC `Packet`,
+/// preserving `timing` and `side_data`.
+pub fn AlacEncoder.encode_frame(
+    mut e: AlacEncoder,
+    stream_index: u32,
+    frame: media.core.AudioFrame,
+) -> media.core.Packet fails { media.core.Error } {
+    if frame.sample_rate != e.cookie.sample_rate
+        || frame.layout.channels_checked() != e.cookie.num_channels.to_u32()
+    {
+        fail .InvalidArgument
+    }
+    let ch = e.cookie.num_channels.to_u64()
+    let n = frame.sample_count.to_u64()
+    if n == 0 || n > e.cookie.frame_length.to_u64() {
+        fail .InvalidArgument
+    }
+    let is_s16 = e.cookie.bit_depth == 16
+    let matched = if is_s16 { frame.format is .S16 | .S16p } else { frame.format is .S24 | .S24p }
+    if !matched {
+        fail .InvalidArgument
+    }
+    let width: u64 = if is_s16 { 2 } else { 3 }
+    let samples: Vec<Vec<i32>> = Vec.with_capacity(ch)
+    if frame.format.is_planar() {
+        if frame.planes.len() != ch {
+            fail .InvalidArgument
+        }
+        let need = aalac_mul_u64(n, width)?
+        for c in 0u64..ch {
+            let plane = frame.planes[c].view_of()
+            if plane.len() < need {
+                fail .Truncated
+            }
+            let row: Vec<i32> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let v = if is_s16 { std.bytes.load_i16_le(plane, i * 2).to_i32() } else { std.bytes.load_i24_le(plane, i * 3) }
+                row.push(v)
+            }
+            samples.push(move row)
+        }
+    } else {
+        if frame.planes.len() != 1 {
+            fail .InvalidArgument
+        }
+        let need = aalac_mul_u64(aalac_mul_u64(n, ch)?, width)?
+        let plane = frame.planes[0].view_of()
+        if plane.len() < need {
+            fail .Truncated
+        }
+        let stride = ch * width
+        for c in 0u64..ch {
+            let row: Vec<i32> = Vec.with_capacity(n)
+            let off = c * width
+            for i in 0u64..n {
+                let v = if is_s16 { std.bytes.load_i16_le(plane, i * stride + off).to_i32() } else { std.bytes.load_i24_le(plane, i * stride + off) }
+                row.push(v)
+            }
+            samples.push(move row)
+        }
+    }
+    let side_data = aalac_clone_side_data(frame.side_data.view_of(), e.limits)?
+    let data = e.encode_samples(samples)?
+    media.core.Packet {
+        stream_index
+        timing: frame.timing
+        keyframe: true
+        data: move data
+        side_data: move side_data
+    }
+}
+
+priv fn aalac_emit_sce(
+    mut w: media.bitstream.BitWriter,
+    tag: u8,
+    inst: u8,
+    ch0: [i32],
+    cookie: AlacMagicCookie,
+    level: u8,
+    has_size: bool,
+    ns: u32,
+) fails { media.core.Error } {
+    let n = ch0.len()
+    let raw_bits = n * cookie.bit_depth.to_u64()
+    if level > 0 {
+        let bytes_shifted: u8 = if cookie.bit_depth == 24 { 1 } else { 0 }
+        let extra_bits = bytes_shifted * 8
+        let chan_bits = cookie.bit_depth - extra_bits
+        let upper: Vec<i32> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            upper.push(if extra_bits > 0 { ch0[i] >> extra_bits.to_i32() } else { ch0[i] })
+        }
+        let choice = aalac_choose_predictor(upper.view_of(), chan_bits, level)
+        let ag = aalac_encode_ag(choice.residuals.view_of(), cookie, chan_bits)?
+        let comp_bits = 16 + 16 + choice.num_active.to_u64() * 16 + n * extra_bits.to_u64() + ag.bit_len
+        if comp_bits < raw_bits {
+            aalac_write_elem_header(mut w, tag, inst, has_size, bytes_shifted, false, ns)?
+            w.write_bits_be(0, 8)?
+            w.write_bits_be(0, 8)?
+            aalac_write_pred_header(mut w, choice)?
+            if extra_bits > 0 {
+                let mask = (1u32 << extra_bits.to_u32()) - 1
+                for i in 0u64..n {
+                    w.write_bits_be((ch0[i].cast_unsigned() & mask).to_u64(), extra_bits)?
+                }
+            }
+            aalac_append_bits(mut w, ag.bytes.view_of(), ag.bit_len)?
+            return
+        }
+    }
+    aalac_write_elem_header(mut w, tag, inst, has_size, 0, true, ns)?
+    for i in 0u64..n {
+        w.write_bits_be(ch0[i].cast_unsigned().to_u64(), cookie.bit_depth)?
+    }
+}
+
+priv fn aalac_emit_cpe(
+    mut w: media.bitstream.BitWriter,
+    inst: u8,
+    left: [i32],
+    right: [i32],
+    cookie: AlacMagicCookie,
+    level: u8,
+    has_size: bool,
+    ns: u32,
+) fails { media.core.Error } {
+    let n = left.len()
+    let raw_bits = 2 * n * cookie.bit_depth.to_u64()
+    if level > 0 {
+        let bytes_shifted: u8 = if cookie.bit_depth == 24 { 1 } else { 0 }
+        let extra_bits = bytes_shifted * 8
+        let chan_bits = cookie.bit_depth - extra_bits + 1
+        let ul: Vec<i32> = Vec.with_capacity(n)
+        let ur: Vec<i32> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            ul.push(if extra_bits > 0 { left[i] >> extra_bits.to_i32() } else { left[i] })
+            ur.push(if extra_bits > 0 { right[i] >> extra_bits.to_i32() } else { right[i] })
+        }
+        let ul_v = ul.view_of()
+        let ur_v = ur.view_of()
+        let (mix_bits, mix_res) = aalac_pick_stereo_mix(ul_v, ur_v, level)
+        let (u, v) = aalac_mix(ul_v, ur_v, mix_bits, mix_res)
+        let ch0 = aalac_choose_predictor(u.view_of(), chan_bits, level)
+        let ch1 = aalac_choose_predictor(v.view_of(), chan_bits, level)
+        let ag0 = aalac_encode_ag(ch0.residuals.view_of(), cookie, chan_bits)?
+        let ag1 = aalac_encode_ag(ch1.residuals.view_of(), cookie, chan_bits)?
+        let comp_bits = 16
+            + 16 + ch0.num_active.to_u64() * 16
+            + 16 + ch1.num_active.to_u64() * 16
+            + 2 * n * extra_bits.to_u64()
+            + ag0.bit_len
+            + ag1.bit_len
+        if comp_bits < raw_bits {
+            aalac_write_elem_header(mut w, 1, inst, has_size, bytes_shifted, false, ns)?
+            w.write_bits_be(mix_bits.to_u64(), 8)?
+            w.write_bits_be(mix_res.to_u8().to_u64(), 8)?
+            aalac_write_pred_header(mut w, ch0)?
+            aalac_write_pred_header(mut w, ch1)?
+            if extra_bits > 0 {
+                let mask = (1u32 << extra_bits.to_u32()) - 1
+                for i in 0u64..n {
+                    w.write_bits_be((left[i].cast_unsigned() & mask).to_u64(), extra_bits)?
+                    w.write_bits_be((right[i].cast_unsigned() & mask).to_u64(), extra_bits)?
+                }
+            }
+            aalac_append_bits(mut w, ag0.bytes.view_of(), ag0.bit_len)?
+            aalac_append_bits(mut w, ag1.bytes.view_of(), ag1.bit_len)?
+            return
+        }
+    }
+    aalac_write_elem_header(mut w, 1, inst, has_size, 0, true, ns)?
+    for i in 0u64..n {
+        w.write_bits_be(left[i].cast_unsigned().to_u64(), cookie.bit_depth)?
+        w.write_bits_be(right[i].cast_unsigned().to_u64(), cookie.bit_depth)?
+    }
+}
+
+priv fn aalac_write_elem_header(
+    mut w: media.bitstream.BitWriter,
+    tag: u8,
+    inst: u8,
+    has_size: bool,
+    bytes_shifted: u8,
+    escape: bool,
+    ns: u32,
+) fails { media.core.Error } {
+    w.write_bits_be(tag.to_u64(), 3)?
+    w.write_bits_be(inst.to_u64(), 4)?
+    w.write_bits_be(0, 12)?
+    w.write_bits_be(if has_size { 1 } else { 0 }, 1)?
+    w.write_bits_be(bytes_shifted.to_u64(), 2)?
+    w.write_bits_be(if escape { 1 } else { 0 }, 1)?
+    if has_size {
+        w.write_bits_be(ns.to_u64(), 32)?
+    }
+}
+
+priv fn aalac_write_pred_header(
+    mut w: media.bitstream.BitWriter,
+    choice: AalacPredChoice,
+) fails { media.core.Error } {
+    // mode = 0, den_shift, pb_factor = 4 (unity scaling of cookie.pb), num_active.
+    w.write_bits_be(0, 4)?
+    w.write_bits_be(choice.den_shift.to_u64(), 4)?
+    w.write_bits_be(4, 3)?
+    w.write_bits_be(choice.num_active.to_u64(), 5)?
+    for j in 0u64..choice.num_active.to_u64() {
+        w.write_bits_be(choice.coefs[j].to_u16().to_u64(), 16)?
+    }
+}
+
+priv fn aalac_pick_stereo_mix(left: [i32], right: [i32], level: u8) -> (u8, i8) {
+    if level <= 1 {
+        return (0, 0)
+    }
+    let best_bits: u8 = 0
+    let best_res: i8 = 0
+    let best_score = aalac_pair_diff_energy(left, right)
+    for mr in 1i8..=4i8 {
+        let (u, v) = aalac_mix(left, right, 2, mr)
+        let score = aalac_pair_diff_energy(u.view_of(), v.view_of())
+        if score < best_score {
+            best_score = score
+            best_bits = 2
+            best_res = mr
+        }
+    }
+    (best_bits, best_res)
+}
+
+priv fn aalac_pair_diff_energy(a: [i32], b: [i32]) -> u64 {
+    let n = a.len()
+    let sum: u64 = 0
+    for i in 1u64..n {
+        let da = (a[i].to_i64() - a[i - 1].to_i64()).unsigned_abs()
+        let db = (b[i].to_i64() - b[i - 1].to_i64()).unsigned_abs()
+        sum = sum.saturating_add(da).saturating_add(db)
+    }
+    sum
+}
+
+priv fn aalac_choose_predictor(input: [i32], chan_bits: u8, level: u8) -> AalacPredChoice {
+    let n = input.len()
+    let den_shift: u8 = 9
+    // Always emit `num_active >= 1` and `den_shift >= 1` (FFmpeg's ALAC decoder rejects
+    // `den_shift == 0` on normal `mode == 0` frames). Order-1 `[512]` is exact 1st-order delta.
+    let c_diff: Vec<i16> = [512]
+    let r_diff = aalac_pc_block(input, c_diff.view_of(), 1, chan_bits, den_shift)
+    let best = AalacPredChoice { num_active: 1, den_shift, coefs: move c_diff, residuals: move r_diff }
+    let best_score = aalac_residual_score(best.residuals.view_of(), 1)
+
+    let c_zero: Vec<i16> = [0]
+    let r_zero = aalac_pc_block(input, c_zero.view_of(), 1, chan_bits, den_shift)
+    let s_zero = aalac_residual_score(r_zero.view_of(), 1)
+    if s_zero < best_score {
+        best_score = s_zero
+        best = AalacPredChoice { num_active: 1, den_shift, coefs: move c_zero, residuals: move r_zero }
+    }
+
+    if level >= 2 && n >= 16 {
+        let orders: [u8; 2] = [4, 8]
+        for idx in 0u64..2 {
+            let ord = orders[idx]
+            if n <= ord.to_u64() + 2 {
+                continue
+            }
+            let coefs = aalac_fit_lpc(input, ord.to_u64(), den_shift)
+            let res = aalac_pc_block(input, coefs.view_of(), ord, chan_bits, den_shift)
+            let sc = aalac_residual_score(res.view_of(), ord)
+            if sc < best_score {
+                best_score = sc
+                best = AalacPredChoice { num_active: ord, den_shift, coefs: move coefs, residuals: move res }
+            }
+        }
+    }
+    best
+}
+
+priv fn aalac_residual_score(residuals: [i32], num_active: u8) -> u64 {
+    let bits: u64 = num_active.to_u64() * 16
+    for i in 0u64..residuals.len() {
+        let mag = residuals[i].unsigned_abs()
+        let est = if mag == 0 { 1u64 } else { (34 - mag.leading_zeros()).to_u64() }
+        bits += est
+    }
+    bits
+}
+
+priv fn aalac_fit_lpc(input: [i32], order: u64, den_shift: u8) -> Vec<i16> {
+    let n = input.len()
+    let win: Vec<f64> = Vec.with_capacity(n)
+    let denom = if n > 1 { (n - 1).to_f64() } else { 1.0 }
+    for i in 0u64..n {
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / denom)
+        win.push(input[i].to_f64() * w)
+    }
+    let wv = win.view_of()
+    let auto: Vec<f64> = Vec.with_capacity(order + 1)
+    for lag in 0u64..=order {
+        let sum = 0.0
+        for i in lag..n {
+            sum += wv[i] * wv[i - lag]
+        }
+        auto.push(sum)
+    }
+    let out: Vec<i16> = Vec.with_capacity(order)
+    for _ in 0u64..order { out.push(0) }
+    if auto[0] <= 1.0e-12 {
+        return out
+    }
+    let a: Vec<f64> = Vec.with_capacity(order)
+    let next: Vec<f64> = Vec.with_capacity(order)
+    for _ in 0u64..order {
+        a.push(0.0)
+        next.push(0.0)
+    }
+    let err = auto[0]
+    for m in 1u64..=order {
+        let acc = auto[m]
+        for j in 0u64..(m - 1) {
+            acc -= a[j] * auto[m - 1 - j]
+        }
+        if !(err > 1.0e-12) {
+            break
+        }
+        let k = acc / err
+        if !(std.f64.abs(k) < 0.999) {
+            break
+        }
+        next[m - 1] = k
+        for j in 0u64..(m - 1) {
+            next[j] = a[j] - k * a[m - 2 - j]
+        }
+        for j in 0u64..m {
+            a[j] = next[j]
+        }
+        err *= 1.0 - k * k
+    }
+    let scale = (1u64 << den_shift.to_u64()).to_f64()
+    for j in 0u64..order {
+        let q = std.f64.round(a[j] * scale).to_i64()
+        let clamped = if q < -32_768 { -32_768i64 } else if q > 32_767 { 32_767i64 } else { q }
+        out[j] = clamped.to_i16()
+    }
+    out
+}
+
+priv fn aalac_encode_ag(
+    residuals: [i32],
+    cookie: AlacMagicCookie,
+    chan_bits: u8,
+) -> AalacBitBuf fails { media.core.Error } {
+    // Track exact written bit count alongside BitWriter by encoding through a counting mirror.
+    let w = media.bitstream.BitWriter.new()
+    let pb = cookie.pb.to_u32()
+    aalac_dyn_comp(mut w, residuals, pb, cookie.mb.to_u32(), cookie.kb, chan_bits)?
+    let bit_len = aalac_measure_ag_bits(residuals, pb, cookie.mb.to_u32(), cookie.kb, chan_bits)
+    AalacBitBuf {
+        bytes: media.bitstream.BitWriter.into_bytes(move w)
+        bit_len
+    }
+}
+
+priv fn aalac_dyn_set_bits(value: u32, m: u32, k: u8, max_bits: u8) -> u64 {
+    let q = value / m
+    if q >= AALAC_MAX_PREFIX {
+        return AALAC_MAX_PREFIX.to_u64() + max_bits.to_u64()
+    }
+    let base = q.to_u64() + 1
+    if k <= 1 {
+        return base
+    }
+    let rem = value - q * m
+    if rem == 0 { base + (k - 1).to_u64() } else { base + k.to_u64() }
+}
+
+priv fn aalac_measure_ag_bits(
+    residuals: [i32],
+    pb: u32,
+    mb_init: u32,
+    kb: u8,
+    chan_bits: u8,
+) -> u64 {
+    let num_samples = residuals.len()
+    let mb = mb_init
+    let zmode: u32 = 0
+    let c: u64 = 0
+    let kb_u32 = kb.to_u32()
+    let bits: u64 = 0
+    while c < num_samples {
+        let del = residuals[c]
+        let n: u32 = if del >= 0 {
+            del.cast_unsigned() << 1
+        } else {
+            let mag = 0u32.wrapping_sub(del.cast_unsigned())
+            ((mag - 1) << 1) | 1
+        }
+        let shifted = mb >> AALAC_QBSHIFT
+        let k_raw = 31 - shifted.wrapping_add(3).leading_zeros()
+        let k_u = if k_raw > kb_u32 { kb_u32 } else { k_raw }
+        let m = (1u32 << k_u) - 1
+        bits += aalac_dyn_set_bits(n.wrapping_sub(zmode), m, k_u.to_u8(), chan_bits)
+        zmode = 0
+        c += 1
+
+        let decay = pb.wrapping_mul(mb) >> AALAC_QBSHIFT
+        mb = pb.wrapping_mul(n).wrapping_add(mb).wrapping_sub(decay)
+        if n > AALAC_MEAN_CLAMP {
+            mb = AALAC_MEAN_CLAMP
+        }
+        if mb < 128 && c < num_samples {
+            let z: u32 = 0
+            while c + z.to_u64() < num_samples && z < AALAC_MEAN_CLAMP && residuals[c + z.to_u64()] == 0 {
+                z += 1
+            }
+            let zk = (mb.leading_zeros() - 24) + ((mb + AALAC_MOFF) >> AALAC_MDENSHIFT)
+            let zm = (1u32 << zk) - 1
+            bits += aalac_dyn_set_bits(z, zm, zk.to_u8(), 16)
+            c += z.to_u64()
+            if z < AALAC_MEAN_CLAMP {
+                zmode = 1
+            }
+            mb = 0
+        }
+    }
+    bits
+}
+
+priv fn aalac_append_bits(
+    mut dst: media.bitstream.BitWriter,
+    src: [u8],
+    bit_len: u64,
+) fails { media.core.Error } {
+    let full_bytes = bit_len >> 3
+    let rem_bits = (bit_len & 7).to_u8()
+    for i in 0u64..full_bytes {
+        dst.write_bits_be(src[i].to_u64(), 8)?
+    }
+    if rem_bits > 0 {
+        let shift = (8 - rem_bits).to_u64()
+        dst.write_bits_be(src[full_bytes].to_u64() >> shift, rem_bits)?
+    }
+}

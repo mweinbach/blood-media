@@ -1,0 +1,552 @@
+/// Bit-exact FLAC (RFC 9639) frame and native `.flac` stream decoder.
+namespace media.audio
+
+/// Stateful FLAC decoder supporting frame-by-frame decoding with running MD5 verification
+/// as well as full native `.flac` stream decoding.
+pub struct FlacDecoder {
+    priv stream_info: Option<FlacStreamInfo>
+    priv limits: media.core.Limits
+    priv md5: AflacMd5
+    priv total_samples: u64
+    priv scratch_pcm: std.bytes.Bytes
+}
+
+/// Creates a `FlacDecoder` with an optional pre-parsed `FlacStreamInfo`.
+pub fn FlacDecoder.new(
+    stream_info: Option<FlacStreamInfo>,
+    config: DecodeConfig,
+) -> FlacDecoder fails { media.core.Error } {
+    if stream_info is .Some(si) {
+        aflac_validate_stream_params(si.sample_rate, si.channels, si.bits_per_sample, config.limits)?
+    }
+    FlacDecoder {
+        stream_info
+        limits: aflac_clone_limits(config.limits)
+        md5: aflac_md5_new()
+        total_samples: 0
+        scratch_pcm: std.bytes.Bytes.new()
+    }
+}
+
+/// Creates a `FlacDecoder` from `STREAMINFO` extradata (bare 34B, 38B block, or `fLaC` header).
+pub fn FlacDecoder.from_extradata(
+    extradata: [u8],
+    config: DecodeConfig,
+) -> FlacDecoder fails { media.core.Error } {
+    let info = flac_parse_extradata(extradata, config.limits)?
+    FlacDecoder.new(.Some(info), config)?
+}
+
+/// Creates a `FlacDecoder` from a `media.core.StreamInfo`.
+pub fn FlacDecoder.from_stream(
+    stream: media.core.StreamInfo,
+    config: DecodeConfig,
+) -> FlacDecoder fails { media.core.Error } {
+    if !(stream.kind is .Audio) || !(stream.codec is .Flac) {
+        fail .InvalidArgument
+    }
+    if stream.extradata.is_empty() {
+        FlacDecoder.new(.None, config)?
+    } else {
+        FlacDecoder.from_extradata(stream.extradata.view_of(), config)?
+    }
+}
+
+/// Returns the configured `FlacStreamInfo`, if any.
+pub fn FlacDecoder.stream_info(d: FlacDecoder) -> Option<FlacStreamInfo> { d.stream_info }
+
+/// Returns the total number of per-channel samples decoded since creation or last `reset`.
+pub fn FlacDecoder.total_samples_decoded(d: FlacDecoder) -> u64 { d.total_samples }
+
+/// Returns the current RFC 9639 §8.2 MD5 digest across all frames decoded so far.
+pub fn FlacDecoder.md5_digest(d: FlacDecoder) -> [u8; 16] { aflac_md5_finish(d.md5) }
+
+/// Resets the running MD5 hasher and decoded sample counter.
+pub fn FlacDecoder.reset(mut d: FlacDecoder) {
+    d.md5 = aflac_md5_new()
+    d.total_samples = 0
+}
+
+/// Verifies the running MD5 digest and optional `total_samples` against `STREAMINFO`.
+/// Succeeds immediately when no `STREAMINFO` is set or `STREAMINFO.md5` is all zeros.
+pub fn FlacDecoder.verify_md5(d: FlacDecoder) fails { media.core.Error } {
+    let .Some(si) = d.stream_info else { return }
+    if si.total_samples != 0 && d.total_samples != si.total_samples {
+        fail .Truncated
+    }
+    if aflac_md5_is_zero(si.md5) {
+        return
+    }
+    let got = aflac_md5_finish(d.md5)
+    if !aflac_md5_eq(got, si.md5) {
+        fail .ChecksumMismatch
+    }
+}
+
+/// Decodes one FLAC frame at byte offset `at` in `data`, updating running MD5 state.
+pub fn FlacDecoder.decode_frame_at(
+    mut d: FlacDecoder,
+    data: [u8],
+    at: u64,
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+) -> FlacDecodedFrame fails { media.core.Error } {
+    let (header, samples, consumed) = aflac_decode_frame_raw(data, at, d.stream_info, d.limits)?
+    let ch = header.channels.to_u64()
+    let bs = header.block_size.to_u64()
+    d.scratch_pcm.clear()
+    aflac_pack_md5_pcm(samples, ch, bs, header.bits_per_sample, mut d.scratch_pcm)
+    aflac_md5_update(mut d.md5, d.scratch_pcm.view_of())
+    d.total_samples = d.total_samples.wrapping_add(bs)
+    let frame = aflac_samples_to_frame(
+        samples,
+        header.sample_rate,
+        header.channels,
+        header.block_size,
+        header.bits_per_sample,
+        timing,
+        move side_data,
+        d.limits,
+    )?
+    FlacDecodedFrame {
+        header
+        samples: move samples
+        frame: move frame
+        bytes_consumed: consumed
+    }
+}
+
+/// Decodes a single FLAC frame starting at byte 0 of `data`.
+pub fn FlacDecoder.decode_frame(
+    mut d: FlacDecoder,
+    data: [u8],
+) -> FlacDecodedFrame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), d.limits.max_packet_bytes)?
+    d.decode_frame_at(data, 0, media.core.Timestamp {}, [])?
+}
+
+/// Decodes one FLAC `Packet` into an `AudioFrame`, preserving `timing` and `side_data`.
+pub fn FlacDecoder.decode_packet(
+    mut d: FlacDecoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    media.core.check_byte_limit(packet.data.len(), d.limits.max_packet_bytes)?
+    let side_data = aflac_clone_side_data(packet.side_data.view_of(), d.limits)?
+    let decoded = d.decode_frame_at(packet.data.view_of(), 0, packet.timing, move side_data)?
+    decoded.frame
+}
+
+/// Decodes a complete native `.flac` byte stream (`fLaC` marker, metadata blocks, and all frames)
+/// and verifies the `STREAMINFO` MD5 signature via `std.crypto.md5`.
+pub fn FlacDecoder.decode_stream(
+    mut d: FlacDecoder,
+    data: [u8],
+) -> FlacDecodedStream fails { media.core.Error } {
+    if data.len() < 42 {
+        fail .Truncated
+    }
+    if data[0] != 'f' || data[1] != 'L' || data[2] != 'a' || data[3] != 'C' {
+        fail .Malformed
+    }
+    let at: u64 = 4
+    let first_block = true
+    let parsed_info: Option<FlacStreamInfo> = .None
+    let saw_last = false
+    while !saw_last {
+        if data.len() - at < 4 {
+            fail .Truncated
+        }
+        let header_byte = data[at]
+        let is_last = (header_byte & 0x80) != 0
+        let block_type = header_byte & 0x7F
+        if block_type == 127 {
+            fail .Malformed
+        }
+        let block_len = std.bytes.load_u24_be(data, at + 1).to_u64()
+        at += 4
+        if data.len() - at < block_len {
+            fail .Truncated
+        }
+        if first_block {
+            if block_type != 0 || block_len != FLAC_STREAMINFO_LEN {
+                fail .Malformed
+            }
+            let info = flac_parse_streaminfo(data[at..at + block_len])?
+            aflac_validate_stream_params(info.sample_rate, info.channels, info.bits_per_sample, d.limits)?
+            parsed_info = .Some(info)
+            first_block = false
+        } else if block_type == 0 {
+            fail .Malformed
+        }
+        at += block_len
+        saw_last = is_last
+    }
+    let .Some(info) = parsed_info else {
+        fail .Malformed
+    }
+    d.stream_info = .Some(info)
+    d.reset()
+
+    let ch = info.channels.to_u64()
+    let md5_width = flac_md5_bytes_per_sample(info.bits_per_sample).to_u64()
+    let pcm_bytes = std.bytes.Bytes.new()
+    let all_samples: Vec<Vec<i32>> = Vec.with_capacity(ch)
+    for _ in 0u64..ch {
+        all_samples.push([])
+    }
+    let total_samples: u64 = 0
+    while at < data.len() {
+        let (header, frame_samples, consumed) = aflac_decode_frame_raw(data, at, .Some(info), d.limits)?
+        if header.channels != info.channels || header.bits_per_sample != info.bits_per_sample {
+            fail .Malformed
+        }
+        let bs = header.block_size.to_u64()
+        let next_samples = if bs > std.u64.MAX - total_samples { fail .LimitExceeded } else { total_samples + bs }
+        let next_pcm_bytes = aflac_mul_u64(aflac_mul_u64(next_samples, ch)?, md5_width)?
+        media.core.check_byte_limit(next_pcm_bytes, d.limits.max_output_bytes)?
+        let next_i32_bytes = aflac_mul_u64(aflac_mul_u64(next_samples, ch)?, 4)?
+        media.core.check_byte_limit(next_i32_bytes, d.limits.max_output_bytes)?
+        aflac_pack_md5_pcm(frame_samples, ch, bs, header.bits_per_sample, mut pcm_bytes)
+        for c in 0u64..ch {
+            let chan_slice = frame_samples[c].view_of()
+            for i in 0u64..bs {
+                all_samples[c].push(chan_slice[i])
+            }
+        }
+        total_samples = next_samples
+        at += consumed
+    }
+    if info.total_samples != 0 && total_samples != info.total_samples {
+        fail .Truncated
+    }
+    let pcm_vec = std.bytes.Bytes.into_vec(move pcm_bytes)
+    let digest = std.crypto.md5(pcm_vec.view_of())
+    if !aflac_md5_is_zero(info.md5) && !aflac_md5_eq(digest, info.md5) {
+        fail .ChecksumMismatch
+    }
+    aflac_md5_update(mut d.md5, pcm_vec.view_of())
+    d.total_samples = total_samples
+    FlacDecodedStream {
+        stream_info: info
+        samples: move all_samples
+        pcm_le_bytes: move pcm_vec
+        md5: digest
+        sample_count: total_samples
+    }
+}
+
+priv fn aflac_validate_stream_params(
+    sample_rate: u32,
+    channels: u8,
+    bits_per_sample: u8,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if sample_rate == 0 || channels < 1 || channels > 8 || bits_per_sample < 4 || bits_per_sample > 32 {
+        fail .Malformed
+    }
+    if sample_rate > limits.max_sample_rate || channels.to_u16() > limits.max_channels {
+        fail .LimitExceeded
+    }
+}
+
+priv fn aflac_decode_frame_raw(
+    data: [u8],
+    at: u64,
+    stream_info: Option<FlacStreamInfo>,
+    limits: media.core.Limits,
+) -> (FlacFrameHeader, Vec<Vec<i32>>, u64) fails { media.core.Error } {
+    let header = flac_parse_frame_header(data, at, stream_info)?
+    aflac_validate_stream_params(header.sample_rate, header.channels, header.bits_per_sample, limits)?
+    let ch = header.channels.to_u64()
+    let bs = header.block_size.to_u64()
+    let wide_bytes = aflac_mul_u64(aflac_mul_u64(ch, bs)?, 8)?
+    media.core.check_byte_limit(wide_bytes, limits.max_frame_bytes)?
+
+    let pos = media.bitstream.BitPos.at_byte(at + header.header_bytes)?
+    let wide: Vec<Vec<i64>> = Vec.with_capacity(ch)
+    for c in 0u64..ch {
+        let extra_bit = match header.channel_assignment {
+            .LeftSide | .MidSide => c == 1
+            .RightSide => c == 0
+            .Independent { .. } => false
+        }
+        let sub_bps = if extra_bit { header.bits_per_sample + 1 } else { header.bits_per_sample }
+        let sub = aflac_decode_subframe(data, mut pos, bs, sub_bps)?
+        wide.push(move sub)
+    }
+
+    // RFC 9639 §9.3: zero-padding bits to byte boundary must all be 0.
+    let rem_bits = (pos.bit_offset & 7).to_u8()
+    if rem_bits != 0 {
+        let pad = media.bitstream.read_bits_be(data, mut pos, 8 - rem_bits)?
+        if pad != 0 {
+            fail .Malformed
+        }
+    }
+    let footer_at = pos.bit_offset >> 3
+    if data.len() - footer_at < 2 {
+        fail .Truncated
+    }
+    let expected_crc = std.bytes.load_u16_be(data, footer_at)
+    let computed_crc = media.bitstream.crc16_flac(data[at..footer_at])
+    if computed_crc != expected_crc {
+        fail .ChecksumMismatch
+    }
+    let consumed = (footer_at + 2) - at
+
+    // Undo inter-channel stereo decorrelation (RFC 9639 §4.2) and validate output bit width.
+    let out: Vec<Vec<i32>> = Vec.with_capacity(ch)
+    let bps = header.bits_per_sample
+    match header.channel_assignment {
+        .Independent { .. } => {
+            for c in 0u64..ch {
+                let dst: Vec<i32> = Vec.with_capacity(bs)
+                let src = wide[c].view_of()
+                for i in 0u64..bs {
+                    if !aflac_fits_signed_bits(src[i], bps) {
+                        fail .Malformed
+                    }
+                    dst.push(src[i].to_i32())
+                }
+                out.push(move dst)
+            }
+        }
+        .LeftSide => {
+            let left_out: Vec<i32> = Vec.with_capacity(bs)
+            let right_out: Vec<i32> = Vec.with_capacity(bs)
+            let l_src = wide[0].view_of()
+            let s_src = wide[1].view_of()
+            for i in 0u64..bs {
+                let l = l_src[i]
+                let r = l - s_src[i]
+                if !aflac_fits_signed_bits(l, bps) || !aflac_fits_signed_bits(r, bps) {
+                    fail .Malformed
+                }
+                left_out.push(l.to_i32())
+                right_out.push(r.to_i32())
+            }
+            out.push(move left_out)
+            out.push(move right_out)
+        }
+        .RightSide => {
+            let left_out: Vec<i32> = Vec.with_capacity(bs)
+            let right_out: Vec<i32> = Vec.with_capacity(bs)
+            let s_src = wide[0].view_of()
+            let r_src = wide[1].view_of()
+            for i in 0u64..bs {
+                let r = r_src[i]
+                let l = r + s_src[i]
+                if !aflac_fits_signed_bits(l, bps) || !aflac_fits_signed_bits(r, bps) {
+                    fail .Malformed
+                }
+                left_out.push(l.to_i32())
+                right_out.push(r.to_i32())
+            }
+            out.push(move left_out)
+            out.push(move right_out)
+        }
+        .MidSide => {
+            let left_out: Vec<i32> = Vec.with_capacity(bs)
+            let right_out: Vec<i32> = Vec.with_capacity(bs)
+            let m_src = wide[0].view_of()
+            let s_src = wide[1].view_of()
+            for i in 0u64..bs {
+                let side = s_src[i]
+                let mid = (m_src[i] << 1) | (side & 1)
+                let l = (mid + side) >> 1
+                let r = (mid - side) >> 1
+                if !aflac_fits_signed_bits(l, bps) || !aflac_fits_signed_bits(r, bps) {
+                    fail .Malformed
+                }
+                left_out.push(l.to_i32())
+                right_out.push(r.to_i32())
+            }
+            out.push(move left_out)
+            out.push(move right_out)
+        }
+    }
+    (header, move out, consumed)
+}
+
+priv fn aflac_decode_subframe(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    block_size: u64,
+    sub_bps: u8,
+) -> Vec<i64> fails { media.core.Error } {
+    let hdr = media.bitstream.read_bits_be(data, mut pos, 8)?.to_u8()
+    if (hdr & 0x80) != 0 {
+        fail .Malformed
+    }
+    let kind = (hdr >> 1) & 0x3F
+    let has_wasted = (hdr & 0x01) != 0
+    let wasted: u8 = 0
+    if has_wasted {
+        let count: u8 = 0
+        loop {
+            let bit = media.bitstream.read_bits_be(data, mut pos, 1)?
+            count += 1
+            if count >= sub_bps {
+                fail .Malformed
+            }
+            if bit == 1 {
+                break
+            }
+        }
+        wasted = count
+    }
+    let bps = sub_bps - wasted
+    let out: Vec<i64> = Vec.with_capacity(block_size)
+
+    if kind == 0 {
+        // CONSTANT
+        let raw = media.bitstream.read_bits_be(data, mut pos, bps)?
+        let val = aflac_sign_extend_i64(raw, bps)
+        for _ in 0u64..block_size {
+            out.push(val)
+        }
+    } else if kind == 1 {
+        // VERBATIM
+        for _ in 0u64..block_size {
+            let raw = media.bitstream.read_bits_be(data, mut pos, bps)?
+            out.push(aflac_sign_extend_i64(raw, bps))
+        }
+    } else if kind >= 8 && kind <= 12 {
+        // FIXED (order 0..=4)
+        let order = (kind - 8).to_u64()
+        if order > block_size {
+            fail .Malformed
+        }
+        for _ in 0u64..order {
+            let raw = media.bitstream.read_bits_be(data, mut pos, bps)?
+            out.push(aflac_sign_extend_i64(raw, bps))
+        }
+        let residuals = aflac_decode_residual(data, mut pos, block_size, order)?
+        for idx in 0u64..residuals.len() {
+            let i = order + idx
+            let pred: i64 = if order == 0 {
+                0
+            } else if order == 1 {
+                out[i - 1]
+            } else if order == 2 {
+                2 * out[i - 1] - out[i - 2]
+            } else if order == 3 {
+                3 * out[i - 1] - 3 * out[i - 2] + out[i - 3]
+            } else {
+                4 * out[i - 1] - 6 * out[i - 2] + 4 * out[i - 3] - out[i - 4]
+            }
+            let sample = pred.checked_add(residuals[idx]) catch {
+                std.Overflow { .. } => fail media.core.Error.Malformed
+            }
+            if !aflac_fits_signed_bits(sample, bps) {
+                fail .Malformed
+            }
+            out.push(sample)
+        }
+    } else if kind >= 32 {
+        // LPC (order 1..=32)
+        let order = (kind - 31).to_u64()
+        if order > block_size {
+            fail .Malformed
+        }
+        for _ in 0u64..order {
+            let raw = media.bitstream.read_bits_be(data, mut pos, bps)?
+            out.push(aflac_sign_extend_i64(raw, bps))
+        }
+        let prec_raw = media.bitstream.read_bits_be(data, mut pos, 4)?.to_u8()
+        if prec_raw == 15 {
+            fail .Malformed
+        }
+        let prec = prec_raw + 1
+        let shift_raw = media.bitstream.read_bits_be(data, mut pos, 5)?
+        let shift_signed = aflac_sign_extend_i64(shift_raw, 5)
+        // RFC 9639 §9.2.4: negative quantized predictor shift is invalid.
+        if shift_signed < 0 {
+            fail .Malformed
+        }
+        let coeffs: Vec<i64> = Vec.with_capacity(order)
+        for _ in 0u64..order {
+            let raw = media.bitstream.read_bits_be(data, mut pos, prec)?
+            coeffs.push(aflac_sign_extend_i64(raw, prec))
+        }
+        let residuals = aflac_decode_residual(data, mut pos, block_size, order)?
+        for idx in 0u64..residuals.len() {
+            let i = order + idx
+            let sum: i64 = 0
+            for j in 0u64..order {
+                // Both `coeffs[j]` (<= 15-bit) and `out[i - 1 - j]` (<= 33-bit) are validated,
+                // so the sum over <= 32 taps stays within 52 signed bits.
+                sum += coeffs[j] * out[i - 1 - j]
+            }
+            let pred = sum >> shift_signed
+            let sample = pred.checked_add(residuals[idx]) catch {
+                std.Overflow { .. } => fail media.core.Error.Malformed
+            }
+            if !aflac_fits_signed_bits(sample, bps) {
+                fail .Malformed
+            }
+            out.push(sample)
+        }
+    } else {
+        fail .Malformed
+    }
+
+    if wasted > 0 {
+        let w = wasted.to_i64()
+        for i in 0u64..block_size {
+            out[i] <<= w
+        }
+    }
+    out
+}
+
+priv fn aflac_decode_residual(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    block_size: u64,
+    predictor_order: u64,
+) -> Vec<i64> fails { media.core.Error } {
+    let method = media.bitstream.read_bits_be(data, mut pos, 2)?.to_u8()
+    let (param_bits, escape): (u8, u64) = if method == 0 {
+        (4, 15)
+    } else if method == 1 {
+        (5, 31)
+    } else {
+        fail .Malformed
+    }
+    let part_order = media.bitstream.read_bits_be(data, mut pos, 4)?
+    let partitions = 1u64 << part_order
+    if block_size % partitions != 0 {
+        fail .Malformed
+    }
+    let part_len = block_size / partitions
+    if part_len < predictor_order {
+        fail .Malformed
+    }
+    let total = block_size - predictor_order
+    let out: Vec<i64> = Vec.with_capacity(total)
+    for p in 0u64..partitions {
+        let count = if p == 0 { part_len - predictor_order } else { part_len }
+        let param = media.bitstream.read_bits_be(data, mut pos, param_bits)?
+        if param == escape {
+            let raw_bits = media.bitstream.read_bits_be(data, mut pos, 5)?.to_u8()
+            if raw_bits == 0 {
+                for _ in 0u64..count {
+                    out.push(0)
+                }
+            } else {
+                for _ in 0u64..count {
+                    let raw = media.bitstream.read_bits_be(data, mut pos, raw_bits)?
+                    out.push(aflac_sign_extend_i64(raw, raw_bits))
+                }
+            }
+        } else {
+            let k = param.to_u8()
+            for _ in 0u64..count {
+                let r = media.bitstream.read_rice_signed(data, mut pos, k)?
+                out.push(r)
+            }
+        }
+    }
+    out
+}
