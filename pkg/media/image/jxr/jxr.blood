@@ -1,0 +1,505 @@
+/// JPEG XR (ISO/IEC 29199-2 / ITU-T T.832) container, IFD, and codestream header parser.
+///
+/// Parses the `49 49 BC 01` TIFF-like container header, cycle-checked IFD chain, normative
+/// `PIXEL_FORMAT` GUIDs, `IMAGE_WIDTH`/`IMAGE_HEIGHT`/`IMAGE_OFFSET`/`IMAGE_BYTE_COUNT`/
+/// `ALPHA_OFFSET`/`ALPHA_BYTE_COUNT`/`TRANSFORMATION`/`COLOR_CONTEXT` (ICC)/`XMP` tags,
+/// and the embedded `"WMPHOTO\0"` `IMAGE_HEADER` + `IMAGE_PLANE_HEADER` (plus optional
+/// planar alpha plane header). Full adaptive VLC / PCT / POT tile decoding is not yet
+/// implemented and [`jxr_decode`] validates the container/headers before returning `Error.Unsupported`.
+namespace media.image
+
+priv const JXR_MAGIC: [u8; 4] = [0x49, 0x49, 0xBC, 0x01]
+priv const JXR_GDI_SIG: [u8; 8] = [0x57, 0x4D, 0x50, 0x48, 0x4F, 0x54, 0x4F, 0x00]
+
+/// Common 15-byte little-endian prefix of ISO/IEC 29199-2 Annex A `PIXEL_FORMAT` GUIDs
+/// (`6fddc324-4e03-4bfe-b185-3d77768dc9xx`).
+priv const JXR_GUID_PREFIX: [u8; 15] = [
+    0x24, 0xC3, 0xDD, 0x6F, 0x03, 0x4E, 0xFE, 0x4B, 0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9,
+]
+
+priv const JXR_TAG_XMP: u16 = 0x02BC
+priv const JXR_TAG_ICC: u16 = 0x8773
+priv const JXR_TAG_PIXEL_FORMAT: u16 = 0xBC01
+priv const JXR_TAG_TRANSFORMATION: u16 = 0xBC02
+priv const JXR_TAG_IMAGE_TYPE: u16 = 0xBC04
+priv const JXR_TAG_IMAGE_WIDTH: u16 = 0xBC80
+priv const JXR_TAG_IMAGE_HEIGHT: u16 = 0xBC81
+priv const JXR_TAG_IMAGE_OFFSET: u16 = 0xBCC0
+priv const JXR_TAG_IMAGE_BYTE_COUNT: u16 = 0xBCC1
+priv const JXR_TAG_ALPHA_OFFSET: u16 = 0xBCC2
+priv const JXR_TAG_ALPHA_BYTE_COUNT: u16 = 0xBCC3
+priv const JXR_TAG_IMAGE_BAND_PRESENCE: u16 = 0xBCC4
+priv const JXR_TAG_ALPHA_BAND_PRESENCE: u16 = 0xBCC5
+
+/// Side-data tag carrying embedded JPEG XR ICC profile bytes (`COLOR_CONTEXT` tag `0x8773`).
+pub const JXR_ICC_TAG: str = "jxr_icc"
+/// Side-data tag carrying embedded JPEG XR XMP XML bytes (tag `0x02BC`).
+pub const JXR_XMP_TAG: str = "jxr_xmp"
+
+/// Parsed `IMAGE_PLANE_HEADER` fields (ISO/IEC 29199-2 §8.3.3).
+@derive(Copy, Eq, Show)
+pub struct JxrPlaneHeader {
+    pub internal_color_format: u8
+    pub num_channels: u8
+    pub scaled_flag: bool
+    pub bands_present: u8
+    pub shift_bits: u8
+    pub exp_bias: u8
+    pub dc_uniform: bool
+    pub lp_uniform: bool
+    pub hp_uniform: bool
+}
+
+/// Parsed JPEG XR container and codestream header metadata.
+pub struct JxrInfo {
+    pub is_container: bool
+    pub width: u32
+    pub height: u32
+    pub orientation: u8
+    pub pixel_format_code: u8
+    pub pixel_format: media.core.PixelFormat
+    pub has_alpha: bool
+    pub frequency_mode: bool
+    pub hard_tiling: bool
+    pub overlap_mode: u8
+    pub short_header: bool
+    pub index_table_present: bool
+    pub tiles_x: u32
+    pub tiles_y: u32
+    pub output_color_format: u8
+    pub output_bit_depth: u8
+    pub image_offset: u32
+    pub image_byte_count: u32
+    pub alpha_offset: u32
+    pub alpha_byte_count: u32
+    pub primary_plane: JxrPlaneHeader
+    pub side_data: Vec<media.core.SideData>
+}
+
+/// Returns `true` when `bytes` begins with the JPEG XR file header (`49 49 BC 01`)
+/// or a bare `"WMPHOTO\0"` codestream signature.
+pub fn jxr_is_signature(bytes: [u8]) -> bool {
+    (bytes.len() >= 4 && img_starts_with(bytes, 0, JXR_MAGIC))
+        || (bytes.len() >= 8 && img_starts_with(bytes, 0, JXR_GDI_SIG))
+}
+
+priv fn jxr_map_guid_code(code: u8) -> media.core.PixelFormat {
+    match code {
+        0x08 => .Gray8
+        0x0B => .Gray16Le
+        0x0C => .Bgr24
+        0x0D => .Rgb24
+        0x0F | 0x10 => .Bgra
+        0x11 => .GrayF32Le
+        0x15 => .Rgb48Le
+        0x16 | 0x17 => .Rgba64Le
+        0x19 => .RgbaF32Le
+        0x1B => .RgbF32Le
+        0x3A => .RgbaF16Le
+        0x3B => .RgbF16Le
+        0x44 => .Yuv420p
+        0x45 => .Yuv422p
+        0x48 => .Yuv444p
+        _ => .Unknown
+    }
+}
+
+priv fn jxr_ifd_value_u32(data: [u8], field_type: u16, count: u32, raw_val: u32) -> u32 fails { media.core.Error } {
+    if count != 1 {
+        fail .Malformed
+    }
+    match field_type {
+        1 => raw_val & 0xFF
+        3 => raw_val & 0xFFFF
+        4 => raw_val
+        _ => {
+            let _ = data.len()
+            fail .Malformed
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct JxrBitReader {
+    priv pos: u64
+    priv end: u64
+    priv bit_off: u8
+}
+
+priv fn jxr_read_bits(mut r: JxrBitReader, data: [u8], count: u32) -> u32 fails { media.core.Error } {
+    if count == 0 {
+        return 0
+    }
+    if count > 32 {
+        fail .Malformed
+    }
+    let out: u32 = 0
+    for _ in 0u32..count {
+        if r.pos >= r.end {
+            fail .Truncated
+        }
+        let bit = (data[r.pos] >> (7 - r.bit_off)) & 1
+        out = (out << 1) | bit.to_u32()
+        r.bit_off += 1
+        if r.bit_off == 8 {
+            r.bit_off = 0
+            r.pos += 1
+        }
+    }
+    out
+}
+
+priv fn jxr_skip_quantizer(mut r: JxrBitReader, data: [u8], num_ch: u8) fails { media.core.Error } {
+    if num_ch == 1 {
+        let _ = jxr_read_bits(mut r, data, 8)?
+    } else {
+        let mode = jxr_read_bits(mut r, data, 2)?
+        if mode == 0 {
+            let _ = jxr_read_bits(mut r, data, 8)?
+        } else if mode == 1 {
+            let _ = jxr_read_bits(mut r, data, 8)?
+            let _ = jxr_read_bits(mut r, data, 8)?
+        } else if mode == 2 {
+            for _ in 0u8..num_ch {
+                let _ = jxr_read_bits(mut r, data, 8)?
+            }
+        } else {
+            fail .Malformed
+        }
+    }
+}
+
+priv fn jxr_parse_plane_header(
+    mut r: JxrBitReader,
+    data: [u8],
+    out_bd: u8,
+) -> JxrPlaneHeader fails { media.core.Error } {
+    let icf = jxr_read_bits(mut r, data, 3)?.to_u8()
+    let scaled = jxr_read_bits(mut r, data, 1)? != 0
+    let bands = jxr_read_bits(mut r, data, 4)?.to_u8()
+    if bands > 4 {
+        fail .Malformed
+    }
+    let num_ch: u8 = match icf {
+        0 => 1 // Y_ONLY
+        1 | 2 | 3 => {
+            let _ = jxr_read_bits(mut r, data, 8)?
+            3
+        }
+        4 => 4 // CMYK
+        6 => {
+            let n = (jxr_read_bits(mut r, data, 4)? + 1).to_u8()
+            let _ = jxr_read_bits(mut r, data, 4)?
+            n
+        }
+        _ => fail .Unsupported
+    }
+    let shift_bits: u8 = 0
+    let exp_bias: u8 = 0
+    if out_bd == 2 || out_bd == 3 || out_bd == 5 || out_bd == 6 {
+        shift_bits = jxr_read_bits(mut r, data, 8)?.to_u8()
+    } else if out_bd == 7 {
+        shift_bits = jxr_read_bits(mut r, data, 8)?.to_u8()
+        exp_bias = jxr_read_bits(mut r, data, 8)?.to_u8()
+    }
+    let dc_uniform = jxr_read_bits(mut r, data, 1)? != 0
+    if dc_uniform {
+        jxr_skip_quantizer(mut r, data, num_ch)?
+    }
+    let lp_uniform = dc_uniform
+    let hp_uniform = dc_uniform
+    if bands != 3 { // not SB_DC_ONLY
+        let use_dc_qp = jxr_read_bits(mut r, data, 1)? != 0
+        if !use_dc_qp {
+            lp_uniform = jxr_read_bits(mut r, data, 1)? != 0
+            if lp_uniform {
+                jxr_skip_quantizer(mut r, data, num_ch)?
+            }
+        }
+        if bands != 2 { // not SB_NO_HIGHPASS
+            let use_lp_qp = jxr_read_bits(mut r, data, 1)? != 0
+            if !use_lp_qp {
+                hp_uniform = jxr_read_bits(mut r, data, 1)? != 0
+                if hp_uniform {
+                    jxr_skip_quantizer(mut r, data, num_ch)?
+                }
+            }
+        }
+    }
+    // Byte-align at end of IMAGE_PLANE_HEADER.
+    if r.bit_off != 0 {
+        r.bit_off = 0
+        r.pos += 1
+    }
+    JxrPlaneHeader {
+        internal_color_format: icf
+        num_channels: num_ch
+        scaled_flag: scaled
+        bands_present: bands
+        shift_bits
+        exp_bias
+        dc_uniform
+        lp_uniform
+        hp_uniform
+    }
+}
+
+priv fn jxr_parse_codestream_header(
+    cs: [u8],
+    limits: media.core.Limits,
+    is_container: bool,
+    pf_code: u8,
+    pf_fmt: media.core.PixelFormat,
+    img_off: u32,
+    img_len: u32,
+    alpha_off: u32,
+    alpha_len: u32,
+    move side_data: Vec<media.core.SideData>,
+) -> JxrInfo fails { media.core.Error } {
+    if cs.len() < 8 {
+        if !cs.is_empty() && !img_starts_with(JXR_GDI_SIG, 0, cs) {
+            fail .Malformed
+        }
+        fail .Truncated
+    }
+    if !img_starts_with(cs, 0, JXR_GDI_SIG) {
+        fail .Malformed
+    }
+    let r = JxrBitReader { pos: 8, end: cs.len(), bit_off: 0 }
+    let version = jxr_read_bits(mut r, cs, 4)?
+    if version != 1 {
+        fail .Unsupported
+    }
+    let hard_tiling = jxr_read_bits(mut r, cs, 1)? != 0
+    let sub_res = jxr_read_bits(mut r, cs, 3)?
+    if sub_res != 1 && sub_res != 0 {
+        fail .Unsupported
+    }
+    let tiling_present = jxr_read_bits(mut r, cs, 1)? != 0
+    let freq_mode = jxr_read_bits(mut r, cs, 1)? != 0
+    let orientation = jxr_read_bits(mut r, cs, 3)?.to_u8()
+    let index_table = jxr_read_bits(mut r, cs, 1)? != 0
+    let overlap_mode = jxr_read_bits(mut r, cs, 2)?.to_u8()
+    if overlap_mode == 3 {
+        fail .Malformed
+    }
+    let short_header = jxr_read_bits(mut r, cs, 1)? != 0
+    let _long_word = jxr_read_bits(mut r, cs, 1)?
+    let windowing = jxr_read_bits(mut r, cs, 1)? != 0
+    let _trim_flex = jxr_read_bits(mut r, cs, 1)?
+    let tile_stretch = jxr_read_bits(mut r, cs, 1)? != 0
+    let _rb_swap = jxr_read_bits(mut r, cs, 1)?
+    let _reserved_bit = jxr_read_bits(mut r, cs, 1)?
+    let alpha_flag = jxr_read_bits(mut r, cs, 1)? != 0
+    let out_cf = jxr_read_bits(mut r, cs, 4)?.to_u8()
+    let out_bd = jxr_read_bits(mut r, cs, 4)?.to_u8()
+    if out_bd > 10 && out_bd != 15 {
+        fail .Malformed
+    }
+    let dim_bits: u32 = if short_header { 16 } else { 32 }
+    let w_m1 = jxr_read_bits(mut r, cs, dim_bits)?
+    let h_m1 = jxr_read_bits(mut r, cs, dim_bits)?
+    if w_m1 == std.u32.MAX || h_m1 == std.u32.MAX {
+        fail .LimitExceeded
+    }
+    let width = w_m1 + 1
+    let height = h_m1 + 1
+    let _ = limits.check_dimensions(width, height)?
+
+    let tiles_x: u32 = 1
+    let tiles_y: u32 = 1
+    if tiling_present {
+        tiles_x = jxr_read_bits(mut r, cs, 12)? + 1
+        tiles_y = jxr_read_bits(mut r, cs, 12)? + 1
+    }
+    let total_tiles = img_mul_u64(tiles_x.to_u64(), tiles_y.to_u64())?
+    if total_tiles > limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    if !index_table && (freq_mode || total_tiles > 1) {
+        fail .Malformed
+    }
+    let tile_bits: u32 = if short_header { 8 } else { 16 }
+    for _ in 1u32..tiles_x {
+        let _ = jxr_read_bits(mut r, cs, tile_bits)?
+    }
+    for _ in 1u32..tiles_y {
+        let _ = jxr_read_bits(mut r, cs, tile_bits)?
+    }
+    if tile_stretch {
+        for _ in 0u64..total_tiles {
+            let _ = jxr_read_bits(mut r, cs, 8)?
+        }
+    }
+    if windowing {
+        let _ = jxr_read_bits(mut r, cs, 24)?
+    }
+
+    let primary_plane = jxr_parse_plane_header(mut r, cs, out_bd)?
+    JxrInfo {
+        is_container
+        width
+        height
+        orientation
+        pixel_format_code: pf_code
+        pixel_format: pf_fmt
+        has_alpha: alpha_flag || alpha_len > 0
+        frequency_mode: freq_mode
+        hard_tiling
+        overlap_mode
+        short_header
+        index_table_present: index_table
+        tiles_x
+        tiles_y
+        output_color_format: out_cf
+        output_bit_depth: out_bd
+        image_offset: img_off
+        image_byte_count: img_len
+        alpha_offset: alpha_off
+        alpha_byte_count: alpha_len
+        primary_plane
+        side_data: move side_data
+    }
+}
+
+/// Parses and validates a JPEG XR container (`49 49 BC 01`) or bare `"WMPHOTO\0"` codestream header.
+pub fn jxr_probe(bytes: [u8], limits: media.core.Limits) -> JxrInfo fails { media.core.Error } {
+    let n = bytes.len()
+    media.core.check_byte_limit(n, limits.max_packet_bytes)?
+    if n < 4 {
+        if !bytes.is_empty() && !img_starts_with(JXR_MAGIC, 0, bytes) && !img_starts_with(JXR_GDI_SIG, 0, bytes) {
+            fail .Malformed
+        }
+        fail .Truncated
+    }
+    if img_starts_with(bytes, 0, JXR_GDI_SIG) {
+        if n > std.u32.MAX.to_u64() { fail .LimitExceeded }
+        return jxr_parse_codestream_header(bytes, limits, false, 0, .Unknown, 0, n.to_u32(), 0, 0, [])?
+    }
+    if n < 8 && img_starts_with(JXR_GDI_SIG, 0, bytes) {
+        fail .Truncated
+    }
+    if !img_starts_with(bytes, 0, JXR_MAGIC) {
+        fail .Malformed
+    }
+    if n < 8 {
+        fail .Truncated
+    }
+    let first_ifd = std.bytes.load_u32_le(bytes, 4).to_u64()
+    if first_ifd < 8 {
+        fail .Malformed
+    }
+    let visited: Vec<u64> = []
+    let ifd_off = first_ifd
+    let pf_code: u8 = 0
+    let pf_fmt: media.core.PixelFormat = .Unknown
+    let ifd_w: u32 = 0
+    let ifd_h: u32 = 0
+    let ifd_orient: u8 = 0
+    let img_off: u32 = 0
+    let img_len: u32 = 0
+    let alpha_off: u32 = 0
+    let alpha_len: u32 = 0
+    let has_img = false
+    let side_data: Vec<media.core.SideData> = []
+    let sd_total: u64 = 0
+    let depth: u32 = 0
+
+    while ifd_off != 0 {
+        if depth >= limits.max_depth {
+            fail .LimitExceeded
+        }
+        depth += 1
+        for prev in visited {
+            if prev == ifd_off {
+                fail .Malformed
+            }
+        }
+        visited.push(ifd_off)
+        img_check_slice(n, ifd_off, 2)?
+        let count = std.bytes.load_u16_le(bytes, ifd_off).to_u64()
+        if count > limits.max_index_entries || count > 4_096 {
+            fail .LimitExceeded
+        }
+        let entries_bytes = img_mul_u64(count, 12)?
+        let next_ptr_off = img_add_u64(ifd_off + 2, entries_bytes)?
+        img_check_slice(n, next_ptr_off, 4)?
+
+        if depth == 1 {
+            for i in 0u64..count {
+                let ea = ifd_off + 2 + i * 12
+                let tag = std.bytes.load_u16_le(bytes, ea)
+                let ftype = std.bytes.load_u16_le(bytes, ea + 2)
+                let fcnt = std.bytes.load_u32_le(bytes, ea + 4)
+                let val = std.bytes.load_u32_le(bytes, ea + 8)
+                if tag == JXR_TAG_PIXEL_FORMAT {
+                    if ftype != 1 || fcnt != 16 { fail .Malformed }
+                    let goff = val.to_u64()
+                    img_check_slice(n, goff, 16)?
+                    if img_starts_with(bytes, goff, JXR_GUID_PREFIX) {
+                        pf_code = bytes[goff + 15]
+                        pf_fmt = jxr_map_guid_code(pf_code)
+                    }
+                } else if tag == JXR_TAG_TRANSFORMATION {
+                    let v = jxr_ifd_value_u32(bytes, ftype, fcnt, val)?
+                    if v > 7 { fail .Malformed }
+                    ifd_orient = v.to_u8()
+                } else if tag == JXR_TAG_IMAGE_WIDTH {
+                    ifd_w = jxr_ifd_value_u32(bytes, ftype, fcnt, val)?
+                } else if tag == JXR_TAG_IMAGE_HEIGHT {
+                    ifd_h = jxr_ifd_value_u32(bytes, ftype, fcnt, val)?
+                } else if tag == JXR_TAG_IMAGE_OFFSET {
+                    img_off = jxr_ifd_value_u32(bytes, ftype, fcnt, val)?
+                    has_img = true
+                } else if tag == JXR_TAG_IMAGE_BYTE_COUNT {
+                    img_len = jxr_ifd_value_u32(bytes, ftype, fcnt, val)?
+                } else if tag == JXR_TAG_ALPHA_OFFSET {
+                    alpha_off = jxr_ifd_value_u32(bytes, ftype, fcnt, val)?
+                } else if tag == JXR_TAG_ALPHA_BYTE_COUNT {
+                    alpha_len = jxr_ifd_value_u32(bytes, ftype, fcnt, val)?
+                } else if tag == JXR_TAG_ICC && fcnt > 0 {
+                    let boff = if fcnt <= 4 { ea + 8 } else { val.to_u64() }
+                    j2k_push_side_data_slice(mut side_data, mut sd_total, .IccProfile, JXR_ICC_TAG, bytes, boff, fcnt.to_u64(), limits)?
+                } else if tag == JXR_TAG_XMP && fcnt > 0 {
+                    let boff = if fcnt <= 4 { ea + 8 } else { val.to_u64() }
+                    j2k_push_side_data_slice(mut side_data, mut sd_total, .Xmp, JXR_XMP_TAG, bytes, boff, fcnt.to_u64(), limits)?
+                } else if tag == JXR_TAG_IMAGE_TYPE || tag == JXR_TAG_IMAGE_BAND_PRESENCE || tag == JXR_TAG_ALPHA_BAND_PRESENCE {
+                    let _ = jxr_ifd_value_u32(bytes, ftype, fcnt, val)?
+                }
+            }
+        }
+        let next_ifd = std.bytes.load_u32_le(bytes, next_ptr_off).to_u64()
+        if next_ifd != 0 && next_ifd < 8 {
+            fail .Malformed
+        }
+        ifd_off = next_ifd
+    }
+
+    if !has_img || img_len == 0 {
+        fail .Malformed
+    }
+    img_check_slice(n, img_off.to_u64(), img_len.to_u64())?
+    if alpha_len > 0 {
+        img_check_slice(n, alpha_off.to_u64(), alpha_len.to_u64())?
+    }
+    if ifd_w > 0 && ifd_h > 0 {
+        let _ = limits.check_dimensions(ifd_w, ifd_h)?
+    }
+    let cs = bytes[img_off.to_u64()..(img_off.to_u64() + img_len.to_u64())]
+    let info = jxr_parse_codestream_header(
+        cs, limits, true, pf_code, pf_fmt, img_off, img_len, alpha_off, alpha_len, move side_data,
+    )?
+    if ifd_w > 0 && ifd_w != info.width { fail .Malformed }
+    if ifd_h > 0 && ifd_h != info.height { fail .Malformed }
+    if ifd_orient != 0 {
+        info.orientation = ifd_orient
+    }
+    info
+}
+
+/// Validates a JPEG XR container and codestream header and returns `Error.Unsupported`
+/// because adaptive VLC / PCT / POT tile decoding is not yet implemented.
+pub fn jxr_decode(bytes: [u8], options: DecodeOptions) -> media.core.VideoFrame fails { media.core.Error } {
+    let _ = jxr_probe(bytes, options.limits)?
+    fail .Unsupported
+}

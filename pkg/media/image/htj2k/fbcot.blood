@@ -1,0 +1,960 @@
+/// ISO/IEC 15444-15 (ITU-T T.814) High-Throughput JPEG 2000 (HTJ2K) FBCOT Tier-1 block coder.
+///
+/// Implements the HT cleanup coding pass (forward `MagSgn`, forward `MEL`, backward `VLC` with
+/// spec-mandated byte stuffing/unstuffing, `CxtVLC` Annex C lookup, `UVLC` initial and
+/// non-initial pair decoding/encoding, and `EMBs` `e_k`/`e_1`). Multi-pass HT sets
+/// (`SigProp` / `MagRef`, `num_passes > 1`) return `Error.Unsupported`.
+namespace media.image
+
+priv const HTJ2K_MAX_SCUP: u64 = 4_079
+
+priv fn htj2k_bit_len_u32(v: u32) -> u32 {
+    if v == 0 { 0 } else { 32 - v.leading_zeros() }
+}
+
+priv fn htj2k_popcount4(v: u8) -> u32 {
+    let x = v & 0x0F
+    ((x & 1) + ((x >> 1) & 1) + ((x >> 2) & 1) + ((x >> 3) & 1)).to_u32()
+}
+
+/// Forward LSB-first `MagSgn` reader with `0xFF` MSB bit-unstuffing (ISO/IEC 15444-15 §7.3.3).
+@derive(Copy, Eq)
+priv struct Htj2kMsReader {
+    priv pos: u64
+    priv end: u64
+    priv buf: u64
+    priv bits: u32
+    priv prev_ff: bool
+}
+
+priv fn htj2k_ms_reader_new(end: u64) -> Htj2kMsReader {
+    Htj2kMsReader { pos: 0, end, buf: 0, bits: 0, prev_ff: false }
+}
+
+priv fn htj2k_ms_read(mut r: Htj2kMsReader, data: [u8], count: u32) -> u32 {
+    if count == 0 {
+        return 0
+    }
+    while r.bits < count {
+        let nb: u32 = if r.prev_ff { 7 } else { 8 }
+        let mask: u64 = (1u64 << nb.to_u64()) - 1
+        if r.pos < r.end {
+            let b = data[r.pos]
+            r.pos += 1
+            r.buf = r.buf | ((b.to_u64() & mask) << r.bits.to_u64())
+            r.bits += nb
+            r.prev_ff = b == 0xFF
+        } else {
+            // Past end of MagSgn segment, reader behaves as infinite 1-bits (ISO/IEC 15444-15 §7.3.3).
+            r.buf = r.buf | (mask << r.bits.to_u64())
+            r.bits += nb
+            r.prev_ff = false
+        }
+    }
+    let mask: u64 = if count >= 32 { 0xFFFF_FFFF } else { (1u64 << count.to_u64()) - 1 }
+    let out = (r.buf & mask).to_u32()
+    r.buf = r.buf >> count.to_u64()
+    r.bits -= count
+    out
+}
+
+/// Backward LSB-first `VLC` reader with `0xFF 0x90..0xFF` avoidance unstuffing (§7.3.4).
+@derive(Copy, Eq)
+priv struct Htj2kVlcReader {
+    priv idx: u64
+    priv rem: u64
+    priv buf: u64
+    priv bits: u32
+    priv unstuff: bool
+}
+
+priv fn htj2k_vlc_reader_new(data: [u8], lcup: u64, scup: u64) -> Htj2kVlcReader {
+    let d = data[lcup - 2]
+    let hi = (d >> 4) & 0x0F
+    let init_bits: u32 = if (hi & 0x07) == 0x07 { 3 } else { 4 }
+    let init_mask: u8 = (1u8 << init_bits.to_u8()) - 1
+    Htj2kVlcReader {
+        idx: lcup - 2
+        rem: scup - 2
+        buf: (hi & init_mask).to_u64()
+        bits: init_bits
+        unstuff: (d | 0x0F) > 0x8F
+    }
+}
+
+priv fn htj2k_vlc_refill(mut r: Htj2kVlcReader, data: [u8], need: u32) {
+    while r.bits < need {
+        if r.rem > 0 {
+            r.idx -= 1
+            r.rem -= 1
+            let b = data[r.idx]
+            let nb: u32 = if r.unstuff && (b & 0x7F) == 0x7F { 7 } else { 8 }
+            let mask: u64 = (1u64 << nb.to_u64()) - 1
+            r.buf = r.buf | ((b.to_u64() & mask) << r.bits.to_u64())
+            r.bits += nb
+            r.unstuff = b > 0x8F
+        } else {
+            r.bits += 8
+            r.unstuff = false
+        }
+    }
+}
+
+priv fn htj2k_vlc_peek(mut r: Htj2kVlcReader, data: [u8], need: u32) -> u32 {
+    htj2k_vlc_refill(mut r, data, need)
+    let mask: u64 = if need >= 32 { 0xFFFF_FFFF } else { (1u64 << need.to_u64()) - 1 }
+    (r.buf & mask).to_u32()
+}
+
+priv fn htj2k_vlc_drop(mut r: Htj2kVlcReader, count: u32) {
+    r.buf = r.buf >> count.to_u64()
+    r.bits -= count
+}
+
+/// Forward MSB-first `MEL` adaptive run-length reader (§7.3.4).
+@derive(Copy, Eq)
+priv struct Htj2kMelReader {
+    priv pos: u64
+    priv end: u64
+    priv scup_lo_pos: u64
+    priv buf: u32
+    priv bits: u32
+    priv prev_ff: bool
+    priv k: u8
+    priv run: u32
+    priv has_one: bool
+}
+
+priv fn htj2k_mel_reader_new(lcup: u64, scup: u64) -> Htj2kMelReader {
+    Htj2kMelReader {
+        pos: lcup - scup
+        end: lcup - 1
+        scup_lo_pos: lcup - 2
+        buf: 0
+        bits: 0
+        prev_ff: false
+        k: 0
+        run: 0
+        has_one: false
+    }
+}
+
+priv fn htj2k_mel_read_bit(mut r: Htj2kMelReader, data: [u8]) -> u32 {
+    if r.bits == 0 {
+        let nb: u32 = if r.prev_ff { 7 } else { 8 }
+        if r.pos < r.end {
+            let raw = data[r.pos]
+            let b = if r.pos == r.scup_lo_pos { raw & 0xF0 } else { raw }
+            r.pos += 1
+            let mask: u8 = if r.prev_ff { 0x7F } else { 0xFF }
+            r.buf = (b & mask).to_u32()
+            r.bits = nb
+            r.prev_ff = b == 0xFF
+        } else {
+            r.buf = 0xFF
+            r.bits = nb
+            r.prev_ff = false
+        }
+    }
+    r.bits -= 1
+    (r.buf >> r.bits) & 1
+}
+
+priv fn htj2k_mel_get_event(mut r: Htj2kMelReader, data: [u8]) -> u8 {
+    if r.run > 0 {
+        r.run -= 1
+        return 0
+    }
+    if r.has_one {
+        r.has_one = false
+        return 1
+    }
+    let eval = HTJ2K_MEL_E[r.k.to_u64()].to_u32()
+    let bit = htj2k_mel_read_bit(mut r, data)
+    if bit != 0 {
+        if r.k < 12 { r.k += 1 }
+        let len = 1u32 << eval
+        r.run = len - 1
+        r.has_one = false
+        0
+    } else {
+        let rem: u32 = 0
+        for _ in 0u32..eval {
+            rem = (rem << 1) | htj2k_mel_read_bit(mut r, data)
+        }
+        if r.k > 0 { r.k -= 1 }
+        if rem == 0 {
+            1
+        } else {
+            r.run = rem - 1
+            r.has_one = true
+            0
+        }
+    }
+}
+
+priv fn htj2k_decode_uvlc_init(mut vlc: Htj2kVlcReader, data: [u8], mode: u8) -> (u32, u32) {
+    if mode == 0 {
+        return (1, 1)
+    }
+    let w = htj2k_vlc_peek(mut vlc, data, 16)
+    let consumed: u32 = 0
+    if mode <= 2 {
+        let d = HTJ2K_UVLC_DEC[(w & 7).to_u64()].to_u32()
+        let plen = d & 3
+        let slen = (d >> 2) & 7
+        let pfx = d >> 5
+        let sfx = (w >> plen) & ((1u32 << slen) - 1)
+        consumed = plen + slen
+        htj2k_vlc_drop(mut vlc, consumed)
+        let u_val = pfx + sfx + 1
+        if mode == 1 { (u_val, 1) } else { (1, u_val) }
+    } else if mode == 3 {
+        let d1 = HTJ2K_UVLC_DEC[(w & 7).to_u64()].to_u32()
+        let p1 = d1 & 3
+        let cur = w >> p1
+        consumed = p1
+        if p1 > 2 {
+            let u1 = (cur & 1) + 2
+            cur = cur >> 1
+            consumed += 1
+            let s1 = (d1 >> 2) & 7
+            let u0 = (d1 >> 5) + (cur & ((1u32 << s1) - 1)) + 1
+            consumed += s1
+            htj2k_vlc_drop(mut vlc, consumed)
+            (u0, u1)
+        } else {
+            let d2 = HTJ2K_UVLC_DEC[(cur & 7).to_u64()].to_u32()
+            let p2 = d2 & 3
+            cur = cur >> p2
+            consumed += p2
+            let s1 = (d1 >> 2) & 7
+            let u0 = (d1 >> 5) + (cur & ((1u32 << s1) - 1)) + 1
+            cur = cur >> s1
+            consumed += s1
+            let s2 = (d2 >> 2) & 7
+            let u1 = (d2 >> 5) + (cur & ((1u32 << s2) - 1)) + 1
+            consumed += s2
+            htj2k_vlc_drop(mut vlc, consumed)
+            (u0, u1)
+        }
+    } else {
+        // mode == 4: both u_0 > 2 and u_1 > 2; encode (u_0 - 2) and (u_1 - 2).
+        let d1 = HTJ2K_UVLC_DEC[(w & 7).to_u64()].to_u32()
+        let p1 = d1 & 3
+        let cur = w >> p1
+        consumed = p1
+        let d2 = HTJ2K_UVLC_DEC[(cur & 7).to_u64()].to_u32()
+        let p2 = d2 & 3
+        cur = cur >> p2
+        consumed += p2
+        let s1 = (d1 >> 2) & 7
+        let u0 = (d1 >> 5) + (cur & ((1u32 << s1) - 1)) + 3
+        cur = cur >> s1
+        consumed += s1
+        let s2 = (d2 >> 2) & 7
+        let u1 = (d2 >> 5) + (cur & ((1u32 << s2) - 1)) + 3
+        consumed += s2
+        htj2k_vlc_drop(mut vlc, consumed)
+        (u0, u1)
+    }
+}
+
+priv fn htj2k_decode_uvlc_noninit(mut vlc: Htj2kVlcReader, data: [u8], mode: u8) -> (u32, u32) {
+    if mode == 0 {
+        return (1, 1)
+    }
+    let w = htj2k_vlc_peek(mut vlc, data, 16)
+    if mode <= 2 {
+        let d = HTJ2K_UVLC_DEC[(w & 7).to_u64()].to_u32()
+        let plen = d & 3
+        let slen = (d >> 2) & 7
+        let u_val = (d >> 5) + ((w >> plen) & ((1u32 << slen) - 1)) + 1
+        htj2k_vlc_drop(mut vlc, plen + slen)
+        if mode == 1 { (u_val, 1) } else { (1, u_val) }
+    } else {
+        let d1 = HTJ2K_UVLC_DEC[(w & 7).to_u64()].to_u32()
+        let p1 = d1 & 3
+        let cur = w >> p1
+        let d2 = HTJ2K_UVLC_DEC[(cur & 7).to_u64()].to_u32()
+        let p2 = d2 & 3
+        cur = cur >> p2
+        let s1 = (d1 >> 2) & 7
+        let u0 = (d1 >> 5) + (cur & ((1u32 << s1) - 1)) + 1
+        cur = cur >> s1
+        let s2 = (d2 >> 2) & 7
+        let u1 = (d2 >> 5) + (cur & ((1u32 << s2) - 1)) + 1
+        htj2k_vlc_drop(mut vlc, p1 + p2 + s1 + s2)
+        (u0, u1)
+    }
+}
+
+priv struct Htj2kT1Decoded {
+    priv mag: Vec<u32>
+    priv sign: Vec<u8>
+    priv p_shift: u8
+}
+
+/// Decodes a single-cleanup-pass HTJ2K code-block (`num_passes == 1`) into magnitude/sign arrays.
+priv fn htj2k_t1_decode_cblk(
+    cw: u64,
+    ch: u64,
+    mb: u8,
+    zbp: u32,
+    num_passes: u32,
+    data: [u8],
+) -> Htj2kT1Decoded fails { media.core.Error } {
+    if cw == 0 || ch == 0 || cw > 1_024 || ch > 1_024 || cw * ch > 4_096 {
+        fail .Malformed
+    }
+    let total = cw * ch
+    if num_passes == 0 {
+        return Htj2kT1Decoded { mag: j2k_zeros_u32(total), sign: j2k_zeros_u8(total), p_shift: 0 }
+    }
+    if num_passes != 1 {
+        fail .Unsupported
+    }
+    if mb == 0 || mb > 31 {
+        fail .Malformed
+    }
+    let lcup = data.len()
+    if lcup < 2 {
+        fail .Truncated
+    }
+    let scup = (data[lcup - 1].to_u64() << 4) | (data[lcup - 2] & 0x0F).to_u64()
+    if scup < 2 || scup > lcup || scup > HTJ2K_MAX_SCUP {
+        fail .Malformed
+    }
+    let mb_u32 = mb.to_u32()
+    if zbp >= mb_u32 {
+        // Code-block has more missing MSBs than magnitude bits; leave zeroed.
+        return Htj2kT1Decoded { mag: j2k_zeros_u32(total), sign: j2k_zeros_u8(total), p_shift: 0 }
+    }
+    let p_shift = (mb_u32 - 1 - zbp).to_u8()
+    let max_u = zbp + 1
+    if max_u > 31 {
+        fail .Malformed
+    }
+
+    let ms = htj2k_ms_reader_new(lcup - scup)
+    let vlc = htj2k_vlc_reader_new(data, lcup, scup)
+    let mel = htj2k_mel_reader_new(lcup, scup)
+
+    let mag = j2k_zeros_u32(total)
+    let sign = j2k_zeros_u8(total)
+    let qw = (cw + 1) >> 1
+    let qh = (ch + 1) >> 1
+    let line_len = qw * 2 + 4
+    let e_line = j2k_zeros_u8(line_len)
+    let s_line = j2k_zeros_u8(line_len)
+
+    for qy in 0u64..qh {
+        let next_e = j2k_zeros_u8(line_len)
+        let next_s = j2k_zeros_u8(line_len)
+        let prev_rho: u8 = 0
+        let qx0: u64 = 0
+        while qx0 < qw {
+            let qinf0: u16 = 0
+            let qinf1: u16 = 0
+            let rho0: u8 = 0
+            let rho1: u8 = 0
+
+            // Quad 0
+            let cxt0: u64 = if qy == 0 {
+                ((prev_rho & 1) | ((prev_rho >> 1) & 7)).to_u64()
+            } else {
+                let bx = qx0 * 2 + 1
+                let c_nw = s_line[bx - 1] | s_line[bx]
+                let c_w = ((prev_rho >> 2) & 1) | ((prev_rho >> 3) & 1)
+                let c_ne = s_line[bx + 1] | s_line[bx + 2]
+                (c_nw | (c_w << 1) | (c_ne << 2)).to_u64()
+            }
+            let decode0 = if cxt0 == 0 { htj2k_mel_get_event(mut mel, data) != 0 } else { true }
+            if decode0 {
+                let vbits = htj2k_vlc_peek(mut vlc, data, 7).to_u64()
+                qinf0 = if qy == 0 { HTJ2K_VLC_TBL0[(cxt0 << 7) | vbits] } else { HTJ2K_VLC_TBL1[(cxt0 << 7) | vbits] }
+                htj2k_vlc_drop(mut vlc, (qinf0 & 7).to_u32())
+                rho0 = ((qinf0 >> 4) & 0x0F).to_u8()
+            }
+            prev_rho = rho0
+
+            // Quad 1 (only when present in this code-block)
+            let has_q1 = qx0 + 1 < qw
+            if has_q1 {
+                let qx1 = qx0 + 1
+                let cxt1: u64 = if qy == 0 {
+                    ((prev_rho & 1) | ((prev_rho >> 1) & 7)).to_u64()
+                } else {
+                    let bx = qx1 * 2 + 1
+                    let c_nw = s_line[bx - 1] | s_line[bx]
+                    let c_w = ((prev_rho >> 2) & 1) | ((prev_rho >> 3) & 1)
+                    let c_ne = s_line[bx + 1] | s_line[bx + 2]
+                    (c_nw | (c_w << 1) | (c_ne << 2)).to_u64()
+                }
+                let decode1 = if cxt1 == 0 { htj2k_mel_get_event(mut mel, data) != 0 } else { true }
+                if decode1 {
+                    let vbits = htj2k_vlc_peek(mut vlc, data, 7).to_u64()
+                    qinf1 = if qy == 0 { HTJ2K_VLC_TBL0[(cxt1 << 7) | vbits] } else { HTJ2K_VLC_TBL1[(cxt1 << 7) | vbits] }
+                    htj2k_vlc_drop(mut vlc, (qinf1 & 7).to_u32())
+                    rho1 = ((qinf1 >> 4) & 0x0F).to_u8()
+                }
+                prev_rho = rho1
+            }
+
+            let uo0 = ((qinf0 >> 3) & 1).to_u8()
+            let uo1 = ((qinf1 >> 3) & 1).to_u8()
+            let mode = uo0 | (uo1 << 1)
+            let u_pair = if qy == 0 {
+                let eff_mode = if mode == 3 && htj2k_mel_get_event(mut mel, data) != 0 { 4u8 } else { mode }
+                htj2k_decode_uvlc_init(mut vlc, data, eff_mode)
+            } else {
+                let base_u = htj2k_decode_uvlc_noninit(mut vlc, data, mode)
+                let a0 = base_u.0
+                let a1 = base_u.1
+                if rho0 != 0 && (rho0 & (rho0 - 1)) != 0 {
+                    let bx = qx0 * 2 + 1
+                    let em = htj2k_max4_u8(e_line[bx - 1], e_line[bx], e_line[bx + 1], e_line[bx + 2]).to_u32()
+                    if em > 2 { a0 += em - 2 }
+                }
+                if has_q1 && rho1 != 0 && (rho1 & (rho1 - 1)) != 0 {
+                    let bx = (qx0 + 1) * 2 + 1
+                    let em = htj2k_max4_u8(e_line[bx - 1], e_line[bx], e_line[bx + 1], e_line[bx + 2]).to_u32()
+                    if em > 2 { a1 += em - 2 }
+                }
+                (a0, a1)
+            }
+            if u_pair.0 > max_u || (has_q1 && u_pair.1 > max_u) {
+                fail .Malformed
+            }
+
+            // Decode MagSgn for quad 0 and optional quad 1.
+            htj2k_decode_quad_ms(mut ms, data, qx0, qy, cw, ch, qinf0, u_pair.0, mut mag, mut sign, mut next_e, mut next_s)
+            if has_q1 {
+                htj2k_decode_quad_ms(mut ms, data, qx0 + 1, qy, cw, ch, qinf1, u_pair.1, mut mag, mut sign, mut next_e, mut next_s)
+            }
+            qx0 += 2
+        }
+        e_line = move next_e
+        s_line = move next_s
+    }
+    Htj2kT1Decoded { mag: move mag, sign: move sign, p_shift }
+}
+
+priv fn htj2k_max4_u8(a: u8, b: u8, c: u8, d: u8) -> u8 {
+    let m1 = if a > b { a } else { b }
+    let m2 = if c > d { c } else { d }
+    if m1 > m2 { m1 } else { m2 }
+}
+
+priv fn htj2k_decode_quad_ms(
+    mut ms: Htj2kMsReader,
+    data: [u8],
+    qx: u64,
+    qy: u64,
+    cw: u64,
+    ch: u64,
+    qinf: u16,
+    u_q: u32,
+    mut mag: Vec<u32>,
+    mut sign: Vec<u8>,
+    mut next_e: Vec<u8>,
+    mut next_s: Vec<u8>,
+) {
+    let rho = ((qinf >> 4) & 0x0F).to_u32()
+    if rho == 0 {
+        return
+    }
+    let e1_mask = ((qinf >> 8) & 0x0F).to_u32()
+    let ek_mask = ((qinf >> 12) & 0x0F).to_u32()
+    let bx = qx * 2 + 1
+    let xs: [u64; 4] = [qx * 2, qx * 2, qx * 2 + 1, qx * 2 + 1]
+    let ys: [u64; 4] = [qy * 2, qy * 2 + 1, qy * 2, qy * 2 + 1]
+    for i in 0u32..4u32 {
+        if ((rho >> i) & 1) == 0 {
+            continue
+        }
+        let ek = (ek_mask >> i) & 1
+        let e1 = (e1_mask >> i) & 1
+        let m_n = if u_q > ek { u_q - ek } else { 0 }
+        let raw = htj2k_ms_read(mut ms, data, m_n)
+        let v_n = raw | (e1 << m_n)
+        let s = (v_n & 1).to_u8()
+        let mu = (v_n >> 1) + 1
+        let e_n = (htj2k_bit_len_u32(v_n >> 1) + 1).to_u8()
+        let x = xs[i.to_u64()]
+        let y = ys[i.to_u64()]
+        if x < cw && y < ch {
+            let idx = y * cw + x
+            mag[idx] = mu
+            sign[idx] = s
+        }
+        if i == 1 {
+            next_e[bx] = e_n
+            next_s[bx] = 1
+        } else if i == 3 {
+            next_e[bx + 1] = e_n
+            next_s[bx + 1] = 1
+        }
+    }
+}
+
+/// Forward encoder lookup tables built from `HTJ2K_VLC_TBL0` and `HTJ2K_VLC_TBL1`.
+/// Entry packs `(cw: 7) | (clen: 3 << 7) | (ek: 4 << 10) | (valid: 1 << 14)`.
+priv struct Htj2kEncTables {
+    priv t0: Vec<u16>
+    priv t1: Vec<u16>
+}
+
+priv fn htj2k_build_one_enc_table(tbl: [u16]) -> Vec<u16> {
+    let out = j2k_zeros_u16(2_048)
+    let best_cost: Vec<i32> = Vec.with_capacity(2_048)
+    for _ in 0u64..2_048 { best_cost.push(999) }
+    for cxt in 0u64..8u64 {
+        for w in 0u64..128u64 {
+            let v = tbl[(cxt << 7) | w]
+            let clen = v & 7
+            if clen == 0 { continue }
+            let cw_mask = (1u64 << clen.to_u64()) - 1
+            if (w & cw_mask) != w { continue }
+            let uoff = (v >> 3) & 1
+            let rho = ((v >> 4) & 0x0F).to_u64()
+            let e1 = ((v >> 8) & 0x0F).to_u8()
+            let ek = ((v >> 12) & 0x0F).to_u8()
+            let packed = w.to_u16() | (clen << 7) | (ek.to_u16() << 10) | (1u16 << 14)
+            let cost = clen.to_i32() - htj2k_popcount4(ek).to_i32()
+            if uoff == 0 {
+                let idx = (cxt << 8) | (rho << 4)
+                if cost < best_cost[idx] {
+                    best_cost[idx] = cost
+                    out[idx] = packed
+                }
+            } else {
+                for eps in 1u8..16u8 {
+                    if (eps & rho.to_u8()) == eps && (eps & ek) == e1 {
+                        let idx = (cxt << 8) | (rho << 4) | eps.to_u64()
+                        if cost < best_cost[idx] {
+                            best_cost[idx] = cost
+                            out[idx] = packed
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn htj2k_build_enc_tables() -> Htj2kEncTables {
+    Htj2kEncTables {
+        t0: htj2k_build_one_enc_table(HTJ2K_VLC_TBL0)
+        t1: htj2k_build_one_enc_table(HTJ2K_VLC_TBL1)
+    }
+}
+
+priv struct Htj2kMsWriter {
+    priv bytes: std.bytes.Bytes
+    priv buf: u64
+    priv bits: u32
+    priv max_bits: u32
+}
+
+priv fn htj2k_ms_put(mut w: Htj2kMsWriter, val: u32, count: u32) {
+    if count == 0 { return }
+    let mask: u64 = if count >= 32 { 0xFFFF_FFFF } else { (1u64 << count.to_u64()) - 1 }
+    w.buf = w.buf | ((val.to_u64() & mask) << w.bits.to_u64())
+    w.bits += count
+    while w.bits >= w.max_bits {
+        let bm: u64 = (1u64 << w.max_bits.to_u64()) - 1
+        let b = (w.buf & bm).to_u8()
+        w.bytes.push_byte(b)
+        w.buf = w.buf >> w.max_bits.to_u64()
+        w.bits -= w.max_bits
+        w.max_bits = if b == 0xFF { 7 } else { 8 }
+    }
+}
+
+priv struct Htj2kMelWriter {
+    priv bytes: std.bytes.Bytes
+    priv tmp: u8
+    priv rem: u8
+    priv k: u8
+    priv run: u32
+}
+
+priv fn htj2k_mel_emit_bit(mut w: Htj2kMelWriter, bit: u8) {
+    w.tmp = (w.tmp << 1) | (bit & 1)
+    w.rem -= 1
+    if w.rem == 0 {
+        w.bytes.push_byte(w.tmp)
+        w.rem = if w.tmp == 0xFF { 7 } else { 8 }
+        w.tmp = 0
+    }
+}
+
+priv fn htj2k_mel_encode(mut w: Htj2kMelWriter, event: u8) {
+    let eval = HTJ2K_MEL_E[w.k.to_u64()].to_u32()
+    if event == 0 {
+        w.run += 1
+        if w.run >= (1u32 << eval) {
+            htj2k_mel_emit_bit(mut w, 1)
+            w.run = 0
+            if w.k < 12 { w.k += 1 }
+        }
+    } else {
+        htj2k_mel_emit_bit(mut w, 0)
+        let i = eval
+        while i > 0 {
+            i -= 1
+            htj2k_mel_emit_bit(mut w, ((w.run >> i) & 1).to_u8())
+        }
+        w.run = 0
+        if w.k > 0 { w.k -= 1 }
+    }
+}
+
+priv struct Htj2kVlcWriter {
+    priv bytes: Vec<u8>
+    priv tmp: u64
+    priv bits: u32
+    priv last: u8
+}
+
+priv fn htj2k_vlc_put(mut w: Htj2kVlcWriter, val: u32, count: u32) {
+    if count == 0 { return }
+    let mask: u64 = (1u64 << count.to_u64()) - 1
+    w.tmp = w.tmp | ((val.to_u64() & mask) << w.bits.to_u64())
+    w.bits += count
+    while w.bits >= 8 {
+        let b = (w.tmp & 0xFF).to_u8()
+        if w.last > 0x8F && (b & 0x7F) == 0x7F {
+            w.bytes.push(0x7F)
+            w.tmp = w.tmp >> 7
+            w.bits -= 7
+            w.last = 0x7F
+        } else {
+            w.bytes.push(b)
+            w.tmp = w.tmp >> 8
+            w.bits -= 8
+            w.last = b
+        }
+    }
+}
+
+priv fn htj2k_uvlc_split(u: u32) -> (u32, u32, u32, u32) fails { media.core.Error } {
+    if u == 0 {
+        (0, 0, 0, 0)
+    } else if u == 1 {
+        (1, 1, 0, 0)
+    } else if u == 2 {
+        (2, 2, 0, 0)
+    } else if u <= 4 {
+        (4, 3, u - 3, 1)
+    } else if u <= 36 {
+        (0, 3, u - 5, 5)
+    } else {
+        fail .LimitExceeded
+    }
+}
+
+priv fn htj2k_sample_info(v: i32) -> (u8, u32, u8) {
+    if v == 0 {
+        return (0, 0, 0)
+    }
+    let s: u32 = if v < 0 { 1 } else { 0 }
+    let m: u32 = if v < 0 { (-v.to_i64()).to_u32() } else { v.to_u32() }
+    let mu_m1 = m - 1
+    let vn = (mu_m1 << 1) | s
+    let e_n = (htj2k_bit_len_u32(mu_m1) + 1).to_u8()
+    (1, vn, e_n)
+}
+
+@derive(Copy, Eq)
+priv struct Htj2kQuadEnc {
+    priv cxt: u64
+    priv rho: u8
+    priv u: u32
+    priv u_q: u32
+    priv uoff: u8
+    priv eps: u8
+    priv ek: u8
+    priv vn0: u32
+    priv vn1: u32
+    priv vn2: u32
+    priv vn3: u32
+}
+
+priv fn htj2k_quad_enc_empty() -> Htj2kQuadEnc {
+    Htj2kQuadEnc { cxt: 0, rho: 0, u: 0, u_q: 0, uoff: 0, eps: 0, ek: 0, vn0: 0, vn1: 0, vn2: 0, vn3: 0 }
+}
+
+/// Encodes a single code-block losslessly using one HTJ2K cleanup pass (`p = 0`).
+priv fn htj2k_t1_encode_cblk(
+    block: [i32],
+    cw: u64,
+    ch: u64,
+    mb: u8,
+    tables: Htj2kEncTables,
+) -> J2kT1Encoded fails { media.core.Error } {
+    if cw == 0 || ch == 0 || cw > 1_024 || ch > 1_024 || cw * ch > 4_096 {
+        fail .InvalidArgument
+    }
+    if mb == 0 || mb > 31 {
+        fail .LimitExceeded
+    }
+    let any_nz = false
+    let max_abs: u32 = 0
+    for i in 0u64..(cw * ch) {
+        let v = block[i]
+        if v != 0 {
+            any_nz = true
+            let a: u32 = if v < 0 { (-v.to_i64()).to_u32() } else { v.to_u32() }
+            if a > max_abs { max_abs = a }
+        }
+    }
+    if !any_nz {
+        return J2kT1Encoded { zbp: 0, num_passes: 0, bytes: [] }
+    }
+    let max_e = htj2k_bit_len_u32(max_abs - 1) + 1
+    if max_e > mb.to_u32() {
+        fail .LimitExceeded
+    }
+
+    let ms = Htj2kMsWriter { bytes: std.bytes.Bytes.new(), buf: 0, bits: 0, max_bits: 8 }
+    let mel = Htj2kMelWriter { bytes: std.bytes.Bytes.new(), tmp: 0, rem: 8, k: 0, run: 0 }
+    let vlc = Htj2kVlcWriter { bytes: [], tmp: 0x0F, bits: 4, last: 0xFF }
+
+    let qw = (cw + 1) >> 1
+    let qh = (ch + 1) >> 1
+    let line_len = qw * 2 + 4
+    let e_line = j2k_zeros_u8(line_len)
+    let s_line = j2k_zeros_u8(line_len)
+
+    for qy in 0u64..qh {
+        let next_e = j2k_zeros_u8(line_len)
+        let next_s = j2k_zeros_u8(line_len)
+        let prev_rho: u8 = 0
+        let qx0: u64 = 0
+        while qx0 < qw {
+            let q0 = htj2k_prepare_quad(block, cw, ch, qx0, qy, prev_rho, e_line, s_line, mut next_e, mut next_s)
+            prev_rho = q0.rho
+            let has_q1 = qx0 + 1 < qw
+            let q1 = if has_q1 {
+                let t = htj2k_prepare_quad(block, cw, ch, qx0 + 1, qy, prev_rho, e_line, s_line, mut next_e, mut next_s)
+                prev_rho = t.rho
+                t
+            } else {
+                htj2k_quad_enc_empty()
+            }
+
+            let lut = if qy == 0 { tables.t0.view_of() } else { tables.t1.view_of() }
+            q0.ek = htj2k_emit_quad_vlc(q0, lut, mut mel, mut vlc)?
+            if has_q1 {
+                q1.ek = htj2k_emit_quad_vlc(q1, lut, mut mel, mut vlc)?
+            }
+
+            // UVLC for pair.
+            if qy == 0 {
+                if q0.uoff != 0 && has_q1 && q1.uoff != 0 {
+                    if q0.u > 2 && q1.u > 2 {
+                        htj2k_mel_encode(mut mel, 1)
+                        let a = htj2k_uvlc_split(q0.u - 2)?
+                        let b = htj2k_uvlc_split(q1.u - 2)?
+                        htj2k_vlc_put(mut vlc, a.0, a.1)
+                        htj2k_vlc_put(mut vlc, b.0, b.1)
+                        htj2k_vlc_put(mut vlc, a.2, a.3)
+                        htj2k_vlc_put(mut vlc, b.2, b.3)
+                    } else {
+                        htj2k_mel_encode(mut mel, 0)
+                        let a = htj2k_uvlc_split(q0.u)?
+                        if a.1 > 2 {
+                            htj2k_vlc_put(mut vlc, a.0, a.1)
+                            htj2k_vlc_put(mut vlc, q1.u - 1, 1)
+                            htj2k_vlc_put(mut vlc, a.2, a.3)
+                        } else {
+                            let b = htj2k_uvlc_split(q1.u)?
+                            htj2k_vlc_put(mut vlc, a.0, a.1)
+                            htj2k_vlc_put(mut vlc, b.0, b.1)
+                            htj2k_vlc_put(mut vlc, a.2, a.3)
+                            htj2k_vlc_put(mut vlc, b.2, b.3)
+                        }
+                    }
+                } else if q0.uoff != 0 {
+                    let a = htj2k_uvlc_split(q0.u)?
+                    htj2k_vlc_put(mut vlc, a.0, a.1)
+                    htj2k_vlc_put(mut vlc, a.2, a.3)
+                } else if has_q1 && q1.uoff != 0 {
+                    let b = htj2k_uvlc_split(q1.u)?
+                    htj2k_vlc_put(mut vlc, b.0, b.1)
+                    htj2k_vlc_put(mut vlc, b.2, b.3)
+                }
+            } else {
+                let a = htj2k_uvlc_split(if q0.uoff != 0 { q0.u } else { 0 })?
+                let b = htj2k_uvlc_split(if has_q1 && q1.uoff != 0 { q1.u } else { 0 })?
+                htj2k_vlc_put(mut vlc, a.0, a.1)
+                htj2k_vlc_put(mut vlc, b.0, b.1)
+                htj2k_vlc_put(mut vlc, a.2, a.3)
+                htj2k_vlc_put(mut vlc, b.2, b.3)
+            }
+
+            // MagSgn for pair.
+            htj2k_emit_quad_ms(q0, mut ms)
+            if has_q1 {
+                htj2k_emit_quad_ms(q1, mut ms)
+            }
+            qx0 += 2
+        }
+        e_line = move next_e
+        s_line = move next_s
+    }
+
+    // Flush MagSgn (pad remaining bits with 1s; drop any trailing 0xFF).
+    if ms.bits > 0 {
+        let pad_bits = ms.max_bits - ms.bits
+        let pad_mask: u64 = (1u64 << pad_bits.to_u64()) - 1
+        ms.buf = ms.buf | (pad_mask << ms.bits.to_u64())
+        let b = (ms.buf & ((1u64 << ms.max_bits.to_u64()) - 1)).to_u8()
+        if b != 0xFF {
+            ms.bytes.push_byte(b)
+        }
+    }
+    let ms_vec = std.bytes.Bytes.into_vec(move ms.bytes)
+    while !ms_vec.is_empty() && ms_vec[ms_vec.len() - 1] == 0xFF {
+        let _ = ms_vec.pop() ?? 0
+    }
+
+    // Flush MEL.
+    if mel.run > 0 {
+        htj2k_mel_emit_bit(mut mel, 1)
+    }
+    if mel.rem < 8 {
+        mel.bytes.push_byte(mel.tmp << mel.rem)
+    }
+    let mel_vec = std.bytes.Bytes.into_vec(move mel.bytes)
+    if !mel_vec.is_empty() && mel_vec[mel_vec.len() - 1] == 0xFF {
+        mel_vec.push(0x00)
+    }
+
+    // Flush VLC.
+    if vlc.bits > 0 {
+        let b = (vlc.tmp & 0xFF).to_u8()
+        if vlc.last > 0x8F && (b & 0x7F) == 0x7F {
+            vlc.bytes.push(0x7F)
+            vlc.bytes.push((vlc.tmp >> 7).to_u8())
+        } else {
+            vlc.bytes.push(b)
+        }
+    }
+    if vlc.bytes.is_empty() {
+        vlc.bytes.push(0x0F)
+    }
+
+    let scup = mel_vec.len() + vlc.bytes.len() + 1
+    if scup < 2 || scup > HTJ2K_MAX_SCUP {
+        fail .LimitExceeded
+    }
+    let out = std.bytes.Bytes.with_capacity(ms_vec.len() + scup)
+    out.push_bytes(ms_vec)
+    out.push_bytes(mel_vec)
+    let vi = vlc.bytes.len()
+    while vi > 0 {
+        vi -= 1
+        let b = vlc.bytes[vi]
+        if vi == 0 {
+            out.push_byte((b & 0xF0) | (scup & 0x0F).to_u8())
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(((scup >> 4) & 0xFF).to_u8())
+
+    J2kT1Encoded {
+        zbp: (mb - 1).to_u32()
+        num_passes: 1
+        bytes: std.bytes.Bytes.into_vec(move out)
+    }
+}
+
+priv fn htj2k_prepare_quad(
+    block: [i32],
+    cw: u64,
+    ch: u64,
+    qx: u64,
+    qy: u64,
+    prev_rho: u8,
+    e_line: [u8],
+    s_line: [u8],
+    mut next_e: Vec<u8>,
+    mut next_s: Vec<u8>,
+) -> Htj2kQuadEnc {
+    let x0 = qx * 2
+    let y0 = qy * 2
+    let s0 = htj2k_sample_info(if x0 < cw && y0 < ch { block[y0 * cw + x0] } else { 0 })
+    let s1 = htj2k_sample_info(if x0 < cw && y0 + 1 < ch { block[(y0 + 1) * cw + x0] } else { 0 })
+    let s2 = htj2k_sample_info(if x0 + 1 < cw && y0 < ch { block[y0 * cw + (x0 + 1)] } else { 0 })
+    let s3 = htj2k_sample_info(if x0 + 1 < cw && y0 + 1 < ch { block[(y0 + 1) * cw + (x0 + 1)] } else { 0 })
+    let rho = s0.0 | (s1.0 << 1) | (s2.0 << 2) | (s3.0 << 3)
+    let bx = qx * 2 + 1
+    let (cxt, kappa): (u64, u32) = if qy == 0 {
+        (((prev_rho & 1) | ((prev_rho >> 1) & 7)).to_u64(), 1)
+    } else {
+        let c_nw = s_line[bx - 1] | s_line[bx]
+        let c_w = ((prev_rho >> 2) & 1) | ((prev_rho >> 3) & 1)
+        let c_ne = s_line[bx + 1] | s_line[bx + 2]
+        let c = (c_nw | (c_w << 1) | (c_ne << 2)).to_u64()
+        let kap: u32 = if rho != 0 && (rho & (rho - 1)) != 0 {
+            let em = htj2k_max4_u8(e_line[bx - 1], e_line[bx], e_line[bx + 1], e_line[bx + 2]).to_u32()
+            if em > 1 { em - 1 } else { 1 }
+        } else {
+            1
+        }
+        (c, kap)
+    }
+    let emax = htj2k_max4_u8(s0.2, s1.2, s2.2, s3.2).to_u32()
+    let u: u32 = if emax > kappa { emax - kappa } else { 0 }
+    let u_q = kappa + u
+    let uoff: u8 = if u > 0 { 1 } else { 0 }
+    let eps: u8 = if uoff != 0 {
+        (if s0.2.to_u32() == u_q { 1u8 } else { 0 })
+            | (if s1.2.to_u32() == u_q { 2u8 } else { 0 })
+            | (if s2.2.to_u32() == u_q { 4u8 } else { 0 })
+            | (if s3.2.to_u32() == u_q { 8u8 } else { 0 })
+    } else {
+        0
+    }
+    next_e[bx] = s1.2
+    next_e[bx + 1] = s3.2
+    next_s[bx] = s1.0
+    next_s[bx + 1] = s3.0
+    Htj2kQuadEnc { cxt, rho, u, u_q, uoff, eps, ek: 0, vn0: s0.1, vn1: s1.1, vn2: s2.1, vn3: s3.1 }
+}
+
+priv fn htj2k_emit_quad_vlc(
+    q: Htj2kQuadEnc,
+    lut: [u16],
+    mut mel: Htj2kMelWriter,
+    mut vlc: Htj2kVlcWriter,
+) -> u8 fails { media.core.Error } {
+    if q.cxt == 0 {
+        htj2k_mel_encode(mut mel, if q.rho != 0 { 1 } else { 0 })
+        if q.rho == 0 {
+            return 0
+        }
+    }
+    let key = (q.cxt << 8) | (q.rho.to_u64() << 4) | (if q.uoff != 0 { q.eps.to_u64() } else { 0 })
+    let entry = lut[key]
+    if ((entry >> 14) & 1) == 0 {
+        fail .Malformed
+    }
+    let cw = (entry & 0x7F).to_u32()
+    let clen = ((entry >> 7) & 0x07).to_u32()
+    let ek = ((entry >> 10) & 0x0F).to_u8()
+    htj2k_vlc_put(mut vlc, cw, clen)
+    ek
+}
+
+priv fn htj2k_emit_quad_ms(q: Htj2kQuadEnc, mut ms: Htj2kMsWriter) {
+    if (q.rho & 1) != 0 { htj2k_ms_put(mut ms, q.vn0, q.u_q - (q.ek & 1).to_u32()) }
+    if (q.rho & 2) != 0 { htj2k_ms_put(mut ms, q.vn1, q.u_q - ((q.ek >> 1) & 1).to_u32()) }
+    if (q.rho & 4) != 0 { htj2k_ms_put(mut ms, q.vn2, q.u_q - ((q.ek >> 2) & 1).to_u32()) }
+    if (q.rho & 8) != 0 { htj2k_ms_put(mut ms, q.vn3, q.u_q - ((q.ek >> 3) & 1).to_u32()) }
+}

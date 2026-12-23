@@ -1,0 +1,1124 @@
+/// DVB Subtitle bitmap codec (ETSI EN 300 743).
+///
+/// Supports both PES-wrapped packets (`0x20 0x00`, segments, trailing `0xFF`) and raw
+/// segment streams (`0x0F` sync byte, as emitted by MPEG-TS/Matroska demuxers), optional
+/// composition/ancillary `page_id` filtering, `PCS` (`0x10`), `RCS` (`0x11`), `CDS` (`0x12`,
+/// 4/16/256-entry CLUTs, full-range and compact YCrCbT, plus ETSI EN 300 743 §10 default
+/// CLUTs), `ODS` (`0x13`, 2-bit `0x10`, 4-bit `0x11`, 8-bit `0x12` RLE pixel strings,
+/// `0x20`/`0x21`/`0x22` map tables, `0xF0` end-of-line, top/bottom interlace + top-field
+/// replication when `bottom_field_len == 0`, `non_modifying_colour_flag`), `DDS` (`0x14`),
+/// and `EDS` (`0x80`). `push_packet` is atomic: decoder state is committed only on success.
+namespace media.subtitle
+
+priv const DVBS_SYNC_BYTE: u8 = 0x0F
+priv const DVBS_DATA_ID: u8 = 0x20
+priv const DVBS_STREAM_ID: u8 = 0x00
+priv const DVBS_END_MARKER: u8 = 0xFF
+
+priv const DVBS_SEG_PCS: u8 = 0x10
+priv const DVBS_SEG_RCS: u8 = 0x11
+priv const DVBS_SEG_CDS: u8 = 0x12
+priv const DVBS_SEG_ODS: u8 = 0x13
+priv const DVBS_SEG_DDS: u8 = 0x14
+priv const DVBS_SEG_EDS: u8 = 0x80
+
+priv const DVBS_DEFAULT_WIDTH: u32 = 720
+priv const DVBS_DEFAULT_HEIGHT: u32 = 576
+priv const DVBS_MAX_SEGMENTS_PER_PKT: u64 = 4_096
+
+/// YCrCb-to-RGB matrix selection for DVB Subtitle CLUT conversion.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DvbSubColorMatrix {
+    /// Uses BT.601 for SD canvases (`<= 720x576`) and BT.709 for HD/UHD.
+    Auto
+    Bt601
+    Bt709
+}
+
+@derive(Copy, Eq)
+priv struct DvbSubPageRegion {
+    priv region_id: u8
+    priv x: u16
+    priv y: u16
+}
+
+@derive(Copy, Eq)
+priv struct DvbSubRegionObject {
+    priv object_id: u16
+    priv x: u16
+    priv y: u16
+}
+
+priv struct DvbSubRegion {
+    priv id: u8
+    priv version: u8
+    priv width: u32
+    priv height: u32
+    /// `1` = 2-bit, `2` = 4-bit, `3` = 8-bit.
+    priv depth: u8
+    priv clut_id: u8
+    priv pixels: Vec<u8>
+    priv objects: Vec<DvbSubRegionObject>
+}
+
+priv struct DvbSubClut {
+    priv id: u8
+    priv version: u8
+    /// Packed `[Y, Cr, Cb, T]` entries (4, 16, and 256 tables respectively).
+    priv c2: Vec<u8>
+    priv c4: Vec<u8>
+    priv c8: Vec<u8>
+}
+
+/// Stateful ETSI EN 300 743 DVB Subtitle decoder producing straight-alpha RGBA [`BitmapCue`]s.
+pub struct DvbSubDecoder {
+    priv filter_pages: bool = false
+    priv composition_page_id: u16 = 0
+    priv ancillary_page_id: u16 = 0
+    priv color_matrix: DvbSubColorMatrix = .Auto
+    priv display_width: u32 = DVBS_DEFAULT_WIDTH
+    priv display_height: u32 = DVBS_DEFAULT_HEIGHT
+    priv window_x: i32 = 0
+    priv window_y: i32 = 0
+    priv page_timeout_s: u8 = 0
+    priv page_version: u8 = 0xFF
+    priv has_pcs: bool = false
+    priv page_regions: Vec<DvbSubPageRegion> = []
+    priv regions: Vec<DvbSubRegion> = []
+    priv cluts: Vec<DvbSubClut> = []
+    priv cached_region_bytes: u64 = 0
+}
+
+/// Creates a new `DvbSubDecoder` accepting any `page_id` with automatic SD/HD matrix selection.
+pub fn DvbSubDecoder.new() -> DvbSubDecoder {
+    DvbSubDecoder {}
+}
+
+/// Creates a `DvbSubDecoder` filtered to `composition_page_id` and `ancillary_page_id`.
+pub fn DvbSubDecoder.with_pages(composition_page_id: u16, ancillary_page_id: u16) -> DvbSubDecoder {
+    DvbSubDecoder { filter_pages: true, composition_page_id, ancillary_page_id }
+}
+
+/// Creates a `DvbSubDecoder` with explicit color matrix selection.
+pub fn DvbSubDecoder.with_color_matrix(color_matrix: DvbSubColorMatrix) -> DvbSubDecoder {
+    DvbSubDecoder { color_matrix }
+}
+
+/// Resets active display-set state, regions, and CLUTs (preserving display definition and page filter).
+pub fn DvbSubDecoder.reset(mut decoder: DvbSubDecoder) {
+    decoder.has_pcs = false
+    decoder.page_version = 0xFF
+    decoder.page_regions.clear()
+    decoder.regions.clear()
+    decoder.cluts.clear()
+    decoder.cached_region_bytes = 0
+}
+
+/// Returns the active display canvas `(width, height)` in pixels.
+pub fn DvbSubDecoder.display_size(decoder: DvbSubDecoder) -> (u32, u32) {
+    (decoder.display_width, decoder.display_height)
+}
+
+priv fn dvbs_clone_state(d: DvbSubDecoder) -> DvbSubDecoder {
+    let pr: Vec<DvbSubPageRegion> = Vec.with_capacity(d.page_regions.len())
+    for e in d.page_regions { pr.push(e) }
+    let regs: Vec<DvbSubRegion> = Vec.with_capacity(d.regions.len())
+    for r in d.regions {
+        let objs: Vec<DvbSubRegionObject> = Vec.with_capacity(r.objects.len())
+        for o in r.objects { objs.push(o) }
+        regs.push(DvbSubRegion {
+            id: r.id
+            version: r.version
+            width: r.width
+            height: r.height
+            depth: r.depth
+            clut_id: r.clut_id
+            pixels: r.pixels.clone()
+            objects: move objs
+        })
+    }
+    let cs: Vec<DvbSubClut> = Vec.with_capacity(d.cluts.len())
+    for c in d.cluts {
+        cs.push(DvbSubClut {
+            id: c.id
+            version: c.version
+            c2: c.c2.clone()
+            c4: c.c4.clone()
+            c8: c.c8.clone()
+        })
+    }
+    DvbSubDecoder {
+        filter_pages: d.filter_pages
+        composition_page_id: d.composition_page_id
+        ancillary_page_id: d.ancillary_page_id
+        color_matrix: d.color_matrix
+        display_width: d.display_width
+        display_height: d.display_height
+        window_x: d.window_x
+        window_y: d.window_y
+        page_timeout_s: d.page_timeout_s
+        page_version: d.page_version
+        has_pcs: d.has_pcs
+        page_regions: move pr
+        regions: move regs
+        cluts: move cs
+        cached_region_bytes: d.cached_region_bytes
+    }
+}
+
+priv fn dvbs_select_coeffs(matrix: DvbSubColorMatrix, w: u32, h: u32) -> media.color.LumaCoeffs {
+    match matrix {
+        .Bt601 => media.color.LUMA_BT601
+        .Bt709 => media.color.LUMA_BT709
+        .Auto => if w <= 720 && h <= 576 { media.color.LUMA_BT601 } else { media.color.LUMA_BT709 }
+    }
+}
+
+priv fn dvbs_rgb_to_ycr_cb(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let rf = r.to_f64() / 255.0
+    let gf = g.to_f64() / 255.0
+    let bf = b.to_f64() / 255.0
+    let y = 16.0 + 219.0 * (0.299 * rf + 0.587 * gf + 0.114 * bf)
+    let cb = 128.0 + 224.0 * (-0.168736 * rf - 0.331264 * gf + 0.5 * bf)
+    let cr = 128.0 + 224.0 * (0.5 * rf - 0.418688 * gf - 0.081312 * bf)
+    (std.f64.round(y).to_u8(), std.f64.round(cr).to_u8(), std.f64.round(cb).to_u8())
+}
+
+priv fn dvbs_default_clut(id: u8) -> DvbSubClut {
+    // ETSI EN 300 743 §10 default 2-bit, 4-bit, and 8-bit CLUTs stored as [Y, Cr, Cb, T].
+    let c2 = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(16))
+    // 0: transparent, 1: white, 2: black, 3: 50% grey
+    let d2: [(u8, u8, u8, u8); 4] = [
+        (0, 0, 0, 255),
+        (235, 128, 128, 0),
+        (16, 128, 128, 0),
+        (126, 128, 128, 0),
+    ]
+    for i in 0u64..4u64 {
+        c2[i * 4] = d2[i].0
+        c2[i * 4 + 1] = d2[i].1
+        c2[i * 4 + 2] = d2[i].2
+        c2[i * 4 + 3] = d2[i].3
+    }
+
+    let c4 = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(64))
+    for i in 0u64..16u64 {
+        if i == 0 {
+            c4[3] = 255
+        } else {
+            let half = (i & 8) != 0
+            let lvl: u8 = if half { 127 } else { 255 }
+            let r = if (i & 1) != 0 { lvl } else { 0 }
+            let g = if (i & 2) != 0 { lvl } else { 0 }
+            let b = if (i & 4) != 0 { lvl } else { 0 }
+            let ycc = dvbs_rgb_to_ycr_cb(r, g, b)
+            c4[i * 4] = ycc.0
+            c4[i * 4 + 1] = ycc.1
+            c4[i * 4 + 2] = ycc.2
+            c4[i * 4 + 3] = 0
+        }
+    }
+
+    let c8 = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(1_024))
+    for i in 0u64..256u64 {
+        let r: u8 = 0
+        let g: u8 = 0
+        let b: u8 = 0
+        let t: u8 = 0
+        if i == 0 {
+            t = 255
+        } else if i < 16 {
+            let lvl: u8 = if (i & 8) != 0 { 127 } else { 255 }
+            r = if (i & 1) != 0 { lvl } else { 0 }
+            g = if (i & 2) != 0 { lvl } else { 0 }
+            b = if (i & 4) != 0 { lvl } else { 0 }
+            t = if (i & 8) != 0 { 128 } else { 0 }
+        } else {
+            r = ((if (i & 1) != 0 { 85u32 } else { 0 }) + (if (i & 16) != 0 { 170u32 } else { 0 })).to_u8()
+            g = ((if (i & 2) != 0 { 85u32 } else { 0 }) + (if (i & 32) != 0 { 170u32 } else { 0 })).to_u8()
+            b = ((if (i & 4) != 0 { 85u32 } else { 0 }) + (if (i & 64) != 0 { 170u32 } else { 0 })).to_u8()
+            t = if (i & 8) != 0 { 128 } else { 0 }
+        }
+        if i == 0 {
+            c8[3] = 255
+        } else {
+            let ycc = dvbs_rgb_to_ycr_cb(r, g, b)
+            c8[i * 4] = ycc.0
+            c8[i * 4 + 1] = ycc.1
+            c8[i * 4 + 2] = ycc.2
+            c8[i * 4 + 3] = t
+        }
+    }
+    DvbSubClut { id, version: 0xFF, c2: move c2, c4: move c4, c8: move c8 }
+}
+
+priv const DVBS_CLUT_BYTES: u64 = 1_104
+
+priv fn dvbs_live_bytes(st: DvbSubDecoder) -> u64 {
+    st.cached_region_bytes + st.cluts.len() * DVBS_CLUT_BYTES
+}
+
+priv fn dvbs_check_output_add(emitted: u64, live: u64, add: u64, limits: media.core.Limits) fails { media.core.Error } {
+    if add > limits.max_output_bytes || emitted > limits.max_output_bytes - add {
+        fail .LimitExceeded
+    }
+    if live > limits.max_output_bytes - add - emitted {
+        fail .LimitExceeded
+    }
+}
+
+priv fn dvbs_find_or_add_clut(
+    mut st: DvbSubDecoder,
+    id: u8,
+    emitted: u64,
+    limits: media.core.Limits,
+) -> u64 fails { media.core.Error } {
+    for i in 0u64..st.cluts.len() {
+        if st.cluts[i].id == id { return i }
+    }
+    dvbs_check_output_add(emitted, dvbs_live_bytes(st), DVBS_CLUT_BYTES, limits)?
+    let idx = st.cluts.len()
+    st.cluts.push(dvbs_default_clut(id))
+    idx
+}
+
+priv fn dvbs_find_region(st: DvbSubDecoder, id: u8) -> Option<u64> {
+    for i in 0u64..st.regions.len() {
+        if st.regions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn dvbs_parse_dds(mut st: DvbSubDecoder, payload: [u8], limits: media.core.Limits) fails { media.core.Error } {
+    if payload.len() < 5 { fail .Truncated }
+    let has_win = (payload[0] & 0x08) != 0
+    let w = std.bytes.load_u16_be(payload, 1).to_u32() + 1
+    let h = std.bytes.load_u16_be(payload, 3).to_u32() + 1
+    let _ = limits.check_dimensions(w, h)?
+    let wx: i32 = 0
+    let wy: i32 = 0
+    if has_win {
+        if payload.len() < 13 { fail .Truncated }
+        let xmin = std.bytes.load_u16_be(payload, 5).to_u32()
+        let xmax = std.bytes.load_u16_be(payload, 7).to_u32()
+        let ymin = std.bytes.load_u16_be(payload, 9).to_u32()
+        let ymax = std.bytes.load_u16_be(payload, 11).to_u32()
+        if xmin > xmax || ymin > ymax || xmax >= w || ymax >= h {
+            fail .Malformed
+        }
+        wx = xmin.to_i32()
+        wy = ymin.to_i32()
+    }
+    st.display_width = w
+    st.display_height = h
+    st.window_x = wx
+    st.window_y = wy
+}
+
+priv fn dvbs_parse_pcs(mut st: DvbSubDecoder, payload: [u8], limits: media.core.Limits) fails { media.core.Error } {
+    if payload.len() < 2 { fail .Truncated }
+    let timeout = payload[0]
+    let ver = (payload[1] >> 4) & 0x0F
+    let state = (payload[1] >> 2) & 0x03
+    if state == 2 {
+        // Mode change: reset regions and CLUTs for the new display epoch.
+        st.regions.clear()
+        st.cluts.clear()
+        st.cached_region_bytes = 0
+    } else if state == 3 {
+        fail .Malformed
+    }
+    let rem = payload.len() - 2
+    if rem % 6 != 0 { fail .Truncated }
+    let count = rem / 6
+    if count > limits.max_index_entries { fail .LimitExceeded }
+    let list: Vec<DvbSubPageRegion> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let o = 2 + i * 6
+        let rid = payload[o]
+        let x = std.bytes.load_u16_be(payload, o + 2)
+        let y = std.bytes.load_u16_be(payload, o + 4)
+        list.push(DvbSubPageRegion { region_id: rid, x, y })
+    }
+    st.page_timeout_s = timeout
+    st.page_version = ver
+    st.page_regions = move list
+    st.has_pcs = true
+}
+
+priv fn dvbs_parse_rcs(
+    mut st: DvbSubDecoder,
+    payload: [u8],
+    emitted: u64,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if payload.len() < 10 { fail .Truncated }
+    let rid = payload[0]
+    let ver = (payload[1] >> 4) & 0x0F
+    let fill = (payload[1] & 0x08) != 0
+    let w = std.bytes.load_u16_be(payload, 2).to_u32()
+    let h = std.bytes.load_u16_be(payload, 4).to_u32()
+    let _ = limits.check_dimensions(w, h)?
+    let depth = (payload[6] >> 2) & 0x07
+    if depth < 1 || depth > 3 { fail .Malformed }
+    let clut_id = payload[7]
+    let bg8 = payload[8]
+    let bg4 = (payload[9] >> 4) & 0x0F
+    let bg2 = (payload[9] >> 2) & 0x03
+    let bg: u8 = if depth == 1 { bg2 } else if depth == 2 { bg4 } else { bg8 }
+
+    let objs: Vec<DvbSubRegionObject> = []
+    let pos: u64 = 10
+    let n = payload.len()
+    while pos < n {
+        if n - pos < 6 { fail .Truncated }
+        let oid = std.bytes.load_u16_be(payload, pos)
+        let w1 = std.bytes.load_u16_be(payload, pos + 2)
+        let w2 = std.bytes.load_u16_be(payload, pos + 4)
+        let otype = (w1 >> 14) & 0x03
+        let ox = w1 & 0x0FFF
+        let oy = w2 & 0x0FFF
+        pos += 6
+        if otype == 1 || otype == 2 {
+            if n - pos < 2 { fail .Truncated }
+            pos += 2
+        } else {
+            objs.push(DvbSubRegionObject { object_id: oid, x: ox, y: oy })
+        }
+    }
+
+    let pix_bytes = w.to_u64() * h.to_u64()
+    if dvbs_find_region(st, rid) is .Some(idx) {
+        let old_bytes = st.regions[idx].pixels.len()
+        if st.regions[idx].width != w || st.regions[idx].height != h {
+            let base = st.cached_region_bytes - old_bytes
+            if pix_bytes > limits.max_frame_bytes || base > limits.max_frame_bytes - pix_bytes {
+                fail .LimitExceeded
+            }
+            let live_without_old = base + st.cluts.len() * DVBS_CLUT_BYTES
+            dvbs_check_output_add(emitted, live_without_old, pix_bytes, limits)?
+            st.regions[idx].pixels = []
+            st.regions[idx].pixels = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(pix_bytes))
+            st.cached_region_bytes = base + pix_bytes
+        }
+        st.regions[idx].version = ver
+        st.regions[idx].width = w
+        st.regions[idx].height = h
+        st.regions[idx].depth = depth
+        st.regions[idx].clut_id = clut_id
+        st.regions[idx].objects = move objs
+        if fill {
+            for k in 0u64..pix_bytes { st.regions[idx].pixels[k] = bg }
+        }
+    } else {
+        if pix_bytes > limits.max_frame_bytes || st.cached_region_bytes > limits.max_frame_bytes - pix_bytes {
+            fail .LimitExceeded
+        }
+        dvbs_check_output_add(emitted, dvbs_live_bytes(st), pix_bytes, limits)?
+        let buf = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(pix_bytes))
+        if fill && bg != 0 {
+            for k in 0u64..pix_bytes { buf[k] = bg }
+        }
+        st.cached_region_bytes += pix_bytes
+        st.regions.push(DvbSubRegion {
+            id: rid, version: ver, width: w, height: h, depth, clut_id, pixels: move buf, objects: move objs,
+        })
+    }
+}
+
+priv fn dvbs_parse_cds(
+    mut st: DvbSubDecoder,
+    payload: [u8],
+    emitted: u64,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if payload.len() < 2 { fail .Truncated }
+    let cid = payload[0]
+    let ver = (payload[1] >> 4) & 0x0F
+    let idx = dvbs_find_or_add_clut(mut st, cid, emitted, limits)?
+    st.cluts[idx].version = ver
+    let pos: u64 = 2
+    let n = payload.len()
+    while pos < n {
+        if n - pos < 2 { fail .Truncated }
+        let eid = payload[pos].to_u64()
+        let flags = payload[pos + 1]
+        let f2 = (flags & 0x80) != 0
+        let f4 = (flags & 0x40) != 0
+        let f8 = (flags & 0x20) != 0
+        let full = (flags & 0x01) != 0
+        pos += 2
+        let y: u8 = 0
+        let cr: u8 = 0
+        let cb: u8 = 0
+        let t: u8 = 0
+        if full {
+            if n - pos < 4 { fail .Truncated }
+            y = payload[pos]
+            cr = payload[pos + 1]
+            cb = payload[pos + 2]
+            t = payload[pos + 3]
+            pos += 4
+        } else {
+            if n - pos < 2 { fail .Truncated }
+            let word = std.bytes.load_u16_be(payload, pos)
+            y = ((word >> 10) & 0x3F).to_u8() << 2
+            cr = ((word >> 6) & 0x0F).to_u8() << 4
+            cb = ((word >> 2) & 0x0F).to_u8() << 4
+            t = (word & 0x03).to_u8() << 6
+            pos += 2
+        }
+        if f2 && eid < 4 {
+            let o = eid * 4
+            st.cluts[idx].c2[o] = y
+            st.cluts[idx].c2[o + 1] = cr
+            st.cluts[idx].c2[o + 2] = cb
+            st.cluts[idx].c2[o + 3] = t
+        }
+        if f4 && eid < 16 {
+            let o = eid * 4
+            st.cluts[idx].c4[o] = y
+            st.cluts[idx].c4[o + 1] = cr
+            st.cluts[idx].c4[o + 2] = cb
+            st.cluts[idx].c4[o + 3] = t
+        }
+        if f8 && eid < 256 {
+            let o = eid * 4
+            st.cluts[idx].c8[o] = y
+            st.cluts[idx].c8[o + 1] = cr
+            st.cluts[idx].c8[o + 2] = cb
+            st.cluts[idx].c8[o + 3] = t
+        }
+    }
+}
+
+priv fn dvbs_put_pixel(mut reg: DvbSubRegion, x: u64, y: u64, color: u8, non_mod: bool) {
+    if x < reg.width.to_u64() && y < reg.height.to_u64() {
+        if !(non_mod && color == 1) {
+            reg.pixels[y * reg.width.to_u64() + x] = color
+        }
+    }
+}
+
+priv fn dvbs_read_bits_msb(data: [u8], mut bit_pos: u64, end_bit: u64, count: u64) -> u32 fails { media.core.Error } {
+    if count > end_bit - bit_pos { fail .Truncated }
+    let out: u32 = 0
+    for _ in 0u64..count {
+        let byte = data[bit_pos >> 3]
+        let shift = (7 - (bit_pos & 7)).to_u8()
+        out = (out << 1) | ((byte >> shift) & 1).to_u32()
+        bit_pos += 1
+    }
+    out
+}
+
+priv fn dvbs_map_color(raw: u8, src_depth: u8, dst_depth: u8, m24: [u8], m28: [u8], m48: [u8]) -> u8 {
+    if src_depth == dst_depth { return raw }
+    if src_depth == 1 && dst_depth == 2 { return m24[(raw & 3).to_u64()] }
+    if src_depth == 1 && dst_depth == 3 { return m28[(raw & 3).to_u64()] }
+    if src_depth == 2 && dst_depth == 3 { return m48[(raw & 15).to_u64()] }
+    raw
+}
+
+priv fn dvbs_decode_field(
+    data: [u8],
+    start: u64,
+    len: u64,
+    mut reg: DvbSubRegion,
+    ox: u64,
+    oy: u64,
+    non_mod: bool,
+    replicate_next_row: bool,
+) fails { media.core.Error } {
+    let m24: [u8; 4] = [0, 7, 8, 15]
+    let m28: [u8; 4] = [0, 0x77, 0x88, 0xFF]
+    let m48: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+    ]
+    let pos = start
+    let end = start + len
+    let x = ox
+    let y = oy
+    let rw = reg.width.to_u64()
+    let rh = reg.height.to_u64()
+    while pos < end {
+        let dtype = data[pos]
+        pos += 1
+        if dtype == 0x10 {
+            // 2-bit/pixel code string (ETSI EN 300 743 Table 7).
+            let bp = pos * 8
+            let eb = end * 8
+            loop {
+                let code = dvbs_read_bits_msb(data, mut bp, eb, 2)?
+                let run: u64 = 1
+                let col: u8 = code.to_u8()
+                if code == 0 {
+                    let sw = dvbs_read_bits_msb(data, mut bp, eb, 1)?
+                    if sw == 1 {
+                        run = dvbs_read_bits_msb(data, mut bp, eb, 3)?.to_u64() + 3
+                        col = dvbs_read_bits_msb(data, mut bp, eb, 2)?.to_u8()
+                    } else {
+                        let sw2 = dvbs_read_bits_msb(data, mut bp, eb, 1)?
+                        if sw2 == 1 {
+                            run = 1
+                            col = 0
+                        } else {
+                            let sw3 = dvbs_read_bits_msb(data, mut bp, eb, 2)?
+                            if sw3 == 0 {
+                                break
+                            } else if sw3 == 1 {
+                                run = 2
+                                col = 0
+                            } else if sw3 == 2 {
+                                run = dvbs_read_bits_msb(data, mut bp, eb, 4)?.to_u64() + 12
+                                col = dvbs_read_bits_msb(data, mut bp, eb, 2)?.to_u8()
+                            } else {
+                                run = dvbs_read_bits_msb(data, mut bp, eb, 8)?.to_u64() + 29
+                                col = dvbs_read_bits_msb(data, mut bp, eb, 2)?.to_u8()
+                            }
+                        }
+                    }
+                }
+                if x < rw && y < rh {
+                    let mc = dvbs_map_color(col, 1, reg.depth, m24, m28, m48)
+                    let avail = rw - x
+                    let nwrite = if run < avail { run } else { avail }
+                    for k in 0u64..nwrite {
+                        dvbs_put_pixel(mut reg, x + k, y, mc, non_mod)
+                        if replicate_next_row { dvbs_put_pixel(mut reg, x + k, y + 1, mc, non_mod) }
+                    }
+                }
+                x += run
+            }
+            pos = (bp + 7) >> 3
+        } else if dtype == 0x11 {
+            // 4-bit/pixel code string (ETSI EN 300 743 Table 8).
+            let bp = pos * 8
+            let eb = end * 8
+            loop {
+                let nib = dvbs_read_bits_msb(data, mut bp, eb, 4)?
+                let run: u64 = 1
+                let col: u8 = nib.to_u8()
+                if nib == 0 {
+                    let sw = dvbs_read_bits_msb(data, mut bp, eb, 1)?
+                    if sw == 0 {
+                        let r3 = dvbs_read_bits_msb(data, mut bp, eb, 3)?.to_u64()
+                        if r3 == 0 { break }
+                        run = r3 + 2
+                        col = 0
+                    } else {
+                        let sw2 = dvbs_read_bits_msb(data, mut bp, eb, 1)?
+                        if sw2 == 0 {
+                            run = dvbs_read_bits_msb(data, mut bp, eb, 2)?.to_u64() + 4
+                            col = dvbs_read_bits_msb(data, mut bp, eb, 4)?.to_u8()
+                        } else {
+                            let sw3 = dvbs_read_bits_msb(data, mut bp, eb, 2)?
+                            if sw3 == 0 {
+                                run = 1
+                                col = 0
+                            } else if sw3 == 1 {
+                                run = 2
+                                col = 0
+                            } else if sw3 == 2 {
+                                run = dvbs_read_bits_msb(data, mut bp, eb, 4)?.to_u64() + 9
+                                col = dvbs_read_bits_msb(data, mut bp, eb, 4)?.to_u8()
+                            } else {
+                                run = dvbs_read_bits_msb(data, mut bp, eb, 8)?.to_u64() + 25
+                                col = dvbs_read_bits_msb(data, mut bp, eb, 4)?.to_u8()
+                            }
+                        }
+                    }
+                }
+                if x < rw && y < rh {
+                    let mc = dvbs_map_color(col, 2, reg.depth, m24, m28, m48)
+                    let avail = rw - x
+                    let nwrite = if run < avail { run } else { avail }
+                    for k in 0u64..nwrite {
+                        dvbs_put_pixel(mut reg, x + k, y, mc, non_mod)
+                        if replicate_next_row { dvbs_put_pixel(mut reg, x + k, y + 1, mc, non_mod) }
+                    }
+                }
+                x += run
+            }
+            pos = (bp + 7) >> 3
+        } else if dtype == 0x12 {
+            // 8-bit/pixel code string (ETSI EN 300 743 Table 9).
+            loop {
+                if pos >= end { fail .Truncated }
+                let b = data[pos]
+                pos += 1
+                let run: u64 = 1
+                let col = b
+                if b == 0 {
+                    if pos >= end { break }
+                    let nxt = data[pos]
+                    if nxt == 0 {
+                        pos += 1
+                        break
+                    }
+                    // Compatibility with FFmpeg's dvbsub encoder which omits the second 0x00 before 0xF0 at EOL.
+                    if nxt == 0xF0 && x >= rw {
+                        break
+                    }
+                    pos += 1
+                    if (nxt & 0x80) == 0 {
+                        run = nxt.to_u64()
+                        col = 0
+                    } else {
+                        if pos >= end { fail .Truncated }
+                        run = (nxt & 0x7F).to_u64()
+                        col = data[pos]
+                        pos += 1
+                    }
+                }
+                if x < rw && y < rh {
+                    let mc = dvbs_map_color(col, 3, reg.depth, m24, m28, m48)
+                    let avail = rw - x
+                    let nwrite = if run < avail { run } else { avail }
+                    for k in 0u64..nwrite {
+                        dvbs_put_pixel(mut reg, x + k, y, mc, non_mod)
+                        if replicate_next_row { dvbs_put_pixel(mut reg, x + k, y + 1, mc, non_mod) }
+                    }
+                }
+                x += run
+            }
+        } else if dtype == 0x20 {
+            if end - pos < 2 { fail .Truncated }
+            m24[0] = (data[pos] >> 4) & 0x0F
+            m24[1] = data[pos] & 0x0F
+            m24[2] = (data[pos + 1] >> 4) & 0x0F
+            m24[3] = data[pos + 1] & 0x0F
+            pos += 2
+        } else if dtype == 0x21 {
+            if end - pos < 4 { fail .Truncated }
+            for i in 0u64..4u64 { m28[i] = data[pos + i] }
+            pos += 4
+        } else if dtype == 0x22 {
+            if end - pos < 16 { fail .Truncated }
+            for i in 0u64..16u64 { m48[i] = data[pos + i] }
+            pos += 16
+        } else if dtype == 0xF0 {
+            x = ox
+            y += 2
+        } else {
+            fail .Malformed
+        }
+    }
+}
+
+priv fn dvbs_parse_ods(mut st: DvbSubDecoder, payload: [u8]) fails { media.core.Error } {
+    if payload.len() < 3 { fail .Truncated }
+    let oid = std.bytes.load_u16_be(payload, 0)
+    let flags = payload[2]
+    let coding = (flags >> 2) & 0x03
+    let non_mod = (flags & 0x02) != 0
+    if coding != 0 {
+        fail .Unsupported
+    }
+    if payload.len() < 7 { fail .Truncated }
+    let top_len = std.bytes.load_u16_be(payload, 3).to_u64()
+    let bot_len = std.bytes.load_u16_be(payload, 5).to_u64()
+    if payload.len() - 7 < top_len + bot_len {
+        fail .Truncated
+    }
+    let top_off: u64 = 7
+    let bot_off = 7 + top_len
+    let replicate = bot_len == 0
+    for ri in 0u64..st.regions.len() {
+        let obj_count = st.regions[ri].objects.len()
+        for oi in 0u64..obj_count {
+            let obj = st.regions[ri].objects[oi]
+            if obj.object_id != oid { continue }
+            dvbs_decode_field(payload, top_off, top_len, mut st.regions[ri], obj.x.to_u64(), obj.y.to_u64(), non_mod, replicate)?
+            if !replicate {
+                dvbs_decode_field(payload, bot_off, bot_len, mut st.regions[ri], obj.x.to_u64(), obj.y.to_u64() + 1, non_mod, false)?
+            }
+        }
+    }
+}
+
+priv fn dvbs_clut_table_rgba(st: DvbSubDecoder, clut_id: u8, depth: u8, coeffs: media.color.LumaCoeffs) -> Vec<u8> fails { media.core.Error } {
+    let entries: u64 = if depth == 1 { 4 } else if depth == 2 { 16 } else { 256 }
+    let fallback = dvbs_default_clut(clut_id)
+    let found: Option<u64> = .None
+    for i in 0u64..st.cluts.len() {
+        if st.cluts[i].id == clut_id {
+            found = .Some(i)
+            break
+        }
+    }
+    let src = match found {
+        .Some(ci) => if depth == 1 { st.cluts[ci].c2.view_of() } else if depth == 2 { st.cluts[ci].c4.view_of() } else { st.cluts[ci].c8.view_of() }
+        .None => if depth == 1 { fallback.c2.view_of() } else if depth == 2 { fallback.c4.view_of() } else { fallback.c8.view_of() }
+    }
+    let rgba = std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(entries * 4))
+    for i in 0u64..entries {
+        let o = i * 4
+        let y = src[o]
+        let cr = src[o + 1]
+        let cb = src[o + 2]
+        let t = src[o + 3]
+        if y == 0 || t == 255 {
+            rgba[o + 3] = 0
+        } else {
+            let yf = media.color.dequantize_luma(y.to_u16(), 8, .Limited)?
+            let crf = media.color.dequantize_chroma(cr.to_u16(), 8, .Limited)?
+            let cbf = media.color.dequantize_chroma(cb.to_u16(), 8, .Limited)?
+            let rgb = media.color.ycbcr_to_rgb(media.color.Vec3 { x: yf, y: cbf, z: crf }, coeffs)
+            rgba[o] = std.f64.round(burn_clamp01(rgb.x) * 255.0).to_u8()
+            rgba[o + 1] = std.f64.round(burn_clamp01(rgb.y) * 255.0).to_u8()
+            rgba[o + 2] = std.f64.round(burn_clamp01(rgb.z) * 255.0).to_u8()
+            rgba[o + 3] = 255 - t
+        }
+    }
+    rgba
+}
+
+priv fn dvbs_emit_cue(
+    mut st: DvbSubDecoder,
+    pts_us: i64,
+    limits: media.core.Limits,
+    mut total_output: u64,
+) -> Option<BitmapCue> fails { media.core.Error } {
+    if !st.has_pcs { return .None }
+    st.has_pcs = false
+    let coeffs = dvbs_select_coeffs(st.color_matrix, st.display_width, st.display_height)
+    let rects: Vec<BitmapRect> = []
+    let cue_bytes: u64 = 0
+    for pr in st.page_regions {
+        let .Some(ri) = dvbs_find_region(st, pr.region_id) else { continue }
+        let reg_w = st.regions[ri].width.to_u64()
+        let reg_h = st.regions[ri].height.to_u64()
+        let byte_len = reg_w * reg_h * 4
+        if byte_len > limits.max_frame_bytes || cue_bytes > limits.max_frame_bytes - byte_len {
+            fail .LimitExceeded
+        }
+        dvbs_check_output_add(total_output, dvbs_live_bytes(st), byte_len, limits)?
+        cue_bytes += byte_len
+        total_output += byte_len
+        let pal = dvbs_clut_table_rgba(st, st.regions[ri].clut_id, st.regions[ri].depth, coeffs)?
+        let pal_mask: u8 = if st.regions[ri].depth == 1 { 3 } else if st.regions[ri].depth == 2 { 15 } else { 255 }
+        let out: Vec<u8> = Vec.with_capacity(byte_len)
+        for p in st.regions[ri].pixels {
+            let co = (p & pal_mask).to_u64() * 4
+            out.push(pal[co])
+            out.push(pal[co + 1])
+            out.push(pal[co + 2])
+            out.push(pal[co + 3])
+        }
+        rects.push(BitmapRect {
+            x: st.window_x + pr.x.to_i32()
+            y: st.window_y + pr.y.to_i32()
+            width: st.regions[ri].width
+            height: st.regions[ri].height
+            forced: false
+            rgba: move out
+        })
+    }
+    let end_us: Option<i64> = if st.page_timeout_s > 0 {
+        let dur = st.page_timeout_s.to_i64() * US_PER_SEC
+        if pts_us <= I64_MAX - dur { .Some(pts_us + dur) } else { .Some(I64_MAX) }
+    } else {
+        .None
+    }
+    .Some(BitmapCue.from_us(pts_us, end_us, st.display_width, st.display_height, false, move rects))
+}
+
+/// Decodes one DVB Subtitle packet (PES-wrapped `0x20 0x00 ... 0xFF` or raw `0x0F` segments)
+/// atomically: on any error, `decoder` is left unchanged.
+pub fn DvbSubDecoder.push_packet(
+    mut decoder: DvbSubDecoder,
+    data: [u8],
+    pts_us: i64,
+    limits: media.core.Limits,
+) -> Vec<BitmapCue> fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    let n = data.len()
+    if n == 0 { fail .Truncated }
+    let pos: u64 = 0
+    if data[0] == DVBS_DATA_ID {
+        if n < 2 { fail .Truncated }
+        if data[1] != DVBS_STREAM_ID { fail .Malformed }
+        pos = 2
+    } else if data[0] != DVBS_SYNC_BYTE && data[0] != DVBS_END_MARKER {
+        fail .Malformed
+    }
+
+    let work = dvbs_clone_state(decoder)
+    let cues: Vec<BitmapCue> = []
+    let max_cues = cue_limit(limits)
+    let total_output: u64 = 0
+    let seg_count: u64 = 0
+
+    while pos < n {
+        let sync = data[pos]
+        if sync == DVBS_END_MARKER {
+            break
+        }
+        if sync != DVBS_SYNC_BYTE {
+            fail .Malformed
+        }
+        seg_count += 1
+        if seg_count > DVBS_MAX_SEGMENTS_PER_PKT {
+            fail .LimitExceeded
+        }
+        if n - pos < 6 { fail .Truncated }
+        let stype = data[pos + 1]
+        let page_id = std.bytes.load_u16_be(data, pos + 2)
+        let slen = std.bytes.load_u16_be(data, pos + 4).to_u64()
+        pos += 6
+        if n - pos < slen { fail .Truncated }
+        let payload = data[pos..(pos + slen)]
+        pos += slen
+
+        if work.filter_pages && page_id != work.composition_page_id && page_id != work.ancillary_page_id {
+            continue
+        }
+        if stype == DVBS_SEG_PCS {
+            dvbs_parse_pcs(mut work, payload, limits)?
+        } else if stype == DVBS_SEG_RCS {
+            dvbs_parse_rcs(mut work, payload, total_output, limits)?
+        } else if stype == DVBS_SEG_CDS {
+            dvbs_parse_cds(mut work, payload, total_output, limits)?
+        } else if stype == DVBS_SEG_ODS {
+            dvbs_parse_ods(mut work, payload)?
+        } else if stype == DVBS_SEG_DDS {
+            dvbs_parse_dds(mut work, payload, limits)?
+        } else if stype == DVBS_SEG_EDS {
+            if dvbs_emit_cue(mut work, pts_us, limits, mut total_output)? is .Some(cue) {
+                if cues.len() >= max_cues { fail .LimitExceeded }
+                cues.push(move cue)
+            }
+        }
+    }
+    if work.has_pcs && cues.is_empty() {
+        if dvbs_emit_cue(mut work, pts_us, limits, mut total_output)? is .Some(cue) {
+            if cues.len() >= max_cues { fail .LimitExceeded }
+            cues.push(move cue)
+        }
+    }
+    decoder = move work
+    cues
+}
+
+priv fn dvbs_write_seg(
+    mut out: std.bytes.Bytes,
+    stype: u8,
+    page_id: u16,
+    body: [u8],
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if body.len() > 65_535 { fail .LimitExceeded }
+    let need = 6 + body.len()
+    if need > limits.max_packet_bytes || out.len() > limits.max_packet_bytes - need {
+        fail .LimitExceeded
+    }
+    if need > limits.max_output_bytes || out.len() > limits.max_output_bytes - need {
+        fail .LimitExceeded
+    }
+    out.push_byte(DVBS_SYNC_BYTE)
+    out.push_byte(stype)
+    out.push_u16_be(page_id)
+    out.push_u16_be(body.len().to_u16())
+    out.push_bytes(body)
+}
+
+priv fn dvbs_encode_rle8_field(
+    indices: [u8],
+    w: u64,
+    h: u64,
+    start_row: u64,
+    max_bytes: u64,
+) -> Vec<u8> fails { media.core.Error } {
+    let out = std.bytes.Bytes.new()
+    let y = start_row
+    while y < h {
+        if out.len() >= max_bytes { fail .LimitExceeded }
+        out.push_byte(0x12)
+        let row = y * w
+        let x: u64 = 0
+        while x < w {
+            let c = indices[row + x]
+            let run: u64 = 1
+            while x + run < w && run < 127 && indices[row + x + run] == c {
+                run += 1
+            }
+            if c == 0 {
+                if 2 > max_bytes - out.len() { fail .LimitExceeded }
+                out.push_byte(0x00)
+                out.push_byte(run.to_u8())
+            } else if run >= 3 {
+                if 3 > max_bytes - out.len() { fail .LimitExceeded }
+                out.push_byte(0x00)
+                out.push_byte((0x80 | run).to_u8())
+                out.push_byte(c)
+            } else {
+                if run > max_bytes - out.len() { fail .LimitExceeded }
+                for _ in 0u64..run { out.push_byte(c) }
+            }
+            x += run
+        }
+        if 3 > max_bytes - out.len() { fail .LimitExceeded }
+        out.push_byte(0x00)
+        out.push_byte(0x00)
+        out.push_byte(0xF0)
+        y += 2
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `cue` into a single ETSI EN 300 743 DVB Subtitle display-set packet (`8-bit` full-range CLUT).
+///
+/// When `wrap_pes` is `true`, wraps segments in `0x20 0x00 ... 0xFF`. Returns `Error.Unsupported`
+/// if `cue` uses more than 256 unique RGBA colors.
+pub fn dvbs_encode_packet(cue: BitmapCue, page_id: u16, wrap_pes: bool) -> Vec<u8> fails { media.core.Error } {
+    let limits = media.core.Limits.default()
+    if cue.rects.len() > 255 { fail .LimitExceeded }
+    let cw = if cue.canvas_width > 0 { cue.canvas_width } else { DVBS_DEFAULT_WIDTH }
+    let ch = if cue.canvas_height > 0 { cue.canvas_height } else { DVBS_DEFAULT_HEIGHT }
+    if cw == 0 || ch == 0 || cw > 65_536 || ch > 65_536 { fail .InvalidArgument }
+
+    let out = std.bytes.Bytes.new()
+    if wrap_pes {
+        media.core.check_byte_limit(2, limits.max_packet_bytes)?
+        media.core.check_byte_limit(2, limits.max_output_bytes)?
+        out.push_byte(DVBS_DATA_ID)
+        out.push_byte(DVBS_STREAM_ID)
+    }
+
+    // DDS (always emitted for HD/non-PAL canvas sizes).
+    if cw != DVBS_DEFAULT_WIDTH || ch != DVBS_DEFAULT_HEIGHT {
+        let dds = std.bytes.Bytes.with_capacity(5)
+        dds.push_byte(0)
+        dds.push_u16_be((cw - 1).to_u16())
+        dds.push_u16_be((ch - 1).to_u16())
+        dvbs_write_seg(mut out, DVBS_SEG_DDS, page_id, dds.view_of(), limits)?
+    }
+
+    // PCS (overflow-safe timeout_s clamped to 0..=255 seconds).
+    let timeout_s: u8 = match cue.end_us {
+        .Some(eu) => {
+            if eu > cue.start_us {
+                let max_dur_us = 255i64 * US_PER_SEC
+                if cue.start_us <= I64_MAX - max_dur_us && eu >= cue.start_us + max_dur_us {
+                    255
+                } else {
+                    let diff = eu - cue.start_us
+                    ((diff + US_PER_SEC - 1) / US_PER_SEC).to_u8()
+                }
+            } else {
+                0
+            }
+        }
+        .None => 30
+    }
+    let pcs = std.bytes.Bytes.with_capacity(2 + cue.rects.len() * 6)
+    pcs.push_byte(timeout_s)
+    pcs.push_byte(0x0B) // version 0, state 2 (mode change), reserved 11
+    for i in 0u64..cue.rects.len() {
+        let r = cue.rects[i]
+        if r.x < 0 || r.y < 0 || r.x > 65_535 || r.y > 65_535 || r.width == 0 || r.height == 0 || r.width > 65_535 || r.height > 65_535 {
+            fail .InvalidArgument
+        }
+        pcs.push_byte(i.to_u8())
+        pcs.push_byte(0xFF)
+        pcs.push_u16_be(r.x.to_u16())
+        pcs.push_u16_be(r.y.to_u16())
+    }
+    dvbs_write_seg(mut out, DVBS_SEG_PCS, page_id, pcs.view_of(), limits)?
+
+    if !cue.rects.is_empty() {
+        let palette: Vec<Rgba> = [Rgba { r: 0, g: 0, b: 0, a: 0 }]
+        let indexed: Vec<Vec<u8>> = Vec.with_capacity(cue.rects.len())
+        let idx_total: u64 = 0
+        for r in cue.rects {
+            let need = r.width.to_u64() * r.height.to_u64() * 4
+            if r.rgba.len() != need { fail .InvalidArgument }
+            let px_cnt = r.width.to_u64() * r.height.to_u64()
+            if px_cnt > limits.max_output_bytes || idx_total > limits.max_output_bytes - px_cnt {
+                fail .LimitExceeded
+            }
+            idx_total += px_cnt
+            let buf: Vec<u8> = Vec.with_capacity(px_cnt)
+            for p in 0u64..px_cnt {
+                let c = Rgba { r: r.rgba[p * 4], g: r.rgba[p * 4 + 1], b: r.rgba[p * 4 + 2], a: r.rgba[p * 4 + 3] }
+                let idx = if c.a == 0 { 0u8 } else { pgs_intern_color(mut palette, c)? }
+                buf.push(idx)
+            }
+            indexed.push(move buf)
+        }
+
+        // CDS (8-bit full-range YCrCbT)
+        let coeffs = dvbs_select_coeffs(.Auto, cw, ch)
+        let cds = std.bytes.Bytes.with_capacity(2 + palette.len() * 6)
+        cds.push_byte(0)
+        cds.push_byte(0x0F)
+        for pi in 0u64..palette.len() {
+            let c = palette[pi]
+            cds.push_byte(pi.to_u8())
+            cds.push_byte(0x21) // 8-bit entry flag + full-range flag
+            if c.a == 0 {
+                cds.push_byte(0)
+                cds.push_byte(0)
+                cds.push_byte(0)
+                cds.push_byte(255)
+            } else {
+                let ycc = media.color.ycbcr_from_rgb(
+                    media.color.Vec3 { x: c.r.to_f64() / 255.0, y: c.g.to_f64() / 255.0, z: c.b.to_f64() / 255.0 },
+                    coeffs,
+                )
+                let y8 = media.color.quantize_luma(ycc.x, 8, .Limited)?.to_u8()
+                let cb8 = media.color.quantize_chroma(ycc.y, 8, .Limited)?.to_u8()
+                let cr8 = media.color.quantize_chroma(ycc.z, 8, .Limited)?.to_u8()
+                cds.push_byte(if y8 == 0 { 1 } else { y8 })
+                cds.push_byte(cr8)
+                cds.push_byte(cb8)
+                cds.push_byte(255 - c.a)
+            }
+        }
+        dvbs_write_seg(mut out, DVBS_SEG_CDS, page_id, cds.view_of(), limits)?
+
+        // RCS + ODS per rect
+        for i in 0u64..cue.rects.len() {
+            let r = cue.rects[i]
+            let rcs = std.bytes.Bytes.with_capacity(16)
+            rcs.push_byte(i.to_u8())
+            rcs.push_byte(0x0F) // version 0, fill=1
+            rcs.push_u16_be(r.width.to_u16())
+            rcs.push_u16_be(r.height.to_u16())
+            rcs.push_byte(0x6F) // level_of_compat=3, depth=3 (8-bit)
+            rcs.push_byte(0)    // clut_id=0
+            rcs.push_byte(0)
+            rcs.push_byte(0x03)
+            rcs.push_u16_be(i.to_u16())
+            rcs.push_u16_be(0)
+            rcs.push_u16_be(0xF000)
+            dvbs_write_seg(mut out, DVBS_SEG_RCS, page_id, rcs.view_of(), limits)?
+
+            let w = r.width.to_u64()
+            let h = r.height.to_u64()
+            let max_ods_data: u64 = 65_535 - 7
+            let top = dvbs_encode_rle8_field(indexed[i].view_of(), w, h, 0, max_ods_data)?
+            let bot = dvbs_encode_rle8_field(indexed[i].view_of(), w, h, 1, max_ods_data - top.len())?
+            let ods = std.bytes.Bytes.with_capacity(7 + top.len() + bot.len())
+            ods.push_u16_be(i.to_u16())
+            ods.push_byte(0x01) // coding=0 (pixels), non_mod=0
+            ods.push_u16_be(top.len().to_u16())
+            ods.push_u16_be(bot.len().to_u16())
+            ods.push_bytes(top)
+            ods.push_bytes(bot)
+            dvbs_write_seg(mut out, DVBS_SEG_ODS, page_id, ods.view_of(), limits)?
+        }
+    }
+
+    // EDS
+    dvbs_write_seg(mut out, DVBS_SEG_EDS, page_id, [], limits)?
+    if wrap_pes {
+        if out.len() >= limits.max_packet_bytes || out.len() >= limits.max_output_bytes {
+            fail .LimitExceeded
+        }
+        out.push_byte(DVBS_END_MARKER)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

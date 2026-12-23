@@ -1,0 +1,683 @@
+/// ARIB STD-B24 (Part 2 & Part 3) independent-PES closed-caption parser and decoder.
+///
+/// Supports synchronized PES framing (`0x80 0xFF 0xF<hdr_len>`), data-group headers and
+/// CRC-16/XMODEM (`poly 0x1021`, init `0x0000`) verification, caption management (`0x00`/`0x20`)
+/// and statement (`0x01..=0x08` / `0x21..=0x28`) data groups, `0x1F` data-unit framing, and
+/// ISO 2022 8-bit `G0..G3` / `GL` / `GR` locking and single shifts (`LS0`, `LS1`, `LS2`, `LS3`,
+/// `LS1R`, `LS2R`, `LS3R`, `SS2`, `SS3`, `ESC` designations), C0/C1 controls (`CS`, `APR`,
+/// `BKF..WHF` foreground colors, `SSZ`/`MSZ`/`NSZ`, `STL`/`SPL`, `RPC`, `COL`, `TIME`, `CSI`),
+/// and exact Unicode conversion for Alphanumeric (`0x4A`/`0x36`), Hiragana (`0x30`/`0x37`),
+/// Katakana (`0x31`/`0x38`), and JIS X 0201 Katakana (`0x49`).
+///
+/// Full 2-byte JIS X 0213 / ARIB Kanji and DRCS glyph rendering are not yet implemented:
+/// [`AribB24Decoder`] returns `Error.Unsupported` by default when encountering 2-byte Kanji
+/// or DRCS character codes (or substitutes `U+FFFD` when constructed with `replace_unmapped`).
+namespace media.subtitle
+
+priv const ARIB_DATA_ID: u8 = 0x80
+priv const ARIB_PRIVATE_STREAM_ID: u8 = 0xFF
+priv const ARIB_UNIT_SEP: u8 = 0x1F
+priv const ARIB_UNIT_STATEMENT: u8 = 0x20
+priv const ARIB_MAX_CSI_LEN: u64 = 64
+
+/// Policy for unmapped 2-byte Kanji / ARIB gaiji / DRCS / mosaic character codes.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AribB24UnmappedMode {
+    /// Fail cleanly with `Error.Unsupported` (default).
+    Error
+    /// Replace each unmapped character with `U+FFFD`.
+    Replace
+}
+
+@derive(Copy, Eq)
+priv enum AribB24GSet {
+    Kanji
+    Alnum
+    Hiragana
+    Katakana
+    JisKatakana
+    OtherSingle
+    OtherDouble
+}
+
+/// Language entry declared by an ARIB STD-B24 caption management data group.
+@derive(Eq, Show)
+pub struct AribB24Language {
+    pub tag: u8
+    pub dmf: u8
+    pub iso_639_2: str
+    pub display_format: u8
+    pub tcs: u8
+    pub rollup_mode: u8
+}
+
+/// Parsed ARIB STD-B24 data-group header and CRC-verified summary.
+@derive(Eq, Show)
+pub struct AribB24GroupInfo {
+    pub group_id: u8
+    pub version: u8
+    pub link_number: u8
+    pub last_link_number: u8
+    pub is_management: bool
+    pub language_index: u8
+    pub tmd: u8
+    pub unit_count: u32
+    pub statement_unit_count: u32
+    pub drcs_unit_count: u32
+    pub languages: Vec<AribB24Language>
+}
+
+/// Stateful ARIB STD-B24 caption decoder emitting styled [`Cue`]s (atomic `push_packet`).
+pub struct AribB24Decoder {
+    priv unmapped: AribB24UnmappedMode = .Error
+    priv target_language: u8 = 0 // 0 = all statement languages, 1..=8 = specific language
+    priv languages: Vec<AribB24Language> = []
+    priv pending_start_us: i64 = 0
+    priv has_active_cue: bool = false
+    priv active_text: str = ""
+    priv active_spans: Vec<StyledSpan> = []
+}
+
+/// Creates a new `AribB24Decoder` returning `Error.Unsupported` on unmapped Kanji/DRCS.
+pub fn AribB24Decoder.new() -> AribB24Decoder {
+    AribB24Decoder {}
+}
+
+/// Creates an `AribB24Decoder` substituting `U+FFFD` for unmapped Kanji/DRCS/mosaic codes.
+pub fn AribB24Decoder.with_unmapped_mode(unmapped: AribB24UnmappedMode, target_language: u8) -> AribB24Decoder {
+    AribB24Decoder { unmapped, target_language }
+}
+
+/// Returns the languages announced by the most recent caption management data group.
+pub fn AribB24Decoder.languages_view(decoder: AribB24Decoder) -> [AribB24Language] {
+    decoder.languages.view_of()
+}
+
+/// Resets decoder language table and any active buffered caption cue.
+pub fn AribB24Decoder.reset(mut decoder: AribB24Decoder) {
+    decoder.languages.clear()
+    decoder.has_active_cue = false
+    decoder.active_text = ""
+    decoder.active_spans.clear()
+}
+
+priv fn arib_clone_decoder(d: AribB24Decoder) -> AribB24Decoder {
+    let langs: Vec<AribB24Language> = Vec.with_capacity(d.languages.len())
+    for l in d.languages {
+        langs.push(AribB24Language {
+            tag: l.tag
+            dmf: l.dmf
+            iso_639_2: l.iso_639_2.clone()
+            display_format: l.display_format
+            tcs: l.tcs
+            rollup_mode: l.rollup_mode
+        })
+    }
+    AribB24Decoder {
+        unmapped: d.unmapped
+        target_language: d.target_language
+        languages: move langs
+        pending_start_us: d.pending_start_us
+        has_active_cue: d.has_active_cue
+        active_text: d.active_text.clone()
+        active_spans: clone_spans(d.active_spans.view_of())
+    }
+}
+
+/// Unwraps the ARIB STD-B24 Part 3 synchronized PES prefix (`0x80 0xFF 0xF<hdr_len>`) if present.
+priv fn arib_strip_pes_header(data: [u8]) -> u64 fails { media.core.Error } {
+    if data.is_empty() { fail .Truncated }
+    if data[0] == ARIB_DATA_ID {
+        if data.len() < 3 { fail .Truncated }
+        if data[1] != ARIB_PRIVATE_STREAM_ID || (data[2] & 0xF0) != 0xF0 { fail .Malformed }
+        let hdr_len = (data[2] & 0x0F).to_u64()
+        if data.len() - 3 < hdr_len { fail .Truncated }
+        3 + hdr_len
+    } else {
+        0
+    }
+}
+
+priv fn arib_load_u24_be(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 16) | (data[at + 1].to_u64() << 8) | data[at + 2].to_u64()
+}
+
+priv fn arib_read_ascii3(data: [u8], at: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(3)
+    for i in 0u64..3u64 {
+        let ch = data[at + i]
+        if ch >= 0x20 && ch <= 0x7E { b.push_byte(ch) } else { b.push_byte('?') }
+    }
+    bytes_into_str_trusted(move b)
+}
+
+priv struct AribB24ParsedGroup {
+    priv info: AribB24GroupInfo
+    priv statements: Vec<(u64, u64)>
+}
+
+priv fn arib_parse_data_group(data: [u8], start: u64, max_stmts: u64) -> (AribB24ParsedGroup, u64) fails { media.core.Error } {
+    let n = data.len()
+    if n - start < 7 { fail .Truncated }
+    let b0 = data[start]
+    let group_id = (b0 >> 2) & 0x3F
+    let version = b0 & 0x03
+    let link_number = data[start + 1]
+    let last_link_number = data[start + 2]
+    let dg_size = std.bytes.load_u16_be(data, start + 3).to_u64()
+    if n - start < 5 + dg_size + 2 { fail .Truncated }
+    let body_start = start + 5
+    let body_end = body_start + dg_size
+    let expected_crc = std.bytes.load_u16_be(data, body_end)
+    let actual_crc = media.bitstream.crc16_ccitt_from(0x0000, data[start..body_end])
+    if actual_crc != expected_crc {
+        fail .ChecksumMismatch
+    }
+    let next_pos = body_end + 2
+    let masked_id = group_id & 0x1F
+    let is_mgmt = masked_id == 0
+    if !is_mgmt && (masked_id < 1 || masked_id > 8) {
+        fail .Unsupported
+    }
+    if dg_size < 1 { fail .Truncated }
+    let pos = body_start
+    let tmd = (data[pos] >> 6) & 0x03
+    pos += 1
+    let langs: Vec<AribB24Language> = []
+    if is_mgmt {
+        if tmd == 2 {
+            if body_end - pos < 5 { fail .Truncated }
+            pos += 5
+        }
+        if body_end - pos < 1 { fail .Truncated }
+        let num_langs = data[pos].to_u64()
+        pos += 1
+        for _ in 0u64..num_langs {
+            if body_end - pos < 1 { fail .Truncated }
+            let lt_dmf = data[pos]
+            let tag = (lt_dmf >> 5) & 0x07
+            let dmf = lt_dmf & 0x0F
+            pos += 1
+            if dmf == 0x0C || dmf == 0x0D || dmf == 0x0E {
+                if body_end - pos < 1 { fail .Truncated }
+                pos += 1
+            }
+            if body_end - pos < 4 { fail .Truncated }
+            let iso = arib_read_ascii3(data, pos)
+            let fmt_byte = data[pos + 3]
+            pos += 4
+            langs.push(AribB24Language {
+                tag
+                dmf
+                iso_639_2: move iso
+                display_format: (fmt_byte >> 4) & 0x0F
+                tcs: (fmt_byte >> 2) & 0x03
+                rollup_mode: fmt_byte & 0x03
+            })
+        }
+    } else if tmd == 1 || tmd == 2 {
+        if body_end - pos < 5 { fail .Truncated }
+        pos += 5
+    }
+    if body_end - pos < 3 { fail .Truncated }
+    let loop_len = arib_load_u24_be(data, pos)
+    pos += 3
+    if body_end - pos < loop_len { fail .Truncated }
+    let loop_end = pos + loop_len
+
+    let unit_count: u32 = 0
+    let stmt_count: u32 = 0
+    let drcs_count: u32 = 0
+    let stmts: Vec<(u64, u64)> = []
+    while pos < loop_end {
+        if loop_end - pos < 5 { fail .Truncated }
+        if data[pos] != ARIB_UNIT_SEP { fail .Malformed }
+        let param = data[pos + 1]
+        let ulen = arib_load_u24_be(data, pos + 2)
+        pos += 5
+        if loop_end - pos < ulen { fail .Truncated }
+        unit_count += 1
+        if param == ARIB_UNIT_STATEMENT {
+            if stmts.len() >= max_stmts { fail .LimitExceeded }
+            stmt_count += 1
+            stmts.push((pos, pos + ulen))
+        } else if param == 0x28 || param == 0x30 {
+            drcs_count += 1
+        }
+        pos += ulen
+    }
+    let info = AribB24GroupInfo {
+        group_id
+        version
+        link_number
+        last_link_number
+        is_management: is_mgmt
+        language_index: masked_id
+        tmd
+        unit_count
+        statement_unit_count: stmt_count
+        drcs_unit_count: drcs_count
+        languages: move langs
+    }
+    (AribB24ParsedGroup { info: move info, statements: move stmts }, next_pos)
+}
+
+/// Parses and CRC-16 verifies an ARIB STD-B24 PES packet (or raw data group) without decoding glyphs.
+pub fn arib_parse_packet_info(data: [u8], limits: media.core.Limits) -> AribB24GroupInfo fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    let start = arib_strip_pes_header(data)?
+    let parsed = arib_parse_data_group(data, start, limits.max_index_entries)?
+    move parsed.0.info
+}
+
+priv fn arib_gset_from_1byte(f: u8) -> AribB24GSet {
+    match f {
+        0x4A | 0x36 => .Alnum
+        0x30 | 0x37 => .Hiragana
+        0x31 | 0x38 => .Katakana
+        0x49 => .JisKatakana
+        _ => .OtherSingle
+    }
+}
+
+priv fn arib_gset_from_2byte(f: u8) -> AribB24GSet {
+    if f == 0x42 || f == 0x40 || f == 0x39 || f == 0x3A { .Kanji } else { .OtherDouble }
+}
+
+priv fn arib_map_single_byte(gs: AribB24GSet, code: u8) -> Option<u32> {
+    if code < 0x21 || code > 0x7E { return .None }
+    match gs {
+        .Alnum => {
+            if code == 0x5C { .Some(0x00A5) }      // ¥ (JIS X 0201 Roman)
+            else if code == 0x7E { .Some(0x203E) } // ‾
+            else { .Some(code.to_u32()) }
+        }
+        .Hiragana => {
+            if code <= 0x73 {
+                .Some(0x3041 + (code - 0x21).to_u32())
+            } else {
+                match code {
+                    0x77 => .Some(0x309D)
+                    0x78 => .Some(0x309E)
+                    0x79 => .Some(0x30FC)
+                    0x7A => .Some(0x3002)
+                    0x7B => .Some(0x300C)
+                    0x7C => .Some(0x300D)
+                    0x7D => .Some(0x3001)
+                    0x7E => .Some(0x30FB)
+                    _ => .None
+                }
+            }
+        }
+        .Katakana => {
+            if code <= 0x76 {
+                .Some(0x30A1 + (code - 0x21).to_u32())
+            } else {
+                match code {
+                    0x77 => .Some(0x30FD)
+                    0x78 => .Some(0x30FE)
+                    0x79 => .Some(0x30FC)
+                    0x7A => .Some(0x3002)
+                    0x7B => .Some(0x300C)
+                    0x7C => .Some(0x300D)
+                    0x7D => .Some(0x3001)
+                    0x7E => .Some(0x30FB)
+                    _ => .None
+                }
+            }
+        }
+        .JisKatakana => {
+            if code <= 0x5F { .Some(0xFF61 + (code - 0x21).to_u32()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn arib_decode_statement(
+    data: [u8],
+    start: u64,
+    end: u64,
+    unmapped: AribB24UnmappedMode,
+    limits: media.core.Limits,
+    mut used_bytes: u64,
+    byte_budget: u64,
+) -> (bool, Vec<StyledSpan>) fails { media.core.Error } {
+    // Initial graphic set mapping per ARIB STD-B24 Part 2 Table 8-2.
+    let g: [AribB24GSet; 4] = [.Kanji, .Alnum, .Hiragana, .Katakana]
+    let gl: u64 = 0
+    let gr: u64 = 2
+    let ss: u64 = 4 // 4 = none, 2 = SS2, 3 = SS3
+
+    let spans: Vec<StyledSpan> = []
+    let max_spans = cue_limit(limits)
+    let chunk = std.bytes.Bytes.new()
+    let tpl = StyledSpan {}
+    let cleared = false
+    let repeat_count: u64 = 1
+
+    let i = start
+    while i < end {
+        let b = data[i]
+        i += 1
+        if b == 0x20 {
+            charge_byte_budget(mut used_bytes, repeat_count, byte_budget)?
+            for _ in 0u64..repeat_count { chunk.push_byte(' ') }
+            repeat_count = 1
+        } else if b == 0x7F {
+            // DEL (no-op)
+        } else if b < 0x20 {
+            if b == 0x0C {
+                // CS (clear screen)
+                cleared = true
+                spans.clear()
+                chunk = std.bytes.Bytes.new()
+                tpl = StyledSpan {}
+            } else if b == 0x0D || b == 0x0A {
+                // APR / APD -> newline
+                chunk.push_byte('\n')
+            } else if b == 0x09 {
+                chunk.push_byte(' ')
+            } else if b == 0x0E {
+                gl = 1 // LS1
+            } else if b == 0x0F {
+                gl = 0 // LS0
+            } else if b == 0x19 {
+                ss = 2 // SS2
+            } else if b == 0x1D {
+                ss = 3 // SS3
+            } else if b == 0x16 {
+                if i >= end { fail .Truncated }
+                i += 1 // PAPF
+            } else if b == 0x1C {
+                if end - i < 2 { fail .Truncated }
+                i += 2 // APS
+            } else if b == 0x1B {
+                // ESC ISO 2022 designation / locking shift
+                if i >= end { fail .Truncated }
+                let e1 = data[i]
+                i += 1
+                if e1 == 0x6E { gl = 2 }
+                else if e1 == 0x6F { gl = 3 }
+                else if e1 == 0x7E { gr = 1 }
+                else if e1 == 0x7D { gr = 2 }
+                else if e1 == 0x7C { gr = 3 }
+                else if e1 == 0x24 {
+                    if i >= end { fail .Truncated }
+                    let e2 = data[i]
+                    i += 1
+                    if e2 >= 0x28 && e2 <= 0x2B {
+                        let slot = (e2 - 0x28).to_u64()
+                        if i >= end { fail .Truncated }
+                        let e3 = data[i]
+                        i += 1
+                        if e3 == 0x20 {
+                            if i >= end { fail .Truncated }
+                            i += 1
+                            g[slot] = .OtherDouble // 2-byte DRCS
+                        } else {
+                            g[slot] = arib_gset_from_2byte(e3)
+                        }
+                    } else {
+                        g[0] = arib_gset_from_2byte(e2)
+                    }
+                } else if e1 >= 0x28 && e1 <= 0x2B {
+                    let slot = (e1 - 0x28).to_u64()
+                    if i >= end { fail .Truncated }
+                    let e2 = data[i]
+                    i += 1
+                    if e2 == 0x20 {
+                        if i >= end { fail .Truncated }
+                        i += 1
+                        g[slot] = .OtherSingle // 1-byte DRCS
+                    } else {
+                        g[slot] = arib_gset_from_1byte(e2)
+                    }
+                } else {
+                    fail .Unsupported
+                }
+            }
+        } else if b >= 0x80 && b <= 0x9F {
+            if chunk.len() > 0 {
+                let s = bytes_into_str_trusted(move chunk)
+                chunk = std.bytes.Bytes.new()
+                push_styled_text(mut spans, tpl, s, true, max_spans, mut used_bytes, byte_budget)?
+            }
+            if b <= 0x87 {
+                // BKF, RDF, GRF, YLF, BLF, MGF, CNF, WHF
+                tpl.color = .Some(dvbt_alpha_color(b - 0x80))
+            } else if b == 0x88 {
+                tpl.font_size = .Some(18.0) // SSZ
+            } else if b == 0x89 {
+                tpl.font_size = .Some(24.0) // MSZ
+            } else if b == 0x8A {
+                tpl.font_size = .None // NSZ
+            } else if b == 0x8B || b == 0x91 || b == 0x93 || b == 0x94 || b == 0x97 {
+                if i >= end { fail .Truncated }
+                i += 1
+            } else if b == 0x90 || b == 0x92 {
+                if i >= end { fail .Truncated }
+                let p1 = data[i]
+                i += 1
+                if p1 == 0x20 {
+                    if i >= end { fail .Truncated }
+                    i += 1
+                }
+            } else if b == 0x95 {
+                // MACRO: consume until 0x95 0x4F
+                if i >= end { fail .Truncated }
+                let mkind = data[i]
+                i += 1
+                if mkind == 0x40 || mkind == 0x41 {
+                    let found_end = false
+                    while i + 1 < end {
+                        if data[i] == 0x95 && data[i + 1] == 0x4F {
+                            i += 2
+                            found_end = true
+                            break
+                        }
+                        i += 1
+                    }
+                    if !found_end { fail .Truncated }
+                }
+            } else if b == 0x98 {
+                if i >= end { fail .Truncated }
+                let rc = (data[i] & 0x3F).to_u64()
+                i += 1
+                repeat_count = if rc == 0 { 1 } else { rc }
+            } else if b == 0x99 {
+                tpl.underline = false // SPL
+            } else if b == 0x9A {
+                tpl.underline = true // STL
+            } else if b == 0x9B {
+                // CSI parameter sequence: 0x30..=0x3F, 0x20 intermediate, final 0x40..=0x7E
+                let consumed: u64 = 0
+                let done = false
+                while i < end && consumed < ARIB_MAX_CSI_LEN {
+                    let cb = data[i]
+                    i += 1
+                    consumed += 1
+                    if cb >= 0x40 && cb <= 0x7E {
+                        done = true
+                        break
+                    }
+                }
+                if !done { fail .Malformed }
+            } else if b == 0x9D {
+                // TIME
+                if end - i < 2 { fail .Truncated }
+                i += 2
+            }
+        } else {
+            let is_gr = b >= 0xA1 && b <= 0xFE
+            if !is_gr && (b < 0x21 || b > 0x7E) {
+                continue
+            }
+            let code1 = b & 0x7F
+            let slot = if !is_gr && ss < 4 {
+                let s_slot = ss
+                ss = 4
+                s_slot
+            } else if is_gr {
+                gr
+            } else {
+                gl
+            }
+            let gs = g[slot]
+            if gs is .Kanji | .OtherDouble {
+                if i >= end { fail .Truncated }
+                i += 1
+                match unmapped {
+                    .Error => fail .Unsupported
+                    .Replace => {
+                        for _ in 0u64..repeat_count {
+                            charge_byte_budget(mut used_bytes, 3, byte_budget)?
+                            dvbt_push_utf8(mut chunk, 0xFFFD)
+                        }
+                    }
+                }
+                repeat_count = 1
+            } else {
+                match arib_map_single_byte(gs, code1) {
+                    .Some(cp) => {
+                        let cp_len: u64 = if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else { 3 }
+                        for _ in 0u64..repeat_count {
+                            charge_byte_budget(mut used_bytes, cp_len, byte_budget)?
+                            dvbt_push_utf8(mut chunk, cp)
+                        }
+                    }
+                    .None => {
+                        match unmapped {
+                            .Error => fail .Unsupported
+                            .Replace => {
+                                for _ in 0u64..repeat_count {
+                                    charge_byte_budget(mut used_bytes, 3, byte_budget)?
+                                    dvbt_push_utf8(mut chunk, 0xFFFD)
+                                }
+                            }
+                        }
+                    }
+                }
+                repeat_count = 1
+            }
+        }
+    }
+    if chunk.len() > 0 {
+        let s = bytes_into_str_trusted(move chunk)
+        push_styled_text(mut spans, tpl, s, true, max_spans, mut used_bytes, byte_budget)?
+    }
+    (cleared, move spans)
+}
+
+/// Decodes an ARIB STD-B24 PES packet (or raw data group) atomically at `pts_us`.
+pub fn AribB24Decoder.push_packet(
+    mut decoder: AribB24Decoder,
+    data: [u8],
+    pts_us: i64,
+    limits: media.core.Limits,
+) -> Vec<Cue> fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    let start = arib_strip_pes_header(data)?
+    let parsed_res = arib_parse_data_group(data, start, limits.max_index_entries)?
+    let parsed = move parsed_res.0
+    let work = arib_clone_decoder(decoder)
+    let cues: Vec<Cue> = []
+    let max_cues = cue_limit(limits)
+    let byte_budget = span_byte_budget(limits)
+    let used_bytes: u64 = 0
+
+    if parsed.info.is_management {
+        work.languages = move parsed.info.languages
+        decoder = move work
+        return cues
+    }
+    if work.target_language != 0 && parsed.info.language_index != work.target_language {
+        return cues
+    }
+
+    let combined_spans: Vec<StyledSpan> = []
+    let any_clear = false
+    for seg in parsed.statements {
+        let dec = arib_decode_statement(data, seg.0, seg.1, work.unmapped, limits, mut used_bytes, byte_budget)?
+        if dec.0 {
+            any_clear = true
+            combined_spans.clear()
+        }
+        for sp in dec.1 {
+            if combined_spans.len() >= max_cues { fail .LimitExceeded }
+            combined_spans.push(clone_span(sp))
+        }
+    }
+
+    if work.has_active_cue && (any_clear || !combined_spans.is_empty()) {
+        let eu = if pts_us >= work.pending_start_us { pts_us } else { work.pending_start_us }
+        if cues.len() >= max_cues { fail .LimitExceeded }
+        let active_bytes = work.active_text.len()
+        for sp in work.active_spans {
+            active_bytes += span_string_bytes(sp)
+        }
+        charge_byte_budget(mut used_bytes, active_bytes, byte_budget)?
+        cues.push(Cue {
+            start_us: work.pending_start_us
+            start_ms: work.pending_start_us / US_PER_MS
+            end_us: eu
+            end_ms: eu / US_PER_MS
+            text: std.mem.take(mut work.active_text)
+            spans: std.mem.take(mut work.active_spans)
+        })
+        work.has_active_cue = false
+    }
+
+    if !combined_spans.is_empty() {
+        let plain = spans_plain_text(combined_spans.view_of())
+        if !sami_is_clear_text(plain) {
+            charge_byte_budget(mut used_bytes, plain.len(), byte_budget)?
+            work.pending_start_us = pts_us
+            work.has_active_cue = true
+            work.active_text = move plain
+            work.active_spans = move combined_spans
+        }
+    }
+
+    decoder = move work
+    cues
+}
+
+/// Flushes any active buffered ARIB caption cue with closing timestamp `end_us`.
+pub fn AribB24Decoder.flush(mut decoder: AribB24Decoder, end_us: i64) -> Option<Cue> {
+    if !decoder.has_active_cue { return .None }
+    let eu = if end_us >= decoder.pending_start_us { end_us } else { decoder.pending_start_us }
+    let cue = Cue {
+        start_us: decoder.pending_start_us
+        start_ms: decoder.pending_start_us / US_PER_MS
+        end_us: eu
+        end_ms: eu / US_PER_MS
+        text: decoder.active_text.clone()
+        spans: clone_spans(decoder.active_spans.view_of())
+    }
+    decoder.has_active_cue = false
+    decoder.active_text = ""
+    decoder.active_spans.clear()
+    .Some(move cue)
+}
+
+/// Wraps a raw ARIB STD-B24 data-group payload into a CRC-16-protected synchronized PES packet (`0x80 0xFF 0xF0`).
+pub fn arib_wrap_data_group(group_id: u8, version: u8, body: [u8], wrap_pes: bool) -> Vec<u8> fails { media.core.Error } {
+    if group_id > 0x3F || version > 3 { fail .InvalidArgument }
+    if body.len() > 65_535 { fail .LimitExceeded }
+    let dg = std.bytes.Bytes.with_capacity(5 + body.len())
+    dg.push_byte((group_id << 2) | version)
+    dg.push_byte(0)
+    dg.push_byte(0)
+    dg.push_u16_be(body.len().to_u16())
+    dg.push_bytes(body)
+    let crc = media.bitstream.crc16_ccitt_from(0x0000, dg.view_of())
+    let out = std.bytes.Bytes.with_capacity((if wrap_pes { 3u64 } else { 0 }) + dg.len() + 2)
+    if wrap_pes {
+        out.push_byte(ARIB_DATA_ID)
+        out.push_byte(ARIB_PRIVATE_STREAM_ID)
+        out.push_byte(0xF0)
+    }
+    out.push_bytes(dg.view_of())
+    out.push_u16_be(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
