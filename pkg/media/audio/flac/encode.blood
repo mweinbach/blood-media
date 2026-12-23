@@ -41,6 +41,7 @@ pub struct FlacEncoder {
     priv scratch_pcm: std.bytes.Bytes
     priv hann_n: u64
     priv hann_win: Vec<f64>
+    priv scratch: AflacEncScratch
 }
 
 @derive(Copy, Eq, Show)
@@ -49,13 +50,15 @@ priv struct AflacLevelProfile {
     priv max_porder: u8
     priv stereo_mode: u8
     priv qlp_precision: u8
+    priv lpc_top_k: u8
 }
 
+/// Fixed-capacity Rice partition plan (`max_porder <= 6` => at most 64 partitions; zero heap allocs).
 priv struct AflacResidualPlan {
     priv method: u8
     priv part_order: u8
-    priv params: Vec<u8>
-    priv raw_bits: Vec<u8>
+    priv params: [u8; 64]
+    priv raw_bits: [u8; 64]
     priv total_bits: u64
 }
 
@@ -66,15 +69,147 @@ priv struct AflacSubframePlan {
     priv wasted: u8
     priv qlp_precision: u8
     priv qlp_shift: u8
-    priv coeffs: Vec<i64>
+    priv coeffs: [i64; 32]
+    priv warmup: [i64; 32]
     priv residuals: Vec<i64>
     priv residual_plan: AflacResidualPlan
     priv total_bits: u64
 }
 
-priv struct AflacEncodedSub {
-    priv bytes: Vec<u8>
-    priv bit_len: u64
+/// Reusable per-subframe scratch kept separate from `wide` and `plans` for disjoint mutable borrows.
+priv struct AflacSubScratch {
+    priv shifted: Vec<i64>
+    priv win: Vec<f64>
+    priv s_i32: Vec<i32>
+    priv r_i32: Vec<i32>
+    priv res_buf: Vec<i64>
+    priv prefix_buf: Vec<u64>
+}
+
+/// Reusable per-encoder (or per-parallel-worker-chunk) working buffers.
+priv struct AflacEncScratch {
+    priv wide: Vec<Vec<i64>>
+    priv mid: Vec<i64>
+    priv side: Vec<i64>
+    priv sub: AflacSubScratch
+    priv plans: Vec<AflacSubframePlan>
+    priv local_hann_n: u64
+    priv local_hann: Vec<f64>
+}
+
+priv fn aflac_empty_residual_plan(total_bits: u64) -> AflacResidualPlan {
+    AflacResidualPlan {
+        method: 0u8
+        part_order: 0u8
+        params: [0u8; 64]
+        raw_bits: [0u8; 64]
+        total_bits
+    }
+}
+
+priv fn aflac_empty_subframe_plan() -> AflacSubframePlan {
+    AflacSubframePlan {
+        kind: 1u8
+        order: 0u8
+        wasted: 0u8
+        qlp_precision: 0u8
+        qlp_shift: 0u8
+        coeffs: [0i64; 32]
+        warmup: [0i64; 32]
+        residuals: []
+        residual_plan: aflac_empty_residual_plan(0u64)
+        total_bits: 0u64
+    }
+}
+
+priv fn aflac_scratch_new() -> AflacEncScratch {
+    AflacEncScratch {
+        wide: []
+        mid: []
+        side: []
+        sub: AflacSubScratch {
+            shifted: []
+            win: []
+            s_i32: []
+            r_i32: []
+            res_buf: []
+            prefix_buf: []
+        }
+        plans: []
+        local_hann_n: 0u64
+        local_hann: []
+    }
+}
+
+priv fn aflac_ensure_i64(mut v: Vec<i64>, n: u64) {
+    let cur = v.len()
+    if cur < n {
+        v.reserve(n - cur)
+        for _ in cur..n {
+            v.push(0i64)
+        }
+    } else if cur > n {
+        v.truncate(n)
+    }
+}
+
+priv fn aflac_ensure_i32(mut v: Vec<i32>, n: u64) {
+    let cur = v.len()
+    if cur < n {
+        v.reserve(n - cur)
+        for _ in cur..n {
+            v.push(0i32)
+        }
+    } else if cur > n {
+        v.truncate(n)
+    }
+}
+
+priv fn aflac_ensure_u64(mut v: Vec<u64>, n: u64) {
+    let cur = v.len()
+    if cur < n {
+        v.reserve(n - cur)
+        for _ in cur..n {
+            v.push(0u64)
+        }
+    } else if cur > n {
+        v.truncate(n)
+    }
+}
+
+priv fn aflac_ensure_f64(mut v: Vec<f64>, n: u64) {
+    let cur = v.len()
+    if cur < n {
+        v.reserve(n - cur)
+        for _ in cur..n {
+            v.push(0.0)
+        }
+    } else if cur > n {
+        v.truncate(n)
+    }
+}
+
+priv fn aflac_ensure_wide(mut wide: Vec<Vec<i64>>, ch: u64, bs: u64) {
+    if ch > wide.len() {
+        let extra = ch - wide.len()
+        wide.reserve(extra)
+        for _ in 0u64..extra {
+            wide.push([])
+        }
+    }
+    for c in 0u64..ch {
+        aflac_ensure_i64(mut wide[c], bs)
+    }
+}
+
+priv fn aflac_ensure_plans(mut plans: Vec<AflacSubframePlan>, count: u64) {
+    if count > plans.len() {
+        let extra = count - plans.len()
+        plans.reserve(extra)
+        for _ in 0u64..extra {
+            plans.push(aflac_empty_subframe_plan())
+        }
+    }
 }
 
 /// Opens a `FlacEncoder` from `FlacEncodeOptions`, validating against `limits`.
@@ -119,6 +254,7 @@ pub fn FlacEncoder.with_options(
         scratch_pcm: std.bytes.Bytes.new()
         hann_n: 0
         hann_win: []
+        scratch: aflac_scratch_new()
     }
 }
 
@@ -184,81 +320,7 @@ pub fn FlacEncoder.reset(mut e: FlacEncoder) {
     e.prev_block_size = e.block_size
 }
 
-/// Encodes one block of exact planar signed integer samples (`1..=65535` samples per channel)
-/// into a single RFC 9639 FLAC frame (including CRC-8 and CRC-16).
-pub fn FlacEncoder.encode_samples(
-    mut e: FlacEncoder,
-    channels: Vec<Vec<i32>>,
-) -> Vec<u8> fails { media.core.Error } {
-    let ch = e.options.channels.to_u64()
-    if channels.len() != ch {
-        fail .InvalidArgument
-    }
-    let bs = channels[0].len()
-    if bs == 0 || bs > 65_535 {
-        fail .InvalidArgument
-    }
-    for c in 1u64..ch {
-        if channels[c].len() != bs {
-            fail .InvalidArgument
-        }
-    }
-    let bps = e.options.bits_per_sample
-    let half_v = 1i64 << (bps - 1).to_i64()
-    let min_v = -half_v
-    let max_v = half_v - 1
-    let wide: Vec<Vec<i64>> = Vec.with_capacity(ch)
-    for c in 0u64..ch {
-        let row: Vec<i64> = Vec.with_capacity(bs)
-        if !aflac_widen_checked_i32(channels[c].view_of(), min_v, max_v, mut row) {
-            fail .InvalidArgument
-        }
-        wide.push(move row)
-    }
-    if e.total_samples > 0x0F_FFFF_FFFF - bs {
-        fail .LimitExceeded
-    }
-    let coded_num = if e.options.variable_block_size { e.total_samples } else { e.frame_index }
-    if !e.options.variable_block_size && coded_num > 0x7FFF_FFFF {
-        fail .LimitExceeded
-    }
-
-    let profile = aflac_level_profile(e.options.compression_level, e.options.sample_rate)
-    if profile.max_lpc_order > 0 && bs > 4 && e.hann_n != bs {
-        e.hann_win = audio_build_hann(bs)
-        e.hann_n = bs
-    }
-    let (assignment, encoded_subs) = aflac_encode_channels(wide, bs, bps, profile, e.hann_win.view_of())?
-
-    let frame_bytes = std.bytes.Bytes.new()
-    aflac_write_frame_header(
-        mut frame_bytes,
-        e.options.variable_block_size,
-        bs.to_u32(),
-        e.options.sample_rate,
-        assignment,
-        bps,
-        coded_num,
-    )?
-    let body = media.bitstream.BitWriter.new()
-    for c in 0u64..encoded_subs.len() {
-        aflac_append_bits(mut body, encoded_subs[c].bytes.view_of(), encoded_subs[c].bit_len)?
-    }
-    let body_vec = media.bitstream.BitWriter.into_bytes(move body)
-    frame_bytes.push_bytes(body_vec.view_of())
-    let crc16 = media.bitstream.crc16_flac(frame_bytes.view_of())
-    frame_bytes.push_u16_be(crc16)
-    let out = std.bytes.Bytes.into_vec(move frame_bytes)
-    let flen = out.len()
-    media.core.check_byte_limit(flen, e.limits.max_packet_bytes)?
-    if flen > 0x00FF_FFFF {
-        fail .LimitExceeded
-    }
-
-    // Update running MD5 and STREAMINFO tracking.
-    e.scratch_pcm.clear()
-    aflac_pack_md5_pcm(channels, ch, bs, bps, mut e.scratch_pcm)
-    aflac_md5_update(mut e.md5, e.scratch_pcm.view_of())
+priv fn aflac_commit_frame_stats(mut e: FlacEncoder, bs: u64, flen: u64) {
     let flen_u32 = flen.to_u32()
     if e.min_frame_size == 0 || flen_u32 < e.min_frame_size {
         e.min_frame_size = flen_u32
@@ -285,7 +347,342 @@ pub fn FlacEncoder.encode_samples(
     }
     e.frame_index += 1
     e.total_samples += bs
+}
+
+/// Encodes already-populated `scratch.wide[0..ch][0..bs]` into a complete RFC 9639 FLAC frame.
+priv fn aflac_encode_prepared_wide(
+    options: FlacEncodeOptions,
+    max_packet_bytes: u64,
+    bs: u64,
+    coded_num: u64,
+    profile: AflacLevelProfile,
+    shared_hann: [f64],
+    mut scratch: AflacEncScratch,
+) -> Vec<u8> fails { media.core.Error } {
+    let ch = options.channels.to_u64()
+    let bps = options.bits_per_sample
+    let use_shared = profile.max_lpc_order > 0 && bs > 4 && shared_hann.len() == bs
+    if profile.max_lpc_order > 0 && bs > 4 && !use_shared && scratch.local_hann_n != bs {
+        scratch.local_hann = audio_build_hann(bs)
+        scratch.local_hann_n = bs
+    }
+    let hann = if use_shared { shared_hann } else { scratch.local_hann.view_of() }
+
+    let (assignment, is_stereo_search, best_mode, body_bits) = if ch == 2u64 && profile.stereo_mode != 0u8 {
+        aflac_ensure_i64(mut scratch.mid, bs)
+        aflac_ensure_i64(mut scratch.side, bs)
+        aflac_ensure_plans(mut scratch.plans, 4u64)
+        let mid_s = scratch.mid.slice_mut(0, bs)
+        let side_s = scratch.side.slice_mut(0, bs)
+        aflac_compute_mid_side_into(scratch.wide[0].view_of(), scratch.wide[1].view_of(), bs, mut mid_s, mut side_s)
+        aflac_plan_subframe(scratch.wide[0].view_of(), bps, profile, hann, mut scratch.sub, mut scratch.plans[0])
+        aflac_plan_subframe(scratch.wide[1].view_of(), bps, profile, hann, mut scratch.sub, mut scratch.plans[1])
+        aflac_plan_subframe(scratch.mid.view_of(), bps, profile, hann, mut scratch.sub, mut scratch.plans[2])
+        aflac_plan_subframe(scratch.side.view_of(), bps + 1u8, profile, hann, mut scratch.sub, mut scratch.plans[3])
+        let b_l = scratch.plans[0].total_bits
+        let b_r = scratch.plans[1].total_bits
+        let b_m = scratch.plans[2].total_bits
+        let b_s = scratch.plans[3].total_bits
+        let bm: u8 = 0u8
+        let bb = b_l + b_r
+        if b_m + b_s < bb {
+            bb = b_m + b_s
+            bm = 3u8
+        }
+        if profile.stereo_mode >= 2u8 {
+            if b_l + b_s < bb {
+                bb = b_l + b_s
+                bm = 1u8
+            }
+            if b_s + b_r < bb {
+                bb = b_s + b_r
+                bm = 2u8
+            }
+        }
+        let asgn: FlacChannelAssignment = if bm == 0u8 {
+            .Independent { channels: 2u8 }
+        } else if bm == 1u8 {
+            .LeftSide
+        } else if bm == 2u8 {
+            .RightSide
+        } else {
+            .MidSide
+        }
+        (asgn, true, bm, bb)
+    } else {
+        aflac_ensure_plans(mut scratch.plans, ch)
+        let bb: u64 = 0u64
+        for c in 0u64..ch {
+            aflac_plan_subframe(scratch.wide[c].view_of(), bps, profile, hann, mut scratch.sub, mut scratch.plans[c])
+            bb += scratch.plans[c].total_bits
+        }
+        (FlacChannelAssignment.Independent { channels: ch.to_u8() }, false, 0u8, bb)
+    }
+
+    let body_bytes = (body_bits + 7u64) >> 3
+    let frame_bytes = std.bytes.Bytes.with_capacity(24u64 + body_bytes)
+    aflac_write_frame_header(
+        mut frame_bytes,
+        options.variable_block_size,
+        bs.to_u32(),
+        options.sample_rate,
+        assignment,
+        bps,
+        coded_num,
+    )?
+    let acc: u64 = 0u64
+    let nbits: u64 = 0u64
+    if is_stereo_search {
+        if best_mode == 0u8 {
+            aflac_emit_subframe_bits(mut frame_bytes, mut acc, mut nbits, scratch.wide[0].view_of(), bps, bs, scratch.plans[0])
+            aflac_emit_subframe_bits(mut frame_bytes, mut acc, mut nbits, scratch.wide[1].view_of(), bps, bs, scratch.plans[1])
+        } else if best_mode == 1u8 {
+            aflac_emit_subframe_bits(mut frame_bytes, mut acc, mut nbits, scratch.wide[0].view_of(), bps, bs, scratch.plans[0])
+            aflac_emit_subframe_bits(mut frame_bytes, mut acc, mut nbits, scratch.side.view_of(), bps + 1u8, bs, scratch.plans[3])
+        } else if best_mode == 2u8 {
+            aflac_emit_subframe_bits(mut frame_bytes, mut acc, mut nbits, scratch.side.view_of(), bps + 1u8, bs, scratch.plans[3])
+            aflac_emit_subframe_bits(mut frame_bytes, mut acc, mut nbits, scratch.wide[1].view_of(), bps, bs, scratch.plans[1])
+        } else {
+            aflac_emit_subframe_bits(mut frame_bytes, mut acc, mut nbits, scratch.mid.view_of(), bps, bs, scratch.plans[2])
+            aflac_emit_subframe_bits(mut frame_bytes, mut acc, mut nbits, scratch.side.view_of(), bps + 1u8, bs, scratch.plans[3])
+        }
+    } else {
+        for c in 0u64..ch {
+            aflac_emit_subframe_bits(mut frame_bytes, mut acc, mut nbits, scratch.wide[c].view_of(), bps, bs, scratch.plans[c])
+        }
+    }
+    aflac_bit_flush_zero(mut frame_bytes, mut acc, mut nbits)
+    let crc16 = media.bitstream.crc16_flac(frame_bytes.view_of())
+    frame_bytes.push_u16_be(crc16)
+    let out = std.bytes.Bytes.into_vec(move frame_bytes)
+    let flen = out.len()
+    media.core.check_byte_limit(flen, max_packet_bytes)?
+    if flen > 0x00FF_FFFF {
+        fail .LimitExceeded
+    }
     out
+}
+
+/// Encodes one block of exact planar signed integer samples (`1..=65535` samples per channel)
+/// into a single RFC 9639 FLAC frame (including CRC-8 and CRC-16).
+pub fn FlacEncoder.encode_samples(
+    mut e: FlacEncoder,
+    channels: Vec<Vec<i32>>,
+) -> Vec<u8> fails { media.core.Error } {
+    let ch = e.options.channels.to_u64()
+    if channels.len() != ch {
+        fail .InvalidArgument
+    }
+    let bs = channels[0].len()
+    if bs == 0 || bs > 65_535 {
+        fail .InvalidArgument
+    }
+    for c in 1u64..ch {
+        if channels[c].len() != bs {
+            fail .InvalidArgument
+        }
+    }
+    if e.total_samples > 0x0F_FFFF_FFFF - bs {
+        fail .LimitExceeded
+    }
+    let coded_num = if e.options.variable_block_size { e.total_samples } else { e.frame_index }
+    if !e.options.variable_block_size && coded_num > 0x7FFF_FFFF {
+        fail .LimitExceeded
+    }
+    let bps = e.options.bits_per_sample
+    let half_v = 1i64 << (bps - 1).to_i64()
+    let min_v = -half_v
+    let max_v = half_v - 1
+    aflac_ensure_wide(mut e.scratch.wide, ch, bs)
+    for c in 0u64..ch {
+        let dst = e.scratch.wide[c].slice_mut(0, bs)
+        if !aflac_widen_checked_i32_into(channels[c].view_of(), min_v, max_v, bs, mut dst) {
+            fail .InvalidArgument
+        }
+    }
+    let profile = aflac_level_profile(e.options.compression_level, e.options.sample_rate)
+    if profile.max_lpc_order > 0 && bs > 4 && e.hann_n != bs {
+        e.hann_win = audio_build_hann(bs)
+        e.hann_n = bs
+    }
+    let out = aflac_encode_prepared_wide(
+        e.options,
+        e.limits.max_packet_bytes,
+        bs,
+        coded_num,
+        profile,
+        e.hann_win.view_of(),
+        mut e.scratch,
+    )?
+    // Update running MD5 and STREAMINFO tracking.
+    e.scratch_pcm.clear()
+    aflac_pack_md5_pcm(channels, ch, bs, bps, mut e.scratch_pcm)
+    aflac_md5_update(mut e.md5, e.scratch_pcm.view_of())
+    aflac_commit_frame_stats(mut e, bs, out.len())
+    out
+}
+
+/// Validates and fills `wide[0..ch][0..bs]` directly from `frame.planes` (zero intermediate `Vec<i32>`).
+priv fn aflac_frame_fill_wide(
+    frame: media.core.AudioFrame,
+    expected_fmt: media.core.SampleFormat,
+    ch: u64,
+    bps: u8,
+    mut wide: Vec<Vec<i64>>,
+) -> bool {
+    let n = frame.sample_count.to_u64()
+    let is_planar = frame.format.is_planar()
+    let width = expected_fmt.bytes_per_sample().to_u64()
+    let half_v = 1i64 << (bps - 1).to_i64()
+    let min_v = -half_v
+    let max_v = half_v - 1
+    let need_check = bps != 8u8 && bps != 16u8 && bps != 24u8 && bps != 32u8
+    aflac_ensure_wide(mut wide, ch, n)
+    if !is_planar && (expected_fmt is .S16) && ch == 2u64 && !need_check {
+        let plane = frame.planes[0].view_of()
+        let need = n * 4u64
+        if plane.len() < need {
+            return false
+        }
+        let w0 = std.mem.replace(mut wide[0], [])
+        let w1 = std.mem.replace(mut wide[1], [])
+        let d0 = w0.slice_mut(0, n)
+        let d1 = w1.slice_mut(0, n)
+        aflac_unpack_s16_stereo_wide(plane, n, mut d0, mut d1)
+        wide[0] = move w0
+        wide[1] = move w1
+        return true
+    }
+    if is_planar {
+        for c in 0u64..ch {
+            let plane = frame.planes[c].view_of()
+            let dst = wide[c].slice_mut(0, n)
+            for i in 0u64..n {
+                let v = aflac_read_pcm_i32(plane, i * width, expected_fmt).to_i64()
+                if need_check && (v < min_v || v > max_v) {
+                    return false
+                }
+                dst[i] = v
+            }
+        }
+    } else {
+        let plane = frame.planes[0].view_of()
+        let stride = ch * width
+        for c in 0u64..ch {
+            let dst = wide[c].slice_mut(0, n)
+            let ch_off = c * width
+            for i in 0u64..n {
+                let v = aflac_read_pcm_i32(plane, i * stride + ch_off, expected_fmt).to_i64()
+                if need_check && (v < min_v || v > max_v) {
+                    return false
+                }
+                dst[i] = v
+            }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn aflac_unpack_s16_stereo_wide(plane: [u8], n: u64, mut d0: [i64], mut d1: [i64]) {
+    // Proof: `n <= 65535`; caller verified `plane.len() >= n * 4`, upfront guard guarantees `d0`/`d1` len `>= n`.
+    if plane.len() < n * 4u64 || d0.len() < n || d1.len() < n {
+        return
+    }
+    for i in 0u64..n {
+        let off = i * 4u64
+        d0[i] = std.bytes.load_i16_le(plane, off).to_i64()
+        d1[i] = std.bytes.load_i16_le(plane, off + 2u64).to_i64()
+    }
+}
+
+priv fn aflac_pack_frame_md5(
+    frame: media.core.AudioFrame,
+    expected_fmt: media.core.SampleFormat,
+    ch: u64,
+    bps: u8,
+    mut md5: AflacMd5,
+    mut scratch_pcm: std.bytes.Bytes,
+) {
+    let n = frame.sample_count.to_u64()
+    let width = expected_fmt.bytes_per_sample().to_u64()
+    let md5_width = flac_md5_bytes_per_sample(bps).to_u64()
+    // Interleaved signed S16/S24/S32 planes already match RFC 9639 §8.2 tight LE signed MD5 layout.
+    if !frame.format.is_planar() && !(expected_fmt is .U8) && width == md5_width {
+        let need = n * ch * width
+        aflac_md5_update(mut md5, frame.planes[0].view_of()[0..need])
+        return
+    }
+    scratch_pcm.clear()
+    let total_bytes = n * ch * md5_width
+    scratch_pcm.reserve(total_bytes)
+    let is_planar = frame.format.is_planar()
+    let stride = ch * width
+    for i in 0u64..n {
+        for c in 0u64..ch {
+            let s = if is_planar {
+                aflac_read_pcm_i32(frame.planes[c].view_of(), i * width, expected_fmt).cast_unsigned()
+            } else {
+                aflac_read_pcm_i32(frame.planes[0].view_of(), i * stride + c * width, expected_fmt).cast_unsigned()
+            }
+            if md5_width == 1u64 {
+                scratch_pcm.push_byte((s & 0xFFu32).to_u8())
+            } else if md5_width == 2u64 {
+                scratch_pcm.push_u16_le((s & 0xFFFFu32).to_u16())
+            } else if md5_width == 3u64 {
+                scratch_pcm.push_u24_le(s & 0x00FF_FFFFu32)
+            } else {
+                scratch_pcm.push_u32_le(s)
+            }
+        }
+    }
+    aflac_md5_update(mut md5, scratch_pcm.view_of())
+}
+
+priv fn aflac_validate_audio_frame(
+    frame: media.core.AudioFrame,
+    options: FlacEncodeOptions,
+    expected_fmt: media.core.SampleFormat,
+) fails { media.core.Error } {
+    let ch = options.channels.to_u64()
+    if frame.sample_rate != options.sample_rate
+        || frame.layout.channels_checked() != options.channels.to_u32()
+        || frame.sample_count == 0
+        || frame.sample_count > 65_535
+    {
+        fail .InvalidArgument
+    }
+    let matched = match expected_fmt {
+        .U8 => frame.format is .U8 | .U8p
+        .S16 => frame.format is .S16 | .S16p
+        .S24 => frame.format is .S24 | .S24p
+        .S32 => frame.format is .S32 | .S32p
+        _ => false
+    }
+    if !matched {
+        fail .InvalidArgument
+    }
+    let n = frame.sample_count.to_u64()
+    let width = expected_fmt.bytes_per_sample().to_u64()
+    if frame.format.is_planar() {
+        if frame.planes.len() != ch {
+            fail .InvalidArgument
+        }
+        let need = aflac_mul_u64(n, width)?
+        for c in 0u64..ch {
+            if frame.planes[c].len() < need {
+                fail .Truncated
+            }
+        }
+    } else {
+        if frame.planes.len() != 1 {
+            fail .InvalidArgument
+        }
+        let need = aflac_mul_u64(aflac_mul_u64(n, ch)?, width)?
+        if frame.planes[0].len() < need {
+            fail .Truncated
+        }
+    }
 }
 
 /// Encodes one `AudioFrame` into a FLAC `Packet`, preserving `timing` and `side_data`.
@@ -294,17 +691,37 @@ pub fn FlacEncoder.encode_frame(
     stream_index: u32,
     frame: media.core.AudioFrame,
 ) -> media.core.Packet fails { media.core.Error } {
-    if frame.sample_rate != e.options.sample_rate
-        || frame.layout.channels_checked() != e.options.channels.to_u32()
-        || frame.sample_count == 0
-        || frame.sample_count > 65_535
-    {
+    let expected_fmt = flac_sample_format(e.options.bits_per_sample)?
+    aflac_validate_audio_frame(frame, e.options, expected_fmt)?
+    let bs = frame.sample_count.to_u64()
+    if e.total_samples > 0x0F_FFFF_FFFF - bs {
+        fail .LimitExceeded
+    }
+    let coded_num = if e.options.variable_block_size { e.total_samples } else { e.frame_index }
+    if !e.options.variable_block_size && coded_num > 0x7FFF_FFFF {
+        fail .LimitExceeded
+    }
+    let side_data = aflac_clone_side_data(frame.side_data.view_of(), e.limits)?
+    let ch = e.options.channels.to_u64()
+    if !aflac_frame_fill_wide(frame, expected_fmt, ch, e.options.bits_per_sample, mut e.scratch.wide) {
         fail .InvalidArgument
     }
-    let expected_fmt = flac_sample_format(e.options.bits_per_sample)?
-    let samples = aflac_frame_to_samples(frame, expected_fmt, e.options.channels.to_u64())?
-    let side_data = aflac_clone_side_data(frame.side_data.view_of(), e.limits)?
-    let data = e.encode_samples(samples)?
+    let profile = aflac_level_profile(e.options.compression_level, e.options.sample_rate)
+    if profile.max_lpc_order > 0 && bs > 4 && e.hann_n != bs {
+        e.hann_win = audio_build_hann(bs)
+        e.hann_n = bs
+    }
+    let data = aflac_encode_prepared_wide(
+        e.options,
+        e.limits.max_packet_bytes,
+        bs,
+        coded_num,
+        profile,
+        e.hann_win.view_of(),
+        mut e.scratch,
+    )?
+    aflac_pack_frame_md5(frame, expected_fmt, ch, e.options.bits_per_sample, mut e.md5, mut e.scratch_pcm)
+    aflac_commit_frame_stats(mut e, bs, data.len())
     media.core.Packet {
         stream_index
         timing: frame.timing
@@ -312,6 +729,123 @@ pub fn FlacEncoder.encode_frame(
         data: move data
         side_data: move side_data
     }
+}
+
+/// Encodes a batch of `AudioFrame`s into FLAC `Packet`s in parallel using `std.tasks.Tasks`,
+/// computing independent FLAC frame payloads across worker chunks with per-chunk scratch and
+/// updating running MD5 and `STREAMINFO` sequentially in exact frame order (0-LSB `MD5_EXACT`).
+pub fn FlacEncoder.encode_frames_par(
+    mut e: FlacEncoder,
+    stream_index: u32,
+    frames: [media.core.AudioFrame],
+) -> Vec<media.core.Packet> needs { std.tasks.Tasks } fails { media.core.Error } {
+    let nf = frames.len()
+    if nf == 0u64 {
+        return []
+    }
+    if nf > e.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    if nf == 1u64 {
+        return [e.encode_frame(stream_index, frames[0])?]
+    }
+    let expected_fmt = flac_sample_format(e.options.bits_per_sample)?
+    let coded_nums: Vec<u64> = Vec.with_capacity(nf)
+    let side_lists: Vec<Vec<media.core.SideData>> = Vec.with_capacity(nf)
+    let sim_samples = e.total_samples
+    let sim_index = e.frame_index
+    let total_sd_bytes: u64 = 0u64
+    for i in 0u64..nf {
+        aflac_validate_audio_frame(frames[i], e.options, expected_fmt)?
+        let bs = frames[i].sample_count.to_u64()
+        if sim_samples > 0x0F_FFFF_FFFF - bs {
+            fail .LimitExceeded
+        }
+        let cn = if e.options.variable_block_size { sim_samples } else { sim_index }
+        if !e.options.variable_block_size && cn > 0x7FFF_FFFF {
+            fail .LimitExceeded
+        }
+        let sd = aflac_clone_side_data(frames[i].side_data.view_of(), e.limits)?
+        for j in 0u64..sd.len() {
+            let item_b = sd[j].tag.len() + sd[j].data.len()
+            if item_b > e.limits.max_output_bytes - total_sd_bytes {
+                fail .LimitExceeded
+            }
+            total_sd_bytes += item_b
+        }
+        side_lists.push(move sd)
+        coded_nums.push(cn)
+        sim_samples += bs
+        sim_index += 1u64
+    }
+    let profile = aflac_level_profile(e.options.compression_level, e.options.sample_rate)
+    let first_bs = frames[0].sample_count.to_u64()
+    if profile.max_lpc_order > 0 && first_bs > 4 && e.hann_n != first_bs {
+        e.hann_win = audio_build_hann(first_bs)
+        e.hann_n = first_bs
+    }
+    let options = e.options
+    let max_pkt = e.limits.max_packet_bytes
+    let ch = options.channels.to_u64()
+    let bps = options.bits_per_sample
+    let shared_hann = e.hann_win.view_of()
+    let cn_view = coded_nums.view_of()
+    let workers = std.tasks.Tasks.width()
+    let n_chunks = if workers <= 1u64 { 2u64 } else { workers * 2u64 }
+    let chunk_len = (nf - 1u64) / n_chunks + 1u64
+    let slots: Vec<Result<Vec<u8>, media.core.Error>> = Vec.with_capacity(nf)
+    for _ in 0u64..nf {
+        slots.push(.Err(.InvalidArgument))
+    }
+    std.tasks.par_for_chunks_mut(mut slots, chunk_len) { ci, mut chunk =>
+        let base = ci * chunk_len
+        let local_scratch = aflac_scratch_new()
+        for k in 0u64..chunk.len() {
+            let idx = base + k
+            let bs = frames[idx].sample_count.to_u64()
+            if !aflac_frame_fill_wide(frames[idx], expected_fmt, ch, bps, mut local_scratch.wide) {
+                chunk[k] = .Err(.InvalidArgument)
+            } else {
+                chunk[k] = try aflac_encode_prepared_wide(
+                    options, max_pkt, bs, cn_view[idx], profile, shared_hann, mut local_scratch,
+                )
+            }
+        }
+    }
+    // Check all results and cumulative max_output_bytes before mutating encoder MD5 / counters.
+    let total_out = total_sd_bytes
+    for i in 0u64..nf {
+        let taken = std.mem.replace(mut slots[i], .Err(.InvalidArgument))
+        match move taken {
+            .Err(err) => fail err
+            .Ok(v) => {
+                if v.len() > e.limits.max_output_bytes - total_out {
+                    fail .LimitExceeded
+                }
+                total_out += v.len()
+                slots[i] = .Ok(move v)
+            }
+        }
+    }
+    let packets: Vec<media.core.Packet> = Vec.with_capacity(nf)
+    for i in 0u64..nf {
+        let data = match std.mem.replace(mut slots[i], .Err(.InvalidArgument)) {
+            .Ok(v) => move v
+            .Err(err) => fail err
+        }
+        let bs = frames[i].sample_count.to_u64()
+        aflac_pack_frame_md5(frames[i], expected_fmt, ch, bps, mut e.md5, mut e.scratch_pcm)
+        aflac_commit_frame_stats(mut e, bs, data.len())
+        let sd = std.mem.replace(mut side_lists[i], [])
+        packets.push(media.core.Packet {
+            stream_index
+            timing: frames[i].timing
+            keyframe: true
+            data: move data
+            side_data: move sd
+        })
+    }
+    packets
 }
 
 /// Encodes an entire planar integer buffer into a self-contained native `.flac` stream
@@ -384,15 +918,15 @@ pub fn FlacEncoder.encode_stream(
 priv fn aflac_level_profile(level: u8, sample_rate: u32) -> AflacLevelProfile {
     let subset_cap: u8 = if sample_rate <= 48_000 { 12 } else { 32 }
     let prof = match level {
-        0 => AflacLevelProfile { max_lpc_order: 0, max_porder: 2, stereo_mode: 0, qlp_precision: 12 }
-        1 => AflacLevelProfile { max_lpc_order: 0, max_porder: 3, stereo_mode: 1, qlp_precision: 12 }
-        2 => AflacLevelProfile { max_lpc_order: 0, max_porder: 3, stereo_mode: 2, qlp_precision: 12 }
-        3 => AflacLevelProfile { max_lpc_order: 6, max_porder: 4, stereo_mode: 1, qlp_precision: 12 }
-        4 => AflacLevelProfile { max_lpc_order: 8, max_porder: 4, stereo_mode: 2, qlp_precision: 12 }
-        5 => AflacLevelProfile { max_lpc_order: 8, max_porder: 5, stereo_mode: 2, qlp_precision: 12 }
-        6 => AflacLevelProfile { max_lpc_order: 8, max_porder: 6, stereo_mode: 2, qlp_precision: 12 }
-        7 => AflacLevelProfile { max_lpc_order: 10, max_porder: 6, stereo_mode: 2, qlp_precision: 14 }
-        _ => AflacLevelProfile { max_lpc_order: 12, max_porder: 6, stereo_mode: 2, qlp_precision: 15 }
+        0 => AflacLevelProfile { max_lpc_order: 0, max_porder: 2, stereo_mode: 0, qlp_precision: 12, lpc_top_k: 0 }
+        1 => AflacLevelProfile { max_lpc_order: 0, max_porder: 3, stereo_mode: 1, qlp_precision: 12, lpc_top_k: 0 }
+        2 => AflacLevelProfile { max_lpc_order: 0, max_porder: 3, stereo_mode: 2, qlp_precision: 12, lpc_top_k: 0 }
+        3 => AflacLevelProfile { max_lpc_order: 6, max_porder: 4, stereo_mode: 1, qlp_precision: 12, lpc_top_k: 1 }
+        4 => AflacLevelProfile { max_lpc_order: 8, max_porder: 4, stereo_mode: 2, qlp_precision: 12, lpc_top_k: 1 }
+        5 => AflacLevelProfile { max_lpc_order: 8, max_porder: 5, stereo_mode: 2, qlp_precision: 12, lpc_top_k: 2 }
+        6 => AflacLevelProfile { max_lpc_order: 8, max_porder: 6, stereo_mode: 2, qlp_precision: 12, lpc_top_k: 2 }
+        7 => AflacLevelProfile { max_lpc_order: 10, max_porder: 6, stereo_mode: 2, qlp_precision: 14, lpc_top_k: 4 }
+        _ => AflacLevelProfile { max_lpc_order: 12, max_porder: 6, stereo_mode: 2, qlp_precision: 15, lpc_top_k: 4 }
     }
     let cap_lpc = if prof.max_lpc_order > subset_cap { subset_cap } else { prof.max_lpc_order }
     AflacLevelProfile { max_lpc_order: cap_lpc, ..prof }
@@ -410,331 +944,515 @@ priv fn audio_build_hann(n: u64) -> Vec<f64> {
 }
 
 @overflow(wrap)
-priv fn aflac_widen_checked_i32(src: [i32], min_v: i64, max_v: i64, mut dst: Vec<i64>) -> bool {
-    // Proof: `src.len() <= 65535`; widening `i32` to `i64` cannot wrap.
-    for i in 0u64..src.len() {
+priv fn aflac_widen_checked_i32_into(src: [i32], min_v: i64, max_v: i64, bs: u64, mut dst: [i64]) -> bool {
+    // Proof: `bs <= 65535`; upfront guard bounds `src`/`dst`; widening `i32` to `i64` cannot wrap.
+    if src.len() < bs || dst.len() < bs {
+        return false
+    }
+    for i in 0u64..bs {
         let v = src[i].to_i64()
         if v < min_v || v > max_v {
             return false
         }
-        dst.push(v)
+        dst[i] = v
     }
     true
 }
 
 @overflow(wrap)
-priv fn aflac_compute_mid_side(l_src: [i64], r_src: [i64]) -> (Vec<i64>, Vec<i64>) {
+priv fn aflac_compute_mid_side_into(l_src: [i64], r_src: [i64], bs: u64, mut mid: [i64], mut side: [i64]) {
     // Proof: `|l|, |r| <= 2^31`, so `l + r` and `l - r` fit strictly inside 33 signed bits of `i64`.
-    let bs = l_src.len()
-    let mid_vec: Vec<i64> = Vec.with_capacity(bs)
-    let side_vec: Vec<i64> = Vec.with_capacity(bs)
+    if l_src.len() < bs || r_src.len() < bs || mid.len() < bs || side.len() < bs {
+        return
+    }
     for i in 0u64..bs {
         let l = l_src[i]
         let r = r_src[i]
-        mid_vec.push((l + r) >> 1)
-        side_vec.push(l - r)
+        mid[i] = (l + r) >> 1
+        side[i] = l - r
     }
-    (move mid_vec, move side_vec)
 }
 
+/// Computes FIXED residuals for `order in 0..=4` into pre-sized `res` and fused zigzag prefix sums into `prefix`.
 @overflow(wrap)
-priv fn aflac_fill_fixed_residuals(s: [i64], order: u64, mut res: Vec<i64>) -> bool {
-    // Proof: `|s[i]| <= 2^32`, so FIXED predictor combinations `<= 16 * 2^32 = 2^36 << 2^63`.
+priv fn aflac_fill_fixed_residuals_fused(
+    s: [i64],
+    order: u64,
+    mut res: [i64],
+    mut prefix: [u64],
+) -> (bool, u64) {
+    // Proof: `|s[i]| <= 2^32`, so FIXED combinations `<= 16 * 2^32 = 2^36 << 2^63`; `n <= 65535`, so `acc <= 2.82e14`.
     let n = s.len()
+    if n < order {
+        return (false, 0u64)
+    }
+    let rlen = n - order
+    if res.len() < rlen || prefix.len() < rlen + 1u64 {
+        return (false, 0u64)
+    }
     let lim = 2_147_483_647i64
-    res.clear()
-    if order == 0 {
+    prefix[0] = 0u64
+    let acc: u64 = 0u64
+    let max_u: u64 = 0u64
+    if order == 0u64 {
         for i in 0u64..n {
             let r = s[i]
-            if r < -lim || r > lim { return false }
-            res.push(r)
+            if r < -lim || r > lim { return (false, 0u64) }
+            res[i] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u
+            prefix[i + 1u64] = acc
         }
-        return true
+        return (true, max_u)
     }
-    if order == 1 {
+    if order == 1u64 {
         let p0 = s[0]
-        for i in 1u64..n {
-            let cur = s[i]
+        for o in 0u64..rlen {
+            let cur = s[o + 1u64]
             let r = cur - p0
-            if r < -lim || r > lim { return false }
-            res.push(r)
+            if r < -lim || r > lim { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u
+            prefix[o + 1u64] = acc
             p0 = cur
         }
-        return true
+        return (true, max_u)
     }
-    if order == 2 {
+    if order == 2u64 {
         let p1 = s[0]
         let p0 = s[1]
-        for i in 2u64..n {
-            let cur = s[i]
+        for o in 0u64..rlen {
+            let cur = s[o + 2u64]
             let r = cur - (2 * p0 - p1)
-            if r < -lim || r > lim { return false }
-            res.push(r)
+            if r < -lim || r > lim { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u
+            prefix[o + 1u64] = acc
             p1 = p0
             p0 = cur
         }
-        return true
+        return (true, max_u)
     }
-    if order == 3 {
+    if order == 3u64 {
         let p2 = s[0]
         let p1 = s[1]
         let p0 = s[2]
-        for i in 3u64..n {
-            let cur = s[i]
+        for o in 0u64..rlen {
+            let cur = s[o + 3u64]
             let r = cur - (3 * p0 - 3 * p1 + p2)
-            if r < -lim || r > lim { return false }
-            res.push(r)
+            if r < -lim || r > lim { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u
+            prefix[o + 1u64] = acc
             p2 = p1
             p1 = p0
             p0 = cur
         }
-        return true
+        return (true, max_u)
     }
     let p3 = s[0]
     let p2 = s[1]
     let p1 = s[2]
     let p0 = s[3]
-    for i in 4u64..n {
-        let cur = s[i]
+    for o in 0u64..rlen {
+        let cur = s[o + 4u64]
         let r = cur - (4 * p0 - 6 * p1 + 4 * p2 - p3)
-        if r < -lim || r > lim { return false }
-        res.push(r)
+        if r < -lim || r > lim { return (false, 0u64) }
+        res[o] = r
+        let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+        if u > max_u { max_u = u }
+        acc += u
+        prefix[o + 1u64] = acc
         p3 = p2
         p2 = p1
         p1 = p0
         p0 = cur
     }
-    true
+    (true, max_u)
 }
 
 @overflow(wrap)
-priv fn aflac_fill_lpc_residuals(
-    s: [i64],
-    qcoeffs: [i64],
-    order: u64,
-    shift_i: i64,
-    mut res: Vec<i64>,
-) -> bool {
-    // Proof: `|qcoeffs[j]| <= 2^14`, `|s[i]| <= 2^32`, `order <= 32` => `|sum| <= 2^51 << 2^63`.
-    let n = s.len()
+priv fn aflac_widen_prefix_i32(r_i32: [i32], rlen: u64, mut res: [i64], mut prefix: [u64]) -> (bool, u64) {
+    // Proof: `rlen <= 65535`, `|r| <= 2^30`; upfront guard bounds all three slices.
+    if r_i32.len() < rlen || res.len() < rlen || prefix.len() < rlen + 1u64 {
+        return (false, 0u64)
+    }
     let rmin = -1_073_741_824i64
     let rmax = 1_073_741_823i64
-    res.clear()
-    if order == 1 {
-        let c0 = qcoeffs[0]
-        for i in 1u64..n {
-            let r = s[i] - ((c0 * s[i - 1]) >> shift_i)
-            if r < rmin || r > rmax { return false }
-            res.push(r)
+    prefix[0] = 0u64
+    let acc: u64 = 0u64
+    let max_u: u64 = 0u64
+    for i in 0u64..rlen {
+        let r = r_i32[i].to_i64()
+        if r < rmin || r > rmax {
+            return (false, 0u64)
         }
-        return true
+        res[i] = r
+        let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+        if u > max_u { max_u = u }
+        acc += u
+        prefix[i + 1u64] = acc
     }
-    if order == 2 {
-        let c0 = qcoeffs[0]; let c1 = qcoeffs[1]
-        for i in 2u64..n {
-            let r = s[i] - ((c0 * s[i - 1] + c1 * s[i - 2]) >> shift_i)
-            if r < rmin || r > rmax { return false }
-            res.push(r)
+    (true, max_u)
+}
+
+/// Computes `i64` LPC residuals and fused zigzag prefix sums into pre-sized slices (unrolled for orders `1..=12`).
+@overflow(wrap)
+priv fn aflac_fill_lpc_residuals_i64_fused(
+    s: [i64],
+    qcoeffs: [i64; 32],
+    order: u64,
+    shift_i: i64,
+    mut res: [i64],
+    mut prefix: [u64],
+) -> (bool, u64) {
+    // Proof: `|qcoeffs[j]| <= 2^14`, `|s[i]| <= 2^32`, `order <= 32` => `|sum| <= 2^51 << 2^63`; `n <= 65535`.
+    let n = s.len()
+    if order == 0u64 || order > 32u64 || n < order {
+        return (false, 0u64)
+    }
+    let rlen = n - order
+    if res.len() < rlen || prefix.len() < rlen + 1u64 {
+        return (false, 0u64)
+    }
+    let rmin = -1_073_741_824i64
+    let rmax = 1_073_741_823i64
+    prefix[0] = 0u64
+    let acc: u64 = 0u64
+    let max_u: u64 = 0u64
+    let c0 = qcoeffs[0]
+    let c1 = qcoeffs[1]
+    let c2 = qcoeffs[2]
+    let c3 = qcoeffs[3]
+    let c4 = qcoeffs[4]
+    let c5 = qcoeffs[5]
+    let c6 = qcoeffs[6]
+    let c7 = qcoeffs[7]
+    let c8 = qcoeffs[8]
+    let c9 = qcoeffs[9]
+    let c10 = qcoeffs[10]
+    let c11 = qcoeffs[11]
+    if order == 1u64 {
+        for o in 0u64..rlen {
+            let r = s[o + 1u64] - ((c0 * s[o]) >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
         }
-        return true
+        return (true, max_u)
     }
-    if order == 4 {
-        let c0 = qcoeffs[0]; let c1 = qcoeffs[1]; let c2 = qcoeffs[2]; let c3 = qcoeffs[3]
-        for i in 4u64..n {
-            let sum = c0 * s[i - 1] + c1 * s[i - 2] + c2 * s[i - 3] + c3 * s[i - 4]
-            let r = s[i] - (sum >> shift_i)
-            if r < rmin || r > rmax { return false }
-            res.push(r)
+    if order == 2u64 {
+        for o in 0u64..rlen {
+            let r = s[o + 2u64] - ((c0 * s[o + 1u64] + c1 * s[o]) >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
         }
-        return true
+        return (true, max_u)
     }
-    if order == 8 {
-        let c0 = qcoeffs[0]; let c1 = qcoeffs[1]; let c2 = qcoeffs[2]; let c3 = qcoeffs[3]
-        let c4 = qcoeffs[4]; let c5 = qcoeffs[5]; let c6 = qcoeffs[6]; let c7 = qcoeffs[7]
-        for i in 8u64..n {
-            let sum = c0 * s[i - 1] + c1 * s[i - 2] + c2 * s[i - 3] + c3 * s[i - 4]
-                + c4 * s[i - 5] + c5 * s[i - 6] + c6 * s[i - 7] + c7 * s[i - 8]
-            let r = s[i] - (sum >> shift_i)
-            if r < rmin || r > rmax { return false }
-            res.push(r)
+    if order == 3u64 {
+        for o in 0u64..rlen {
+            let sum = c0 * s[o + 2u64] + c1 * s[o + 1u64] + c2 * s[o]
+            let r = s[o + 3u64] - (sum >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
         }
-        return true
+        return (true, max_u)
     }
-    let cc: [i64; 32] = [0i64; 32]
-    for j in 0u64..order {
-        cc[j] = qcoeffs[j]
+    if order == 4u64 {
+        for o in 0u64..rlen {
+            let sum = c0 * s[o + 3u64] + c1 * s[o + 2u64] + c2 * s[o + 1u64] + c3 * s[o]
+            let r = s[o + 4u64] - (sum >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
+        }
+        return (true, max_u)
     }
-    for i in order..n {
+    if order == 5u64 {
+        for o in 0u64..rlen {
+            let sum = c0 * s[o + 4u64] + c1 * s[o + 3u64] + c2 * s[o + 2u64] + c3 * s[o + 1u64] + c4 * s[o]
+            let r = s[o + 5u64] - (sum >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
+        }
+        return (true, max_u)
+    }
+    if order == 6u64 {
+        for o in 0u64..rlen {
+            let sum = c0 * s[o + 5u64] + c1 * s[o + 4u64] + c2 * s[o + 3u64]
+                + c3 * s[o + 2u64] + c4 * s[o + 1u64] + c5 * s[o]
+            let r = s[o + 6u64] - (sum >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
+        }
+        return (true, max_u)
+    }
+    if order == 7u64 {
+        for o in 0u64..rlen {
+            let sum = c0 * s[o + 6u64] + c1 * s[o + 5u64] + c2 * s[o + 4u64] + c3 * s[o + 3u64]
+                + c4 * s[o + 2u64] + c5 * s[o + 1u64] + c6 * s[o]
+            let r = s[o + 7u64] - (sum >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
+        }
+        return (true, max_u)
+    }
+    if order == 8u64 {
+        for o in 0u64..rlen {
+            let sum = c0 * s[o + 7u64] + c1 * s[o + 6u64] + c2 * s[o + 5u64] + c3 * s[o + 4u64]
+                + c4 * s[o + 3u64] + c5 * s[o + 2u64] + c6 * s[o + 1u64] + c7 * s[o]
+            let r = s[o + 8u64] - (sum >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
+        }
+        return (true, max_u)
+    }
+    if order == 9u64 {
+        for o in 0u64..rlen {
+            let sum = c0 * s[o + 8u64] + c1 * s[o + 7u64] + c2 * s[o + 6u64] + c3 * s[o + 5u64]
+                + c4 * s[o + 4u64] + c5 * s[o + 3u64] + c6 * s[o + 2u64] + c7 * s[o + 1u64]
+                + c8 * s[o]
+            let r = s[o + 9u64] - (sum >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
+        }
+        return (true, max_u)
+    }
+    if order == 10u64 {
+        for o in 0u64..rlen {
+            let sum = c0 * s[o + 9u64] + c1 * s[o + 8u64] + c2 * s[o + 7u64] + c3 * s[o + 6u64]
+                + c4 * s[o + 5u64] + c5 * s[o + 4u64] + c6 * s[o + 3u64] + c7 * s[o + 2u64]
+                + c8 * s[o + 1u64] + c9 * s[o]
+            let r = s[o + 10u64] - (sum >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
+        }
+        return (true, max_u)
+    }
+    if order == 11u64 {
+        for o in 0u64..rlen {
+            let sum = c0 * s[o + 10u64] + c1 * s[o + 9u64] + c2 * s[o + 8u64] + c3 * s[o + 7u64]
+                + c4 * s[o + 6u64] + c5 * s[o + 5u64] + c6 * s[o + 4u64] + c7 * s[o + 3u64]
+                + c8 * s[o + 2u64] + c9 * s[o + 1u64] + c10 * s[o]
+            let r = s[o + 11u64] - (sum >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
+        }
+        return (true, max_u)
+    }
+    if order == 12u64 {
+        for o in 0u64..rlen {
+            let sum = c0 * s[o + 11u64] + c1 * s[o + 10u64] + c2 * s[o + 9u64] + c3 * s[o + 8u64]
+                + c4 * s[o + 7u64] + c5 * s[o + 6u64] + c6 * s[o + 5u64] + c7 * s[o + 4u64]
+                + c8 * s[o + 3u64] + c9 * s[o + 2u64] + c10 * s[o + 1u64] + c11 * s[o]
+            let r = s[o + 12u64] - (sum >> shift_i)
+            if r < rmin || r > rmax { return (false, 0u64) }
+            res[o] = r
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            acc += u; prefix[o + 1u64] = acc
+        }
+        return (true, max_u)
+    }
+    for o in 0u64..rlen {
+        let i = o + order
         let sum: i64 = 0
         for j in 0u64..order {
-            sum += cc[j] * s[i - 1 - j]
+            sum += qcoeffs[j] * s[i - 1u64 - j]
         }
         let r = s[i] - (sum >> shift_i)
-        if r < rmin || r > rmax { return false }
-        res.push(r)
+        if r < rmin || r > rmax { return (false, 0u64) }
+        res[o] = r
+        let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+        if u > max_u { max_u = u }
+        acc += u
+        prefix[o + 1u64] = acc
     }
-    true
+    (true, max_u)
 }
 
-priv fn aflac_encode_channels(
-    wide: Vec<Vec<i64>>,
-    bs: u64,
+priv fn aflac_try_fixed_orders(
+    s: [i64],
+    n: u64,
     bps: u8,
-    profile: AflacLevelProfile,
-    hann: [f64],
-) -> (FlacChannelAssignment, Vec<AflacEncodedSub>) fails { media.core.Error } {
-    let ch = wide.len()
-    if ch != 2 || profile.stereo_mode == 0 {
-        let subs: Vec<AflacEncodedSub> = Vec.with_capacity(ch)
-        for c in 0u64..ch {
-            subs.push(aflac_encode_subframe(wide[c].view_of(), bps, profile, hann)?)
+    wasted: u8,
+    waste_bits: u64,
+    max_porder: u8,
+    mut res_buf: Vec<i64>,
+    mut prefix_buf: Vec<u64>,
+    mut best: AflacSubframePlan,
+) {
+    let max_fixed: u64 = if n < 4u64 { n } else { 4u64 }
+    let rplan = aflac_empty_residual_plan(std.u64.MAX)
+    for order in 0u64..=max_fixed {
+        let hdr_bits = 8u64 + waste_bits + order * bps.to_u64()
+        if hdr_bits >= best.total_bits {
+            continue
         }
-        return (.Independent { channels: ch.to_u8() }, move subs)
-    }
-
-    let l_src = wide[0].view_of()
-    let r_src = wide[1].view_of()
-    let (mid_vec, side_vec) = aflac_compute_mid_side(l_src, r_src)
-    let sub_l = aflac_encode_subframe(l_src, bps, profile, hann)?
-    let sub_r = aflac_encode_subframe(r_src, bps, profile, hann)?
-    let sub_m = aflac_encode_subframe(mid_vec.view_of(), bps, profile, hann)?
-    let sub_s = aflac_encode_subframe(side_vec.view_of(), bps + 1, profile, hann)?
-
-    let best_mode: u8 = 0
-    let best_bits = sub_l.bit_len + sub_r.bit_len
-    let ms_bits = sub_m.bit_len + sub_s.bit_len
-    if ms_bits < best_bits {
-        best_bits = ms_bits
-        best_mode = 3
-    }
-    if profile.stereo_mode >= 2 {
-        let ls_bits = sub_l.bit_len + sub_s.bit_len
-        if ls_bits < best_bits {
-            best_bits = ls_bits
-            best_mode = 1
+        let rlen = n - order
+        let res_s = res_buf.slice_mut(0, rlen)
+        let pref_s = prefix_buf.slice_mut(0, rlen + 1u64)
+        let (ok, max_u) = aflac_fill_fixed_residuals_fused(s, order, mut res_s, mut pref_s)
+        if !ok {
+            continue
         }
-        let rs_bits = sub_s.bit_len + sub_r.bit_len
-        if rs_bits < best_bits {
-            best_mode = 2
+        if aflac_plan_residuals_from_prefix(
+            res_buf.view_of()[0..rlen],
+            prefix_buf.view_of()[0..(rlen + 1u64)],
+            max_u,
+            n,
+            order,
+            max_porder,
+            best.total_bits - hdr_bits,
+            mut rplan,
+        ) {
+            let cost = hdr_bits + rplan.total_bits
+            if cost < best.total_bits {
+                std.mem.swap(mut res_buf, mut best.residuals)
+                best.kind = 2u8
+                best.order = order.to_u8()
+                best.wasted = wasted
+                best.qlp_precision = 0u8
+                best.qlp_shift = 0u8
+                for wi in 0u64..order {
+                    best.warmup[wi] = s[wi]
+                }
+                best.residual_plan = AflacResidualPlan { ..rplan }
+                best.total_bits = cost
+            }
         }
-    }
-    if best_mode == 0 {
-        (.Independent { channels: 2 }, [move sub_l, move sub_r])
-    } else if best_mode == 1 {
-        (.LeftSide, [move sub_l, move sub_s])
-    } else if best_mode == 2 {
-        (.RightSide, [move sub_s, move sub_r])
-    } else {
-        (.MidSide, [move sub_m, move sub_s])
     }
 }
 
-priv fn aflac_encode_subframe(
+priv fn aflac_plan_subframe(
     raw_samples: [i64],
     sub_bps: u8,
     profile: AflacLevelProfile,
     hann: [f64],
-) -> AflacEncodedSub fails { media.core.Error } {
+    mut sc: AflacSubScratch,
+    mut best: AflacSubframePlan,
+) {
     let n = raw_samples.len()
-    // Check CONSTANT and collect wasted-bit OR mask in a single scan.
+    // Check CONSTANT, wasted-bit OR mask, and max |sample| in a single scan.
     let first = raw_samples[0]
     let all_same = true
     let or_mask: u64 = first.cast_unsigned()
+    let abs_max: i64 = if first < 0 { -first } else { first }
     for i in 1u64..n {
         let v = raw_samples[i]
         if v != first {
             all_same = false
         }
         or_mask |= v.cast_unsigned()
+        let av = if v < 0 { -v } else { v }
+        if av > abs_max { abs_max = av }
     }
     if all_same {
-        let w = media.bitstream.BitWriter.new()
-        w.write_bits_be(0, 8)?
-        w.write_bits_be(first.cast_unsigned(), sub_bps)?
-        return AflacEncodedSub {
-            bytes: media.bitstream.BitWriter.into_bytes(move w)
-            bit_len: 8 + sub_bps.to_u64()
-        }
+        best.kind = 0u8
+        best.order = 0u8
+        best.wasted = 0u8
+        best.warmup[0] = first
+        best.total_bits = 8u64 + sub_bps.to_u64()
+        return
     }
 
     let wasted: u8 = if or_mask == 0 {
-        0
+        0u8
     } else {
         let tz = or_mask.trailing_zeros().to_u8()
-        if tz >= sub_bps { sub_bps - 1 } else { tz }
+        if tz >= sub_bps { sub_bps - 1u8 } else { tz }
     }
     let bps = sub_bps - wasted
-    let waste_bits: u64 = if wasted > 0 { wasted.to_u64() } else { 0 }
-    let shifted: Vec<i64> = if wasted > 0 { Vec.with_capacity(n) } else { [] }
+    let waste_bits: u64 = if wasted > 0 { wasted.to_u64() } else { 0u64 }
+    let s_abs_max = if wasted > 0 { abs_max >> wasted.to_i64() } else { abs_max }
     if wasted > 0 {
+        aflac_ensure_i64(mut sc.shifted, n)
         let ws = wasted.to_i64()
+        let sh_s = sc.shifted.slice_mut(0, n)
         for i in 0u64..n {
-            shifted.push(raw_samples[i] >> ws)
+            sh_s[i] = raw_samples[i] >> ws
         }
     }
-    let s = if wasted > 0 { shifted.view_of() } else { raw_samples }
+    let s = if wasted > 0 { sc.shifted.view_of()[0..n] } else { raw_samples }
 
     // Baseline: VERBATIM.
-    let best = AflacSubframePlan {
-        kind: 1
-        order: 0
-        wasted
-        qlp_precision: 0
-        qlp_shift: 0
-        coeffs: []
-        residuals: []
-        residual_plan: AflacResidualPlan { method: 0, part_order: 0, params: [], raw_bits: [], total_bits: 0 }
-        total_bits: 8 + waste_bits + n * bps.to_u64()
-    }
+    let verb_bits = 8u64 + waste_bits + n * bps.to_u64()
+    best.kind = 1u8
+    best.order = 0u8
+    best.wasted = wasted
+    best.qlp_precision = 0u8
+    best.qlp_shift = 0u8
+    best.total_bits = verb_bits
 
-    let res_buf: Vec<i64> = Vec.with_capacity(n)
-    let prefix_buf: Vec<u64> = Vec.with_capacity(n + 1)
+    aflac_ensure_i64(mut sc.res_buf, n)
+    aflac_ensure_i64(mut best.residuals, n)
+    aflac_ensure_u64(mut sc.prefix_buf, n + 1u64)
 
-    // FIXED orders 0..=4.
-    let max_fixed: u64 = if n < 4 { n } else { 4 }
-    for order in 0u64..=max_fixed {
-        if !aflac_fill_fixed_residuals(s, order, mut res_buf) {
-            continue
-        }
-        let hdr_bits = 8 + waste_bits + order * bps.to_u64()
-        if hdr_bits >= best.total_bits {
-            continue
-        }
-        let rplan = aflac_plan_residuals_fast(
-            res_buf.view_of(), n, order, profile.max_porder, best.total_bits - hdr_bits, mut prefix_buf,
-        )
-        if rplan.total_bits < std.u64.MAX / 2 {
-            let cost = hdr_bits + rplan.total_bits
-            if cost < best.total_bits {
-                let win_res = std.mem.replace(mut res_buf, Vec.with_capacity(n))
-                best = AflacSubframePlan {
-                    kind: 2
-                    order: order.to_u8()
-                    wasted
-                    qlp_precision: 0
-                    qlp_shift: 0
-                    coeffs: []
-                    residuals: move win_res
-                    residual_plan: move rplan
-                    total_bits: cost
-                }
-            }
-        }
-    }
-
-    // LPC orders 1..=max_lpc_order via Hann-windowed autocorrelation + Levinson-Durbin.
     let max_lpc = profile.max_lpc_order.to_u64()
-    if max_lpc > 0 && n > 4 {
-        let capped_lpc = if max_lpc >= n { n - 1 } else { max_lpc }
-        let auto = aflac_autocorrelation(s, capped_lpc, hann)
+    let ran_fixed = false
+    if max_lpc == 0u64 || n < 64u64 {
+        aflac_try_fixed_orders(s, n, bps, wasted, waste_bits, profile.max_porder, mut sc.res_buf, mut sc.prefix_buf, mut best)
+        ran_fixed = true
+    }
+
+    // LPC: run Levinson-Durbin up to `capped_lpc`, pick top `lpc_top_k` candidate orders via estimated bit cost.
+    if max_lpc > 0u64 && n > 4u64 {
+        let capped_lpc = if max_lpc >= n { n - 1u64 } else { max_lpc }
+        let auto: [f64; 33] = [0.0; 33]
+        aflac_autocorrelation_into(s, capped_lpc, hann, mut sc.win, mut auto)
         if auto[0] > 1.0e-12 {
+            let top_k: u64 = if profile.lpc_top_k == 0u8 { 1u64 } else if profile.lpc_top_k > 4u8 { 4u64 } else { profile.lpc_top_k.to_u64() }
+            let cand_est: [f64; 4] = [1.0e300; 4]
+            let cand_ord: [u64; 4] = [0u64; 4]
+            let cand_a: [[f64; 32]; 4] = [[0.0; 32]; 4]
+            let cand_cnt: u64 = 0u64
             let a_cur: [f64; 32] = [0.0; 32]
             let a_next: [f64; 32] = [0.0; 32]
             let err = auto[0]
+            let w_energy = 0.375 * n.to_f64()
+            let hdr_per_ord = (bps.to_u64() + profile.qlp_precision.to_u64()).to_f64()
             for order in 1u64..=capped_lpc {
                 let acc = auto[order]
-                for j in 0u64..(order - 1) {
-                    acc -= a_cur[j] * auto[order - 1 - j]
+                for j in 0u64..(order - 1u64) {
+                    acc -= a_cur[j] * auto[order - 1u64 - j]
                 }
                 if !(err > 1.0e-12) {
                     break
@@ -743,43 +1461,123 @@ priv fn aflac_encode_subframe(
                 if !(std.f64.abs(k) < 0.99999) {
                     break
                 }
-                a_next[order - 1] = k
-                for j in 0u64..(order - 1) {
-                    a_next[j] = a_cur[j] - k * a_cur[order - 2 - j]
+                a_next[order - 1u64] = k
+                for j in 0u64..(order - 1u64) {
+                    a_next[j] = a_cur[j] - k * a_cur[order - 2u64 - j]
                 }
                 for j in 0u64..order {
                     a_cur[j] = a_next[j]
                 }
                 err *= 1.0 - k * k
+                let variance = err / w_energy
+                let est_bps = if variance <= 1.0e-12 {
+                    0.0
+                } else {
+                    let b = 0.5 * std.f64.log2(variance) + 2.047
+                    if b < 0.0 { 0.0 } else { b }
+                }
+                let est_total = order.to_f64() * hdr_per_ord + (n - order).to_f64() * est_bps
+                // Insert into sorted top-K (ascending `est_total`).
+                let pos: u64 = 0u64
+                while pos < cand_cnt && cand_est[pos] <= est_total {
+                    pos += 1u64
+                }
+                if pos < top_k {
+                    let last = if cand_cnt < top_k { cand_cnt } else { top_k - 1u64 }
+                    let sh = last
+                    while sh > pos {
+                        cand_est[sh] = cand_est[sh - 1u64]
+                        cand_ord[sh] = cand_ord[sh - 1u64]
+                        cand_a[sh] = cand_a[sh - 1u64]
+                        sh -= 1u64
+                    }
+                    cand_est[pos] = est_total
+                    cand_ord[pos] = order
+                    cand_a[pos] = a_cur
+                    if cand_cnt < top_k {
+                        cand_cnt += 1u64
+                    }
+                }
+            }
 
-                let q = aflac_quantize_lpc(a_cur, order, profile.qlp_precision)
-                if q.0 {
-                    let shift = q.1
-                    let qcoeffs = move q.2
-                    if aflac_fill_lpc_residuals(s, qcoeffs.view_of(), order, shift.to_i64(), mut res_buf) {
-                        let hdr_bits = 8 + waste_bits + order * bps.to_u64() + 9
-                            + order * profile.qlp_precision.to_u64()
-                        if hdr_bits < best.total_bits {
-                            let rplan = aflac_plan_residuals_fast(
-                                res_buf.view_of(), n, order, profile.max_porder, best.total_bits - hdr_bits, mut prefix_buf,
-                            )
-                            if rplan.total_bits < std.u64.MAX / 2 {
-                                let cost = hdr_bits + rplan.total_bits
-                                if cost < best.total_bits {
-                                    let win_res = std.mem.replace(mut res_buf, Vec.with_capacity(n))
-                                    best = AflacSubframePlan {
-                                        kind: 3
-                                        order: order.to_u8()
-                                        wasted
-                                        qlp_precision: profile.qlp_precision
-                                        qlp_shift: shift
-                                        coeffs: move qcoeffs
-                                        residuals: move win_res
-                                        residual_plan: move rplan
-                                        total_bits: cost
-                                    }
-                                }
+            if cand_cnt > 0u64 {
+                let can_i32 = s_abs_max <= 1_048_576i64 && n >= 16u64
+                let filled_i32 = false
+                let qcoeffs: [i64; 32] = [0i64; 32]
+                let q32: [i32; 12] = [0i32; 12]
+                let rplan = aflac_empty_residual_plan(std.u64.MAX)
+                for ci in 0u64..cand_cnt {
+                    let order = cand_ord[ci]
+                    let hdr_bits = 8u64 + waste_bits + order * bps.to_u64() + 9u64
+                        + order * profile.qlp_precision.to_u64()
+                    if hdr_bits >= best.total_bits {
+                        continue
+                    }
+                    let (q_ok, shift, coeff_abs_sum) = aflac_quantize_lpc_into(
+                        cand_a[ci], order, profile.qlp_precision, mut qcoeffs,
+                    )
+                    if !q_ok {
+                        continue
+                    }
+                    let rlen = n - order
+                    let ok = false
+                    let max_u: u64 = 0u64
+                    if can_i32 && order <= 12u64 && rlen >= 8u64
+                        && (s_abs_max == 0i64 || coeff_abs_sum <= 2_147_000_000i64 / s_abs_max)
+                    {
+                        if !filled_i32 {
+                            aflac_ensure_i32(mut sc.s_i32, n)
+                            aflac_ensure_i32(mut sc.r_i32, n)
+                            let si = sc.s_i32.slice_mut(0, n)
+                            for i in 0u64..n {
+                                si[i] = s[i].to_i32()
                             }
+                            filled_i32 = true
+                        }
+                        for j in 0u64..order {
+                            q32[j] = qcoeffs[j].to_i32()
+                        }
+                        let r32_s = sc.r_i32.slice_mut(0, rlen)
+                        aflac_lpc_residuals_i32_simd(sc.s_i32.view_of()[0..n], q32, order, shift.to_i32(), mut r32_s)
+                        let res_s = sc.res_buf.slice_mut(0, rlen)
+                        let pref_s = sc.prefix_buf.slice_mut(0, rlen + 1u64)
+                        let wp = aflac_widen_prefix_i32(sc.r_i32.view_of(), rlen, mut res_s, mut pref_s)
+                        ok = wp.0
+                        max_u = wp.1
+                    } else {
+                        let res_s = sc.res_buf.slice_mut(0, rlen)
+                        let pref_s = sc.prefix_buf.slice_mut(0, rlen + 1u64)
+                        let fp = aflac_fill_lpc_residuals_i64_fused(s, qcoeffs, order, shift.to_i64(), mut res_s, mut pref_s)
+                        ok = fp.0
+                        max_u = fp.1
+                    }
+                    if !ok {
+                        continue
+                    }
+                    if aflac_plan_residuals_from_prefix(
+                        sc.res_buf.view_of()[0..rlen],
+                        sc.prefix_buf.view_of()[0..(rlen + 1u64)],
+                        max_u,
+                        n,
+                        order,
+                        profile.max_porder,
+                        best.total_bits - hdr_bits,
+                        mut rplan,
+                    ) {
+                        let cost = hdr_bits + rplan.total_bits
+                        if cost < best.total_bits {
+                            std.mem.swap(mut sc.res_buf, mut best.residuals)
+                            best.kind = 3u8
+                            best.order = order.to_u8()
+                            best.wasted = wasted
+                            best.qlp_precision = profile.qlp_precision
+                            best.qlp_shift = shift
+                            best.coeffs = qcoeffs
+                            for wi in 0u64..order {
+                                best.warmup[wi] = s[wi]
+                            }
+                            best.residual_plan = AflacResidualPlan { ..rplan }
+                            best.total_bits = cost
                         }
                     }
                 }
@@ -787,70 +1585,45 @@ priv fn aflac_encode_subframe(
         }
     }
 
-    // Emit the winning subframe plan.
-    let w = media.bitstream.BitWriter.new()
-    let kind_bits: u64 = if best.kind == 1 {
-        1
-    } else if best.kind == 2 {
-        8 + best.order.to_u64()
-    } else {
-        31 + best.order.to_u64()
-    }
-    let waste_flag: u64 = if best.wasted > 0 { 1 } else { 0 }
-    w.write_bits_be((kind_bits << 1) | waste_flag, 8)?
-    if best.wasted > 0 {
-        for _ in 0u64..(best.wasted - 1).to_u64() {
-            w.write_bits_be(0, 1)?
-        }
-        w.write_bits_be(1, 1)?
-    }
-    if best.kind == 1 {
-        for i in 0u64..n {
-            w.write_bits_be(s[i].cast_unsigned(), bps)?
-        }
-    } else {
-        let ord = best.order.to_u64()
-        for i in 0u64..ord {
-            w.write_bits_be(s[i].cast_unsigned(), bps)?
-        }
-        if best.kind == 3 {
-            w.write_bits_be((best.qlp_precision - 1).to_u64(), 4)?
-            w.write_bits_be(best.qlp_shift.to_u64(), 5)?
-            for j in 0u64..ord {
-                w.write_bits_be(best.coeffs[j].cast_unsigned(), best.qlp_precision)?
-            }
-        }
-        aflac_write_residuals(mut w, best.residuals.view_of(), n, ord, best.residual_plan)?
-    }
-    AflacEncodedSub {
-        bytes: media.bitstream.BitWriter.into_bytes(move w)
-        bit_len: best.total_bits
+    // Fall back to FIXED orders if LPC did not beat verbatim (or at very high compression if close to verbatim).
+    if !ran_fixed && (best.kind == 1u8 || (profile.lpc_top_k >= 4u8 && best.total_bits * 4u64 > verb_bits * 3u64)) {
+        aflac_try_fixed_orders(s, n, bps, wasted, waste_bits, profile.max_porder, mut sc.res_buf, mut sc.prefix_buf, mut best)
     }
 }
 
-priv fn aflac_autocorrelation(s: [i64], max_order: u64, hann: [f64]) -> Vec<f64> {
+priv fn aflac_autocorrelation_into(
+    s: [i64],
+    max_order: u64,
+    hann: [f64],
+    mut win: Vec<f64>,
+    mut auto: [f64; 33],
+) {
     let n = s.len()
-    let win: Vec<f64> = Vec.with_capacity(n)
+    aflac_ensure_f64(mut win, n)
+    let ws = win.slice_mut(0, n)
     if hann.len() == n {
         for i in 0u64..n {
-            win.push(s[i].to_f64() * hann[i])
+            ws[i] = s[i].to_f64() * hann[i]
         }
     } else {
         let denom = if n > 1 { (n - 1).to_f64() } else { 1.0 }
         let step = std.f64.TAU / denom
         for i in 0u64..n {
-            win.push(s[i].to_f64() * (0.5 - 0.5 * std.f64.cos(step * i.to_f64())))
+            ws[i] = s[i].to_f64() * (0.5 - 0.5 * std.f64.cos(step * i.to_f64()))
         }
     }
-    let auto: Vec<f64> = Vec.with_capacity(max_order + 1)
-    let wv = win.view_of()
+    let wv = win.view_of()[0..n]
     for lag in 0u64..=max_order {
-        auto.push(audio_autocorr_lag_simd(wv, lag))
+        auto[lag] = audio_autocorr_lag_simd(wv, lag)
     }
-    auto
 }
 
-priv fn aflac_quantize_lpc(coeffs: [f64; 32], order: u64, precision: u8) -> (bool, u8, Vec<i64>) {
+priv fn aflac_quantize_lpc_into(
+    coeffs: [f64; 32],
+    order: u64,
+    precision: u8,
+    mut out: [i64; 32],
+) -> (bool, u8, i64) {
     let max_abs = 0.0
     for j in 0u64..order {
         let a = std.f64.abs(coeffs[j])
@@ -859,7 +1632,7 @@ priv fn aflac_quantize_lpc(coeffs: [f64; 32], order: u64, precision: u8) -> (boo
         }
     }
     if max_abs <= 1.0e-12 || !std.f64.is_finite(max_abs) {
-        return (false, 0, [])
+        return (false, 0u8, 0i64)
     }
     let ilog = std.f64.floor(std.f64.log2(max_abs)).to_i64()
     let raw_shift = (precision.to_i64() - 2) - ilog
@@ -868,13 +1641,14 @@ priv fn aflac_quantize_lpc(coeffs: [f64; 32], order: u64, precision: u8) -> (boo
     let scale = (1u64 << shift.to_u64()).to_f64()
     let qmax = (1i64 << (precision - 1).to_i64()) - 1
     let qmin = -qmax - 1
-    let out: Vec<i64> = Vec.with_capacity(order)
+    let abs_sum: i64 = 0i64
     for j in 0u64..order {
         let q = std.f64.round(coeffs[j] * scale).to_i64()
         let clamped = if q < qmin { qmin } else if q > qmax { qmax } else { q }
-        out.push(clamped)
+        out[j] = clamped
+        abs_sum += if clamped < 0 { -clamped } else { clamped }
     }
-    (true, shift, move out)
+    (true, shift, abs_sum)
 }
 
 /// Builds prefix sums of zigzag-folded magnitudes `prefix[i + 1] = sum_{j <= i} zigzag(residuals[j])`
@@ -883,8 +1657,9 @@ priv fn aflac_quantize_lpc(coeffs: [f64; 32], order: u64, precision: u8) -> (boo
 priv fn aflac_build_prefix_u(residuals: [i64], mut prefix: Vec<u64>) -> u64 {
     // Proof: `residuals.len() <= 65535` and `|r| <= 2^31 - 1` => `u <= 2^32 - 2`, `sum <= 2.82e14 << u64.MAX`.
     let n = residuals.len()
-    prefix.clear()
-    prefix.push(0u64)
+    aflac_ensure_u64(mut prefix, n + 1u64)
+    let ps = prefix.slice_mut(0, n + 1u64)
+    ps[0] = 0u64
     let acc: u64 = 0
     let max_u: u64 = 0
     for i in 0u64..n {
@@ -892,7 +1667,7 @@ priv fn aflac_build_prefix_u(residuals: [i64], mut prefix: Vec<u64>) -> u64 {
         let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
         if u > max_u { max_u = u }
         acc += u
-        prefix.push(acc)
+        ps[i + 1u64] = acc
     }
     max_u
 }
@@ -906,7 +1681,10 @@ priv fn aflac_best_partition_order(
     max_porder: u8,
     max_u: u64,
 ) -> (u8, u8, u64) {
-    // Proof: `block_size <= 65535`, `parts <= 64`, `sum_u <= 2.82e14`; all intermediate sums stay `<< u64.MAX`.
+    // Proof: `block_size <= 65535`, `parts <= 64`, `sum_u <= 2.82e14`; upfront guard bounds `prefix`.
+    if block_size < order || prefix.len() <= block_size - order {
+        return (0u8, 0u8, std.u64.MAX)
+    }
     let best_po: u8 = 0
     let best_method: u8 = 0
     let best_est: u64 = std.u64.MAX
@@ -914,7 +1692,8 @@ priv fn aflac_best_partition_order(
     let try_m1 = !allow_m0 || max_u >= 16_384u64
     let m_lo: u8 = if allow_m0 { 0u8 } else { 1u8 }
     let m_hi: u8 = if try_m1 { 1u8 } else { 0u8 }
-    for po in 0u64..=max_porder.to_u64() {
+    let capped_po: u64 = if max_porder > 6u8 { 6u64 } else { max_porder.to_u64() }
+    for po in 0u64..=capped_po {
         let parts = 1u64 << po
         if (block_size & (parts - 1u64)) != 0 {
             continue
@@ -926,8 +1705,8 @@ priv fn aflac_best_partition_order(
             if plen <= order { continue }
         }
         for method in m_lo..=m_hi {
-            let max_k: u8 = if method == 0 { 14 } else { 30 }
-            let param_bits: u64 = if method == 0 { 4 } else { 5 }
+            let max_k: u64 = if method == 0 { 14u64 } else { 30u64 }
+            let param_bits: u64 = if method == 0 { 4u64 } else { 5u64 }
             let total: u64 = 6u64 + parts * param_bits
             let off: u64 = 0
             for p in 0u64..parts {
@@ -945,7 +1724,7 @@ priv fn aflac_best_partition_order(
                         0u64
                     } else {
                         let lg = 63u64 - adj.leading_zeros()
-                        if lg > max_k.to_u64() { max_k.to_u64() } else { lg }
+                        if lg > max_k { max_k } else { lg }
                     }
                     let q0: u64 = if k0 == 0 {
                         sum_u
@@ -955,7 +1734,7 @@ priv fn aflac_best_partition_order(
                         if raw > half { raw - half } else { 0u64 }
                     }
                     let c0 = count * (1u64 + k0) + q0
-                    if k0 < max_k.to_u64() {
+                    if k0 < max_k {
                         let k1 = k0 + 1u64
                         let raw1 = sum_u >> k1
                         let half = count >> 1
@@ -988,12 +1767,15 @@ priv fn aflac_best_partition(
     max_k: u8,
     escape: u8,
 ) -> (u8, u8, u64) {
-    // Proof: `count <= 65535`, `|r| <= 2^31 - 1` => `u <= 2^32 - 2`; `q` sums are `<= sum_u <= 2.82e14`.
+    // Proof: `count <= 65535`, `|r| <= 2^31 - 1` => `u <= 2^32 - 2`; upfront guard bounds `residuals[off..off+count]`.
     if count == 0 {
         return (escape, 0, 5)
     }
     if sum_u == 0 {
         return if 5u64 < count { (escape, 0, 5) } else { (0, 0, count) }
+    }
+    if off > residuals.len() || count > residuals.len() - off {
+        return (escape, 0, std.u64.MAX)
     }
     let mean = sum_u / count
     let adj = (mean * 45_426u64) >> 16
@@ -1016,15 +1798,29 @@ priv fn aflac_best_partition(
     let min_r: i64 = 0
     let max_r: i64 = 0
     let end = off + count
-    for i in off..end {
-        let r = residuals[i]
-        if r < min_r { min_r = r }
-        if r > max_r { max_r = r }
-        let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
-        if u > max_u { max_u = u }
-        q0 += u >> s0
-        q1 += u >> s1
-        q2 += u >> s2
+    if k0 + 2u8 <= max_k {
+        for i in off..end {
+            let r = residuals[i]
+            if r < min_r { min_r = r }
+            if r > max_r { max_r = r }
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            let v0 = u >> s0
+            q0 += v0
+            q1 += v0 >> 1u64
+            q2 += v0 >> 2u64
+        }
+    } else {
+        for i in off..end {
+            let r = residuals[i]
+            if r < min_r { min_r = r }
+            if r > max_r { max_r = r }
+            let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+            if u > max_u { max_u = u }
+            q0 += u >> s0
+            q1 += u >> s1
+            q2 += u >> s2
+        }
     }
     let best_k: u8 = escape
     let best_rb: u8 = 0
@@ -1064,36 +1860,68 @@ priv fn aflac_best_partition(
     (best_k, best_rb, best_cost)
 }
 
-priv fn aflac_eval_exact_plan(
+priv fn aflac_eval_exact_plan_into(
     residuals: [i64],
     prefix: [u64],
     block_size: u64,
     order: u64,
     po: u8,
     method: u8,
-) -> AflacResidualPlan {
+    mut plan: AflacResidualPlan,
+) -> bool {
     let parts = 1u64 << po.to_u64()
+    if parts > 64u64 {
+        plan.total_bits = std.u64.MAX
+        return false
+    }
     let plen = block_size >> po.to_u64()
     let max_k: u8 = if method == 0 { 14 } else { 30 }
     let escape: u8 = if method == 0 { 15 } else { 31 }
     let param_bits: u64 = if method == 0 { 4 } else { 5 }
-    let params: Vec<u8> = Vec.with_capacity(parts)
-    let raw_bits: Vec<u8> = Vec.with_capacity(parts)
-    let total: u64 = 6
-    let off: u64 = 0
+    let total: u64 = 6u64
+    let off: u64 = 0u64
     for p in 0u64..parts {
         let count = if p == 0 { plen - order } else { plen }
         let sum_u = prefix[off + count] - prefix[off]
         let (pk, prb, pcost) = aflac_best_partition(residuals, off, count, sum_u, max_k, escape)
         if pcost >= std.u64.MAX / 4 {
-            return AflacResidualPlan { method: 0, part_order: 0, params: [], raw_bits: [], total_bits: std.u64.MAX }
+            plan.total_bits = std.u64.MAX
+            return false
         }
-        params.push(pk)
-        raw_bits.push(prb)
+        plan.params[p] = pk
+        plan.raw_bits[p] = prb
         total += param_bits + pcost
         off += count
     }
-    AflacResidualPlan { method, part_order: po, params: move params, raw_bits: move raw_bits, total_bits: total }
+    plan.method = method
+    plan.part_order = po
+    plan.total_bits = total
+    true
+}
+
+priv fn aflac_plan_residuals_from_prefix(
+    residuals: [i64],
+    prefix: [u64],
+    max_u: u64,
+    block_size: u64,
+    order: u64,
+    max_porder: u8,
+    budget_bits: u64,
+    mut plan: AflacResidualPlan,
+) -> bool {
+    let (best_po, best_method, best_est) = aflac_best_partition_order(prefix, block_size, order, max_porder, max_u)
+    let margin = (residuals.len() >> 1) + 128u64
+    if best_est >= std.u64.MAX / 4 || (best_est > margin && best_est - margin >= budget_bits) {
+        plan.total_bits = std.u64.MAX
+        return false
+    }
+    if aflac_eval_exact_plan_into(residuals, prefix, block_size, order, best_po, best_method, mut plan) {
+        return true
+    }
+    if best_method == 0u8 {
+        return aflac_eval_exact_plan_into(residuals, prefix, block_size, order, best_po, 1u8, mut plan)
+    }
+    false
 }
 
 priv fn aflac_plan_residuals_fast(
@@ -1105,20 +1933,181 @@ priv fn aflac_plan_residuals_fast(
     mut prefix_buf: Vec<u64>,
 ) -> AflacResidualPlan {
     let max_u = aflac_build_prefix_u(residuals, mut prefix_buf)
-    let prefix = prefix_buf.view_of()
-    let (best_po, best_method, best_est) = aflac_best_partition_order(prefix, block_size, order, max_porder, max_u)
-    let margin = (residuals.len() >> 1) + 128u64
-    if best_est >= std.u64.MAX / 4 || (best_est > margin && best_est - margin >= budget_bits) {
-        return AflacResidualPlan { method: 0, part_order: 0, params: [], raw_bits: [], total_bits: std.u64.MAX }
-    }
-    let plan = aflac_eval_exact_plan(residuals, prefix, block_size, order, best_po, best_method)
-    if plan.total_bits >= std.u64.MAX / 4 && best_method == 0 {
-        return aflac_eval_exact_plan(residuals, prefix, block_size, order, best_po, 1u8)
-    }
+    let plan = aflac_empty_residual_plan(std.u64.MAX)
+    let _ = aflac_plan_residuals_from_prefix(
+        residuals, prefix_buf.view_of(), max_u, block_size, order, max_porder, budget_bits, mut plan,
+    )
     plan
 }
 
+/// Appends the low `bits` (`1..=64`) of `val` into big-endian `u64` accumulator `(acc, nbits)`,
+/// flushing full 64-bit big-endian words directly into `out`. Invariant: `nbits in 0..=63` and
+/// `acc` has only its low `nbits` bits populated.
+@inline(always)
 @overflow(wrap)
+priv fn aflac_bit_write(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64, val: u64, bits: u64) {
+    // Proof: `bits in 1..=64`, `nbits in 0..=63`; when `nbits == 0 && nbits + bits >= 64`, `bits == 64` takes the direct branch so all shifts stay in `0..=63`.
+    let v = if bits == 64u64 { val } else { val & ((1u64 << bits) - 1u64) }
+    if nbits + bits < 64u64 {
+        acc = (acc << bits) | v
+        nbits += bits
+    } else if nbits == 0u64 {
+        out.push_u64_be(v)
+        acc = 0u64
+        nbits = 0u64
+    } else {
+        let free = 64u64 - nbits
+        let rem = bits - free
+        out.push_u64_be((acc << free) | (v >> rem))
+        acc = if rem == 0u64 { 0u64 } else { v & ((1u64 << rem) - 1u64) }
+        nbits = rem
+    }
+}
+
+@overflow(wrap)
+priv fn aflac_bit_flush_zero(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64) {
+    // Proof: `nbits in 0..=63`; `pad = 64 - nbits in 1..=63`; `bi < nbytes <= 8` => `56 - bi * 8 in 0..=56`.
+    if nbits > 0u64 {
+        let word = acc << (64u64 - nbits)
+        let nbytes = (nbits + 7u64) >> 3
+        for bi in 0u64..nbytes {
+            out.push_byte(((word >> (56u64 - bi * 8u64)) & 0xFFu64).to_u8())
+        }
+        acc = 0u64
+        nbits = 0u64
+    }
+}
+
+@overflow(wrap)
+priv fn aflac_write_residuals_bits(
+    mut out: std.bytes.Bytes,
+    mut acc_io: u64,
+    mut nbits_io: u64,
+    residuals: [i64],
+    block_size: u64,
+    order: u64,
+    plan: AflacResidualPlan,
+) {
+    // Proof: `block_size <= 65535`, `parts <= 64`, `ku <= 30`; in the `len <= 56` fast path, `nbits + len >= 64` implies `nbits >= 8` so `free in 1..=56` and `rem in 0..=55`.
+    let acc = acc_io
+    let nbits = nbits_io
+    aflac_bit_write(mut out, mut acc, mut nbits, plan.method.to_u64(), 2u64)
+    aflac_bit_write(mut out, mut acc, mut nbits, plan.part_order.to_u64(), 4u64)
+    let param_bits: u64 = if plan.method == 0u8 { 4u64 } else { 5u64 }
+    let escape: u8 = if plan.method == 0u8 { 15u8 } else { 31u8 }
+    let parts = 1u64 << plan.part_order.to_u64()
+    if parts > 64u64 || block_size < order || residuals.len() < block_size - order {
+        acc_io = acc
+        nbits_io = nbits
+        return
+    }
+    let plen = block_size >> plan.part_order.to_u64()
+    let off: u64 = 0u64
+    for p in 0u64..parts {
+        let count = if p == 0u64 { plen - order } else { plen }
+        let pk = plan.params[p]
+        aflac_bit_write(mut out, mut acc, mut nbits, pk.to_u64(), param_bits)
+        let end = off + count
+        if pk == escape {
+            let rb = plan.raw_bits[p].to_u64()
+            aflac_bit_write(mut out, mut acc, mut nbits, rb, 5u64)
+            if rb > 0u64 {
+                for i in off..end {
+                    aflac_bit_write(mut out, mut acc, mut nbits, residuals[i].cast_unsigned(), rb)
+                }
+            }
+        } else {
+            let ku = pk.to_u64()
+            let rmask: u64 = if ku == 0u64 { 0u64 } else { (1u64 << ku) - 1u64 }
+            let stop_bit: u64 = 1u64 << ku
+            let tail_bits = 1u64 + ku
+            for i in off..end {
+                let r = residuals[i]
+                let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
+                let q = u >> ku
+                let len = q + tail_bits
+                if len <= 56u64 {
+                    let code = stop_bit | (u & rmask)
+                    if nbits + len < 64u64 {
+                        acc = (acc << len) | code
+                        nbits += len
+                    } else {
+                        let free = 64u64 - nbits
+                        let rem = len - free
+                        out.push_u64_be((acc << free) | (code >> rem))
+                        acc = if rem == 0u64 { 0u64 } else { code & ((1u64 << rem) - 1u64) }
+                        nbits = rem
+                    }
+                } else {
+                    let z = q
+                    while z >= 32u64 {
+                        aflac_bit_write(mut out, mut acc, mut nbits, 0u64, 32u64)
+                        z -= 32u64
+                    }
+                    if z > 0u64 {
+                        aflac_bit_write(mut out, mut acc, mut nbits, 0u64, z)
+                    }
+                    aflac_bit_write(mut out, mut acc, mut nbits, stop_bit | (u & rmask), tail_bits)
+                }
+            }
+        }
+        off = end
+    }
+    acc_io = acc
+    nbits_io = nbits
+}
+
+priv fn aflac_emit_subframe_bits(
+    mut out: std.bytes.Bytes,
+    mut acc: u64,
+    mut nbits: u64,
+    raw_samples: [i64],
+    sub_bps: u8,
+    n: u64,
+    plan: AflacSubframePlan,
+) {
+    if plan.kind == 0u8 {
+        aflac_bit_write(mut out, mut acc, mut nbits, 0u64, 8u64)
+        aflac_bit_write(mut out, mut acc, mut nbits, plan.warmup[0].cast_unsigned(), sub_bps.to_u64())
+        return
+    }
+    let bps = (sub_bps - plan.wasted).to_u64()
+    let kind_bits: u64 = if plan.kind == 1u8 {
+        1u64
+    } else if plan.kind == 2u8 {
+        8u64 + plan.order.to_u64()
+    } else {
+        31u64 + plan.order.to_u64()
+    }
+    let waste_flag: u64 = if plan.wasted > 0u8 { 1u64 } else { 0u64 }
+    aflac_bit_write(mut out, mut acc, mut nbits, (kind_bits << 1u64) | waste_flag, 8u64)
+    if plan.wasted > 0u8 {
+        aflac_bit_write(mut out, mut acc, mut nbits, 1u64, plan.wasted.to_u64())
+    }
+    if plan.kind == 1u8 {
+        let ws = plan.wasted.to_i64()
+        for i in 0u64..n {
+            let v = if ws > 0 { raw_samples[i] >> ws } else { raw_samples[i] }
+            aflac_bit_write(mut out, mut acc, mut nbits, v.cast_unsigned(), bps)
+        }
+        return
+    }
+    let ord = plan.order.to_u64()
+    for i in 0u64..ord {
+        aflac_bit_write(mut out, mut acc, mut nbits, plan.warmup[i].cast_unsigned(), bps)
+    }
+    if plan.kind == 3u8 {
+        aflac_bit_write(mut out, mut acc, mut nbits, (plan.qlp_precision - 1u8).to_u64(), 4u64)
+        aflac_bit_write(mut out, mut acc, mut nbits, plan.qlp_shift.to_u64(), 5u64)
+        let prec = plan.qlp_precision.to_u64()
+        for j in 0u64..ord {
+            aflac_bit_write(mut out, mut acc, mut nbits, plan.coeffs[j].cast_unsigned(), prec)
+        }
+    }
+    aflac_write_residuals_bits(mut out, mut acc, mut nbits, plan.residuals.view_of(), n, ord, plan.residual_plan)
+}
+
+/// Writes an `AflacResidualPlan` into a `BitWriter` (retained for direct unit-test verification).
 priv fn aflac_write_residuals(
     mut w: media.bitstream.BitWriter,
     residuals: [i64],
@@ -1126,69 +2115,22 @@ priv fn aflac_write_residuals(
     order: u64,
     plan: AflacResidualPlan,
 ) fails { media.core.Error } {
-    // Proof: `block_size <= 65535`, `parts <= 64`, `bits` stays `<= 64` (flushed to `<= 31` whenever `>= 32`).
-    w.write_bits_be(plan.method.to_u64(), 2)?
-    w.write_bits_be(plan.part_order.to_u64(), 4)?
-    let param_bits: u8 = if plan.method == 0 { 4 } else { 5 }
-    let escape: u8 = if plan.method == 0 { 15 } else { 31 }
-    let parts = 1u64 << plan.part_order.to_u64()
-    let plen = block_size / parts
-    let off: u64 = 0
-    for p in 0u64..parts {
-        let count = if p == 0 { plen - order } else { plen }
-        let pk = plan.params[p]
-        w.write_bits_be(pk.to_u64(), param_bits)?
-        if pk == escape {
-            let rb = plan.raw_bits[p]
-            w.write_bits_be(rb.to_u64(), 5)?
-            if rb > 0 {
-                for i in 0u64..count {
-                    w.write_bits_be(residuals[off + i].cast_unsigned(), rb)?
-                }
-            }
-        } else {
-            let ku = pk.to_u64()
-            let rmask: u64 = if ku == 0 { 0u64 } else { (1u64 << ku) - 1u64 }
-            let stop_bit: u64 = 1u64 << ku
-            let acc: u64 = 0
-            let nbits: u8 = 0
-            let end = off + count
-            for i in off..end {
-                let r = residuals[i]
-                let u = ((r << 1) ^ (r >> 63)).cast_unsigned()
-                let q = u >> ku
-                let len = q + 1u64 + ku
-                if len <= 56u64 {
-                    if nbits.to_u64() + len > 64u64 && nbits > 0 {
-                        let fmask: u64 = if nbits == 64u8 { std.u64.MAX } else { (1u64 << nbits.to_u64()) - 1u64 }
-                        w.write_bits_be(acc & fmask, nbits)?
-                        acc = 0
-                        nbits = 0
-                    }
-                    let code = stop_bit | (u & rmask)
-                    acc = (acc << len) | code
-                    nbits += len.to_u8()
-                    if nbits >= 32u8 {
-                        let sh = (nbits - 32u8).to_u64()
-                        w.write_bits_be((acc >> sh) & 0xFFFF_FFFFu64, 32u8)?
-                        nbits -= 32u8
-                    }
-                } else {
-                    if nbits > 0 {
-                        let fmask: u64 = if nbits == 64u8 { std.u64.MAX } else { (1u64 << nbits.to_u64()) - 1u64 }
-                        w.write_bits_be(acc & fmask, nbits)?
-                        acc = 0
-                        nbits = 0
-                    }
-                    media.bitstream.write_rice_signed(mut w, r, pk)?
-                }
-            }
-            if nbits > 0 {
-                let fmask: u64 = if nbits == 64u8 { std.u64.MAX } else { (1u64 << nbits.to_u64()) - 1u64 }
-                w.write_bits_be(acc & fmask, nbits)?
-            }
-        }
-        off += count
+    let tmp = std.bytes.Bytes.with_capacity((plan.total_bits + 63u64) >> 3)
+    let acc: u64 = 0u64
+    let nbits: u64 = 0u64
+    aflac_write_residuals_bits(mut tmp, mut acc, mut nbits, residuals, block_size, order, plan)
+    let full = tmp.view_of()
+    let i: u64 = 0u64
+    while i + 8u64 <= full.len() {
+        w.write_bits_be(std.bytes.load_u64_be(full, i), 64u8)?
+        i += 8u64
+    }
+    while i < full.len() {
+        w.write_bits_be(full[i].to_u64(), 8u8)?
+        i += 1u64
+    }
+    if nbits > 0u64 {
+        w.write_bits_be(acc, nbits.to_u8())?
     }
 }
 
@@ -1296,85 +2238,7 @@ priv fn aflac_write_frame_header(
     out.push_byte(crc8)
 }
 
-priv fn aflac_append_bits(
-    mut dst: media.bitstream.BitWriter,
-    src: [u8],
-    bit_len: u64,
-) fails { media.core.Error } {
-    let full_bytes = bit_len >> 3
-    let rem_bits = (bit_len & 7).to_u8()
-    let i: u64 = 0
-    while i + 8u64 <= full_bytes {
-        dst.write_bits_be(std.bytes.load_u64_be(src, i), 64)?
-        i += 8u64
-    }
-    while i < full_bytes {
-        dst.write_bits_be(src[i].to_u64(), 8)?
-        i += 1u64
-    }
-    if rem_bits > 0 {
-        let shift = (8 - rem_bits).to_u64()
-        dst.write_bits_be(src[full_bytes].to_u64() >> shift, rem_bits)?
-    }
-}
-
-priv fn aflac_frame_to_samples(
-    frame: media.core.AudioFrame,
-    expected_interleaved: media.core.SampleFormat,
-    channels: u64,
-) -> Vec<Vec<i32>> fails { media.core.Error } {
-    let n = frame.sample_count.to_u64()
-    let is_planar = frame.format.is_planar()
-    let matched = match expected_interleaved {
-        .U8 => frame.format is .U8 | .U8p
-        .S16 => frame.format is .S16 | .S16p
-        .S24 => frame.format is .S24 | .S24p
-        .S32 => frame.format is .S32 | .S32p
-        _ => false
-    }
-    if !matched {
-        fail .InvalidArgument
-    }
-    let width = expected_interleaved.bytes_per_sample().to_u64()
-    let out: Vec<Vec<i32>> = Vec.with_capacity(channels)
-    if is_planar {
-        if frame.planes.len() != channels {
-            fail .InvalidArgument
-        }
-        let need = aflac_mul_u64(n, width)?
-        for c in 0u64..channels {
-            let plane = frame.planes[c].view_of()
-            if plane.len() < need {
-                fail .Truncated
-            }
-            let row: Vec<i32> = Vec.with_capacity(n)
-            for i in 0u64..n {
-                row.push(aflac_read_pcm_i32(plane, i * width, expected_interleaved))
-            }
-            out.push(move row)
-        }
-    } else {
-        if frame.planes.len() != 1 {
-            fail .InvalidArgument
-        }
-        let need = aflac_mul_u64(aflac_mul_u64(n, channels)?, width)?
-        let plane = frame.planes[0].view_of()
-        if plane.len() < need {
-            fail .Truncated
-        }
-        let stride = channels * width
-        for c in 0u64..channels {
-            let row: Vec<i32> = Vec.with_capacity(n)
-            let ch_off = c * width
-            for i in 0u64..n {
-                row.push(aflac_read_pcm_i32(plane, i * stride + ch_off, expected_interleaved))
-            }
-            out.push(move row)
-        }
-    }
-    out
-}
-
+@inline(always)
 priv fn aflac_read_pcm_i32(bytes: [u8], at: u64, fmt: media.core.SampleFormat) -> i32 {
     match fmt {
         .U8 => bytes[at].to_i32() - 128

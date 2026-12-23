@@ -74,6 +74,8 @@ priv struct MpeTables {
     priv ana_win: Vec<f64>
     /// Analysis polyphase matrix `M[k][i] = cos((2 * k + 1) * (i - 16) * PI / 64)` (`32 * 64`).
     priv ana_cos: Vec<f64>
+    /// Transposed analysis matrix (`32 * 32`): row `r` holds `M[0..32][16 + r]`.
+    priv ana_cos_t: Vec<f64>
     /// Forward 36-point MDCT cosine matrix `(1/9) * cos(PI/72 * (2*i + 19) * (2*k + 1))` (`18 * 36`).
     priv mdct36_cos: Vec<f64>
     /// Forward 12-point MDCT cosine matrix `(1/3) * cos(PI/24 * (2*i + 7) * (2*k + 1))` (`6 * 12`).
@@ -90,6 +92,8 @@ priv struct MpeTables {
     priv pow43: Vec<f64>
     /// Precomputed `2^(-0.1875 * (idx - 300))` for `idx` in `0..360` (eliminates `exp2` in quantization).
     priv gain_pow34: Vec<f64>
+    /// Precomputed `2^(0.25 * (idx - 300))` for `idx` in `0..360` (eliminates `exp2` in distortion eval).
+    priv gain_lut: Vec<f64>
     /// Flattened `[slot * 256 + sym]` codeword lengths and codes for fast allocation-free lookup
     /// across the `15` unique pair Huffman trees indexed via `MPE_TBL_TREE`.
     priv pair_lens: Vec<u8>
@@ -179,7 +183,7 @@ priv struct MpePendingFrame {
     priv side_data: Vec<media.core.SideData>
 }
 
-/// Complete mutable encoding state cloned prior to mutation for atomic error handling.
+/// Complete mutable encoding state double-buffered prior to mutation for atomic error handling.
 priv struct MpeEncState {
     priv chans: Vec<MpeChanState>
     priv prev_bt: u8
@@ -196,6 +200,23 @@ priv struct MpeEncState {
     priv trailing_padding: u32
 }
 
+/// Reusable per-encoder scratch workspace eliminating per-frame heap churn.
+priv struct MpeScratch {
+    priv clean_pcm: Vec<Vec<f64>>
+    priv feed_pcm: Vec<f64>
+    priv cur_sb: Vec<f64>
+    priv reorder_tmp: Vec<f64>
+    priv spec0: Vec<f64>
+    priv spec1: Vec<f64>
+    priv spec2: Vec<f64>
+    priv spec3: Vec<f64>
+    priv xr34: Vec<f64>
+    priv quant: Vec<i32>
+    priv best_quant: Vec<i32>
+    priv granules: Vec<MpeGrEncoded>
+    priv main_buf: std.bytes.Bytes
+}
+
 /// Stateful pure-Blood MPEG-1 Layer III (MP3) CBR encoder with optional bit reservoir,
 /// adaptive M/S joint stereo, CRC-16 protection, and transient short-block switching.
 pub struct Mp3Encoder {
@@ -203,6 +224,8 @@ pub struct Mp3Encoder {
     priv limits: media.core.Limits
     priv tbl: MpeTables
     priv state: MpeEncState
+    priv staged: MpeEncState
+    priv scratch: MpeScratch
 }
 
 /// Checked `u64` addition bounded by `limit`.
@@ -226,29 +249,22 @@ priv fn mpe_checked_mul(a: u64, b: u64) -> u64 fails { media.core.Error } {
 
 /// Clones a `Vec<u8>`.
 priv fn mpe_clone_u8(src: [u8]) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(src.len())
-    for b in src {
-        out.push(b)
-    }
+    let out = Vec.with_capacity_u8(src.len())
+    out.push_bytes(src)
     out
 }
 
 /// Clones a `Vec<f64>`.
 priv fn mpe_clone_f64(src: [f64]) -> Vec<f64> {
-    let out = Vec.with_capacity<f64>(src.len())
-    for v in src {
-        out.push(v)
-    }
+    let out = Vec.filled<f64>(src.len(), 0.0)
+    let ds = out.slice_mut(0, src.len())
+    let _ = std.slice.copy_from(mut ds, src)
     out
 }
 
 /// Allocates a zero-filled `Vec<i32>` of length `len`.
 priv fn mpe_zeros_i32(len: u64) -> Vec<i32> {
-    let out = Vec.with_capacity<i32>(len)
-    for _ in 0..len {
-        out.push(0)
-    }
-    out
+    Vec.filled<i32>(len, 0i32)
 }
 
 /// Clones a single `media.core.SideData`.
@@ -285,41 +301,71 @@ priv fn mpe_measure_sd(
     (cnt, total)
 }
 
-/// Clones `MpeEncState` for atomic staging prior to commit.
-priv fn mpe_state_clone(st: MpeEncState) -> MpeEncState {
-    let chans = Vec.with_capacity<MpeChanState>(st.chans.len())
-    for c in 0..st.chans.len() {
-        chans.push(MpeChanState {
-            x_fifo: mpe_clone_f64(st.chans[c].x_fifo)
-            x_pos: st.chans[c].x_pos
-            prev_sb: mpe_clone_f64(st.chans[c].prev_sb)
-            look_pcm: mpe_clone_f64(st.chans[c].look_pcm)
-            prev_energy: st.chans[c].prev_energy
+/// Copies `src` into pre-allocated `dst` without reallocating channel filterbank/lookahead buffers.
+priv fn mpe_state_copy_into(src: MpeEncState, mut dst: MpeEncState) {
+    let n_ch = src.chans.len()
+    for c in 0u64..n_ch {
+        let xf = dst.chans[c].x_fifo.slice_mut(0, 512)
+        let _ = std.slice.copy_from(mut xf, src.chans[c].x_fifo.view_of()[0..512])
+        dst.chans[c].x_pos = src.chans[c].x_pos
+        let ps = dst.chans[c].prev_sb.slice_mut(0, MPE_GRANULE_LEN)
+        let _ = std.slice.copy_from(mut ps, src.chans[c].prev_sb.view_of()[0..MPE_GRANULE_LEN])
+        let lk = src.chans[c].look_pcm.len()
+        if lk > 0u64 && dst.chans[c].look_pcm.len() == lk {
+            let ls = dst.chans[c].look_pcm.slice_mut(0, lk)
+            let _ = std.slice.copy_from(mut ls, src.chans[c].look_pcm.view_of()[0..lk])
+        }
+        dst.chans[c].prev_energy = src.chans[c].prev_energy
+    }
+    dst.prev_bt = src.prev_bt
+    dst.cur_transient = src.cur_transient
+    dst.pad_rem = src.pad_rem
+    dst.pending.clear()
+    for i in 0u64..src.pending.len() {
+        let sd = if src.pending[i].side_data.is_empty() { [] } else { mpe_clone_sd_list(src.pending[i].side_data) }
+        dst.pending.push(MpePendingFrame {
+            prefix: mpe_clone_u8(src.pending[i].prefix)
+            slot_len: src.pending[i].slot_len
+            timing: src.pending[i].timing
+            side_data: move sd
         })
     }
-    let pending = Vec.with_capacity<MpePendingFrame>(st.pending.len())
-    for i in 0..st.pending.len() {
-        pending.push(MpePendingFrame {
-            prefix: mpe_clone_u8(st.pending[i].prefix)
-            slot_len: st.pending[i].slot_len
-            timing: st.pending[i].timing
-            side_data: mpe_clone_sd_list(st.pending[i].side_data)
-        })
+    dst.pending_slot_sum = src.pending_slot_sum
+    dst.payload.clear()
+    dst.payload.push_bytes(src.payload.view_of())
+    dst.samples_in = src.samples_in
+    dst.frames_queued = src.frames_queued
+    dst.frames_emitted = src.frames_emitted
+    dst.bytes_emitted = src.bytes_emitted
+    dst.has_input = src.has_input
+    dst.trailing_padding = src.trailing_padding
+}
+
+/// Allocates reusable scratch workspace for `channels` (`1` or `2`).
+priv fn mpe_scratch_new(channels: u8) -> MpeScratch {
+    let n_ch = channels.to_u64()
+    let clean_pcm = Vec.with_capacity<Vec<f64>>(n_ch)
+    for _ in 0u64..n_ch {
+        clean_pcm.push(ampg_zeros_f64(MPE_FRAME_LEN))
     }
-    MpeEncState {
-        chans: move chans
-        prev_bt: st.prev_bt
-        cur_transient: st.cur_transient
-        pad_rem: st.pad_rem
-        pending: move pending
-        pending_slot_sum: st.pending_slot_sum
-        payload: mpe_clone_u8(st.payload)
-        samples_in: st.samples_in
-        frames_queued: st.frames_queued
-        frames_emitted: st.frames_emitted
-        bytes_emitted: st.bytes_emitted
-        has_input: st.has_input
-        trailing_padding: st.trailing_padding
+    let granules = Vec.with_capacity<MpeGrEncoded>(2u64 * n_ch)
+    for _ in 0u64..(2u64 * n_ch) {
+        granules.push(mpe_gr_silent(0u8))
+    }
+    MpeScratch {
+        clean_pcm: move clean_pcm
+        feed_pcm: ampg_zeros_f64(MPE_GRANULE_LEN)
+        cur_sb: ampg_zeros_f64(MPE_GRANULE_LEN)
+        reorder_tmp: ampg_zeros_f64(MPE_GRANULE_LEN)
+        spec0: ampg_zeros_f64(MPE_GRANULE_LEN)
+        spec1: ampg_zeros_f64(MPE_GRANULE_LEN)
+        spec2: ampg_zeros_f64(MPE_GRANULE_LEN)
+        spec3: ampg_zeros_f64(MPE_GRANULE_LEN)
+        xr34: ampg_zeros_f64(MPE_GRANULE_LEN)
+        quant: mpe_zeros_i32(MPE_GRANULE_LEN)
+        best_quant: mpe_zeros_i32(MPE_GRANULE_LEN)
+        granules: move granules
+        main_buf: std.bytes.Bytes.with_capacity(2_048u64)
     }
 }
 
@@ -456,6 +502,12 @@ priv fn mpe_build_tables(sample_rate: u32, sr_index: u8) -> MpeTables {
             ana_cos.push(std.f64.cos(ang))
         }
     }
+    let ana_cos_t = Vec.with_capacity<f64>(32 * 32)
+    for r in 0..32u64 {
+        for k in 0..32u64 {
+            ana_cos_t.push(ana_cos[k * 64u64 + 16u64 + r])
+        }
+    }
 
     let mdct36_cos = Vec.with_capacity<f64>(18 * 36)
     for k in 0..18u64 {
@@ -523,9 +575,11 @@ priv fn mpe_build_tables(sample_rate: u32, sr_index: u8) -> MpeTables {
     }
 
     let gain_pow34 = Vec.with_capacity<f64>(360)
+    let gain_lut = Vec.with_capacity<f64>(360)
     for i in 0..360u64 {
         let idx = i.to_i32() - 300
         gain_pow34.push(std.f64.exp2(-0.1875 * idx.to_f64()))
+        gain_lut.push(std.f64.exp2(0.25 * idx.to_f64()))
     }
 
     let hl = AMPG_HUFF_LEFT
@@ -561,6 +615,7 @@ priv fn mpe_build_tables(sample_rate: u32, sr_index: u8) -> MpeTables {
     MpeTables {
         ana_win: move ana_win
         ana_cos: move ana_cos
+        ana_cos_t: move ana_cos_t
         mdct36_cos: move mdct36_cos
         mdct12_cos: move mdct12_cos
         win_long: move win_long
@@ -571,6 +626,7 @@ priv fn mpe_build_tables(sample_rate: u32, sr_index: u8) -> MpeTables {
         alias_ca: move alias_ca
         pow43: move pow43
         gain_pow34: move gain_pow34
+        gain_lut: move gain_lut
         pair_lens: move pair_lens
         pair_codes: move pair_codes
         quad_a: move quad_a
