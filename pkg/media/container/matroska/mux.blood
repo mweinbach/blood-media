@@ -1,0 +1,1224 @@
+/// Clean-room Matroska (RFC 9559) and WebM muxer implementing `Muxer` and `MemoryMuxer`.
+namespace media.container
+
+priv const MKV_SEEKHEAD_RESERVE_BYTES: u64 = 160
+priv const MKV_DURATION_ELEMENT_BYTES: u64 = 11
+
+priv struct MkvMuxTrack {
+    pub stream_index: u32
+    pub track_number: u64
+    pub track_uid: u64
+    pub kind: media.core.MediaKind
+    pub codec_id: str
+    pub time_base: media.core.Rational
+    pub last_ts: Option<i64> = .None
+    pub mappings: Vec<MkvBlockAddMapping>
+    pub next_add_id: u64 = 2
+    pub max_block_add_id: u64 = 0
+}
+
+/// Recorded keyframe cue with offset relative to the start of the `Cluster` sequence (24 bytes).
+@derive(Copy, Eq, Show)
+priv struct MkvMuxCue {
+    pub time: u64
+    pub track_number: u64
+    pub cluster_rel_clusters: u64
+}
+
+/// Reserved top-level offsets relative to `out` start for in-place patching in `write_trailer`.
+@derive(Eq, Show)
+priv struct MkvHeaderLayout {
+    pub segment_size_pos: u64 = 0
+    pub segment_data_start: u64 = 0
+    pub seekhead_pos: u64 = 0
+    pub seekhead_cap: u64 = 0
+    pub info_rel: Option<u64> = .None
+    pub duration_pos: Option<u64> = .None
+    pub tracks_rel: Option<u64> = .None
+    pub chapters_rel: Option<u64> = .None
+    pub attachments_rel: Option<u64> = .None
+    pub clusters_start: u64 = 0
+}
+
+/// Pure-Blood in-memory Matroska (MKV/MKA/MKS/MK3D) and WebM muxer.
+///
+/// Writes a valid streaming header in `write_header`, emits clusters as packets arrive or on
+/// `flush`, and finalizes `SeekHead`, `Cues` (placed before `Cluster`s when `MuxOptions.fast_start`
+/// is true), `Tags`, `Info.Duration`, and `Segment` size in `write_trailer`.
+pub struct MkvMuxer {
+    priv options: MuxOptions
+    priv header_written: bool = false
+    priv finalized: bool = false
+    priv is_webm: bool = false
+    priv info: Option<Info> = .None
+    priv timestamp_scale_ns: u64 = MKV_DEFAULT_TIMESTAMP_SCALE_NS
+    priv time_base: media.core.Rational = media.core.Rational { num: 1, den: 1_000 }
+    priv tracks: Vec<MkvMuxTrack>
+    priv tracks_dirty: bool = false
+    priv has_video: bool = false
+    priv layout: MkvHeaderLayout = MkvHeaderLayout {}
+    priv cur_cluster: std.bytes.Bytes
+    priv cur_cluster_open: bool = false
+    priv cur_cluster_ts: u64 = 0
+    priv cues: Vec<MkvMuxCue>
+    priv max_end_ts: i64 = 0
+    priv has_packets: bool = false
+    priv out: std.bytes.Bytes
+}
+
+impl MemoryMuxer for MkvMuxer {
+    fn from_options(options: MuxOptions) -> MkvMuxer fails { media.core.Error } {
+        MkvMuxer {
+            options: options.clone()
+            tracks: []
+            cur_cluster: std.bytes.Bytes.new()
+            cues: []
+            out: std.bytes.Bytes.new()
+        }
+    }
+
+    fn as_bytes(m: MkvMuxer) -> [u8] { m.out }
+
+    fn into_bytes(move m: MkvMuxer) -> Vec<u8> { std.bytes.Bytes.into_vec(move m.out) }
+}
+
+impl Muxer for MkvMuxer {
+    fn write_header(mut m: MkvMuxer, info: Info) fails { media.core.Error } {
+        if m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        let lim = m.options.limits
+        validate_info(info, lim)?
+        let is_webm = match info.format {
+            .Matroska => false
+            .Webm => true
+            _ => fail .Unsupported
+        }
+        if m.options.strict_side_data && !info.side_data.is_empty() {
+            fail .Unsupported
+        }
+        if m.options.write_attachments && !info.attachments.is_empty() {
+            if is_webm {
+                fail .Unsupported
+            }
+            for i in 0..info.attachments.len() {
+                media.core.check_byte_limit(info.attachments[i].data.len(), lim.max_attachment_bytes)?
+            }
+        }
+        if m.options.write_chapters {
+            for i in 0..info.chapters.len() {
+                let ch = info.chapters[i]
+                let s_ns = media.core.rescale_ts(ch.start, ch.time_base, MKV_TIME_BASE_NS, .NearHalfUp)?
+                let e_ns = media.core.rescale_ts(ch.end, ch.time_base, MKV_TIME_BASE_NS, .NearHalfUp)?
+                if s_ns < 0 || e_ns < 0 {
+                    fail .InvalidArgument
+                }
+            }
+        }
+
+        let tracks: Vec<MkvMuxTrack> = Vec.with_capacity(info.streams.len())
+        let used_uids: Vec<u64> = []
+        let has_video = false
+        for i in 0..info.streams.len() {
+            let s = info.streams[i]
+            let codec_id = mkv_codec_to_id(s)?
+            if is_webm && !mkv_is_webm_codec_id(codec_id) {
+                fail .Unsupported
+            }
+            if is_webm && m.options.strict_spec && s.kind is .Data | .Image {
+                fail .Unsupported
+            }
+            let _ = mkv_track_type_from_media_kind(s.kind)?
+            if s.params is .Audio(ap) {
+                let ch = ap.layout.channels_checked()
+                if ch > lim.max_channels.to_u32() {
+                    fail .LimitExceeded
+                }
+            }
+            if s.kind is .Video | .Image {
+                has_video = true
+            }
+            let uid = if s.id > 0 && !mkv_vec_contains_u64(used_uids, s.id.to_u64()) {
+                s.id.to_u64()
+            } else {
+                let cand = i + 1u64
+                while mkv_vec_contains_u64(used_uids, cand) {
+                    cand += 1
+                }
+                cand
+            }
+            used_uids.push(uid)
+
+            let mappings: Vec<MkvBlockAddMapping> = []
+            let next_add_id: u64 = 2
+            mkv_collect_stream_side_data_mappings(s, m.options.strict_side_data, mut mappings, mut next_add_id)?
+
+            tracks.push(MkvMuxTrack {
+                stream_index: s.index
+                track_number: i + 1u64
+                track_uid: uid
+                kind: s.kind
+                codec_id: move codec_id
+                time_base: if s.time_base.is_positive() { s.time_base } else { m.time_base }
+                mappings: move mappings
+                next_add_id
+            })
+        }
+
+        let dur_opt = mkv_initial_duration_ticks(info.duration_us, m.timestamp_scale_ns)?
+        let out = std.bytes.Bytes.new()
+        let layout = mkv_emit_prefix(
+            mut out,
+            is_webm,
+            info,
+            tracks,
+            m.timestamp_scale_ns,
+            dur_opt,
+            true,
+            MKV_SEEKHEAD_RESERVE_BYTES,
+            m.options,
+        )?
+        media.core.check_byte_limit(out.len(), lim.max_output_bytes)?
+        m.is_webm = is_webm
+        m.has_video = has_video
+        m.tracks = move tracks
+        m.info = .Some(info.clone())
+        m.out = move out
+        m.layout = layout
+        m.header_written = true
+    }
+
+    fn write_packet(mut m: MkvMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        let lim = m.options.limits
+        validate_packet(packet, m.tracks.len().to_u32(), lim)?
+        let si = packet.stream_index.to_u64()
+        let src_tb = if packet.timing.time_base.is_positive() {
+            packet.timing.time_base
+        } else {
+            m.tracks[si].time_base
+        }
+        let pkt_ts = match packet.timing.pts {
+            .Some(p) => media.core.rescale_ts(p, src_tb, m.time_base, .NearHalfUp)?
+            .None => match packet.timing.dts {
+                .Some(d) => media.core.rescale_ts(d, src_tb, m.time_base, .NearHalfUp)?
+                .None => m.tracks[si].last_ts ?? 0
+            }
+        }
+        let dur_ticks: Option<u64> = match packet.timing.duration {
+            .Some(d) => {
+                let scaled = media.core.rescale_ts(d, src_tb, m.time_base, .NearHalfUp)?
+                if scaled < 0 { fail .InvalidArgument }
+                .Some(scaled.to_u64())
+            }
+            .None => .None
+        }
+
+        // Convert packet side data into BlockGroup fields / BlockMore entries.
+        let discard_padding: Option<i64> = .None
+        let codec_state: Option<Vec<u8>> = .None
+        let block_mores: Vec<(u64, Vec<u8>)> = []
+        for i in 0..packet.side_data.len() {
+            let sd = packet.side_data[i]
+            match sd.kind {
+                .Opaque => {
+                    if sd.tag == MKV_SIDE_DATA_DISCARD_PADDING {
+                        if sd.data.len() != 8 {
+                            fail .InvalidArgument
+                        }
+                        discard_padding = .Some(std.bytes.load_u64_be(sd.data, 0).to_i64())
+                    } else if sd.tag == MKV_SIDE_DATA_CODEC_STATE {
+                        codec_state = .Some(sd.data.clone())
+                    } else if sd.tag.starts_with(MKV_SIDE_DATA_BLOCK_ADD_PREFIX) {
+                        let rest = sd.tag[MKV_SIDE_DATA_BLOCK_ADD_PREFIX.len()..sd.tag.len()]
+                        let .Some(add_id) = mkv_parse_u64_ascii(rest) else {
+                            fail .InvalidArgument
+                        }
+                        if add_id == 0 {
+                            fail .InvalidArgument
+                        }
+                        block_mores.push((add_id, sd.data.clone()))
+                    } else if sd.tag.is_empty() {
+                        block_mores.push((MKV_ADD_ID_OPAQUE, sd.data.clone()))
+                    } else if m.options.strict_side_data {
+                        fail .Unsupported
+                    }
+                }
+                .Hdr10Plus | .St209450 | .SlHdr | .HdrVivid | .ItuTT35 => {
+                    let added = mkv_ensure_track_mapping(mut m.tracks[si], MKV_ADD_ID_T35, MKV_ADD_TYPE_T35, "itu_t_35")
+                    if added { m.tracks_dirty = true }
+                    block_mores.push((MKV_ADD_ID_T35, sd.data.clone()))
+                }
+                .DolbyVisionRpu => {
+                    if sd.tag == "t35" {
+                        let added = mkv_ensure_track_mapping(mut m.tracks[si], MKV_ADD_ID_T35, MKV_ADD_TYPE_T35, "itu_t_35")
+                        if added { m.tracks_dirty = true }
+                        block_mores.push((MKV_ADD_ID_T35, sd.data.clone()))
+                    } else {
+                        let pair = mkv_ensure_track_mapping_by_type(mut m.tracks[si], MKV_ADD_TYPE_DVRP, "Dolby Vision RPU")
+                        if pair.1 { m.tracks_dirty = true }
+                        block_mores.push((pair.0, sd.data.clone()))
+                    }
+                }
+                .DolbyVisionEnhancementLayer => {
+                    let pair = mkv_ensure_track_mapping_by_type(mut m.tracks[si], MKV_ADD_TYPE_DVEL, "Dolby Vision EL")
+                    if pair.1 { m.tracks_dirty = true }
+                    block_mores.push((pair.0, sd.data.clone()))
+                }
+                _ => {
+                    if m.options.strict_side_data {
+                        fail .Unsupported
+                    }
+                }
+            }
+        }
+
+        for i in 0..block_mores.len() {
+            let add_id = block_mores[i].0
+            if add_id > m.tracks[si].max_block_add_id {
+                m.tracks[si].max_block_add_id = add_id
+                m.tracks_dirty = true
+            }
+        }
+
+        let is_video_track = m.tracks[si].kind is .Video | .Image
+        let is_cue_track = if m.has_video { is_video_track } else { true }
+        let need_new_cluster = if !m.cur_cluster_open {
+            true
+        } else {
+            let cts = mkv_u64_to_i64(m.cur_cluster_ts)?
+            let too_far_lo = pkt_ts < cts && (cts >= std.i64.MIN + 32_768 && pkt_ts < cts - 32_768)
+            let too_far_hi = pkt_ts > cts && (cts <= std.i64.MAX - 32_767 && pkt_ts > cts + 32_767)
+            let out_of_range = too_far_lo || too_far_hi
+            let too_long = pkt_ts > cts && (cts <= std.i64.MAX - MKV_MAX_CLUSTER_DURATION_TICKS && pkt_ts > cts + MKV_MAX_CLUSTER_DURATION_TICKS)
+            let video_kf = is_video_track && packet.keyframe && !m.cur_cluster.is_empty()
+            out_of_range || too_long || video_kf
+        }
+        if need_new_cluster {
+            mkv_flush_open_cluster(mut m)?
+            let new_cts: u64 = if pkt_ts < 0 {
+                if pkt_ts < -32_768 {
+                    fail .InvalidArgument
+                }
+                0
+            } else {
+                pkt_ts.to_u64()
+            }
+            m.cur_cluster.clear()
+            mkv_write_uint(mut m.cur_cluster, MKV_ID_TIMESTAMP, new_cts)?
+            m.cur_cluster_open = true
+            m.cur_cluster_ts = new_cts
+            if is_cue_track && packet.keyframe && m.cues.len() < lim.max_index_entries {
+                let cluster_rel = m.out.len() - m.layout.clusters_start
+                let cue_time = if pkt_ts >= 0 { pkt_ts.to_u64() } else { 0 }
+                m.cues.push(MkvMuxCue {
+                    time: cue_time
+                    track_number: m.tracks[si].track_number
+                    cluster_rel_clusters: cluster_rel
+                })
+            }
+        }
+
+        let rel_i64 = pkt_ts - mkv_u64_to_i64(m.cur_cluster_ts)?
+        if rel_i64 < -32_768 || rel_i64 > 32_767 {
+            fail .InvalidArgument
+        }
+        let rel_i16 = rel_i64.to_i16()
+
+        let need_block_group = dur_ticks.is_some()
+            || discard_padding.is_some()
+            || codec_state.is_some()
+            || !block_mores.is_empty()
+
+        let blk_payload = std.bytes.Bytes.with_capacity(packet.data.len() + 12)
+        mkv_write_vint(mut blk_payload, m.tracks[si].track_number)?
+        blk_payload.push_u16_be(rel_i16.to_u16())
+        let flags: u8 = if !need_block_group && packet.keyframe { 0x80u8 } else { 0u8 }
+            | if packet.discard { 0x08u8 } else { 0u8 }
+        blk_payload.push_byte(flags)
+        blk_payload.push_bytes(packet.data)
+
+        if !need_block_group {
+            mkv_write_master(mut m.cur_cluster, MKV_ID_SIMPLE_BLOCK, blk_payload)?
+        } else {
+            let bg = std.bytes.Bytes.with_capacity(blk_payload.len() + 32)
+            mkv_write_master(mut bg, MKV_ID_BLOCK, blk_payload)?
+            if !packet.keyframe {
+                let ref_delta: i64 = match m.tracks[si].last_ts {
+                    .Some(prev) => {
+                        let overflows = (pkt_ts < 0 && prev > std.i64.MAX + pkt_ts)
+                            || (pkt_ts > 0 && prev < std.i64.MIN + pkt_ts)
+                        if prev == pkt_ts || overflows { -1 } else { prev - pkt_ts }
+                    }
+                    .None => -1
+                }
+                mkv_write_sint(mut bg, MKV_ID_REFERENCE_BLOCK, ref_delta)?
+            }
+            if dur_ticks is .Some(dt) {
+                mkv_write_uint(mut bg, MKV_ID_BLOCK_DURATION, dt)?
+            }
+            if discard_padding is .Some(dp) {
+                mkv_write_sint(mut bg, MKV_ID_DISCARD_PADDING, dp)?
+            }
+            if codec_state is .Some(cs) {
+                mkv_write_binary(mut bg, MKV_ID_CODEC_STATE, cs)?
+            }
+            if !block_mores.is_empty() {
+                let adds = std.bytes.Bytes.new()
+                for i in 0..block_mores.len() {
+                    let bm = block_mores[i]
+                    let more = std.bytes.Bytes.new()
+                    mkv_write_uint(mut more, MKV_ID_BLOCK_ADD_ID, bm.0)?
+                    mkv_write_binary(mut more, MKV_ID_BLOCK_ADDITIONAL, bm.1)?
+                    mkv_write_master(mut adds, MKV_ID_BLOCK_MORE, more)?
+                }
+                mkv_write_master(mut bg, MKV_ID_BLOCK_ADDITIONS, adds)?
+            }
+            mkv_write_master(mut m.cur_cluster, MKV_ID_BLOCK_GROUP, bg)?
+        }
+
+        let approx_total = mkv_checked_add_u64(m.out.len(), m.cur_cluster.len())?
+        media.core.check_byte_limit(approx_total, lim.max_output_bytes)?
+
+        m.tracks[si].last_ts = .Some(pkt_ts)
+        let end_ts = match dur_ticks {
+            .Some(dt) => mkv_checked_add_i64(pkt_ts, mkv_u64_to_i64(dt)?)?
+            .None => pkt_ts
+        }
+        if !m.has_packets || end_ts > m.max_end_ts {
+            m.max_end_ts = end_ts
+        }
+        m.has_packets = true
+    }
+
+    fn flush(mut m: MkvMuxer) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        mkv_flush_open_cluster(mut m)?
+    }
+
+    fn write_trailer(mut m: MkvMuxer) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        mkv_flush_open_cluster(mut m)?
+        let .Some(info) = m.info.clone() else {
+            fail .InvalidArgument
+        }
+        let lim = m.options.limits
+        let final_dur: Option<f64> = match info.duration_us {
+            .Some(_) => mkv_initial_duration_ticks(info.duration_us, m.timestamp_scale_ns)?
+            .None => if m.has_packets && m.max_end_ts > 0 { .Some(m.max_end_ts.to_f64()) } else { .None }
+        }
+
+        let tags_bytes = if m.options.write_tags {
+            mkv_encode_tags_element(info, m.tracks)?
+        } else {
+            std.bytes.Bytes.new()
+        }
+
+        let rebuild = m.options.fast_start || m.tracks_dirty
+        if !rebuild {
+            let clusters_rel_seg = m.layout.clusters_start - m.layout.segment_data_start
+            let cues_bytes = mkv_encode_cues_element(m.cues, clusters_rel_seg)?
+            let cues_rel: Option<u64> = if !cues_bytes.is_empty() {
+                .Some(m.out.len() - m.layout.segment_data_start)
+            } else {
+                .None
+            }
+            let tags_rel: Option<u64> = if !tags_bytes.is_empty() {
+                .Some(m.out.len() + cues_bytes.len() - m.layout.segment_data_start)
+            } else {
+                .None
+            }
+            let sh_bytes = mkv_encode_seekhead_element(
+                m.layout.info_rel,
+                m.layout.tracks_rel,
+                m.layout.chapters_rel,
+                m.layout.attachments_rel,
+                cues_rel,
+                tags_rel,
+            )?
+            let fits = if sh_bytes.len() <= m.layout.seekhead_cap {
+                let slack = m.layout.seekhead_cap - sh_bytes.len()
+                slack == 0 || slack >= 2
+            } else {
+                false
+            }
+            if fits {
+                let extra = mkv_checked_add_u64(cues_bytes.len(), tags_bytes.len())?
+                mkv_check_output_add(m.out.len(), extra, lim.max_output_bytes)?
+                if !cues_bytes.is_empty() {
+                    m.out.push_bytes(cues_bytes)
+                }
+                if !tags_bytes.is_empty() {
+                    m.out.push_bytes(tags_bytes)
+                }
+                let slack = m.layout.seekhead_cap - sh_bytes.len()
+                let patch_sh = std.bytes.Bytes.with_capacity(m.layout.seekhead_cap)
+                patch_sh.push_bytes(sh_bytes)
+                if slack >= 2 {
+                    mkv_write_void(mut patch_sh, slack)?
+                }
+                mkv_patch_bytes(mut m.out, m.layout.seekhead_pos, patch_sh)?
+                if m.layout.duration_pos is .Some(dpos) {
+                    let dbuf = std.bytes.Bytes.with_capacity(MKV_DURATION_ELEMENT_BYTES)
+                    match final_dur {
+                        .Some(dv) => mkv_write_f64(mut dbuf, MKV_ID_DURATION, dv)?
+                        .None => mkv_write_void(mut dbuf, MKV_DURATION_ELEMENT_BYTES)?
+                    }
+                    mkv_patch_bytes(mut m.out, dpos, dbuf)?
+                }
+                let seg_size = m.out.len() - m.layout.segment_data_start
+                let sbuf = std.bytes.Bytes.with_capacity(8)
+                mkv_write_vint_width(mut sbuf, seg_size, 8)?
+                mkv_patch_bytes(mut m.out, m.layout.segment_size_pos, sbuf)?
+                m.finalized = true
+                return
+            }
+        }
+
+        // Rebuild cleanly for `fast_start` (Cues before Clusters), dynamic BlockAdditionMapping, or large SeekHead.
+        let clusters_len = m.out.len() - m.layout.clusters_start
+        let out_view = m.out.view_of()
+        let clusters_copy = mkv_copy_slice(out_view[m.layout.clusters_start..out_view.len()])
+
+        let sh_cap: u64 = 0
+        let cues_len: u64 = 0
+        let final_out = std.bytes.Bytes.new()
+        let converged = for _ in 0..16 {
+            let prefix = std.bytes.Bytes.new()
+            let layout = mkv_emit_prefix(
+                mut prefix,
+                m.is_webm,
+                info,
+                m.tracks,
+                m.timestamp_scale_ns,
+                final_dur,
+                false,
+                sh_cap,
+                m.options,
+            )?
+            let prefix_body_len = prefix.len() - layout.segment_data_start
+            let (cues_rel, clusters_rel, tags_rel): (Option<u64>, u64, Option<u64>) = if m.options.fast_start {
+                let cr: Option<u64> = if !m.cues.is_empty() { .Some(prefix_body_len) } else { .None }
+                let clr = prefix_body_len + cues_len
+                let tr: Option<u64> = if !tags_bytes.is_empty() { .Some(clr + clusters_len) } else { .None }
+                (cr, clr, tr)
+            } else {
+                let clr = prefix_body_len
+                let cr: Option<u64> = if !m.cues.is_empty() { .Some(clr + clusters_len) } else { .None }
+                let tr: Option<u64> = if !tags_bytes.is_empty() { .Some(clr + clusters_len + cues_len) } else { .None }
+                (cr, clr, tr)
+            }
+            let cues_bytes = mkv_encode_cues_element(m.cues, clusters_rel)?
+            let sh_bytes = mkv_encode_seekhead_element(
+                layout.info_rel,
+                layout.tracks_rel,
+                layout.chapters_rel,
+                layout.attachments_rel,
+                cues_rel,
+                tags_rel,
+            )?
+            let next_sh_cap = if sh_bytes.len() == 1 { 2 } else { sh_bytes.len() }
+            let next_cues_len = cues_bytes.len()
+            if next_sh_cap == sh_cap && next_cues_len == cues_len {
+                let total = mkv_checked_add_u64(
+                    mkv_checked_add_u64(prefix.len(), cues_bytes.len())?,
+                    mkv_checked_add_u64(clusters_len, tags_bytes.len())?,
+                )?
+                media.core.check_byte_limit(total, lim.max_output_bytes)?
+                if sh_cap > 0 {
+                    mkv_patch_bytes(mut prefix, layout.seekhead_pos, sh_bytes)?
+                }
+                if m.options.fast_start && !cues_bytes.is_empty() {
+                    prefix.push_bytes(cues_bytes)
+                }
+                prefix.push_bytes(clusters_copy)
+                if !m.options.fast_start && !cues_bytes.is_empty() {
+                    prefix.push_bytes(cues_bytes)
+                }
+                if !tags_bytes.is_empty() {
+                    prefix.push_bytes(tags_bytes)
+                }
+                let seg_size = prefix.len() - layout.segment_data_start
+                let sbuf = std.bytes.Bytes.with_capacity(8)
+                mkv_write_vint_width(mut sbuf, seg_size, 8)?
+                mkv_patch_bytes(mut prefix, layout.segment_size_pos, sbuf)?
+                final_out = move prefix
+                break true
+            }
+            sh_cap = next_sh_cap
+            cues_len = next_cues_len
+        } else {
+            false
+        }
+        if !converged {
+            fail .LimitExceeded
+        }
+        m.out = move final_out
+        m.finalized = true
+    }
+}
+
+// --- Muxer helpers ---
+
+priv fn mkv_flush_open_cluster(mut m: MkvMuxer) fails { media.core.Error } {
+    if !m.cur_cluster_open {
+        return
+    }
+    let id_len = mkv_id_encoded_len(MKV_ID_CLUSTER)?
+    let sz_len = mkv_vint_encoded_len(m.cur_cluster.len())?
+    mkv_check_output_add(m.out.len(), id_len + sz_len + m.cur_cluster.len(), m.options.limits.max_output_bytes)?
+    mkv_write_master(mut m.out, MKV_ID_CLUSTER, m.cur_cluster)?
+    m.cur_cluster.clear()
+    m.cur_cluster_open = false
+}
+
+priv fn mkv_initial_duration_ticks(duration_us: Option<i64>, scale_ns: u64) -> Option<f64> fails { media.core.Error } {
+    let .Some(us) = duration_us else {
+        return .None
+    }
+    if us < 0 {
+        fail .InvalidArgument
+    }
+    .Some(us.to_f64() * 1_000.0 / scale_ns.to_f64())
+}
+
+priv fn mkv_collect_stream_side_data_mappings(
+    s: media.core.StreamInfo,
+    strict_side_data: bool,
+    mut mappings: Vec<MkvBlockAddMapping>,
+    mut next_add_id: u64,
+) fails { media.core.Error } {
+    let has_video_params = s.params is .Video(_)
+    // Pass 1: register explicit `mkv:bam:<val>:<type>` mappings before dynamic allocation.
+    for i in 0..s.side_data.len() {
+        let sd = s.side_data[i]
+        if sd.kind is .Opaque {
+            if mkv_parse_bam_tag(sd.tag) is .Some(pair) {
+                if pair.0 >= 2 {
+                    for k in 0..mappings.len() {
+                        if mappings[k].value == pair.0 {
+                            fail .InvalidArgument
+                        }
+                    }
+                }
+                mappings.push(MkvBlockAddMapping {
+                    value: pair.0
+                    add_type: pair.1
+                    name: ""
+                    extra_data: sd.data.clone()
+                })
+            } else if strict_side_data {
+                fail .Unsupported
+            }
+        }
+    }
+    // Pass 2: validate remaining side data and assign non-colliding IDs to DolbyVisionConfig.
+    for i in 0..s.side_data.len() {
+        let sd = s.side_data[i]
+        match sd.kind {
+            .Opaque => {}
+            .MasteringDisplay => {
+                if !has_video_params {
+                    if strict_side_data { fail .Unsupported }
+                } else if sd.data.len() != 24 {
+                    fail .InvalidArgument
+                }
+            }
+            .ContentLightLevel => {
+                if !has_video_params {
+                    if strict_side_data { fail .Unsupported }
+                } else if sd.data.len() != 4 {
+                    fail .InvalidArgument
+                }
+            }
+            .DolbyVisionConfig => {
+                let add_type = mkv_dv_type_from_side_data(sd)
+                let val = mkv_alloc_add_id(mappings, mut next_add_id)
+                mappings.push(MkvBlockAddMapping {
+                    value: val
+                    add_type
+                    name: "Dolby Vision configuration"
+                    extra_data: sd.data.clone()
+                })
+            }
+            .Spherical => {
+                if !has_video_params || sd.tag != MKV_SIDE_DATA_PROJECTION {
+                    if strict_side_data { fail .Unsupported }
+                }
+            }
+            .Stereo3d => {
+                if !has_video_params || sd.tag != MKV_SIDE_DATA_STEREO_MODE {
+                    if strict_side_data { fail .Unsupported }
+                } else if sd.data.len() != 1 {
+                    fail .InvalidArgument
+                }
+            }
+            .IamfConfig => {
+                if (!(s.kind is .Audio) || !s.extradata.is_empty()) && strict_side_data {
+                    fail .Unsupported
+                }
+            }
+            _ => {
+                if strict_side_data {
+                    fail .Unsupported
+                }
+            }
+        }
+    }
+}
+
+priv fn mkv_alloc_add_id(mappings: [MkvBlockAddMapping], mut next_id: u64) -> u64 {
+    while true {
+        let cand = next_id
+        next_id += 1
+        if cand < 2 || cand == MKV_ADD_ID_T35 {
+            continue
+        }
+        let used = for i in 0..mappings.len() {
+            if mappings[i].value == cand {
+                break true
+            }
+        } else {
+            false
+        }
+        if !used {
+            return cand
+        }
+    }
+    2
+}
+
+priv fn mkv_ensure_track_mapping(mut track: MkvMuxTrack, value: u64, add_type: u64, name: str) -> bool {
+    for i in 0..track.mappings.len() {
+        let m = track.mappings[i]
+        if m.value == value && m.add_type == add_type {
+            return false
+        }
+    }
+    track.mappings.push(MkvBlockAddMapping {
+        value
+        add_type
+        name: name.clone()
+        extra_data: []
+    })
+    true
+}
+
+priv fn mkv_ensure_track_mapping_by_type(mut track: MkvMuxTrack, add_type: u64, name: str) -> (u64, bool) {
+    for i in 0..track.mappings.len() {
+        if track.mappings[i].add_type == add_type && track.mappings[i].value >= 2 {
+            return (track.mappings[i].value, false)
+        }
+    }
+    let val = mkv_alloc_add_id(track.mappings, mut track.next_add_id)
+    track.mappings.push(MkvBlockAddMapping {
+        value: val
+        add_type
+        name: name.clone()
+        extra_data: []
+    })
+    (val, true)
+}
+
+priv fn mkv_emit_prefix(
+    mut out: std.bytes.Bytes,
+    is_webm: bool,
+    info: Info,
+    tracks: [MkvMuxTrack],
+    scale_ns: u64,
+    duration_ticks: Option<f64>,
+    reserve_duration: bool,
+    seekhead_cap: u64,
+    options: MuxOptions,
+) -> MkvHeaderLayout fails { media.core.Error } {
+    // EBML Header
+    let ebml_body = std.bytes.Bytes.new()
+    mkv_write_uint(mut ebml_body, MKV_ID_EBML_VERSION, 1)?
+    mkv_write_uint(mut ebml_body, MKV_ID_EBML_READ_VERSION, 1)?
+    mkv_write_uint(mut ebml_body, MKV_ID_EBML_MAX_ID_LENGTH, 4)?
+    mkv_write_uint(mut ebml_body, MKV_ID_EBML_MAX_SIZE_LENGTH, 8)?
+    mkv_write_str(mut ebml_body, MKV_ID_DOC_TYPE, if is_webm { "webm" } else { "matroska" })?
+    mkv_write_uint(mut ebml_body, MKV_ID_DOC_TYPE_VERSION, 4)?
+    mkv_write_uint(mut ebml_body, MKV_ID_DOC_TYPE_READ_VERSION, 2)?
+    mkv_write_master(mut out, MKV_ID_EBML, ebml_body)?
+
+    // Segment header (8-byte VINT unknown size initially, patched on finalize)
+    mkv_write_id(mut out, MKV_ID_SEGMENT)?
+    let segment_size_pos = out.len()
+    mkv_write_vint_unknown_8(mut out)
+    let segment_data_start = out.len()
+
+    let seekhead_pos = out.len()
+    if seekhead_cap >= 2 {
+        mkv_write_void(mut out, seekhead_cap)?
+    }
+
+    // Info
+    let info_rel = out.len() - segment_data_start
+    let info_body = std.bytes.Bytes.new()
+    mkv_write_uint(mut info_body, MKV_ID_TIMESTAMP_SCALE, scale_ns)?
+    let writing_app: str = match find_tag_ci(info.tags, "encoder") {
+        .Some(v) => v.to_owned()
+        .None => "blood-media"
+    }
+    let muxing_app: str = match find_tag_ci(info.tags, "muxing_app") {
+        .Some(v) => v.to_owned()
+        .None => "blood-media"
+    }
+    mkv_write_str(mut info_body, MKV_ID_MUXING_APP, muxing_app)?
+    mkv_write_str(mut info_body, MKV_ID_WRITING_APP, writing_app)?
+    if find_tag_ci(info.tags, "title") is .Some(title) {
+        if !title.is_empty() {
+            mkv_write_str(mut info_body, MKV_ID_TITLE, title)?
+        }
+    }
+    let dur_offset_in_body: Option<u64> = match duration_ticks {
+        .Some(dv) => {
+            let off = info_body.len()
+            mkv_write_f64(mut info_body, MKV_ID_DURATION, dv)?
+            .Some(off)
+        }
+        .None => {
+            if reserve_duration {
+                let off = info_body.len()
+                mkv_write_void(mut info_body, MKV_DURATION_ELEMENT_BYTES)?
+                .Some(off)
+            } else {
+                .None
+            }
+        }
+    }
+    mkv_write_id(mut out, MKV_ID_INFO)?
+    mkv_write_vint(mut out, info_body.len())?
+    let info_data_start = out.len()
+    out.push_bytes(info_body)
+    let duration_pos: Option<u64> = match dur_offset_in_body {
+        .Some(off) => .Some(info_data_start + off)
+        .None => .None
+    }
+
+    // Tracks (omit when empty; RFC 9559 requires at least one TrackEntry)
+    let tracks_rel: Option<u64> = if !info.streams.is_empty() {
+        let rel = out.len() - segment_data_start
+        let tracks_bytes = mkv_encode_tracks_element(info.streams, tracks)?
+        out.push_bytes(tracks_bytes)
+        .Some(rel)
+    } else {
+        .None
+    }
+
+    // Chapters
+    let chapters_rel: Option<u64> = if options.write_chapters && !info.chapters.is_empty() {
+        let rel = out.len() - segment_data_start
+        let ch_bytes = mkv_encode_chapters_element(info.chapters)?
+        out.push_bytes(ch_bytes)
+        .Some(rel)
+    } else {
+        .None
+    }
+
+    // Attachments
+    let attachments_rel: Option<u64> = if options.write_attachments && !info.attachments.is_empty() {
+        let rel = out.len() - segment_data_start
+        let att_bytes = mkv_encode_attachments_element(info.attachments)?
+        out.push_bytes(att_bytes)
+        .Some(rel)
+    } else {
+        .None
+    }
+
+    MkvHeaderLayout {
+        segment_size_pos
+        segment_data_start
+        seekhead_pos
+        seekhead_cap
+        info_rel: .Some(info_rel)
+        duration_pos
+        tracks_rel
+        chapters_rel
+        attachments_rel
+        clusters_start: out.len()
+    }
+}
+
+priv fn mkv_encode_tracks_element(streams: [media.core.StreamInfo], tracks: [MkvMuxTrack]) -> std.bytes.Bytes fails { media.core.Error } {
+    let body = std.bytes.Bytes.new()
+    for i in 0..streams.len() {
+        let s = streams[i]
+        let tr = tracks[i]
+        let entry = std.bytes.Bytes.new()
+        mkv_write_uint(mut entry, MKV_ID_TRACK_NUMBER, tr.track_number)?
+        mkv_write_uint(mut entry, MKV_ID_TRACK_UID, tr.track_uid)?
+        mkv_write_uint(mut entry, MKV_ID_TRACK_TYPE, mkv_track_type_from_media_kind(s.kind)?)?
+        mkv_write_uint(mut entry, MKV_ID_FLAG_ENABLED, 1)?
+        mkv_write_uint(mut entry, MKV_ID_FLAG_DEFAULT, if s.is_default { 1 } else { 0 })?
+        if s.is_forced {
+            mkv_write_uint(mut entry, MKV_ID_FLAG_FORCED, 1)?
+        }
+        if tr.max_block_add_id > 0 {
+            mkv_write_uint(mut entry, MKV_ID_MAX_BLOCK_ADDITION_ID, tr.max_block_add_id)?
+        }
+        if !s.language.is_empty() {
+            if mkv_is_iso639_2(s.language) {
+                mkv_write_str(mut entry, MKV_ID_LANGUAGE, s.language)?
+            } else {
+                mkv_write_str(mut entry, MKV_ID_LANGUAGE_BCP47, s.language)?
+            }
+        }
+        if find_tag_ci(s.tags, "title") is .Some(name) {
+            if !name.is_empty() {
+                mkv_write_str(mut entry, MKV_ID_NAME, name)?
+            }
+        }
+        mkv_write_str(mut entry, MKV_ID_CODEC_ID, tr.codec_id)?
+        if !s.extradata.is_empty() {
+            mkv_write_binary(mut entry, MKV_ID_CODEC_PRIVATE, s.extradata)?
+        } else if s.kind is .Audio && find_side_data(s.side_data, .IamfConfig) is .Some(ic_sd) {
+            if !ic_sd.data.is_empty() {
+                mkv_write_binary(mut entry, MKV_ID_CODEC_PRIVATE, ic_sd.data)?
+            }
+        }
+
+        match s.params {
+            .Video(vp) => {
+                if vp.frame_rate.is_positive() {
+                    let dur_ns = media.core.rescale_ts(1, vp.frame_rate.invert()?, MKV_TIME_BASE_NS, .NearHalfUp)?
+                    if dur_ns > 0 {
+                        mkv_write_uint(mut entry, MKV_ID_DEFAULT_DURATION, dur_ns.to_u64())?
+                    }
+                }
+                let vbody = std.bytes.Bytes.new()
+                if vp.width > 0 {
+                    mkv_write_uint(mut vbody, MKV_ID_PIXEL_WIDTH, vp.width.to_u64())?
+                }
+                if vp.height > 0 {
+                    mkv_write_uint(mut vbody, MKV_ID_PIXEL_HEIGHT, vp.height.to_u64())?
+                }
+                if vp.sample_aspect_ratio.is_positive() && vp.sample_aspect_ratio.num != vp.sample_aspect_ratio.den {
+                    if vp.width > 0 && vp.height > 0 {
+                        let dar = media.core.Rational.from_pair(
+                            mkv_checked_mul_i64(vp.width.to_i64(), vp.sample_aspect_ratio.num)?,
+                            mkv_checked_mul_i64(vp.height.to_i64(), vp.sample_aspect_ratio.den)?,
+                        )?
+                        mkv_write_uint(mut vbody, MKV_ID_DISPLAY_WIDTH, dar.num.to_u64())?
+                        mkv_write_uint(mut vbody, MKV_ID_DISPLAY_HEIGHT, dar.den.to_u64())?
+                        mkv_write_uint(mut vbody, MKV_ID_DISPLAY_UNIT, 3)?
+                    }
+                }
+                if find_side_data(s.side_data, .Stereo3d) is .Some(st_sd) {
+                    if st_sd.tag == MKV_SIDE_DATA_STEREO_MODE && st_sd.data.len() == 1 {
+                        mkv_write_uint(mut vbody, MKV_ID_STEREO_MODE, st_sd.data[0].to_u64())?
+                    }
+                }
+                mkv_write_colour(mut vbody, vp.color, vp.format, s.side_data)?
+                if find_side_data(s.side_data, .Spherical) is .Some(sp_sd) {
+                    if sp_sd.tag == MKV_SIDE_DATA_PROJECTION {
+                        mkv_write_master(mut vbody, MKV_ID_PROJECTION, sp_sd.data)?
+                    }
+                }
+                if !vbody.is_empty() {
+                    mkv_write_master(mut entry, MKV_ID_VIDEO, vbody)?
+                }
+            }
+            .Audio(ap) => {
+                if ap.initial_padding > 0 && ap.sample_rate > 0 {
+                    let sr_tb = media.core.Rational { num: 1, den: ap.sample_rate.to_i64() }
+                    let delay_ns = media.core.rescale_ts(ap.initial_padding.to_i64(), sr_tb, MKV_TIME_BASE_NS, .NearHalfUp)?
+                    if delay_ns > 0 {
+                        mkv_write_uint(mut entry, MKV_ID_CODEC_DELAY, delay_ns.to_u64())?
+                    }
+                }
+                if s.codec is .Opus {
+                    mkv_write_uint(mut entry, MKV_ID_SEEK_PRE_ROLL, MKV_OPUS_SEEK_PRE_ROLL_NS)?
+                }
+                let abody = std.bytes.Bytes.new()
+                if ap.sample_rate > 0 {
+                    mkv_write_f64(mut abody, MKV_ID_SAMPLING_FREQUENCY, ap.sample_rate.to_f64())?
+                }
+                let ch = ap.layout.channels_checked()
+                if ch > 0 {
+                    mkv_write_uint(mut abody, MKV_ID_CHANNELS, ch.to_u64())?
+                }
+                let bd = if ap.bits_per_coded_sample > 0 {
+                    ap.bits_per_coded_sample
+                } else {
+                    mkv_default_pcm_bit_depth(s.codec)
+                }
+                if bd > 0 {
+                    mkv_write_uint(mut abody, MKV_ID_BIT_DEPTH, bd.to_u64())?
+                }
+                if !abody.is_empty() {
+                    mkv_write_master(mut entry, MKV_ID_AUDIO, abody)?
+                }
+            }
+            .Subtitle(_) | .None => {}
+        }
+
+        for k in 0..tr.mappings.len() {
+            let bam = tr.mappings[k]
+            let bbody = std.bytes.Bytes.new()
+            if bam.value >= 2 {
+                mkv_write_uint(mut bbody, MKV_ID_BLOCK_ADD_ID_VALUE, bam.value)?
+            }
+            if !bam.name.is_empty() {
+                mkv_write_str(mut bbody, MKV_ID_BLOCK_ADD_ID_NAME, bam.name)?
+            }
+            if bam.add_type != 0 {
+                mkv_write_uint(mut bbody, MKV_ID_BLOCK_ADD_ID_TYPE, bam.add_type)?
+            }
+            if !bam.extra_data.is_empty() {
+                mkv_write_binary(mut bbody, MKV_ID_BLOCK_ADD_ID_EXTRA_DATA, bam.extra_data)?
+            }
+            mkv_write_master(mut entry, MKV_ID_BLOCK_ADDITION_MAPPING, bbody)?
+        }
+
+        mkv_write_master(mut body, MKV_ID_TRACK_ENTRY, entry)?
+    }
+    let out = std.bytes.Bytes.new()
+    mkv_write_master(mut out, MKV_ID_TRACKS, body)?
+    out
+}
+
+priv fn mkv_is_iso639_2(lang: str) -> bool {
+    if lang.len() != 3 {
+        return false
+    }
+    for i in 0..3 {
+        let b = lang.byte(i)
+        if b < 'a' || b > 'z' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mkv_encode_chapters_element(chapters: [media.core.Chapter]) -> std.bytes.Bytes fails { media.core.Error } {
+    let ed = std.bytes.Bytes.new()
+    for i in 0..chapters.len() {
+        let ch = chapters[i]
+        let atom = std.bytes.Bytes.new()
+        let uid = if ch.id > 0 { ch.id.to_u64() } else { i + 1u64 }
+        mkv_write_uint(mut atom, MKV_ID_CHAPTER_UID, uid)?
+        let s_ns = media.core.rescale_ts(ch.start, ch.time_base, MKV_TIME_BASE_NS, .NearHalfUp)?
+        let e_ns = media.core.rescale_ts(ch.end, ch.time_base, MKV_TIME_BASE_NS, .NearHalfUp)?
+        mkv_write_uint(mut atom, MKV_ID_CHAPTER_TIME_START, s_ns.to_u64())?
+        if e_ns > s_ns {
+            mkv_write_uint(mut atom, MKV_ID_CHAPTER_TIME_END, e_ns.to_u64())?
+        }
+        if find_tag_ci(ch.tags, "title") is .Some(title) {
+            if !title.is_empty() {
+                let disp = std.bytes.Bytes.new()
+                mkv_write_str(mut disp, MKV_ID_CHAP_STRING, title)?
+                if find_tag_ci(ch.tags, "language") is .Some(lang) {
+                    if !lang.is_empty() {
+                        if mkv_is_iso639_2(lang) {
+                            mkv_write_str(mut disp, MKV_ID_CHAP_LANGUAGE, lang)?
+                        } else {
+                            mkv_write_str(mut disp, MKV_ID_CHAP_LANGUAGE_BCP47, lang)?
+                        }
+                    }
+                }
+                mkv_write_master(mut atom, MKV_ID_CHAPTER_DISPLAY, disp)?
+            }
+        }
+        mkv_write_master(mut ed, MKV_ID_CHAPTER_ATOM, atom)?
+    }
+    let body = std.bytes.Bytes.new()
+    mkv_write_master(mut body, MKV_ID_EDITION_ENTRY, ed)?
+    let out = std.bytes.Bytes.new()
+    mkv_write_master(mut out, MKV_ID_CHAPTERS, body)?
+    out
+}
+
+priv fn mkv_encode_attachments_element(attachments: [media.core.Attachment]) -> std.bytes.Bytes fails { media.core.Error } {
+    let body = std.bytes.Bytes.new()
+    for i in 0..attachments.len() {
+        let att = attachments[i]
+        let af = std.bytes.Bytes.new()
+        if find_tag_ci(att.tags, "description") is .Some(desc) {
+            if !desc.is_empty() {
+                mkv_write_str(mut af, MKV_ID_FILE_DESCRIPTION, desc)?
+            }
+        }
+        mkv_write_str(mut af, MKV_ID_FILE_NAME, att.name)?
+        mkv_write_str(mut af, MKV_ID_FILE_MEDIA_TYPE, if att.mime_type.is_empty() { "application/octet-stream" } else { att.mime_type })?
+        mkv_write_binary(mut af, MKV_ID_FILE_DATA, att.data)?
+        mkv_write_uint(mut af, MKV_ID_FILE_UID, i + 1u64)?
+        mkv_write_master(mut body, MKV_ID_ATTACHED_FILE, af)?
+    }
+    let out = std.bytes.Bytes.new()
+    mkv_write_master(mut out, MKV_ID_ATTACHMENTS, body)?
+    out
+}
+
+priv fn mkv_encode_cues_element(cues: [MkvMuxCue], clusters_rel_seg: u64) -> std.bytes.Bytes fails { media.core.Error } {
+    if cues.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let body = std.bytes.Bytes.new()
+    for i in 0..cues.len() {
+        let c = cues[i]
+        let cp = std.bytes.Bytes.new()
+        mkv_write_uint(mut cp, MKV_ID_CUE_TIME, c.time)?
+        let tp = std.bytes.Bytes.new()
+        mkv_write_uint(mut tp, MKV_ID_CUE_TRACK, c.track_number)?
+        mkv_write_uint(mut tp, MKV_ID_CUE_CLUSTER_POSITION, clusters_rel_seg + c.cluster_rel_clusters)?
+        mkv_write_master(mut cp, MKV_ID_CUE_TRACK_POSITIONS, tp)?
+        mkv_write_master(mut body, MKV_ID_CUE_POINT, cp)?
+    }
+    let out = std.bytes.Bytes.new()
+    mkv_write_master(mut out, MKV_ID_CUES, body)?
+    out
+}
+
+priv fn mkv_encode_tags_element(info: Info, tracks: [MkvMuxTrack]) -> std.bytes.Bytes fails { media.core.Error } {
+    let body = std.bytes.Bytes.new()
+    // Container-level tags (skip first TITLE stored in Info.Title).
+    let global_tags: Vec<media.core.Tag> = []
+    let skipped_title = false
+    for i in 0..info.tags.len() {
+        let t = info.tags[i]
+        if !skipped_title && std.text.eq_ignore_ascii_case(t.key, "title") && !t.value.is_empty() {
+            skipped_title = true
+            continue
+        }
+        global_tags.push(t.clone())
+    }
+    mkv_append_tag_group(mut body, 0, 0, global_tags)?
+
+    // Track-level tags (skip first TITLE stored in TrackEntry.Name and internal MKV_CODEC_ID).
+    for i in 0..info.streams.len() {
+        let s = info.streams[i]
+        let tlist: Vec<media.core.Tag> = []
+        let skip_t = false
+        for k in 0..s.tags.len() {
+            let t = s.tags[k]
+            if t.key == MKV_TAG_CODEC_ID {
+                continue
+            }
+            if !skip_t && std.text.eq_ignore_ascii_case(t.key, "title") && !t.value.is_empty() {
+                skip_t = true
+                continue
+            }
+            tlist.push(t.clone())
+        }
+        mkv_append_tag_group(mut body, MKV_ID_TAG_TRACK_UID, tracks[i].track_uid, tlist)?
+    }
+
+    // Chapter-level tags (skip first TITLE and LANGUAGE stored in ChapterDisplay).
+    for i in 0..info.chapters.len() {
+        let ch = info.chapters[i]
+        let uid = if ch.id > 0 { ch.id.to_u64() } else { i + 1u64 }
+        let tlist: Vec<media.core.Tag> = []
+        let has_title = match find_tag_ci(ch.tags, "title") {
+            .Some(v) => !v.is_empty()
+            .None => false
+        }
+        let skip_t = false
+        let skip_l = !has_title
+        for k in 0..ch.tags.len() {
+            let t = ch.tags[k]
+            if !skip_t && std.text.eq_ignore_ascii_case(t.key, "title") && !t.value.is_empty() {
+                skip_t = true
+                continue
+            }
+            if !skip_l && std.text.eq_ignore_ascii_case(t.key, "language") && !t.value.is_empty() {
+                skip_l = true
+                continue
+            }
+            tlist.push(t.clone())
+        }
+        mkv_append_tag_group(mut body, MKV_ID_TAG_CHAPTER_UID, uid, tlist)?
+    }
+
+    // Attachment-level tags (skip first DESCRIPTION stored in FileDescription).
+    for i in 0..info.attachments.len() {
+        let att = info.attachments[i]
+        let uid = i + 1u64
+        let tlist: Vec<media.core.Tag> = []
+        let skip_d = false
+        for k in 0..att.tags.len() {
+            let t = att.tags[k]
+            if !skip_d && std.text.eq_ignore_ascii_case(t.key, "description") && !t.value.is_empty() {
+                skip_d = true
+                continue
+            }
+            tlist.push(t.clone())
+        }
+        mkv_append_tag_group(mut body, MKV_ID_TAG_ATTACHMENT_UID, uid, tlist)?
+    }
+
+    if body.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let out = std.bytes.Bytes.new()
+    mkv_write_master(mut out, MKV_ID_TAGS, body)?
+    out
+}
+
+priv fn mkv_append_tag_group(
+    mut out: std.bytes.Bytes,
+    target_uid_id: u64,
+    target_uid: u64,
+    tags: [media.core.Tag],
+) fails { media.core.Error } {
+    if tags.is_empty() {
+        return
+    }
+    let tbody = std.bytes.Bytes.new()
+    let targets = std.bytes.Bytes.new()
+    if target_uid_id != 0 {
+        mkv_write_uint(mut targets, target_uid_id, target_uid)?
+    } else {
+        mkv_write_uint(mut targets, MKV_ID_TARGET_TYPE_VALUE, 50)?
+    }
+    mkv_write_master(mut tbody, MKV_ID_TARGETS, targets)?
+    for i in 0..tags.len() {
+        let st = std.bytes.Bytes.new()
+        mkv_write_str(mut st, MKV_ID_TAG_NAME, tags[i].key)?
+        mkv_write_str(mut st, MKV_ID_TAG_STRING, tags[i].value)?
+        mkv_write_master(mut tbody, MKV_ID_SIMPLE_TAG, st)?
+    }
+    mkv_write_master(mut out, MKV_ID_TAG, tbody)?
+}
+
+priv fn mkv_encode_seekhead_element(
+    info_rel: Option<u64>,
+    tracks_rel: Option<u64>,
+    chapters_rel: Option<u64>,
+    attachments_rel: Option<u64>,
+    cues_rel: Option<u64>,
+    tags_rel: Option<u64>,
+) -> std.bytes.Bytes fails { media.core.Error } {
+    let body = std.bytes.Bytes.new()
+    mkv_append_seek_entry(mut body, MKV_ID_INFO, info_rel)?
+    mkv_append_seek_entry(mut body, MKV_ID_TRACKS, tracks_rel)?
+    mkv_append_seek_entry(mut body, MKV_ID_CHAPTERS, chapters_rel)?
+    mkv_append_seek_entry(mut body, MKV_ID_ATTACHMENTS, attachments_rel)?
+    mkv_append_seek_entry(mut body, MKV_ID_CUES, cues_rel)?
+    mkv_append_seek_entry(mut body, MKV_ID_TAGS, tags_rel)?
+    if body.is_empty() {
+        return std.bytes.Bytes.new()
+    }
+    let out = std.bytes.Bytes.new()
+    mkv_write_master(mut out, MKV_ID_SEEK_HEAD, body)?
+    out
+}
+
+priv fn mkv_append_seek_entry(mut out: std.bytes.Bytes, id: u64, rel_pos: Option<u64>) fails { media.core.Error } {
+    let .Some(pos) = rel_pos else {
+        return
+    }
+    let id_bytes = std.bytes.Bytes.with_capacity(4)
+    mkv_write_id(mut id_bytes, id)?
+    let entry = std.bytes.Bytes.new()
+    mkv_write_binary(mut entry, MKV_ID_SEEK_ID, id_bytes)?
+    mkv_write_uint(mut entry, MKV_ID_SEEK_POSITION, pos)?
+    mkv_write_master(mut out, MKV_ID_SEEK, entry)?
+}
