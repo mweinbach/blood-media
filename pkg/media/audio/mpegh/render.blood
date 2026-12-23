@@ -1,0 +1,879 @@
+/// MPEG-H 3D Audio scene renderer built on `media.spatial`.
+///
+/// Combines channel beds (ITU-R BS.775 / BS.2051 rematrixing, plus VBAP/binaural/Ambisonics for
+/// arbitrary `SpeakerConfig3d`), reconstructed HOA fields (ACN/SN3D via AllRAD/EPAD/SAD or
+/// `AmbisonicBinauralRenderer`), and OAM objects (VBAP 2D/3D, MDAP spread, DBAP,
+/// `BinauralRenderer`, or Ambisonic encoding) with `mae_AudioSceneInfo` preset selection and
+/// `PACTYP_AUDIOTRUNCATION` sample trimming.
+namespace media.audio.mpegh
+
+/// Ambisonics-to-loudspeaker decoding matrix strategy.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AmbisonicDecodeMode {
+    AllRad
+    Epad
+    Sad
+}
+
+/// Configuration for [`SceneRenderer`].
+@derive(Show)
+pub struct RenderOptions {
+    pub target: media.spatial.RenderTarget = media.spatial.RenderTarget.Loudspeakers { layout: .Stereo }
+    pub pan: media.spatial.PanAlgorithm = .Vbap3d
+    pub ambisonic_mode: AmbisonicDecodeMode = .AllRad
+    pub max_re: bool = true
+    pub hrtf_interpolation: media.spatial.HrtfInterpolation = .Barycentric
+    pub hrtf_ir_len: u32 = 128
+    pub normalize_headroom: bool = false
+    pub lfe_mix_level: f64 = 0.0
+    pub dbap_rolloff_db: f64 = 6.0
+    pub dbap_spatial_blur: f64 = 0.25
+    pub head_yaw_mdeg: i32 = 0
+    pub head_pitch_mdeg: i32 = 0
+    pub head_roll_mdeg: i32 = 0
+}
+
+/// Returns default `RenderOptions` targeting stereo loudspeakers with 3D VBAP and AllRAD max-rE.
+pub fn RenderOptions.default() -> RenderOptions {
+    RenderOptions {}
+}
+
+/// Returns a copy of `opt` (`RenderOptions` intentionally omits `Copy` to stay under 64 bytes).
+pub fn clone_render_options(opt: RenderOptions) -> RenderOptions {
+    RenderOptions {
+        target: opt.target
+        pan: opt.pan
+        ambisonic_mode: opt.ambisonic_mode
+        max_re: opt.max_re
+        hrtf_interpolation: opt.hrtf_interpolation
+        hrtf_ir_len: opt.hrtf_ir_len
+        normalize_headroom: opt.normalize_headroom
+        lfe_mix_level: opt.lfe_mix_level
+        dbap_rolloff_db: opt.dbap_rolloff_db
+        dbap_spatial_blur: opt.dbap_spatial_blur
+        head_yaw_mdeg: opt.head_yaw_mdeg
+        head_pitch_mdeg: opt.head_pitch_mdeg
+        head_roll_mdeg: opt.head_roll_mdeg
+    }
+}
+
+/// Planar `f64` decoded PCM inputs fed into [`SceneRenderer.render`].
+pub struct SceneInput {
+    /// Channel-bed planes matching the total `SignalGroupType.Channels` signals in `Config`.
+    pub channel_pcm: Vec<Vec<f64>>
+    /// Object mono planes matching `Signals3d.num_audio_objects`.
+    pub object_pcm: Vec<Vec<f64>>
+    /// HOA transport planes matching `Signals3d.num_hoa_transport_channels`.
+    pub hoa_transport_pcm: Vec<Vec<f64>>
+    /// Number of samples per plane to render.
+    pub num_samples: u64
+    /// Optional OAM frame for this audio frame (when absent, holds previous object states).
+    pub oam_frame: Option<OamFrame>
+    /// Optional HOA frame for this audio frame (required whenever `hoa_transport_pcm` is non-empty).
+    pub hoa_frame: Option<HoaFrame>
+    /// Optional sample-accurate truncation directive (`PACTYP_AUDIOTRUNCATION`).
+    pub truncation: Option<AudioTruncation>
+}
+
+/// Returns the output `media.core.ChannelLayout` for `target`.
+pub fn target_channel_layout(target: media.spatial.RenderTarget) -> media.core.ChannelLayout {
+    match target {
+        .Loudspeakers { layout } => layout
+        .Binaural => .Stereo
+        .Ambisonics { order } => .Ambisonic { order, ordering: .Acn, norm: .Sn3d }
+    }
+}
+
+/// Returns the discrete output channel count for `target`.
+pub fn target_channel_count(target: media.spatial.RenderTarget) -> u32 {
+    target_channel_layout(target).channels_checked()
+}
+
+/// Applies `trunc` (`PACTYP_AUDIOTRUNCATION`) to planar `f64` `planes`, returning the new length.
+pub fn apply_audio_truncation(
+    mut planes: Vec<Vec<f64>>,
+    num_samples: u64,
+    trunc: AudioTruncation,
+) -> u64 {
+    if !trunc.active || trunc.sample_count == 0 || num_samples == 0 {
+        return num_samples
+    }
+    let drop = trunc.sample_count.to_u64()
+    if drop >= num_samples {
+        for ch in 0u64..planes.len() {
+            let _ = swap_vec_f64(mut planes, ch, [])
+        }
+        return 0u64
+    }
+    let keep = num_samples - drop
+    let start = if trunc.from_begin { drop } else { 0u64 }
+    let end = start + keep
+    for ch in 0u64..planes.len() {
+        let src = swap_vec_f64(mut planes, ch, [])
+        let trimmed = Vec.with_capacity<f64>(keep)
+        for i in start..end {
+            trimmed.push(if i < src.len() { src[i] } else { 0.0 })
+        }
+        let _ = swap_vec_f64(mut planes, ch, move trimmed)
+    }
+    keep
+}
+
+/// Stateful MPEG-H 3D Audio scene renderer across channels, OAM objects, and HOA.
+pub struct SceneRenderer {
+    pub sample_rate: u32
+    pub options: RenderOptions
+    priv hrtf: Option<media.spatial.HrtfSet>
+    priv prev_objects: Vec<OamObjectState>
+    priv has_prev_objects: bool
+    priv hoa_decoder: Option<HoaDecoder>
+}
+
+/// Creates a new `SceneRenderer` for `sample_rate`, `options`, and optional `hoa_config`.
+pub fn SceneRenderer.new(
+    sample_rate: u32,
+    options: RenderOptions,
+    num_objects: u16,
+    hoa_config: Option<HoaConfig>,
+    limits: media.core.Limits,
+) -> SceneRenderer fails { media.core.Error } {
+    if sample_rate == 0 || sample_rate > limits.max_sample_rate {
+        fail .InvalidArgument
+    }
+    if options.target is .Ambisonics { order } {
+        if order > media.spatial.MAX_AMBISONIC_ORDER {
+            fail .Unsupported
+        }
+    }
+    let out_ch = target_channel_count(options.target).to_u64()
+    if out_ch == 0 || out_ch > limits.max_channels.to_u64() {
+        fail .LimitExceeded
+    }
+    if num_objects.to_u64() > limits.max_channels.to_u64() {
+        fail .LimitExceeded
+    }
+    let hoa_dec: Option<HoaDecoder> = if hoa_config is .Some(hc) {
+        .Some(HoaDecoder.new(hc, limits)?)
+    } else {
+        .None
+    }
+    let prev = Vec.with_capacity<OamObjectState>(num_objects.to_u64())
+    for _ in 0u16..num_objects {
+        prev.push(OamObjectState.default_front())
+    }
+    SceneRenderer {
+        sample_rate
+        options: clone_render_options(options)
+        hrtf: .None
+        prev_objects: move prev
+        has_prev_objects: false
+        hoa_decoder: move hoa_dec
+    }
+}
+
+/// Installs a custom `HrtfSet` used when `options.target` is `RenderTarget.Binaural`.
+pub fn SceneRenderer.set_hrtf(mut r: SceneRenderer, move hrtf: media.spatial.HrtfSet) {
+    r.hrtf = .Some(move hrtf)
+}
+
+/// Updates the rendering target (`Loudspeakers`, `Binaural`, or `Ambisonics`).
+pub fn SceneRenderer.set_target(
+    mut r: SceneRenderer,
+    target: media.spatial.RenderTarget,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    let out_ch = target_channel_count(target).to_u64()
+    if out_ch == 0 || out_ch > limits.max_channels.to_u64() {
+        fail .LimitExceeded
+    }
+    if target is .Ambisonics { order } {
+        if order > media.spatial.MAX_AMBISONIC_ORDER {
+            fail .Unsupported
+        }
+    }
+    r.options.target = target
+}
+
+/// Resets object trajectory and HOA gain-correction history.
+pub fn SceneRenderer.reset(mut r: SceneRenderer) {
+    for elem in mut r.prev_objects {
+        elem = OamObjectState.default_front()
+    }
+    r.has_prev_objects = false
+    if r.hoa_decoder is .Some(hd) {
+        let mut_hd = hd.clone_state()
+        mut_hd.reset()
+        r.hoa_decoder = .Some(move mut_hd)
+    }
+}
+
+/// Returns a deep clone of `r`'s mutable state for atomic staging on error.
+pub fn SceneRenderer.clone_state(r: SceneRenderer) -> SceneRenderer {
+    let prev = Vec.with_capacity<OamObjectState>(r.prev_objects.len())
+    for i in 0u64..r.prev_objects.len() {
+        prev.push(r.prev_objects[i])
+    }
+    let hrtf_copy: Option<media.spatial.HrtfSet> = if r.hrtf is .Some(h) {
+        let pos = Vec.with_capacity<media.spatial.Vec3>(h.positions.len())
+        for i in 0u64..h.positions.len() { pos.push(h.positions[i]) }
+        .Some(media.spatial.HrtfSet {
+            sample_rate: h.sample_rate
+            ir_len: h.ir_len
+            positions: move pos
+            left: clone_planar_f64(h.left)
+            right: clone_planar_f64(h.right)
+        })
+    } else {
+        .None
+    }
+    let hd_copy: Option<HoaDecoder> = if r.hoa_decoder is .Some(hd) { .Some(hd.clone_state()) } else { .None }
+    SceneRenderer {
+        sample_rate: r.sample_rate
+        options: clone_render_options(r.options)
+        hrtf: move hrtf_copy
+        prev_objects: move prev
+        has_prev_objects: r.has_prev_objects
+        hoa_decoder: move hd_copy
+    }
+}
+
+priv fn ensure_hrtf(r: SceneRenderer) -> media.spatial.HrtfSet fails { media.core.Error } {
+    if r.hrtf is .Some(h) {
+        let pos = Vec.with_capacity<media.spatial.Vec3>(h.positions.len())
+        for i in 0u64..h.positions.len() { pos.push(h.positions[i]) }
+        return media.spatial.HrtfSet {
+            sample_rate: h.sample_rate
+            ir_len: h.ir_len
+            positions: move pos
+            left: clone_planar_f64(h.left)
+            right: clone_planar_f64(h.right)
+        }
+    }
+    let sr = if r.sample_rate < 8_000 { 8_000u32 } else if r.sample_rate > 768_000 { 768_000u32 } else { r.sample_rate }
+    media.spatial.HrtfSet.builtin(sr, r.options.hrtf_ir_len)?
+}
+
+priv fn compute_pan_gains(
+    dir_polar: media.spatial.PolarPosition,
+    spread_deg: f64,
+    speakers: [media.spatial.Speaker],
+    options: RenderOptions,
+) -> Vec<f64> fails { media.core.Error } {
+    let n = speakers.len()
+    let full = std.Vec.filled(n, 0.0f64)
+    let active_idx: Vec<u64> = []
+    let active_pos: Vec<media.spatial.PolarPosition> = []
+    let active_dirs: Vec<media.spatial.Vec3> = []
+    let active_az: Vec<f64> = []
+    let all_horiz = true
+    for i in 0u64..n {
+        if !speakers[i].is_lfe {
+            active_idx.push(i)
+            active_pos.push(speakers[i].position)
+            active_dirs.push(speakers[i].position.to_unit_xyz())
+            active_az.push(speakers[i].position.azimuth_rad())
+            if speakers[i].position.elevation_mdeg != 0 {
+                all_horiz = false
+            }
+        }
+    }
+    if active_idx.is_empty() {
+        return full
+    }
+    let src_dir = dir_polar.to_unit_xyz()
+    let sub_gains = if options.pan is .Dbap {
+        media.spatial.dbap(dir_polar.to_cartesian(), active_dirs, options.dbap_rolloff_db, options.dbap_spatial_blur)?
+    } else if spread_deg > 1.0e-3 && !all_horiz && active_dirs.len() >= 3 {
+        let spread_rad = spread_deg * media.dsp.PI / 180.0
+        media.spatial.mdap(src_dir, active_dirs, spread_rad, 8u32)?
+    } else if options.pan is .Vbap2d || all_horiz || active_dirs.len() < 3 {
+        if spread_deg > 1.0e-3 && active_az.len() >= 2 {
+            // Horizontal spread: sum 5 symmetric azimuth sub-sources and power-normalize.
+            let acc = std.Vec.filled(active_az.len(), 0.0f64)
+            let half = spread_deg * 0.5
+            for k in 0u32..5u32 {
+                let frac = (k.to_f64() - 2.0) * 0.5
+                let az = (dir_polar.azimuth_mdeg.to_f64() * 0.001 + frac * half) * media.dsp.PI / 180.0
+                let g = media.spatial.vbap_2d(az, active_az)?
+                for j in 0u64..active_az.len() {
+                    acc[j] = acc[j] + g[j]
+                }
+            }
+            let sum_sq: f64 = 0.0
+            for j in 0u64..acc.len() { sum_sq += acc[j] * acc[j] }
+            if sum_sq > 0.0 {
+                let inv = 1.0 / std.f64.sqrt(sum_sq)
+                for elem in mut acc { elem = elem * inv }
+            }
+            acc
+        } else {
+            media.spatial.vbap_2d(dir_polar.azimuth_rad(), active_az)?
+        }
+    } else {
+        media.spatial.vbap_3d_dir(src_dir, active_dirs)?
+    }
+    for j in 0u64..active_idx.len() {
+        full[active_idx[j]] = sub_gains[j]
+    }
+    full
+}
+
+priv fn has_head_rotation(options: RenderOptions) -> bool {
+    options.head_yaw_mdeg != 0 || options.head_pitch_mdeg != 0 || options.head_roll_mdeg != 0
+}
+
+priv fn mat3_mul_3x3(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    [
+        a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
+        a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
+        a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+        a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
+        a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
+        a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+        a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
+        a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
+        a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+    ]
+}
+
+/// Inverse listener-frame rotation `(R_z(y) R_y(p) R_x(r))^T = R_x(-roll) * R_y(-pitch) * R_z(-yaw)`,
+/// matching `media.spatial`'s `oar_head_rotation_mat3` (row-major, `+x` front, `+y` left, `+z` up).
+priv fn head_rotation_mat3(yaw_mdeg: i32, pitch_mdeg: i32, roll_mdeg: i32) -> [f64; 9] {
+    let scale = 0.001 * media.dsp.PI / 180.0
+    let y = -yaw_mdeg.to_f64() * scale
+    let p = -pitch_mdeg.to_f64() * scale
+    let r = -roll_mdeg.to_f64() * scale
+    let cy = std.f64.cos(y)
+    let sy = std.f64.sin(y)
+    let cp = std.f64.cos(p)
+    let sp = std.f64.sin(p)
+    let cr = std.f64.cos(r)
+    let sr = std.f64.sin(r)
+    let rz: [f64; 9] = [cy, -sy, 0.0, sy, cy, 0.0, 0.0, 0.0, 1.0]
+    let ry: [f64; 9] = [cp, 0.0, sp, 0.0, 1.0, 0.0, -sp, 0.0, cp]
+    let rx: [f64; 9] = [1.0, 0.0, 0.0, 0.0, cr, -sr, 0.0, sr, cr]
+    mat3_mul_3x3(rx, mat3_mul_3x3(ry, rz))
+}
+
+priv fn apply_head_rotation_ambi(
+    order: u8,
+    options: RenderOptions,
+    move planes: Vec<Vec<f64>>,
+) -> Vec<Vec<f64>> fails { media.core.Error } {
+    if !has_head_rotation(options) {
+        return planes
+    }
+    let mat3 = head_rotation_mat3(options.head_yaw_mdeg, options.head_pitch_mdeg, options.head_roll_mdeg)
+    let rot = media.spatial.rotation_matrix_from_mat3(order, mat3)?
+    media.spatial.rotate_ambisonic(order, rot, planes)?
+}
+
+priv fn rotate_polar_for_head(
+    pos: media.spatial.PolarPosition,
+    options: RenderOptions,
+) -> media.spatial.PolarPosition {
+    if !has_head_rotation(options) {
+        return pos
+    }
+    let v = pos.to_unit_xyz()
+    let m = head_rotation_mat3(options.head_yaw_mdeg, options.head_pitch_mdeg, options.head_roll_mdeg)
+    let rx = m[0] * v.x + m[1] * v.y + m[2] * v.z
+    let ry = m[3] * v.x + m[4] * v.y + m[5] * v.z
+    let rz = std.f64.clamp(m[6] * v.x + m[7] * v.y + m[8] * v.z, -1.0, 1.0)
+    let rad_to_deg = 180.0 / media.dsp.PI
+    let az_deg = std.f64.atan2(ry, rx) * rad_to_deg
+    let el_deg = std.f64.asin(rz) * rad_to_deg
+    media.spatial.PolarPosition.from_degrees(wrap_azimuth_deg(az_deg), el_deg, pos.distance())
+}
+
+/// Renders one `SceneInput` frame to planar `f64` buffers matching `r.options.target`, returning
+/// `(planar_output, output_sample_count)`.
+///
+/// Internal state (`prev_objects`, `hoa_decoder`) is staged and committed atomically on success.
+pub fn SceneRenderer.render(
+    mut r: SceneRenderer,
+    config: Config,
+    scene: Option<view AudioSceneInfo>,
+    preset_id: Option<u8>,
+    overrides: [GroupOverride],
+    input: SceneInput,
+    limits: media.core.Limits,
+) -> (Vec<Vec<f64>>, u64) fails { media.core.Error } {
+    if !std.f64.is_finite(r.options.lfe_mix_level)
+        || !std.f64.is_finite(r.options.dbap_rolloff_db)
+        || !std.f64.is_finite(r.options.dbap_spatial_blur)
+        || r.options.dbap_spatial_blur < 0.0
+    {
+        fail .InvalidArgument
+    }
+    let n_samples = input.num_samples
+    let out_layout = target_channel_layout(r.options.target)
+    let out_ch = out_layout.channels_checked().to_u64()
+    let _ = check_audio_buffer_limits(out_ch, n_samples, 8u64, limits)?
+
+    let sigs = config.framework.signals
+    if input.channel_pcm.len() != sigs.num_audio_channels.to_u64()
+        || input.object_pcm.len() != sigs.num_audio_objects.to_u64()
+        || input.hoa_transport_pcm.len() != sigs.num_hoa_transport_channels.to_u64()
+    {
+        fail .InvalidArgument
+    }
+    for i in 0u64..input.channel_pcm.len() {
+        if input.channel_pcm[i].len() < n_samples { fail .InvalidArgument }
+    }
+    for i in 0u64..input.object_pcm.len() {
+        if input.object_pcm[i].len() < n_samples { fail .InvalidArgument }
+    }
+    for i in 0u64..input.hoa_transport_pcm.len() {
+        if input.hoa_transport_pcm[i].len() < n_samples { fail .InvalidArgument }
+    }
+
+    // Resolve per-signal preset activation, gains, and interactive position offsets.
+    let total_sigs = sigs.total_signals()
+    let sig_states = match scene {
+        .Some(sc) => {
+            let gs = resolve_preset(sc, preset_id, overrides)?
+            resolve_signal_states(sc, gs, total_sigs, limits)?
+        }
+        .None => {
+            if preset_id is .Some(pid) && pid != 0 {
+                fail .NotFound
+            }
+            let out = Vec.with_capacity<SignalRenderState>(total_sigs)
+            for _ in 0u64..total_sigs {
+                out.push(SignalRenderState.unity())
+            }
+            out
+        }
+    }
+    let ch_sig_states: Vec<SignalRenderState> = []
+    let obj_sig_states: Vec<SignalRenderState> = []
+    let hoa_sig_states: Vec<SignalRenderState> = []
+    let sig_cursor: u64 = 0
+    for gi in 0u64..sigs.groups.len() {
+        let g = sigs.groups[gi]
+        let cnt = g.num_signals.to_u64()
+        if sig_cursor > sig_states.len() || cnt > sig_states.len() - sig_cursor {
+            fail .Malformed
+        }
+        for _ in 0u64..cnt {
+            let st = sig_states[sig_cursor]
+            match g.group_type {
+                .Channels => ch_sig_states.push(st)
+                .Object => obj_sig_states.push(st)
+                .Hoa => hoa_sig_states.push(st)
+                .Saoc => {}
+            }
+            sig_cursor += 1u64
+        }
+    }
+    if ch_sig_states.len() != sigs.num_audio_channels.to_u64()
+        || obj_sig_states.len() != sigs.num_audio_objects.to_u64()
+        || hoa_sig_states.len() != sigs.num_hoa_transport_channels.to_u64()
+    {
+        fail .Malformed
+    }
+
+    let mix = Vec.with_capacity<Vec<f64>>(out_ch)
+    for _ in 0u64..out_ch {
+        mix.push(std.Vec.filled(n_samples, 0.0f64))
+    }
+    let staged_hoa: Option<HoaDecoder> = if r.hoa_decoder is .Some(hd) { .Some(hd.clone_state()) } else { .None }
+    let staged_prev_objs = Vec.with_capacity<OamObjectState>(sigs.num_audio_objects.to_u64())
+    for i in 0u64..sigs.num_audio_objects.to_u64() {
+        if i < r.prev_objects.len() {
+            staged_prev_objs.push(r.prev_objects[i])
+        } else {
+            staged_prev_objs.push(OamObjectState.default_front())
+        }
+    }
+    let staged_has_prev = r.has_prev_objects
+
+    // 1. Render channel-based signal groups.
+    let ch_offset: u64 = 0
+    for gi in 0u64..sigs.groups.len() {
+        let g = sigs.groups[gi]
+        if !(g.group_type is .Channels) {
+            continue
+        }
+        let g_cnt = g.num_signals.to_u64()
+        let bed_sc = if g.differs_from_reference_layout {
+            if g.channel_layout is .Some(sc) { clone_speaker_config_3d(sc) } else { clone_speaker_config_3d(config.reference_layout) }
+        } else {
+            clone_speaker_config_3d(config.reference_layout)
+        }
+        let scaled = Vec.with_capacity<Vec<f64>>(g_cnt)
+        for c in 0u64..g_cnt {
+            let st = ch_sig_states[ch_offset + c]
+            let gain = if st.active { st.gain_linear } else { 0.0 }
+            let buf = std.Vec.filled(n_samples, 0.0f64)
+            if gain != 0.0 {
+                let src = input.channel_pcm[ch_offset + c]
+                for t in 0u64..n_samples {
+                    buf[t] = src[t] * gain
+                }
+            }
+            scaled.push(move buf)
+        }
+        match r.options.target {
+            .Loudspeakers { layout: dst_layout } => {
+                let used_rematrix = false
+                if bed_sc.to_channel_layout() is .Some(src_layout) {
+                    if !(src_layout is .Unspecified { .. }) && !(dst_layout is .Unspecified { .. })
+                        && src_layout.channels_checked().to_u64() == g_cnt
+                    {
+                        let mat = media.spatial.build_rematrix(
+                            src_layout, dst_layout, r.options.normalize_headroom, r.options.lfe_mix_level,
+                        )?
+                        let rendered = media.spatial.apply_rematrix(mat, clone_planar_f64(scaled))?
+                        for oc in 0u64..out_ch {
+                            for t in 0u64..n_samples {
+                                mix[oc][t] = mix[oc][t] + rendered[oc][t]
+                            }
+                        }
+                        used_rematrix = true
+                    }
+                }
+                if !used_rematrix {
+                    let src_sp = bed_sc.resolve_speakers(limits)?
+                    let dst_sp = media.spatial.layout_speakers(dst_layout)?
+                    if src_sp.len() != g_cnt {
+                        fail .Malformed
+                    }
+                    for c in 0u64..g_cnt {
+                        if src_sp[c].is_lfe {
+                            // Route LFE to first LFE output speaker if present, else mix at `lfe_mix_level`.
+                            let routed = for oc in 0u64..dst_sp.len() {
+                                if dst_sp[oc].is_lfe {
+                                    for t in 0u64..n_samples { mix[oc][t] = mix[oc][t] + scaled[c][t] }
+                                    break true
+                                }
+                            } else { false }
+                            if !routed && r.options.lfe_mix_level != 0.0 {
+                                for oc in 0u64..dst_sp.len() {
+                                    for t in 0u64..n_samples {
+                                        mix[oc][t] = mix[oc][t] + scaled[c][t] * r.options.lfe_mix_level
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                        let gains = compute_pan_gains(src_sp[c].position, 0.0, dst_sp, r.options)?
+                        for oc in 0u64..dst_sp.len() {
+                            let gc = gains[oc]
+                            if gc != 0.0 {
+                                for t in 0u64..n_samples {
+                                    mix[oc][t] = mix[oc][t] + scaled[c][t] * gc
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Binaural => {
+                let src_sp = bed_sc.resolve_speakers(limits)?
+                if src_sp.len() != g_cnt {
+                    fail .Malformed
+                }
+                let hrtf = ensure_hrtf(r)?
+                for c in 0u64..g_cnt {
+                    let pos = rotate_polar_for_head(src_sp[c].position, r.options)
+                    let br = media.spatial.BinauralRenderer.from_hrtf(hrtf, pos.to_unit_xyz(), r.options.hrtf_interpolation)?
+                    let lr = br.process(scaled[c])
+                    for t in 0u64..n_samples {
+                        mix[0][t] = mix[0][t] + lr.0[t]
+                        mix[1][t] = mix[1][t] + lr.1[t]
+                    }
+                }
+            }
+            .Ambisonics { order } => {
+                let src_sp = bed_sc.resolve_speakers(limits)?
+                if src_sp.len() != g_cnt {
+                    fail .Malformed
+                }
+                for c in 0u64..g_cnt {
+                    if src_sp[c].is_lfe {
+                        continue
+                    }
+                    let pos = rotate_polar_for_head(src_sp[c].position, r.options)
+                    let enc = media.spatial.encode_ambisonic(order, pos, scaled[c])?
+                    for oc in 0u64..out_ch {
+                        for t in 0u64..n_samples {
+                            mix[oc][t] = mix[oc][t] + enc[oc][t]
+                        }
+                    }
+                }
+            }
+        }
+        ch_offset += g_cnt
+    }
+
+    // 2. Render OAM object signals.
+    let n_obj = sigs.num_audio_objects.to_u64()
+    if n_obj > 0 {
+        let updates: Vec<OamUpdate> = match input.oam_frame {
+            .Some(of) => {
+                let cloned = clone_oam_frame(of)
+                move cloned.updates
+            }
+            .None => []
+        }
+        let hrtf_opt: Option<media.spatial.HrtfSet> = if r.options.target is .Binaural {
+            .Some(ensure_hrtf(r)?)
+        } else {
+            .None
+        }
+        let dst_sp_opt: Option<Vec<media.spatial.Speaker>> = match r.options.target {
+            .Loudspeakers { layout } => .Some(media.spatial.layout_speakers(layout)?)
+            _ => .None
+        }
+
+        // Build per-segment interpolation windows spanning `[0, n_samples)`.
+        let seg_start: u64 = 0
+        let start_states = Vec.with_capacity<OamObjectState>(n_obj)
+        for oi in 0u64..n_obj {
+            start_states.push(staged_prev_objs[oi])
+        }
+        if updates.is_empty() {
+            render_object_segment(
+                input.object_pcm, obj_sig_states, 0u64,
+                start_states, start_states,
+                0u64, n_samples, r.options, dst_sp_opt, hrtf_opt, mut mix,
+            )?
+        } else {
+            for ui in 0u64..updates.len() {
+                let u = updates[ui]
+                if u.objects.len() != n_obj {
+                    fail .Malformed
+                }
+                let seg_end = if u.sample_offset.to_u64() > n_samples { n_samples } else { u.sample_offset.to_u64() }
+                let from_st = if ui == 0 && !staged_has_prev {
+                    u.objects
+                } else {
+                    start_states
+                }
+                if seg_end > seg_start {
+                    render_object_segment(
+                        input.object_pcm, obj_sig_states, 0u64,
+                        from_st, u.objects,
+                        seg_start, seg_end, r.options, dst_sp_opt, hrtf_opt, mut mix,
+                    )?
+                }
+                for oi in 0u64..n_obj {
+                    start_states[oi] = u.objects[oi]
+                }
+                seg_start = seg_end
+            }
+            if seg_start < n_samples {
+                render_object_segment(
+                    input.object_pcm, obj_sig_states, 0u64,
+                    start_states, start_states,
+                    seg_start, n_samples, r.options, dst_sp_opt, hrtf_opt, mut mix,
+                )?
+            }
+            for oi in 0u64..n_obj {
+                staged_prev_objs[oi] = start_states[oi]
+            }
+            staged_has_prev = true
+        }
+    }
+
+    // 3. Render HOA signal group.
+    let n_hoa_tr = sigs.num_hoa_transport_channels.to_u64()
+    if n_hoa_tr > 0 {
+        let .Some(hf) = input.hoa_frame else {
+            fail .Malformed
+        }
+        let .Some(hd_cur) = staged_hoa else {
+            fail .Malformed
+        }
+        let hd = hd_cur.clone_state()
+        let scaled_tr = Vec.with_capacity<Vec<f64>>(n_hoa_tr)
+        for c in 0u64..n_hoa_tr {
+            let st = hoa_sig_states[c]
+            let gain = if st.active { st.gain_linear } else { 0.0 }
+            let buf = std.Vec.filled(n_samples, 0.0f64)
+            if gain != 0.0 {
+                let src = input.hoa_transport_pcm[c]
+                for t in 0u64..n_samples { buf[t] = src[t] * gain }
+            }
+            scaled_tr.push(move buf)
+        }
+        let order = hd.config.hoa_order
+        let sn3d_raw = hd.reconstruct_sn3d(hf, scaled_tr, n_samples, limits)?
+        staged_hoa = .Some(move hd)
+        let sn3d = apply_head_rotation_ambi(order, r.options, move sn3d_raw)?
+
+        match r.options.target {
+            .Loudspeakers { layout } => {
+                let dst_sp = media.spatial.layout_speakers(layout)?
+                let active_idx: Vec<u64> = []
+                let active_pos: Vec<media.spatial.PolarPosition> = []
+                for i in 0u64..dst_sp.len() {
+                    if !dst_sp[i].is_lfe {
+                        active_idx.push(i)
+                        active_pos.push(dst_sp[i].position)
+                    }
+                }
+                if !active_idx.is_empty() {
+                    let ambi_dec = match r.options.ambisonic_mode {
+                        .AllRad => media.spatial.build_allrad_decoder(order, active_pos, r.options.max_re)?
+                        .Epad => media.spatial.build_epad_decoder(order, active_pos, r.options.max_re)?
+                        .Sad => media.spatial.build_sad_decoder(order, active_pos, r.options.max_re)?
+                    }
+                    let rendered = media.spatial.apply_decoder(ambi_dec, sn3d)?
+                    for j in 0u64..active_idx.len() {
+                        let oc = active_idx[j]
+                        for t in 0u64..n_samples {
+                            mix[oc][t] = mix[oc][t] + rendered[j][t]
+                        }
+                    }
+                }
+            }
+            .Binaural => {
+                let hrtf = ensure_hrtf(r)?
+                let abr = media.spatial.AmbisonicBinauralRenderer.new(
+                    order, hrtf, r.options.hrtf_interpolation, r.options.max_re,
+                )?
+                let lr = abr.process(sn3d)?
+                for t in 0u64..n_samples {
+                    mix[0][t] = mix[0][t] + lr.0[t]
+                    mix[1][t] = mix[1][t] + lr.1[t]
+                }
+            }
+            .Ambisonics { order: dst_order } => {
+                let dst_ch = media.spatial.ambisonic_channel_count(dst_order).to_u64()
+                let copy_ch = if sn3d.len() < dst_ch { sn3d.len() } else { dst_ch }
+                for k in 0u64..copy_ch {
+                    for t in 0u64..n_samples {
+                        mix[k][t] = mix[k][t] + sn3d[k][t]
+                    }
+                }
+            }
+        }
+    }
+
+    let final_samples = match input.truncation {
+        .Some(tr) => apply_audio_truncation(mut mix, n_samples, tr)
+        .None => n_samples
+    }
+
+    // Commit staged state only after all fallible steps succeeded.
+    r.prev_objects = move staged_prev_objs
+    r.has_prev_objects = staged_has_prev
+    r.hoa_decoder = move staged_hoa
+    (move mix, final_samples)
+}
+
+priv fn sanitize_spread_deg(deg: f64) -> f64 {
+    if std.f64.is_finite(deg) { std.f64.clamp(deg, 0.0, 180.0) } else { 0.0 }
+}
+
+priv fn effective_object_polar(
+    st: OamObjectState,
+    sig: SignalRenderState,
+    options: RenderOptions,
+) -> media.spatial.PolarPosition {
+    let raw_az = if std.f64.is_finite(st.azimuth_deg) { st.azimuth_deg } else { 0.0 }
+    let sig_az = if std.f64.is_finite(sig.azimuth_offset_deg) { sig.azimuth_offset_deg } else { 0.0 }
+    let az = wrap_azimuth_deg(raw_az + sig_az)
+    let raw_el = if std.f64.is_finite(st.elevation_deg) { st.elevation_deg } else { 0.0 }
+    let sig_el = if std.f64.is_finite(sig.elevation_offset_deg) { sig.elevation_offset_deg } else { 0.0 }
+    let el = std.f64.clamp(raw_el + sig_el, -90.0, 90.0)
+    let raw_r = if std.f64.is_finite(st.radius) { st.radius } else { 1.0 }
+    let sig_df = if std.f64.is_finite(sig.distance_factor) { sig.distance_factor } else { 1.0 }
+    let dist = std.f64.clamp(raw_r * sig_df, 0.05, 100.0)
+    rotate_polar_for_head(media.spatial.PolarPosition.from_degrees(az, el, dist), options)
+}
+
+priv fn render_object_segment(
+    object_pcm: [Vec<f64>],
+    sig_states: [SignalRenderState],
+    obj_sig_base: u64,
+    from_states: [OamObjectState],
+    to_states: [OamObjectState],
+    seg_start: u64,
+    seg_end: u64,
+    options: RenderOptions,
+    dst_sp_opt: Option<Vec<media.spatial.Speaker>>,
+    hrtf_opt: Option<media.spatial.HrtfSet>,
+    mut mix: Vec<Vec<f64>>,
+) fails { media.core.Error } {
+    let seg_len = seg_end - seg_start
+    if seg_len == 0 {
+        return
+    }
+    let inv_len = 1.0 / seg_len.to_f64()
+    for oi in 0u64..object_pcm.len() {
+        let sig = sig_states[obj_sig_base + oi]
+        let sig_gain = if std.f64.is_finite(sig.gain_linear) { sig.gain_linear } else { 0.0 }
+        if !sig.active || sig_gain == 0.0 {
+            continue
+        }
+        let s0 = from_states[oi]
+        let s1 = to_states[oi]
+        let g0 = s0.gain_linear() * sig_gain
+        let g1 = s1.gain_linear() * sig_gain
+        if g0 == 0.0 && g1 == 0.0 {
+            continue
+        }
+        let p0 = effective_object_polar(s0, sig, options)
+        let p1 = effective_object_polar(s1, sig, options)
+        let sp0 = sanitize_spread_deg(s0.spread_deg)
+        let sp1 = sanitize_spread_deg(s1.spread_deg)
+        let src = object_pcm[oi]
+
+        match options.target {
+            .Loudspeakers { .. } => {
+                let .Some(dst_sp) = dst_sp_opt else { fail .InvalidArgument }
+                let gains0 = compute_pan_gains(p0, sp0, dst_sp, options)?
+                let gains1 = compute_pan_gains(p1, sp1, dst_sp, options)?
+                for oc in 0u64..dst_sp.len() {
+                    let c0 = gains0[oc] * g0
+                    let c1 = gains1[oc] * g1
+                    if c0 == 0.0 && c1 == 0.0 {
+                        continue
+                    }
+                    let dc = (c1 - c0) * inv_len
+                    for k in 0u64..seg_len {
+                        let t = seg_start + k
+                        mix[oc][t] = mix[oc][t] + src[t] * (c0 + dc * k.to_f64())
+                    }
+                }
+            }
+            .Binaural => {
+                let .Some(hrtf) = hrtf_opt else { fail .InvalidArgument }
+                let mid = interpolate_oam_state(s0, s1, 0.5)
+                let p_mid = effective_object_polar(mid, sig, options)
+                let br = media.spatial.BinauralRenderer.from_hrtf(hrtf, p_mid.to_unit_xyz(), options.hrtf_interpolation)?
+                let chunk = Vec.with_capacity<f64>(seg_len)
+                let dg = (g1 - g0) * inv_len
+                for k in 0u64..seg_len {
+                    chunk.push(src[seg_start + k] * (g0 + dg * k.to_f64()))
+                }
+                let lr = br.process(chunk)
+                for k in 0u64..seg_len {
+                    let t = seg_start + k
+                    mix[0][t] = mix[0][t] + lr.0[k]
+                    mix[1][t] = mix[1][t] + lr.1[k]
+                }
+            }
+            .Ambisonics { order } => {
+                let sh0 = media.spatial.eval_sh_dir(order, p0.to_unit_xyz())?
+                let sh1 = media.spatial.eval_sh_dir(order, p1.to_unit_xyz())?
+                for oc in 0u64..sh0.len() {
+                    let c0 = sh0[oc] * g0
+                    let c1 = sh1[oc] * g1
+                    if c0 == 0.0 && c1 == 0.0 {
+                        continue
+                    }
+                    let dc = (c1 - c0) * inv_len
+                    for k in 0u64..seg_len {
+                        let t = seg_start + k
+                        mix[oc][t] = mix[oc][t] + src[t] * (c0 + dc * k.to_f64())
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1489 @@
+/// `mpegh3daFrame` parser and USAC FD core decoder (ISO/IEC 23008-3 §5.3 & ISO/IEC 23003-3 §7).
+///
+/// Implements the exact USAC FD synthesis pipeline (inverse quantization, M/S stereo, TNS all-pole
+/// filtering with Levinson-Durbin reflection-to-LPC conversion, 768/1024-sample IMDCT filterbank
+/// with `OnlyLong`/`LongStart`/`EightShort`/`LongStop` and `Sine`/`Kbd` windows, and the Q14
+/// 16-bit Witten-Neal-Cleary arithmetic decoder engine from ISO/IEC 23003-3 §7.4.3).
+///
+/// Normative USAC arithmetic-coder probability tables (`ari_cf_m`, `ari_hash_m`, `ari_lookup_m`,
+/// `ari_cf_r`), scale-factor Huffman table (`HuffFac`), and SFB offset tables are NOT embedded or
+/// fabricated; callers may supply verified tables via [`CoreTables`]. Without installed tables,
+/// zero-spectrum FD channels (`max_sfb == 0`) decode cleanly to their exact overlap-add output,
+/// while any coded non-zero FD channel (`max_sfb > 0`), `LFE`, `LPD` (ACELP/TCX), `eSBR`,
+/// `MPS212`, `IGF`, `TW-MDCT`, complex stereo prediction, `MCT`, `SAOC`/`SAOC_3D`, `TCC`, `HREP`,
+/// or `HOA_ENH_LAYER` fails honestly with `Error.Unsupported`.
+namespace media.audio.mpegh
+
+/// Q14 probability scale used by the ISO/IEC 23003-3 §7.4.3 arithmetic coder (`2^14 = 16384`).
+pub const ARITH_Q14: u32 = 16_384
+
+/// Escape symbol emitted by `arith_decode` before reading additional MSB refinement planes.
+pub const ARITH_ESCAPE: u32 = 16
+
+/// USAC / AAC MDCT window sequence (ISO/IEC 23003-3 §7.1).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WindowSequence {
+    OnlyLong
+    LongStart
+    EightShort
+    LongStop
+}
+
+/// Converts a 2-bit `window_sequence` code into `WindowSequence`.
+pub fn WindowSequence.from_u8(raw: u8) -> WindowSequence {
+    match raw & 3u8 {
+        0 => .OnlyLong
+        1 => .LongStart
+        2 => .EightShort
+        _ => .LongStop
+    }
+}
+
+/// Returns the 2-bit wire code of `ws`.
+pub fn WindowSequence.to_u8(ws: WindowSequence) -> u8 {
+    match ws {
+        .OnlyLong => 0
+        .LongStart => 1
+        .EightShort => 2
+        .LongStop => 3
+    }
+}
+
+/// USAC / AAC MDCT window shape (`Sine` or `Kbd`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum WindowShape {
+    Sine
+    Kbd
+}
+
+/// Converts a 1-bit `window_shape` flag into `WindowShape`.
+pub fn WindowShape.from_u8(raw: u8) -> WindowShape {
+    if (raw & 1u8) == 0 { .Sine } else { .Kbd }
+}
+
+/// Parsed `ics_info()` header for one FD channel (ISO/IEC 23003-3 Table 32).
+@derive(Copy, Eq, Show)
+pub struct IcsInfo {
+    pub window_sequence: WindowSequence
+    pub window_shape: WindowShape
+    pub max_sfb: u8
+    pub scale_factor_grouping: u8
+    pub num_windows: u8
+    pub num_window_groups: u8
+}
+
+/// Computes `num_windows` and `num_window_groups` from `window_sequence` and `scale_factor_grouping`.
+priv fn make_ics_info(ws: WindowSequence, shape: WindowShape, max_sfb: u8, grouping: u8) -> IcsInfo {
+    if !(ws is .EightShort) {
+        return IcsInfo {
+            window_sequence: ws
+            window_shape: shape
+            max_sfb
+            scale_factor_grouping: 0
+            num_windows: 1
+            num_window_groups: 1
+        }
+    }
+    let groups: u8 = 1
+    for i in 0u8..7u8 {
+        let bit = (grouping >> (6u8 - i)) & 1u8
+        if bit == 0 {
+            groups += 1
+        }
+    }
+    IcsInfo {
+        window_sequence: ws
+        window_shape: shape
+        max_sfb
+        scale_factor_grouping: grouping & 0x7F
+        num_windows: 8
+        num_window_groups: groups
+    }
+}
+
+/// Returns the number of consecutive short windows in each window group (`len == num_window_groups`).
+pub fn IcsInfo.group_lengths(info: IcsInfo) -> Vec<u8> {
+    if !(info.window_sequence is .EightShort) {
+        return [1u8]
+    }
+    let out: Vec<u8> = []
+    let cur: u8 = 1
+    for i in 0u8..7u8 {
+        let bit = (info.scale_factor_grouping >> (6u8 - i)) & 1u8
+        if bit == 1 {
+            cur += 1
+        } else {
+            out.push(cur)
+            cur = 1
+        }
+    }
+    out.push(cur)
+    out
+}
+
+/// One Temporal Noise Shaping (TNS) all-pole filter descriptor.
+@derive(Eq, Show)
+pub struct TnsFilter {
+    /// Start spectral band offset (inclusive, relative to window start).
+    pub start_bin: u16
+    /// Stop spectral band offset (exclusive, relative to window start).
+    pub stop_bin: u16
+    /// `false` = upward (`start -> stop`), `true` = downward (`stop - 1 -> start`).
+    pub direction_down: bool
+    /// Quantized coefficient resolution in bits (`3` or `4`).
+    pub coef_res: u8
+    /// `0` or `1` bit compression flag.
+    pub coef_compress: u8
+    /// Raw unsigned quantized reflection coefficient codes (`len == order`, `<= 20`).
+    pub raw_coefs: Vec<u8>
+}
+
+/// Converts raw quantized TNS reflection coefficients into LPC predictor coefficients `a[0..=order]`
+/// (`a[0] = 1.0`) using ISO/IEC 14496-3 §4.6.9 / 23003-3 Levinson-Durbin step-up.
+pub fn decode_tns_lpc(
+    raw_coefs: [u8],
+    coef_res: u8,
+    coef_compress: u8,
+) -> Vec<f64> fails { media.core.Error } {
+    let order = raw_coefs.len()
+    if order > 20 || (coef_res != 3 && coef_res != 4) || coef_compress > 1 {
+        fail .InvalidArgument
+    }
+    let bits = coef_res - coef_compress
+    let half_pi = media.dsp.PI * 0.5
+    let scale = (1u32 << (coef_res - 1u8).to_u32()).to_f64()
+    let iqfac = (scale - 0.5) / half_pi
+    let iqfac_m = (scale + 0.5) / half_pi
+    let a = std.Vec.filled(order + 1u64, 0.0f64)
+    a[0] = 1.0
+    let b = std.Vec.filled(order + 1u64, 0.0f64)
+    for m in 1u64..=order {
+        let signed = sign_extend_i16(raw_coefs[m - 1u64].to_u64(), bits).to_f64()
+        let r = if signed >= 0.0 {
+            std.f64.sin(signed / iqfac)
+        } else {
+            std.f64.sin(signed / iqfac_m)
+        }
+        for i in 1u64..m {
+            b[i] = a[i] + r * a[m - i]
+        }
+        for i in 1u64..m {
+            a[i] = b[i]
+        }
+        a[m] = r
+    }
+    a
+}
+
+/// Applies one all-pole TNS synthesis filter in place to `spectrum`.
+pub fn apply_tns_filter(mut spectrum: Vec<f64>, filter: TnsFilter) fails { media.core.Error } {
+    let order = filter.raw_coefs.len()
+    if order == 0 || filter.start_bin >= filter.stop_bin {
+        return
+    }
+    let stop = filter.stop_bin.to_u64()
+    let start = filter.start_bin.to_u64()
+    if stop > spectrum.len() {
+        fail .InvalidArgument
+    }
+    let lpc = decode_tns_lpc(filter.raw_coefs, filter.coef_res, filter.coef_compress)?
+    let state = std.Vec.filled(order, 0.0f64)
+    let count = stop - start
+    for step in 0u64..count {
+        let idx = if filter.direction_down { stop - 1u64 - step } else { start + step }
+        let y = spectrum[idx]
+        for k in 0u64..order {
+            y = y - lpc[k + 1u64] * state[k]
+        }
+        let k = order - 1u64
+        while k > 0 {
+            state[k] = state[k - 1u64]
+            k -= 1u64
+        }
+        state[0] = y
+        spectrum[idx] = y
+    }
+}
+
+/// Inverse-quantizes one USAC spectral line (`sign(q) * |q|^(4/3) * 2^(0.25 * (sf - 100))`).
+pub fn inverse_quantize(q: i32, scale_factor: i32) -> f64 {
+    if q == 0 {
+        return 0.0
+    }
+    let neg = q < 0
+    let mag = if neg { (-q.to_i64()).to_f64() } else { q.to_f64() }
+    let gain = std.f64.pow(2.0, 0.25 * (scale_factor.to_i64() - 100i64).to_f64())
+    let val = std.f64.pow(mag, 4.0 / 3.0) * gain
+    if neg { -val } else { val }
+}
+
+/// Applies M/S stereo decoding in place over `[start, stop)` (`L = M + S`, `R = M - S`).
+pub fn apply_ms_stereo(
+    mut left: Vec<f64>,
+    mut right: Vec<f64>,
+    start: u64,
+    stop: u64,
+) fails { media.core.Error } {
+    if start > stop || stop > left.len() || stop > right.len() {
+        fail .InvalidArgument
+    }
+    for i in start..stop {
+        let m = left[i]
+        let s = right[i]
+        left[i] = m + s
+        right[i] = m - s
+    }
+}
+
+/// Optional caller-supplied verified normative USAC FD tables (ISO/IEC 23003-3 §7.4 & Annex).
+///
+/// Leaving this uninstalled avoids shipping unverified/fabricated probability tables; the decoder
+/// then returns `Error.Unsupported` for coded non-zero FD spectra (`max_sfb > 0`) and `LFE`.
+@derive(Show)
+pub struct CoreTables {
+    /// Core MDCT frame length these SFB offset tables match (`768` or `1024`).
+    pub core_frame_len: u16
+    /// Strictly increasing long-window SFB boundaries starting at `0` and ending at `core_frame_len`.
+    pub sfb_offsets_long: Vec<u16>
+    /// Strictly increasing short-window SFB boundaries starting at `0` and ending at `core_frame_len / 8`.
+    pub sfb_offsets_short: Vec<u16>
+    /// 121-entry `HuffFac` code lengths (`0` = unused symbol; symbol `k` represents `delta_sf = k - 60`).
+    pub sf_huff_lengths: Vec<u8>
+    /// Descending Q14 CDF tables for 2-tuple arithmetic coding (`cdf[0] < 16384`, strictly decreasing, last `== 0`, len `17`).
+    pub ari_cf_m: Vec<Vec<u16>>
+    /// Four descending Q14 thresholds (`1..=16383`) for binary refinement bit-plane coding (`ari_cf_r`).
+    pub ari_cf_r: [u16; 4]
+    /// Sorted ascending 32-bit context hashes mapping into `ari_lookup_m`.
+    pub ari_hash_m: Vec<u32>
+    /// Context CDF indices into `ari_cf_m` (parallel to `ari_hash_m`).
+    pub ari_lookup_m: Vec<u8>
+}
+
+/// Validates every invariant of caller-supplied `CoreTables` before accepting it.
+pub fn CoreTables.validate(tables: CoreTables, limits: media.core.Limits) fails { media.core.Error } {
+    if tables.core_frame_len != 768 && tables.core_frame_len != 1_024 {
+        fail .InvalidArgument
+    }
+    validate_sfb_offsets(tables.sfb_offsets_long, tables.core_frame_len)?
+    validate_sfb_offsets(tables.sfb_offsets_short, tables.core_frame_len / 8u16)?
+    if tables.sf_huff_lengths.len() != 121 {
+        fail .InvalidArgument
+    }
+    let _ = media.bitstream.HuffmanTable.from_lengths(
+        tables.sf_huff_lengths,
+        media.bitstream.HuffmanOptions.default(),
+        limits,
+    )?
+    if tables.ari_cf_m.is_empty() || tables.ari_cf_m.len() > 256 {
+        fail .InvalidArgument
+    }
+    for i in 0u64..tables.ari_cf_m.len() {
+        validate_descending_cdf(tables.ari_cf_m[i])?
+        if tables.ari_cf_m[i].len() != 17 {
+            fail .InvalidArgument
+        }
+    }
+    for i in 0u64..4u64 {
+        let th = tables.ari_cf_r[i]
+        if th == 0 || th.to_u32() >= ARITH_Q14 {
+            fail .InvalidArgument
+        }
+    }
+    if tables.ari_hash_m.len() != tables.ari_lookup_m.len() || tables.ari_hash_m.len() > 4_096 {
+        fail .InvalidArgument
+    }
+    for i in 0u64..tables.ari_hash_m.len() {
+        if i > 0 && tables.ari_hash_m[i] <= tables.ari_hash_m[i - 1u64] {
+            fail .InvalidArgument
+        }
+        if tables.ari_lookup_m[i].to_u64() >= tables.ari_cf_m.len() {
+            fail .InvalidArgument
+        }
+    }
+}
+
+priv fn validate_sfb_offsets(offsets: [u16], expected_end: u16) fails { media.core.Error } {
+    if offsets.len() < 2 || offsets.len() > 65 || offsets[0] != 0 || offsets[offsets.len() - 1u64] != expected_end {
+        fail .InvalidArgument
+    }
+    for i in 1u64..offsets.len() {
+        if offsets[i] <= offsets[i - 1u64] {
+            fail .InvalidArgument
+        }
+    }
+}
+
+priv fn validate_descending_cdf(cdf: [u16]) fails { media.core.Error } {
+    if cdf.is_empty() {
+        fail .InvalidArgument
+    }
+    let prev = ARITH_Q14
+    for i in 0u64..cdf.len() {
+        let cur = cdf[i].to_u32()
+        if cur >= prev {
+            fail .InvalidArgument
+        }
+        prev = cur
+    }
+    if prev != 0 {
+        fail .InvalidArgument
+    }
+}
+
+/// Returns a deep clone of `tables`.
+pub fn clone_core_tables(tables: CoreTables) -> CoreTables {
+    let long_sfb = Vec.with_capacity<u16>(tables.sfb_offsets_long.len())
+    for i in 0u64..tables.sfb_offsets_long.len() { long_sfb.push(tables.sfb_offsets_long[i]) }
+    let short_sfb = Vec.with_capacity<u16>(tables.sfb_offsets_short.len())
+    for i in 0u64..tables.sfb_offsets_short.len() { short_sfb.push(tables.sfb_offsets_short[i]) }
+    let cf_m = Vec.with_capacity<Vec<u16>>(tables.ari_cf_m.len())
+    for i in 0u64..tables.ari_cf_m.len() {
+        let row = tables.ari_cf_m[i]
+        let copy = Vec.with_capacity<u16>(row.len())
+        for j in 0u64..row.len() { copy.push(row[j]) }
+        cf_m.push(move copy)
+    }
+    let hash_m = Vec.with_capacity<u32>(tables.ari_hash_m.len())
+    for i in 0u64..tables.ari_hash_m.len() { hash_m.push(tables.ari_hash_m[i]) }
+    CoreTables {
+        core_frame_len: tables.core_frame_len
+        sfb_offsets_long: move long_sfb
+        sfb_offsets_short: move short_sfb
+        sf_huff_lengths: clone_u8_vec(tables.sf_huff_lengths)
+        ari_cf_m: move cf_m
+        ari_cf_r: tables.ari_cf_r
+        ari_hash_m: move hash_m
+        ari_lookup_m: clone_u8_vec(tables.ari_lookup_m)
+    }
+}
+
+/// ISO/IEC 23003-3 §7.4.3.2 16-bit Q14 arithmetic decoder using descending cumulative frequencies.
+@derive(Copy, Eq, Show)
+pub struct ArithDecoder {
+    pub low: u32
+    pub high: u32
+    pub value: u32
+}
+
+/// Initializes an `ArithDecoder` by priming 16 bits from `data` at `pos` (zero-padded past `end_bit`).
+pub fn ArithDecoder.new(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+) -> ArithDecoder fails { media.core.Error } {
+    check_end_bit(data, end_bit)?
+    let val: u32 = 0
+    for _ in 0u8..16u8 {
+        val = (val << 1) | read_bit_or_zero(data, mut pos, end_bit)?
+    }
+    ArithDecoder { low: 0u32, high: 65_535u32, value: val }
+}
+
+priv fn read_bit_or_zero(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+) -> u32 fails { media.core.Error } {
+    if remaining_bits_until(pos, end_bit) == 0 {
+        0u32
+    } else {
+        media.bitstream.read_bits_be(data, mut pos, 1)?.to_u32()
+    }
+}
+
+/// Decodes one symbol in `0..cdf.len()` using a validated descending Q14 CDF (`cdf[last] == 0`).
+pub fn ArithDecoder.decode(
+    mut dec: ArithDecoder,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    cdf: [u16],
+) -> u32 fails { media.core.Error } {
+    check_end_bit(data, end_bit)?
+    if cdf.is_empty() || dec.high > 65_535u32 || dec.high < dec.low || dec.value < dec.low || dec.value > dec.high {
+        fail .Malformed
+    }
+    let range = (dec.high - dec.low) + 1u32
+    if range <= ARITH_Q14 {
+        fail .Malformed
+    }
+    let cum = (((dec.value - dec.low + 1u32) << 14) - 1u32) / range
+    let sym: u64 = 0
+    while sym < cdf.len() && cdf[sym].to_u32() > cum {
+        sym += 1u64
+    }
+    if sym >= cdf.len() {
+        sym = cdf.len() - 1u64
+    }
+    let prev_cf = if sym == 0 { ARITH_Q14 } else { cdf[sym - 1u64].to_u32() }
+    let cur_cf = cdf[sym].to_u32()
+    if prev_cf > ARITH_Q14 || cur_cf >= prev_cf {
+        fail .Malformed
+    }
+    let hi_span = (range * prev_cf) >> 14
+    if hi_span == 0 {
+        fail .Malformed
+    }
+    let new_high = dec.low + hi_span - 1u32
+    let new_low = dec.low + ((range * cur_cf) >> 14)
+    if new_high < new_low || new_high > 65_535u32 || dec.value < new_low || dec.value > new_high {
+        fail .Malformed
+    }
+    dec.low = new_low
+    dec.high = new_high
+    while true {
+        if dec.high < 32_768u32 {
+            // E1 scaling.
+        } else if dec.low >= 32_768u32 {
+            // E2 scaling.
+            dec.value -= 32_768u32
+            dec.low -= 32_768u32
+            dec.high -= 32_768u32
+        } else if dec.low >= 16_384u32 && dec.high < 49_152u32 {
+            // E3 underflow scaling.
+            dec.value -= 16_384u32
+            dec.low -= 16_384u32
+            dec.high -= 16_384u32
+        } else {
+            break
+        }
+        dec.low = dec.low << 1
+        dec.high = (dec.high << 1) | 1u32
+        dec.value = (dec.value << 1) | read_bit_or_zero(data, mut pos, end_bit)?
+    }
+    sym.to_u32()
+}
+
+/// Companion Q14 16-bit arithmetic encoder for matching `ArithDecoder` descending CDF streams.
+pub fn arith_encode_symbols(cdfs: [Vec<u16>], symbols: [u32]) -> Vec<u8> fails { media.core.Error } {
+    if cdfs.is_empty() && !symbols.is_empty() {
+        fail .InvalidArgument
+    }
+    let w = media.bitstream.BitWriter.new()
+    let low: u32 = 0
+    let high: u32 = 65_535
+    let pending: u32 = 0
+    for i in 0u64..symbols.len() {
+        let cdf_idx = if cdfs.len() == 1 { 0u64 } else { i }
+        if cdf_idx >= cdfs.len() {
+            fail .InvalidArgument
+        }
+        let cdf = cdfs[cdf_idx]
+        validate_descending_cdf(cdf)?
+        let sym = symbols[i].to_u64()
+        if sym >= cdf.len() {
+            fail .InvalidArgument
+        }
+        let range = (high - low) + 1u32
+        let prev_cf = if sym == 0 { ARITH_Q14 } else { cdf[sym - 1u64].to_u32() }
+        let cur_cf = cdf[sym].to_u32()
+        let hi_span = (range * prev_cf) >> 14
+        if hi_span == 0 {
+            fail .Malformed
+        }
+        high = low + hi_span - 1u32
+        low = low + ((range * cur_cf) >> 14)
+        while true {
+            if high < 32_768u32 {
+                emit_bit_plus_pending(mut w, 0u64, mut pending)?
+            } else if low >= 32_768u32 {
+                emit_bit_plus_pending(mut w, 1u64, mut pending)?
+                low -= 32_768u32
+                high -= 32_768u32
+            } else if low >= 16_384u32 && high < 49_152u32 {
+                pending += 1u32
+                low -= 16_384u32
+                high -= 16_384u32
+            } else {
+                break
+            }
+            low = low << 1
+            high = (high << 1) | 1u32
+        }
+    }
+    pending += 1u32
+    if low < 16_384u32 {
+        emit_bit_plus_pending(mut w, 0u64, mut pending)?
+    } else {
+        emit_bit_plus_pending(mut w, 1u64, mut pending)?
+    }
+    w.into_bytes()
+}
+
+priv fn emit_bit_plus_pending(
+    mut w: media.bitstream.BitWriter,
+    bit: u64,
+    mut pending: u32,
+) fails { media.core.Error } {
+    w.write_bits_be(bit, 1)?
+    let inv = bit ^ 1u64
+    while pending > 0 {
+        w.write_bits_be(inv, 1)?
+        pending -= 1u32
+    }
+}
+
+/// Binary-searches `tables.ari_hash_m` for context key `key`, returning a CDF index (`0` fallback).
+priv fn lookup_arith_cdf_idx(tables: CoreTables, key: u32) -> u64 {
+    if tables.ari_hash_m.is_empty() {
+        return 0u64
+    }
+    let lo: u64 = 0
+    let hi = tables.ari_hash_m.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let v = tables.ari_hash_m[mid]
+        if v == key {
+            return tables.ari_lookup_m[mid].to_u64()
+        } else if v < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    0u64
+}
+
+/// Stateful per-channel USAC IMDCT synthesis filterbank with overlap-add (768 or 1024 samples).
+pub struct ImdctFilterbank {
+    pub frame_len: u16
+    pub short_len: u16
+    priv long_plan: media.dsp.MdctPlan
+    priv short_plan: media.dsp.MdctPlan
+    priv sine_long_half: Vec<f64>
+    priv kbd_long_half: Vec<f64>
+    priv sine_short_half: Vec<f64>
+    priv kbd_short_half: Vec<f64>
+    priv prev_shape: WindowShape
+    priv overlap: Vec<f64>
+}
+
+/// Creates a new `ImdctFilterbank` for `frame_len` (`768` or `1024`).
+pub fn ImdctFilterbank.new(frame_len: u16, limits: media.core.Limits) -> ImdctFilterbank fails { media.core.Error } {
+    if frame_len != 768 && frame_len != 1_024 {
+        fail .Unsupported
+    }
+    let n_long = frame_len.to_u64()
+    let n_short = n_long / 8u64
+    let full_long = n_long * 2u64
+    let full_short = n_short * 2u64
+    let long_plan = media.dsp.MdctPlan.new(full_long, limits)?
+    let short_plan = media.dsp.MdctPlan.new(full_short, limits)?
+    let sine_long = Vec.with_capacity<f64>(n_long)
+    let kbd_long_full = media.dsp.kaiser_bessel_derived(full_long, 4.0, limits)?
+    let kbd_long = Vec.with_capacity<f64>(n_long)
+    for i in 0u64..n_long {
+        sine_long.push(media.dsp.sine_window(i, full_long))
+        kbd_long.push(kbd_long_full[i])
+    }
+    let sine_short = Vec.with_capacity<f64>(n_short)
+    let kbd_short_full = media.dsp.kaiser_bessel_derived(full_short, 6.0, limits)?
+    let kbd_short = Vec.with_capacity<f64>(n_short)
+    for i in 0u64..n_short {
+        sine_short.push(media.dsp.sine_window(i, full_short))
+        kbd_short.push(kbd_short_full[i])
+    }
+    ImdctFilterbank {
+        frame_len
+        short_len: n_short.to_u16()
+        long_plan: move long_plan
+        short_plan: move short_plan
+        sine_long_half: move sine_long
+        kbd_long_half: move kbd_long
+        sine_short_half: move sine_short
+        kbd_short_half: move kbd_short
+        prev_shape: .Sine
+        overlap: std.Vec.filled(n_long, 0.0f64)
+    }
+}
+
+/// Resets the overlap-add buffer to zero and previous window shape to `Sine`.
+pub fn ImdctFilterbank.reset(mut fb: ImdctFilterbank) {
+    for elem in mut fb.overlap {
+        elem = 0.0
+    }
+    fb.prev_shape = .Sine
+}
+
+/// Returns a deep clone of `fb`'s overlap-add state (sharing freshly constructed plans).
+pub fn ImdctFilterbank.clone_state(fb: ImdctFilterbank, limits: media.core.Limits) -> ImdctFilterbank fails { media.core.Error } {
+    let copy = ImdctFilterbank.new(fb.frame_len, limits)?
+    copy.prev_shape = fb.prev_shape
+    copy.overlap = clone_f64_vec(fb.overlap)
+    copy
+}
+
+/// Synthesizes one `frame_len`-sample time-domain block from `spectrum` (`len == frame_len`)
+/// using `sequence` and `shape`, updating the internal overlap-add buffer.
+pub fn ImdctFilterbank.synthesize(
+    mut fb: ImdctFilterbank,
+    spectrum: [f64],
+    sequence: WindowSequence,
+    shape: WindowShape,
+) -> Vec<f64> fails { media.core.Error } {
+    let n = fb.frame_len.to_u64()
+    let ns = fb.short_len.to_u64()
+    if spectrum.len() != n {
+        fail .InvalidArgument
+    }
+    let mid_pad = (n - ns) >> 1
+    let full = n * 2u64
+    let tmp = std.Vec.filled(full, 0.0f64)
+    let w_prev_l = if fb.prev_shape is .Sine { fb.sine_long_half } else { fb.kbd_long_half }
+    let w_curr_l = if shape is .Sine { fb.sine_long_half } else { fb.kbd_long_half }
+    let w_prev_s = if fb.prev_shape is .Sine { fb.sine_short_half } else { fb.kbd_short_half }
+    let w_curr_s = if shape is .Sine { fb.sine_short_half } else { fb.kbd_short_half }
+
+    match sequence {
+        .OnlyLong => {
+            let z = fb.long_plan.inverse(spectrum)?
+            for i in 0u64..n {
+                tmp[i] = z[i] * w_prev_l[i]
+                tmp[n + i] = z[n + i] * w_curr_l[n - 1u64 - i]
+            }
+        }
+        .LongStart => {
+            let z = fb.long_plan.inverse(spectrum)?
+            for i in 0u64..n {
+                tmp[i] = z[i] * w_prev_l[i]
+            }
+            for i in 0u64..mid_pad {
+                tmp[n + i] = z[n + i]
+            }
+            for i in 0u64..ns {
+                tmp[n + mid_pad + i] = z[n + mid_pad + i] * w_curr_s[ns - 1u64 - i]
+            }
+        }
+        .EightShort => {
+            for s in 0u64..8u64 {
+                let sub = spectrum[(s * ns)..((s + 1u64) * ns)]
+                let z = fb.short_plan.inverse(sub)?
+                let base = mid_pad + s * ns
+                for i in 0u64..ns {
+                    let wl = if s == 0 { w_prev_s[i] } else { w_curr_s[i] }
+                    let wr = w_curr_s[ns - 1u64 - i]
+                    tmp[base + i] = tmp[base + i] + z[i] * wl
+                    tmp[base + ns + i] = tmp[base + ns + i] + z[ns + i] * wr
+                }
+            }
+        }
+        .LongStop => {
+            let z = fb.long_plan.inverse(spectrum)?
+            for i in 0u64..ns {
+                tmp[mid_pad + i] = z[mid_pad + i] * w_prev_s[i]
+            }
+            for i in (mid_pad + ns)..n {
+                tmp[i] = z[i]
+            }
+            for i in 0u64..n {
+                tmp[n + i] = z[n + i] * w_curr_l[n - 1u64 - i]
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        out.push(fb.overlap[i] + tmp[i])
+        fb.overlap[i] = tmp[n + i]
+    }
+    fb.prev_shape = shape
+    out
+}
+
+/// One parsed `UsacExtElement` segment extracted from an `mpegh3daFrame`.
+@derive(Eq, Show)
+pub struct ExtElementSegment {
+    pub element_index: u32
+    pub ext_type: u32
+    pub start: bool
+    pub stop: bool
+    pub payload: Vec<u8>
+}
+
+/// Parsed `mpegh3daFrame` with extracted extension payloads and (when supported) core PCM.
+@derive(Show)
+pub struct Frame {
+    pub independency_flag: bool
+    pub ext_segments: Vec<ExtElementSegment>
+    pub oam_raw: Option<Vec<u8>>
+    pub hoa_raw: Option<Vec<u8>>
+    pub uni_drc_raw: Option<Vec<u8>>
+    pub has_preroll: bool
+    /// Decoded planar `f64` core-coded channel blocks (`len == cfg.core_channel_count()`).
+    pub core_channels: Vec<Vec<f64>>
+}
+
+/// Parsed `mpegh3daFrame` header summary (safe even without installed USAC entropy tables).
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    pub independency_flag: bool
+    pub element_count: u32
+    pub core_channels: u32
+}
+
+/// Reads the leading `usacIndependencyFlag` of an `mpegh3daFrame`.
+pub fn parse_frame_header(data: [u8], config: Config) -> FrameHeader fails { media.core.Error } {
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let indep = (data[0] & 0x80u8) != 0
+    FrameHeader {
+        independency_flag: indep
+        element_count: config.decoder.elements.len().to_u32()
+        core_channels: config.core_channel_count().to_u32()
+    }
+}
+
+/// Stateful USAC FD core decoder holding a lazily initialized shared IMDCT filterbank plan,
+/// per-channel overlap-add buffers, optional arithmetic-coder tables, and extension reassembly state.
+pub struct UsacCoreDecoder {
+    pub frame_len: u16
+    priv plan: Option<ImdctFilterbank>
+    priv overlaps: Vec<Vec<f64>>
+    priv prev_shapes: Vec<WindowShape>
+    priv tables: Option<CoreTables>
+    priv sf_huff: Option<media.bitstream.HuffmanTable>
+    priv frag_buffers: Vec<Vec<u8>>
+    priv frag_active: Vec<bool>
+}
+
+/// Creates a new `UsacCoreDecoder` for `num_channels` channels and `num_elements` elements.
+///
+/// The shared `MdctPlan` and KBD/Sine window tables are constructed lazily on the first
+/// non-silent (`max_sfb > 0`) frame to avoid redundant setup cost on multi-channel configs.
+pub fn UsacCoreDecoder.new(
+    frame_len: u16,
+    num_channels: u64,
+    num_elements: u64,
+    limits: media.core.Limits,
+) -> UsacCoreDecoder fails { media.core.Error } {
+    if frame_len != 768 && frame_len != 1_024 {
+        fail .Unsupported
+    }
+    let _ = check_audio_buffer_limits(num_channels, frame_len.to_u64(), 8u64, limits)?
+    let max_elems = add_u64_checked(limits.max_channels.to_u64(), limits.max_streams.to_u64())?
+    check_count_limit(num_elements, max_elems)?
+    let n = frame_len.to_u64()
+    let overlaps = Vec.with_capacity<Vec<f64>>(num_channels)
+    for _ in 0u64..num_channels {
+        overlaps.push(std.Vec.filled(n, 0.0f64))
+    }
+    let frags = Vec.with_capacity<Vec<u8>>(num_elements)
+    for _ in 0u64..num_elements {
+        frags.push([])
+    }
+    UsacCoreDecoder {
+        frame_len
+        plan: .None
+        overlaps: move overlaps
+        prev_shapes: std.Vec.filled(num_channels, WindowShape.Sine)
+        tables: .None
+        sf_huff: .None
+        frag_buffers: move frags
+        frag_active: std.Vec.filled(num_elements, false)
+    }
+}
+
+/// Installs validated caller-supplied USAC FD entropy and SFB tables.
+pub fn UsacCoreDecoder.set_tables(
+    mut dec: UsacCoreDecoder,
+    tables: CoreTables,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if tables.core_frame_len != dec.frame_len {
+        fail .InvalidArgument
+    }
+    tables.validate(limits)?
+    let huff = media.bitstream.HuffmanTable.from_lengths(
+        tables.sf_huff_lengths,
+        media.bitstream.HuffmanOptions.default(),
+        limits,
+    )?
+    dec.tables = .Some(clone_core_tables(tables))
+    dec.sf_huff = .Some(move huff)
+}
+
+priv fn swap_vec_u8(
+    mut items: Vec<Vec<u8>>,
+    idx: u64,
+    move replacement: Vec<u8>,
+) -> Vec<u8> fails { media.core.Error } {
+    try { items.replace(idx, move replacement)? } catch { std.NotFound { .. } => fail .InvalidArgument }
+}
+
+priv fn synthesize_channel_with_plan(
+    mut plan: Option<ImdctFilterbank>,
+    frame_len: u16,
+    mut overlaps: Vec<Vec<f64>>,
+    mut prev_shapes: Vec<WindowShape>,
+    ch: u64,
+    spectrum: [f64],
+    ics: IcsInfo,
+    limits: media.core.Limits,
+) -> Vec<f64> fails { media.core.Error } {
+    let n = frame_len.to_u64()
+    if ics.max_sfb == 0 {
+        let out = swap_vec_f64(mut overlaps, ch, std.Vec.filled(n, 0.0f64))
+        prev_shapes[ch] = ics.window_shape
+        return out
+    }
+    if plan.is_none() {
+        plan = .Some(ImdctFilterbank.new(frame_len, limits)?)
+    }
+    let fb = match move plan {
+        .Some(existing) => move existing
+        .None => {
+            plan = .None
+            fail .InvalidArgument
+        }
+    }
+    plan = .None
+    fb.overlap = swap_vec_f64(mut overlaps, ch, [])
+    fb.prev_shape = prev_shapes[ch]
+    let pcm = fb.synthesize(spectrum, ics.window_sequence, ics.window_shape)?
+    let _ = swap_vec_f64(mut overlaps, ch, move fb.overlap)
+    fb.overlap = []
+    prev_shapes[ch] = fb.prev_shape
+    plan = .Some(move fb)
+    pcm
+}
+
+/// Resets all overlap-add buffers and pending extension-element fragments.
+pub fn UsacCoreDecoder.reset(mut dec: UsacCoreDecoder) {
+    let n = dec.frame_len.to_u64()
+    for i in 0u64..dec.overlaps.len() {
+        let _ = swap_vec_f64(mut dec.overlaps, i, std.Vec.filled(n, 0.0f64))
+    }
+    for shape in mut dec.prev_shapes {
+        shape = .Sine
+    }
+    for i in 0u64..dec.frag_buffers.len() {
+        let _ = try { dec.frag_buffers.replace(i, [])? } catch { std.NotFound { .. } => [] }
+        dec.frag_active[i] = false
+    }
+}
+
+/// Returns a deep clone of `dec`'s mutable stream state for atomic staging on error
+/// (omitting the immutable lazy IMDCT plan cache).
+pub fn UsacCoreDecoder.clone_state(
+    dec: UsacCoreDecoder,
+    limits: media.core.Limits,
+) -> UsacCoreDecoder fails { media.core.Error } {
+    let shapes = Vec.with_capacity<WindowShape>(dec.prev_shapes.len())
+    for i in 0u64..dec.prev_shapes.len() {
+        shapes.push(dec.prev_shapes[i])
+    }
+    let frags = Vec.with_capacity<Vec<u8>>(dec.frag_buffers.len())
+    for i in 0u64..dec.frag_buffers.len() {
+        frags.push(clone_u8_vec(dec.frag_buffers[i]))
+    }
+    let active = Vec.with_capacity<bool>(dec.frag_active.len())
+    for i in 0u64..dec.frag_active.len() {
+        active.push(dec.frag_active[i])
+    }
+    let copy = UsacCoreDecoder {
+        frame_len: dec.frame_len
+        plan: .None
+        overlaps: clone_planar_f64(dec.overlaps)
+        prev_shapes: move shapes
+        tables: .None
+        sf_huff: .None
+        frag_buffers: move frags
+        frag_active: move active
+    }
+    if dec.tables is .Some(t) {
+        copy.set_tables(t, limits)?
+    }
+    copy
+}
+
+priv fn parse_ics_info_at(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+) -> IcsInfo fails { media.core.Error } {
+    let ws = WindowSequence.from_u8(read_bits_bounded(data, mut pos, end_bit, 2)?.to_u8())
+    let shape = WindowShape.from_u8(read_bits_bounded(data, mut pos, end_bit, 1)?.to_u8())
+    if ws is .EightShort {
+        let max_sfb = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+        let grouping = read_bits_bounded(data, mut pos, end_bit, 7)?.to_u8()
+        make_ics_info(ws, shape, max_sfb, grouping)
+    } else {
+        let max_sfb = read_bits_bounded(data, mut pos, end_bit, 6)?.to_u8()
+        make_ics_info(ws, shape, max_sfb, 0u8)
+    }
+}
+
+priv struct FdChannelDecoded {
+    priv ics: IcsInfo
+    priv spectrum: Vec<f64>
+}
+
+priv fn decode_fd_channel_stream(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    core_cfg: CoreConfig,
+    common_ics: Option<IcsInfo>,
+    frame_len: u16,
+    tables: Option<view CoreTables>,
+    sf_huff: Option<view media.bitstream.HuffmanTable>,
+    independency_flag: bool,
+) -> FdChannelDecoded fails { media.core.Error } {
+    if core_cfg.tw_mdct {
+        fail .Unsupported
+    }
+    let global_gain = read_bits_bounded(data, mut pos, end_bit, 8)?.to_i32()
+    if core_cfg.noise_filling {
+        let noise_offset = read_bits_bounded(data, mut pos, end_bit, 3)?
+        let noise_level = read_bits_bounded(data, mut pos, end_bit, 5)?
+        if noise_level != 0 || noise_offset != 0 {
+            fail .Unsupported
+        }
+    }
+    let ics = match common_ics {
+        .Some(info) => info
+        .None => parse_ics_info_at(data, mut pos, end_bit)?
+    }
+    let n = frame_len.to_u64()
+    let spec = std.Vec.filled(n, 0.0f64)
+    if ics.max_sfb == 0 {
+        let tns_present = read_flag_bounded(data, mut pos, end_bit)?
+        if tns_present {
+            fail .Unsupported
+        }
+        return FdChannelDecoded { ics, spectrum: move spec }
+    }
+
+    // Non-zero spectral content requires verified caller-supplied normative USAC tables.
+    let .Some(tbl) = tables else {
+        fail .Unsupported
+    }
+    let .Some(huff) = sf_huff else {
+        fail .Unsupported
+    }
+    let sfb_offsets = if ics.window_sequence is .EightShort { tbl.sfb_offsets_short } else { tbl.sfb_offsets_long }
+    let max_bands = sfb_offsets.len() - 1u64
+    if ics.max_sfb.to_u64() > max_bands {
+        fail .Malformed
+    }
+
+    // Differential scale factors (`HuffFac`, bias 60).
+    let n_groups = ics.num_window_groups.to_u64()
+    let n_sfb = ics.max_sfb.to_u64()
+    let sfs = std.Vec.filled(n_groups * n_sfb, 0i32)
+    let cur_sf = global_gain
+    for g in 0u64..n_groups {
+        for sfb in 0u64..n_sfb {
+            if remaining_bits_until(pos, end_bit) == 0 {
+                fail .Truncated
+            }
+            let sym = huff.decode(data, mut pos)?
+            if pos.bit_offset > end_bit {
+                fail .Truncated
+            }
+            if sym > 120 {
+                fail .Malformed
+            }
+            cur_sf += sym.to_i32() - 60
+            if cur_sf < -512 || cur_sf > 512 {
+                fail .Malformed
+            }
+            sfs[g * n_sfb + sfb] = cur_sf
+        }
+    }
+
+    // Optional TNS filter descriptors.
+    let tns_present = read_flag_bounded(data, mut pos, end_bit)?
+    let tns_filters: Vec<(u8, TnsFilter)> = []
+    if tns_present {
+        let is_short = ics.window_sequence is .EightShort
+        let n_filt_bits: u8 = if is_short { 1 } else { 2 }
+        let len_bits: u8 = if is_short { 4 } else { 6 }
+        let order_bits: u8 = if is_short { 3 } else { 5 }
+        for win in 0u8..ics.num_windows {
+            let n_filt = read_bits_bounded(data, mut pos, end_bit, n_filt_bits)?
+            if n_filt == 0 {
+                continue
+            }
+            let coef_res: u8 = if read_flag_bounded(data, mut pos, end_bit)? { 4 } else { 3 }
+            let top_band = n_sfb
+            for _ in 0u64..n_filt {
+                let flen = read_bits_bounded(data, mut pos, end_bit, len_bits)?
+                let order = read_bits_bounded(data, mut pos, end_bit, order_bits)?
+                if order > 20 {
+                    fail .Malformed
+                }
+                let bottom_band = if flen >= top_band { 0u64 } else { top_band - flen }
+                let dir_down = false
+                let compress: u8 = 0
+                let raw_coefs: Vec<u8> = []
+                if order > 0 {
+                    dir_down = read_flag_bounded(data, mut pos, end_bit)?
+                    compress = read_bits_bounded(data, mut pos, end_bit, 1)?.to_u8()
+                    let c_bits = coef_res - compress
+                    for _ in 0u64..order {
+                        raw_coefs.push(read_bits_bounded(data, mut pos, end_bit, c_bits)?.to_u8())
+                    }
+                }
+                if order > 0 && bottom_band < top_band {
+                    tns_filters.push((win, TnsFilter {
+                        start_bin: sfb_offsets[bottom_band]
+                        stop_bin: sfb_offsets[top_band]
+                        direction_down: dir_down
+                        coef_res
+                        coef_compress: compress
+                        raw_coefs: move raw_coefs
+                    }))
+                }
+                top_band = bottom_band
+            }
+        }
+    }
+
+    // USAC arithmetic-coded spectral 2-tuples (ISO/IEC 23003-3 §7.4.3).
+    let reset_flag = if independency_flag { true } else { read_flag_bounded(data, mut pos, end_bit)? }
+    let _ = reset_flag
+    let ac = ArithDecoder.new(data, mut pos, end_bit)?
+    let group_lens = ics.group_lengths()
+    let win_len = if ics.window_sequence is .EightShort { n / 8u64 } else { n }
+    let win_idx: u64 = 0
+    for g in 0u64..n_groups {
+        let gl = group_lens[g].to_u64()
+        for _ in 0u64..gl {
+            let win_base = win_idx * win_len
+            let prev_a: u32 = 0
+            let prev_b: u32 = 0
+            for sfb in 0u64..n_sfb {
+                let sf = sfs[g * n_sfb + sfb]
+                let b0 = sfb_offsets[sfb].to_u64()
+                let b1 = sfb_offsets[sfb + 1u64].to_u64()
+                let k = b0
+                while k + 1u64 < b1 {
+                    let ctx_key = ((prev_a & 0xF) << 4) | (prev_b & 0xF)
+                    let cdf_idx = lookup_arith_cdf_idx(tbl, ctx_key)
+                    let lev: u32 = 0
+                    let m = ac.decode(data, mut pos, end_bit, tbl.ari_cf_m[cdf_idx])?
+                    while m == ARITH_ESCAPE {
+                        lev += 1u32
+                        if lev > 12 {
+                            fail .Malformed
+                        }
+                        m = ac.decode(data, mut pos, end_bit, tbl.ari_cf_m[cdf_idx])?
+                    }
+                    let a = m >> 2
+                    let b = m & 3u32
+                    for p in 0u32..lev {
+                        let th = tbl.ari_cf_r[(p & 3u32).to_u64()]
+                        let bin_cdf: [u16; 2] = [th, 0u16]
+                        let ra = ac.decode(data, mut pos, end_bit, bin_cdf)?
+                        let rb = ac.decode(data, mut pos, end_bit, bin_cdf)?
+                        a = (a << 1) | ra
+                        b = (b << 1) | rb
+                    }
+                    let sign_cdf: [u16; 2] = [8_192u16, 0u16]
+                    let qa = a.to_i32()
+                    let qb = b.to_i32()
+                    if a != 0 {
+                        if ac.decode(data, mut pos, end_bit, sign_cdf)? != 0 {
+                            qa = -qa
+                        }
+                    }
+                    if b != 0 {
+                        if ac.decode(data, mut pos, end_bit, sign_cdf)? != 0 {
+                            qb = -qb
+                        }
+                    }
+                    spec[win_base + k] = inverse_quantize(qa, sf)
+                    spec[win_base + k + 1u64] = inverse_quantize(qb, sf)
+                    prev_a = a
+                    prev_b = b
+                    k += 2u64
+                }
+            }
+            win_idx += 1u64
+        }
+    }
+
+    // Apply TNS filters per window.
+    for fi in 0u64..tns_filters.len() {
+        let win = tns_filters[fi].0.to_u64()
+        let base = win * win_len
+        let flt = tns_filters[fi].1
+        let shifted = TnsFilter {
+            start_bin: (base + flt.start_bin.to_u64()).to_u16()
+            stop_bin: (base + flt.stop_bin.to_u64()).to_u16()
+            direction_down: flt.direction_down
+            coef_res: flt.coef_res
+            coef_compress: flt.coef_compress
+            raw_coefs: clone_u8_vec(flt.raw_coefs)
+        }
+        apply_tns_filter(mut spec, shifted)?
+    }
+
+    FdChannelDecoded { ics, spectrum: move spec }
+}
+
+/// Decodes one `mpegh3daFrame` access unit using `cfg`, updating `dec` atomically on success.
+pub fn UsacCoreDecoder.decode_frame(
+    mut dec: UsacCoreDecoder,
+    data: [u8],
+    config: Config,
+    limits: media.core.Limits,
+) -> Frame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    if !(config.frame_length.sbr_ratio is .None) {
+        fail .Unsupported
+    }
+    if config.framework.signals.num_saoc_transport_channels > 0 {
+        fail .Unsupported
+    }
+    let expected_ch = config.core_channel_count()
+    let expected_elems = config.decoder.elements.len()
+    if dec.overlaps.len() != expected_ch || dec.prev_shapes.len() != expected_ch || dec.frag_buffers.len() != expected_elems {
+        fail .InvalidArgument
+    }
+    let _ = check_audio_buffer_limits(expected_ch, dec.frame_len.to_u64(), 8u64, limits)?
+
+    let staged_overlaps = clone_planar_f64(dec.overlaps)
+    let staged_shapes = Vec.with_capacity<WindowShape>(dec.prev_shapes.len())
+    for i in 0u64..dec.prev_shapes.len() { staged_shapes.push(dec.prev_shapes[i]) }
+    let staged_frags = Vec.with_capacity<Vec<u8>>(dec.frag_buffers.len())
+    let staged_frag_bytes: u64 = 0
+    for i in 0u64..dec.frag_buffers.len() {
+        let c = clone_u8_vec(dec.frag_buffers[i])
+        staged_frag_bytes = add_u64_checked(staged_frag_bytes, c.len())?
+        staged_frags.push(move c)
+    }
+    let staged_active = Vec.with_capacity<bool>(dec.frag_active.len())
+    for i in 0u64..dec.frag_active.len() { staged_active.push(dec.frag_active[i]) }
+
+    let pos = media.bitstream.BitPos.new()
+    let end_bit = bytes_to_bits_checked(data.len())?
+    let indep = read_flag_bounded(data, mut pos, end_bit)?
+
+    let ext_segments: Vec<ExtElementSegment> = []
+    let oam_raw: Option<Vec<u8>> = .None
+    let hoa_raw: Option<Vec<u8>> = .None
+    let uni_drc_raw: Option<Vec<u8>> = .None
+    let has_preroll = false
+    let core_pcm: Vec<Vec<f64>> = Vec.with_capacity<Vec<f64>>(expected_ch)
+    let ch_cursor: u64 = 0
+
+    for ei in 0u64..expected_elems {
+        let elem_end = end_bit
+        if config.decoder.element_length_present {
+            let elen_bytes = read_escaped_value(data, mut pos, end_bit, 8, 16, 0)?
+            let elen_bits = bytes_to_bits_checked(elen_bytes)?
+            if remaining_bits_until(pos, end_bit) < elen_bits {
+                fail .Truncated
+            }
+            elem_end = add_u64_checked(pos.bit_offset, elen_bits)?
+        }
+
+        match config.decoder.elements[ei] {
+            .Sce { core, igf_active, .. } => {
+                if igf_active {
+                    fail .Unsupported
+                }
+                let core_mode = read_flag_bounded(data, mut pos, elem_end)?
+                if core_mode {
+                    // LPD (ACELP / TCX) is not implemented; fail honestly.
+                    fail .Unsupported
+                }
+                let tbl_view: Option<view CoreTables> = if dec.tables is .Some(t) { .Some(t) } else { .None }
+                let huff_view: Option<view media.bitstream.HuffmanTable> = if dec.sf_huff is .Some(h) { .Some(h) } else { .None }
+                let fd = decode_fd_channel_stream(
+                    data, mut pos, elem_end, core, .None, dec.frame_len, tbl_view, huff_view, indep,
+                )?
+                let pcm = synthesize_channel_with_plan(
+                    mut dec.plan, dec.frame_len, mut staged_overlaps, mut staged_shapes,
+                    ch_cursor, fd.spectrum, fd.ics, limits,
+                )?
+                core_pcm.push(move pcm)
+                ch_cursor += 1u64
+            }
+            .Cpe { core, stereo_config_index, qce_index, igf_active, .. } => {
+                if igf_active || stereo_config_index > 0 || qce_index > 0 {
+                    fail .Unsupported
+                }
+                let core_mode0 = read_flag_bounded(data, mut pos, elem_end)?
+                let core_mode1 = read_flag_bounded(data, mut pos, elem_end)?
+                if core_mode0 || core_mode1 {
+                    fail .Unsupported
+                }
+                let common_window = read_flag_bounded(data, mut pos, elem_end)?
+                let common_ics: Option<IcsInfo> = .None
+                let ms_mask_present: u8 = 0
+                let ms_used: Vec<bool> = []
+                if common_window {
+                    let info = parse_ics_info_at(data, mut pos, elem_end)?
+                    ms_mask_present = read_bits_bounded(data, mut pos, elem_end, 2)?.to_u8()
+                    if ms_mask_present == 3 {
+                        // Complex stereo prediction is deferred.
+                        fail .Unsupported
+                    }
+                    if ms_mask_present == 1 {
+                        let bits_count = info.num_window_groups.to_u64() * info.max_sfb.to_u64()
+                        for _ in 0u64..bits_count {
+                            ms_used.push(read_flag_bounded(data, mut pos, elem_end)?)
+                        }
+                    }
+                    common_ics = .Some(info)
+                }
+                let tbl_view: Option<view CoreTables> = if dec.tables is .Some(t) { .Some(t) } else { .None }
+                let huff_view: Option<view media.bitstream.HuffmanTable> = if dec.sf_huff is .Some(h) { .Some(h) } else { .None }
+                let fd0 = decode_fd_channel_stream(
+                    data, mut pos, elem_end, core, common_ics, dec.frame_len, tbl_view, huff_view, indep,
+                )?
+                let fd1 = decode_fd_channel_stream(
+                    data, mut pos, elem_end, core, common_ics, dec.frame_len, tbl_view, huff_view, indep,
+                )?
+                let spec0 = move fd0.spectrum
+                let spec1 = move fd1.spectrum
+                if common_window && (ms_mask_present == 1 || ms_mask_present == 2) && fd0.ics.max_sfb > 0 {
+                    let .Some(tbl) = dec.tables else { fail .Unsupported }
+                    let sfb_off = if fd0.ics.window_sequence is .EightShort { tbl.sfb_offsets_short } else { tbl.sfb_offsets_long }
+                    let win_len = if fd0.ics.window_sequence is .EightShort { dec.frame_len.to_u64() / 8u64 } else { dec.frame_len.to_u64() }
+                    let glens = fd0.ics.group_lengths()
+                    let widx: u64 = 0
+                    let n_sfb = fd0.ics.max_sfb.to_u64()
+                    for g in 0u64..glens.len() {
+                        for _ in 0u8..glens[g] {
+                            let base = widx * win_len
+                            for sfb in 0u64..n_sfb {
+                                let use_ms = ms_mask_present == 2 || ms_used[g * n_sfb + sfb]
+                                if use_ms {
+                                    apply_ms_stereo(
+                                        mut spec0, mut spec1,
+                                        base + sfb_off[sfb].to_u64(),
+                                        base + sfb_off[sfb + 1u64].to_u64(),
+                                    )?
+                                }
+                            }
+                            widx += 1u64
+                        }
+                    }
+                }
+                let pcm0 = synthesize_channel_with_plan(
+                    mut dec.plan, dec.frame_len, mut staged_overlaps, mut staged_shapes,
+                    ch_cursor, spec0, fd0.ics, limits,
+                )?
+                let pcm1 = synthesize_channel_with_plan(
+                    mut dec.plan, dec.frame_len, mut staged_overlaps, mut staged_shapes,
+                    ch_cursor + 1u64, spec1, fd1.ics, limits,
+                )?
+                core_pcm.push(move pcm0)
+                core_pcm.push(move pcm1)
+                ch_cursor += 2u64
+            }
+            .Lfe => {
+                // USAC LFE always uses fixed-width spectral coding requiring normative HuffFac/CDF tables.
+                fail .Unsupported
+            }
+            .Ext(ecfg) => {
+                let present = read_flag_bounded(data, mut pos, elem_end)?
+                if !present {
+                    if config.decoder.element_length_present {
+                        pos.bit_offset = elem_end
+                    }
+                    continue
+                }
+                let use_default = read_flag_bounded(data, mut pos, elem_end)?
+                let pay_len: u64 = if use_default {
+                    ecfg.default_length.to_u64()
+                } else {
+                    read_escaped_value(data, mut pos, elem_end, 8, 16, 0)?
+                }
+                media.core.check_byte_limit(pay_len, limits.max_packet_bytes)?
+                let seg_start = true
+                let seg_stop = true
+                if ecfg.payload_frag && pay_len > 0 {
+                    seg_start = read_flag_bounded(data, mut pos, elem_end)?
+                    seg_stop = read_flag_bounded(data, mut pos, elem_end)?
+                }
+                let seg_bytes = read_bytes_bounded(data, mut pos, elem_end, pay_len, limits.max_packet_bytes)?
+                let assembled: Option<Vec<u8>> = if !ecfg.payload_frag || (seg_start && seg_stop) {
+                    let dropped = swap_vec_u8(mut staged_frags, ei, [])?
+                    staged_frag_bytes -= dropped.len()
+                    staged_active[ei] = false
+                    .Some(clone_u8_vec(seg_bytes))
+                } else if seg_start {
+                    let old_len = staged_frags[ei].len()
+                    let next_total = add_u64_checked(staged_frag_bytes - old_len, seg_bytes.len())?
+                    media.core.check_byte_limit(next_total, limits.max_packet_bytes)?
+                    let _ = swap_vec_u8(mut staged_frags, ei, clone_u8_vec(seg_bytes))?
+                    staged_frag_bytes = next_total
+                    staged_active[ei] = true
+                    .None
+                } else {
+                    if !staged_active[ei] {
+                        fail .Malformed
+                    }
+                    let prev = swap_vec_u8(mut staged_frags, ei, [])?
+                    let other_bytes = staged_frag_bytes - prev.len()
+                    let total = add_u64_checked(prev.len(), seg_bytes.len())?
+                    media.core.check_byte_limit(total, limits.max_packet_bytes)?
+                    if !seg_stop {
+                        let next_all = add_u64_checked(other_bytes, total)?
+                        media.core.check_byte_limit(next_all, limits.max_packet_bytes)?
+                    }
+                    let merged = std.bytes.Bytes.with_capacity(total)
+                    merged.push_bytes(prev)
+                    merged.push_bytes(seg_bytes)
+                    let merged_vec = std.bytes.Bytes.into_vec(move merged)
+                    if seg_stop {
+                        staged_frag_bytes = other_bytes
+                        staged_active[ei] = false
+                        .Some(move merged_vec)
+                    } else {
+                        staged_frag_bytes = other_bytes + total
+                        let _ = swap_vec_u8(mut staged_frags, ei, move merged_vec)?
+                        .None
+                    }
+                }
+                if move assembled is .Some(full_pay) {
+                    if ecfg.ext_type == ID_EXT_ELE_OBJ {
+                        oam_raw = .Some(clone_u8_vec(full_pay))
+                    } else if ecfg.ext_type == ID_EXT_ELE_HOA {
+                        hoa_raw = .Some(clone_u8_vec(full_pay))
+                    } else if ecfg.ext_type == ID_EXT_ELE_UNI_DRC {
+                        uni_drc_raw = .Some(clone_u8_vec(full_pay))
+                    } else if ecfg.ext_type == ID_EXT_ELE_AUDIOPREROLL {
+                        has_preroll = true
+                    } else if ecfg.ext_type == ID_EXT_ELE_MCT
+                        || ecfg.ext_type == ID_EXT_ELE_SAOC
+                        || ecfg.ext_type == ID_EXT_ELE_SAOC_3D
+                        || ecfg.ext_type == ID_EXT_ELE_MPEGS
+                        || ecfg.ext_type == ID_EXT_ELE_TCC
+                        || ecfg.ext_type == ID_EXT_ELE_HREP
+                        || ecfg.ext_type == ID_EXT_ELE_HOA_ENH_LAYER
+                    {
+                        fail .Unsupported
+                    }
+                }
+                ext_segments.push(ExtElementSegment {
+                    element_index: ei.to_u32()
+                    ext_type: ecfg.ext_type
+                    start: seg_start
+                    stop: seg_stop
+                    payload: move seg_bytes
+                })
+            }
+        }
+        if config.decoder.element_length_present {
+            pos.bit_offset = elem_end
+        }
+    }
+
+    dec.overlaps = move staged_overlaps
+    dec.prev_shapes = move staged_shapes
+    dec.frag_buffers = move staged_frags
+    dec.frag_active = move staged_active
+    Frame {
+        independency_flag: indep
+        ext_segments: move ext_segments
+        oam_raw: move oam_raw
+        hoa_raw: move hoa_raw
+        uni_drc_raw: move uni_drc_raw
+        has_preroll
+        core_channels: move core_pcm
+    }
+}
+
+priv fn write_ext_payload_bits(
+    mut w: media.bitstream.BitWriter,
+    ecfg: ExtElementConfig,
+    payload: Option<Vec<u8>>,
+) fails { media.core.Error } {
+    match payload {
+        .Some(bytes) => {
+            w.write_bits_be(1, 1)?
+            if ecfg.default_length_present && bytes.len() == ecfg.default_length.to_u64() {
+                w.write_bits_be(1, 1)?
+            } else {
+                w.write_bits_be(0, 1)?
+                write_escaped_value(mut w, bytes.len(), 8, 16, 0)?
+            }
+            if ecfg.payload_frag && !bytes.is_empty() {
+                w.write_bits_be(3, 2)?
+            }
+            write_bytes_be(mut w, bytes)?
+        }
+        .None => w.write_bits_be(0, 1)?
+    }
+}
+
+priv fn write_silent_element_bits(
+    mut w: media.bitstream.BitWriter,
+    elem: ElementConfig,
+    oam_payload: Option<Vec<u8>>,
+    hoa_payload: Option<Vec<u8>>,
+    uni_drc_payload: Option<Vec<u8>>,
+) fails { media.core.Error } {
+    match elem {
+        .Sce { core, .. } => {
+            w.write_bits_be(0, 1)?
+            w.write_bits_be(128, 8)?
+            if core.noise_filling {
+                w.write_bits_be(0, 8)?
+            }
+            // OnlyLong (00), Sine (0), max_sfb = 0 (000000), tns_present = 0.
+            w.write_bits_be(0, 10)?
+        }
+        .Cpe { core, .. } => {
+            w.write_bits_be(0, 2)?
+            // common_window = 1, OnlyLong (00), Sine (0), max_sfb = 0 (6), ms_mask = 0 (2).
+            w.write_bits_be(1, 1)?
+            w.write_bits_be(0, 11)?
+            for _ in 0u8..2u8 {
+                w.write_bits_be(128, 8)?
+                if core.noise_filling {
+                    w.write_bits_be(0, 8)?
+                }
+                w.write_bits_be(0, 1)?
+            }
+        }
+        .Lfe => fail .Unsupported
+        .Ext(ecfg) => {
+            if ecfg.ext_type == ID_EXT_ELE_OBJ {
+                write_ext_payload_bits(mut w, ecfg, oam_payload)?
+            } else if ecfg.ext_type == ID_EXT_ELE_HOA {
+                write_ext_payload_bits(mut w, ecfg, hoa_payload)?
+            } else if ecfg.ext_type == ID_EXT_ELE_UNI_DRC {
+                write_ext_payload_bits(mut w, ecfg, uni_drc_payload)?
+            } else {
+                w.write_bits_be(0, 1)?
+            }
+        }
+    }
+}
+
+/// Helper that writes a single valid `mpegh3daFrame` carrying zero-spectrum (`max_sfb == 0`) FD
+/// SCE/CPE elements plus optional `ID_EXT_ELE_OBJ` / `ID_EXT_ELE_HOA` / `ID_EXT_ELE_UNI_DRC`
+/// extension payloads matching `cfg`.
+pub fn write_silent_fd_frame(
+    config: Config,
+    independency_flag: bool,
+    oam_payload: Option<Vec<u8>>,
+    hoa_payload: Option<Vec<u8>>,
+    uni_drc_payload: Option<Vec<u8>>,
+) -> Vec<u8> fails { media.core.Error } {
+    let w = media.bitstream.BitWriter.new()
+    w.write_bits_be(if independency_flag { 1u64 } else { 0u64 }, 1)?
+    for i in 0u64..config.decoder.elements.len() {
+        if config.decoder.element_length_present {
+            let ew = media.bitstream.BitWriter.new()
+            write_silent_element_bits(mut ew, config.decoder.elements[i], oam_payload, hoa_payload, uni_drc_payload)?
+            let eb = ew.into_bytes()
+            write_escaped_value(mut w, eb.len(), 8, 16, 0)?
+            write_bytes_be(mut w, eb)?
+        } else {
+            write_silent_element_bits(mut w, config.decoder.elements[i], oam_payload, hoa_payload, uni_drc_payload)?
+        }
+    }
+    w.into_bytes()
+}

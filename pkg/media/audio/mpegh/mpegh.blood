@@ -1,9 +1,851 @@
-/// MPEG-H 3D Audio (ISO/IEC 23008-3).
-/// Planned modules: `mhas/`, `config/`, `core/`, `hoa/`, `oam/`, `render/`.
+/// Pure-Blood MPEG-H 3D Audio (ISO/IEC 23008-3, MHAS / `mhm1` / `mha1`, channels + objects + HOA).
+///
+/// Implemented clean-room with `caps: []`, zero `unsafe`, and zero C FFI, reusing `media.bitstream`,
+/// `media.dsp`, and `media.spatial`.
+///
+/// Supported scope:
+/// - MHAS framing (`escapedValue(3,8,8)/(2,8,32)/(11,24,24)`), sync scan (`0xC0 0x01 0xA5`),
+///   `CRC16`/`CRC32`/`GLOBAL_CRC16`/`GLOBAL_CRC32` verification, `SYNCGAP`, `BUFFERINFO`,
+///   `AUDIOTRUNCATION`, and ISOBMFF `mhaC` / `mhaP` / `mha1` / `mha2` / `mhm1` / `mhm2`.
+/// - `mpegh3daConfig` (`SpeakerConfig3d`, `Signals3d`, `FrameworkConfig3d`, `mpegh3daDecoderConfig`,
+///   `mpegh3daConfigExtension`) and ISO/IEC 23003-4 `loudnessInfoSet`.
+/// - `mae_AudioSceneInfo` (groups, switch groups, presets, UTF-8 labels, bounded interactivity
+///   overrides, and switch-group exclusivity).
+/// - `HOAConfig` / `HOAFrame` / `HoaDecoder` (ambient, directional, and V-vector reconstruction
+///   with smooth power-of-two gain transitions and ACN/N3D -> ACN/SN3D conversion).
+/// - `OamConfig` / `OamFrame` / `OamDecoder` (azimuth, elevation, radius, gain, spread, dynamic
+///   priority, intra and differential decoding, and shortest-arc spherical interpolation).
+/// - `SceneRenderer` over `media.spatial` (BS.775/2051 beds, AllRAD/EPAD/SAD HOA, VBAP/MDAP/DBAP
+///   objects, binaural HRTF, Ambisonics output, and `SideData` preservation).
+/// - `mpegh3daFrame` parser and USAC FD synthesis pipeline (inverse quant, M/S stereo, TNS,
+///   768/1024 IMDCT with `OnlyLong`/`LongStart`/`EightShort`/`LongStop` and `Sine`/`Kbd` windows,
+///   and the Q14 16-bit arithmetic decoder engine).
+///
+/// Honest boundary: normative ISO/IEC 23003-3 USAC entropy tables (`ari_cf_m`, `ari_hash_m`,
+/// `ari_lookup_m`, `hcb_sf`) are NOT embedded or fabricated; callers may install verified tables
+/// via [`Decoder.set_core_tables`]. Without installed tables, coded non-zero FD channels
+/// (`max_sfb > 0`) and `LFE`, as well as `LPD` (ACELP/TCX), `eSBR`, `MPS212`, `IGF`, `TW-MDCT`,
+/// complex stereo prediction, `MCT`, `SAOC`/`SAOC_3D`, `TCC`, `HREP`, and `HOA_ENH_LAYER`, return
+/// `Error.Unsupported`. Because no external `mpeghdec` / `ffmpeg` MPEG-H decoder oracle is present
+/// on this host and normative USAC tables are caller-supplied, `SUPPORT` is `.Experimental`.
 namespace media.audio.mpegh
 
-pub const SUPPORT: media.core.SupportLevel = .Planned
+/// Honest package maturity: MHAS, `mhaC`, `mpegh3daConfig`, `mae_AudioSceneInfo`, `HOA`, `OAM`,
+/// `SceneRenderer`, and USAC FD DSP are implemented and unit-tested; full coded USAC PCM decoding
+/// requires caller-supplied normative [`CoreTables`] and external `mpeghdec` conformance testing.
+pub const SUPPORT: media.core.SupportLevel = .Experimental
 
-pub fn decode_packet(_packet: media.core.Packet, _config: media.audio.DecodeConfig) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
-    fail .Unsupported
+/// Configuration options for [`Decoder`].
+@derive(Show)
+pub struct DecodeOptions {
+    pub limits: media.core.Limits = media.core.Limits {}
+    pub verify_crc: bool = true
+    pub preserve_side_data: bool = true
+    pub render: RenderOptions = RenderOptions {}
+}
+
+/// Returns default `DecodeOptions`.
+pub fn DecodeOptions.default() -> DecodeOptions {
+    DecodeOptions {}
+}
+
+/// Builds `DecodeOptions` from the shared `media.audio.DecodeConfig`.
+pub fn DecodeOptions.from_audio_config(config: media.audio.DecodeConfig) -> DecodeOptions {
+    DecodeOptions {
+        limits: copy_limits(config.limits)
+        verify_crc: true
+        preserve_side_data: config.preserve_spatial_side_data
+        render: RenderOptions {}
+    }
+}
+
+priv fn clone_decode_options(opt: DecodeOptions) -> DecodeOptions {
+    DecodeOptions {
+        limits: copy_limits(opt.limits)
+        verify_crc: opt.verify_crc
+        preserve_side_data: opt.preserve_side_data
+        render: clone_render_options(opt.render)
+    }
+}
+
+/// Stateful MPEG-H 3D Audio decoder accepting raw `mpegh3daFrame` payloads (`mha1`/`mha2`) or
+/// framed MHAS streams (`mhm1`/`mhm2`), emitting planar IEEE-754 `F32p` `AudioFrame`s.
+///
+/// State updates (configuration, scene info, loudness, CRC tracker, OAM/HOA/USAC states, and
+/// renderer history) are staged and committed atomically only when a call succeeds.
+pub struct Decoder {
+    priv options: DecodeOptions
+    priv config: Option<Config>
+    priv raw_config: Option<Vec<u8>>
+    priv raw_mhac: Option<Vec<u8>>
+    priv scene_info: Option<AudioSceneInfo>
+    priv raw_scene_info: Option<Vec<u8>>
+    priv loudness_info: Option<LoudnessInfoSet>
+    priv raw_loudness_info: Option<Vec<u8>>
+    priv raw_downmix: Option<Vec<u8>>
+    priv selected_preset: Option<u8>
+    priv overrides: Vec<GroupOverride>
+    priv pending_truncation: Option<AudioTruncation>
+    priv last_oam: Option<OamFrame>
+    priv last_hoa: Option<HoaFrame>
+    priv crc_tracker: MhasCrcTracker
+    priv core_tables: Option<CoreTables>
+    priv usac: Option<UsacCoreDecoder>
+    priv oam_decoder: Option<OamDecoder>
+    priv hoa_config: Option<HoaConfig>
+    priv renderer: Option<SceneRenderer>
+    priv custom_hrtf: Option<media.spatial.HrtfSet>
+}
+
+/// Creates a new unconfigured `Decoder` (suitable for self-describing MHAS / `mhm1` streams).
+pub fn Decoder.new(options: DecodeOptions) -> Decoder {
+    Decoder {
+        options: clone_decode_options(options)
+        config: .None
+        raw_config: .None
+        raw_mhac: .None
+        scene_info: .None
+        raw_scene_info: .None
+        loudness_info: .None
+        raw_loudness_info: .None
+        raw_downmix: .None
+        selected_preset: .None
+        overrides: []
+        pending_truncation: .None
+        last_oam: .None
+        last_hoa: .None
+        crc_tracker: MhasCrcTracker.new()
+        core_tables: .None
+        usac: .None
+        oam_decoder: .None
+        hoa_config: .None
+        renderer: .None
+        custom_hrtf: .None
+    }
+}
+
+/// Creates a `Decoder` initialized from raw `mpegh3daConfig` bytes.
+pub fn Decoder.from_config_bytes(
+    config_bytes: [u8],
+    options: DecodeOptions,
+) -> Decoder fails { media.core.Error } {
+    let dec = Decoder.new(options)
+    dec.apply_config_bytes(config_bytes, .None)?
+    dec
+}
+
+/// Creates a `Decoder` initialized from an ISOBMFF `mhaC` record body (`MHADecoderConfigurationRecord`).
+pub fn Decoder.from_mhac(
+    mhac_bytes: [u8],
+    options: DecodeOptions,
+) -> Decoder fails { media.core.Error } {
+    let limits = copy_limits(options.limits)
+    let rec = parse_mhac(mhac_bytes, limits)?
+    let dec = Decoder.new(options)
+    dec.apply_config_bytes(rec.config_bytes, .Some(clone_u8_vec(mhac_bytes)))?
+    dec
+}
+
+/// Creates a `Decoder` initialized from a complete ISOBMFF `mhaC` box (header + body).
+pub fn Decoder.from_mhac_box(
+    box_bytes: [u8],
+    options: DecodeOptions,
+) -> Decoder fails { media.core.Error } {
+    let limits = copy_limits(options.limits)
+    let rec = parse_mhac_box(box_bytes, limits)?
+    let body = write_mhac(rec)?
+    let dec = Decoder.new(options)
+    dec.apply_config_bytes(rec.config_bytes, .Some(move body))?
+    dec
+}
+
+/// Installs validated caller-supplied USAC FD entropy and SFB tables.
+pub fn Decoder.set_core_tables(mut dec: Decoder, tables: CoreTables) fails { media.core.Error } {
+    let limits = copy_limits(dec.options.limits)
+    tables.validate(limits)?
+    if dec.usac is .Some(u) {
+        let staged = u.clone_state(limits)?
+        staged.set_tables(tables, limits)?
+        dec.usac = .Some(move staged)
+    }
+    dec.core_tables = .Some(clone_core_tables(tables))
+}
+
+/// Installs a custom `HrtfSet` for binaural rendering.
+pub fn Decoder.set_hrtf(mut dec: Decoder, move hrtf: media.spatial.HrtfSet) {
+    let copy_pos = Vec.with_capacity<media.spatial.Vec3>(hrtf.positions.len())
+    for i in 0u64..hrtf.positions.len() { copy_pos.push(hrtf.positions[i]) }
+    let copy = media.spatial.HrtfSet {
+        sample_rate: hrtf.sample_rate
+        ir_len: hrtf.ir_len
+        positions: move copy_pos
+        left: clone_planar_f64(hrtf.left)
+        right: clone_planar_f64(hrtf.right)
+    }
+    if dec.renderer is .Some(r) {
+        let staged = r.clone_state()
+        staged.set_hrtf(move copy)
+        dec.renderer = .Some(move staged)
+    }
+    dec.custom_hrtf = .Some(move hrtf)
+}
+
+/// Resets runtime decoding state (CRC tracker, overlap-add, OAM/HOA history, pending truncation)
+/// while retaining the active `Config`, `AudioSceneInfo`, `LoudnessInfoSet`, and output target.
+pub fn Decoder.reset(mut dec: Decoder) {
+    dec.crc_tracker.reset()
+    dec.pending_truncation = .None
+    dec.last_oam = .None
+    dec.last_hoa = .None
+    if dec.oam_decoder is .Some(od) {
+        let staged = od.clone_state()
+        staged.reset()
+        dec.oam_decoder = .Some(move staged)
+    }
+    if dec.renderer is .Some(r) {
+        let staged = r.clone_state()
+        staged.reset()
+        dec.renderer = .Some(move staged)
+    }
+    match move dec.usac {
+        .Some(u) => {
+            u.reset()
+            dec.usac = .Some(move u)
+        }
+        .None => {
+            dec.usac = .None
+        }
+    }
+}
+
+priv fn build_usac_for_config(
+    cfg: Config,
+    tables: Option<CoreTables>,
+    limits: media.core.Limits,
+) -> Option<UsacCoreDecoder> fails { media.core.Error } {
+    if !(cfg.frame_length.sbr_ratio is .None) {
+        return .None
+    }
+    let u = UsacCoreDecoder.new(
+        cfg.frame_length.core_frame_len,
+        cfg.core_channel_count(),
+        cfg.decoder.elements.len(),
+        limits,
+    )?
+    if tables is .Some(t) && t.core_frame_len == cfg.frame_length.core_frame_len {
+        u.set_tables(t, limits)?
+    }
+    .Some(move u)
+}
+
+priv fn find_oam_config(cfg: Config) -> Option<OamConfig> {
+    for i in 0u64..cfg.decoder.elements.len() {
+        if cfg.decoder.elements[i] is .Ext(e) {
+            if e.ext_type == ID_EXT_ELE_OBJ && e.oam is .Some(oc) {
+                return .Some(oc)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_hoa_config(cfg: Config) -> Option<HoaConfig> {
+    for i in 0u64..cfg.decoder.elements.len() {
+        if cfg.decoder.elements[i] is .Ext(e) {
+            if e.ext_type == ID_EXT_ELE_HOA && e.hoa is .Some(hc) {
+                return .Some(hc)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Decoder.apply_config_bytes(
+    mut dec: Decoder,
+    config_bytes: [u8],
+    move mhac_bytes: Option<Vec<u8>>,
+) fails { media.core.Error } {
+    let limits = copy_limits(dec.options.limits)
+    let cfg = parse_config(config_bytes, limits)?
+    let raw_cfg = clone_u8_bounded(config_bytes, limits.max_extradata_bytes)?
+    let oam_dec: Option<OamDecoder> = if find_oam_config(cfg) is .Some(oc) {
+        .Some(OamDecoder.new(oc, limits)?)
+    } else {
+        .None
+    }
+    let hoa_cfg = find_hoa_config(cfg)
+    let rend = SceneRenderer.new(
+        cfg.sample_rate,
+        dec.options.render,
+        cfg.framework.signals.num_audio_objects.to_u16(),
+        hoa_cfg,
+        limits,
+    )?
+    if dec.custom_hrtf is .Some(h) {
+        let pos = Vec.with_capacity<media.spatial.Vec3>(h.positions.len())
+        for i in 0u64..h.positions.len() { pos.push(h.positions[i]) }
+        rend.set_hrtf(media.spatial.HrtfSet {
+            sample_rate: h.sample_rate
+            ir_len: h.ir_len
+            positions: move pos
+            left: clone_planar_f64(h.left)
+            right: clone_planar_f64(h.right)
+        })
+    }
+    let usac_opt = build_usac_for_config(cfg, dec.core_tables, limits)?
+    if cfg.scene_info is .Some(sc) {
+        dec.scene_info = .Some(clone_scene_info(sc))
+    }
+    if cfg.loudness_info is .Some(li) {
+        dec.loudness_info = .Some(clone_loudness_info_set(li))
+    }
+    for i in 0u64..cfg.extensions.len() {
+        let ext = cfg.extensions[i]
+        if ext.ext_type == ID_CONFIG_EXT_AUDIOSCENE_INFO {
+            dec.raw_scene_info = .Some(clone_u8_vec(ext.data))
+        } else if ext.ext_type == ID_CONFIG_EXT_LOUDNESS_INFO {
+            dec.raw_loudness_info = .Some(clone_u8_vec(ext.data))
+        } else if ext.ext_type == ID_CONFIG_EXT_DOWNMIX {
+            dec.raw_downmix = .Some(clone_u8_vec(ext.data))
+        }
+    }
+    dec.config = .Some(move cfg)
+    dec.raw_config = .Some(move raw_cfg)
+    if move mhac_bytes is .Some(mb) {
+        dec.raw_mhac = .Some(move mb)
+    }
+    dec.oam_decoder = move oam_dec
+    dec.hoa_config = hoa_cfg
+    dec.renderer = .Some(move rend)
+    dec.usac = move usac_opt
+    dec.last_oam = .None
+    dec.last_hoa = .None
+    dec.pending_truncation = .None
+}
+
+priv fn Decoder.clone_state(dec: Decoder) -> Decoder fails { media.core.Error } {
+    let limits = copy_limits(dec.options.limits)
+    let ovs = Vec.with_capacity<GroupOverride>(dec.overrides.len())
+    for i in 0u64..dec.overrides.len() { ovs.push(dec.overrides[i]) }
+    let usac_copy: Option<UsacCoreDecoder> = if dec.usac is .Some(u) {
+        .Some(u.clone_state(limits)?)
+    } else {
+        .None
+    }
+    let hrtf_copy: Option<media.spatial.HrtfSet> = if dec.custom_hrtf is .Some(h) {
+        let pos = Vec.with_capacity<media.spatial.Vec3>(h.positions.len())
+        for i in 0u64..h.positions.len() { pos.push(h.positions[i]) }
+        .Some(media.spatial.HrtfSet {
+            sample_rate: h.sample_rate
+            ir_len: h.ir_len
+            positions: move pos
+            left: clone_planar_f64(h.left)
+            right: clone_planar_f64(h.right)
+        })
+    } else {
+        .None
+    }
+    Decoder {
+        options: clone_decode_options(dec.options)
+        config: if dec.config is .Some(c) { .Some(clone_config(c)) } else { .None }
+        raw_config: clone_opt_bytes(dec.raw_config)
+        raw_mhac: clone_opt_bytes(dec.raw_mhac)
+        scene_info: if dec.scene_info is .Some(s) { .Some(clone_scene_info(s)) } else { .None }
+        raw_scene_info: clone_opt_bytes(dec.raw_scene_info)
+        loudness_info: if dec.loudness_info is .Some(l) { .Some(clone_loudness_info_set(l)) } else { .None }
+        raw_loudness_info: clone_opt_bytes(dec.raw_loudness_info)
+        raw_downmix: clone_opt_bytes(dec.raw_downmix)
+        selected_preset: dec.selected_preset
+        overrides: move ovs
+        pending_truncation: dec.pending_truncation
+        last_oam: if dec.last_oam is .Some(o) { .Some(clone_oam_frame(o)) } else { .None }
+        last_hoa: if dec.last_hoa is .Some(h) { .Some(clone_hoa_frame(h)) } else { .None }
+        crc_tracker: dec.crc_tracker.clone_state()
+        core_tables: if dec.core_tables is .Some(t) { .Some(clone_core_tables(t)) } else { .None }
+        usac: move usac_copy
+        oam_decoder: if dec.oam_decoder is .Some(od) { .Some(od.clone_state()) } else { .None }
+        hoa_config: dec.hoa_config
+        renderer: if dec.renderer is .Some(r) { .Some(r.clone_state()) } else { .None }
+        custom_hrtf: move hrtf_copy
+    }
+}
+
+/// Returns the active parsed `mpegh3daConfig`, if any.
+pub fn Decoder.config(dec: Decoder) -> Option<view Config> {
+    if dec.config is .Some(c) { .Some(c) } else { .None }
+}
+
+/// Returns the active parsed `mae_AudioSceneInfo`, if any.
+pub fn Decoder.scene_info(dec: Decoder) -> Option<view AudioSceneInfo> {
+    if dec.scene_info is .Some(s) { .Some(s) } else { .None }
+}
+
+/// Returns the active parsed `LoudnessInfoSet`, if any.
+pub fn Decoder.loudness_info(dec: Decoder) -> Option<view LoudnessInfoSet> {
+    if dec.loudness_info is .Some(l) { .Some(l) } else { .None }
+}
+
+/// Returns the most recently decoded `OamFrame`, if any.
+pub fn Decoder.last_oam(dec: Decoder) -> Option<view OamFrame> {
+    if dec.last_oam is .Some(o) { .Some(o) } else { .None }
+}
+
+/// Returns the most recently decoded `HoaFrame`, if any.
+pub fn Decoder.last_hoa(dec: Decoder) -> Option<view HoaFrame> {
+    if dec.last_hoa is .Some(h) { .Some(h) } else { .None }
+}
+
+/// Selects a `mae_GroupPresetDefinition` by `preset_id` (`.None` or `.Some(0)` restores defaults).
+///
+/// When `scene_info` is already loaded and `preset_id` is non-zero, validates existence immediately
+/// and fails `Error.NotFound` if absent (leaving the previous selection untouched).
+pub fn Decoder.select_preset(mut dec: Decoder, preset_id: Option<u8>) fails { media.core.Error } {
+    if preset_id is .Some(pid) && pid != 0 {
+        if dec.scene_info is .Some(sc) {
+            let _ = resolve_preset(sc, preset_id, [])?
+        }
+    }
+    dec.selected_preset = preset_id
+}
+
+/// Returns the currently selected preset ID.
+pub fn Decoder.selected_preset(dec: Decoder) -> Option<u8> {
+    dec.selected_preset
+}
+
+/// Sets interactive per-group overrides clamped to `mae_AudioSceneInfo` interactivity bounds.
+pub fn Decoder.set_overrides(mut dec: Decoder, overrides: [GroupOverride]) fails { media.core.Error } {
+    check_count_limit(overrides.len(), dec.options.limits.max_streams.to_u64())?
+    let copy = Vec.with_capacity<GroupOverride>(overrides.len())
+    for i in 0u64..overrides.len() { copy.push(overrides[i]) }
+    dec.overrides = move copy
+}
+
+/// Sets the loudspeaker output layout (shorthand for `RenderTarget.Loudspeakers { layout }`).
+pub fn Decoder.set_output_layout(
+    mut dec: Decoder,
+    layout: media.core.ChannelLayout,
+) fails { media.core.Error } {
+    dec.set_render_target(.Loudspeakers { layout })?
+}
+
+/// Sets the full `media.spatial.RenderTarget` (`Loudspeakers`, `Binaural`, or `Ambisonics`).
+pub fn Decoder.set_render_target(
+    mut dec: Decoder,
+    target: media.spatial.RenderTarget,
+) fails { media.core.Error } {
+    let limits = copy_limits(dec.options.limits)
+    let out_ch = target_channel_count(target).to_u64()
+    if out_ch == 0 || out_ch > limits.max_channels.to_u64() {
+        fail .LimitExceeded
+    }
+    if target is .Ambisonics { order } {
+        if order > media.spatial.MAX_AMBISONIC_ORDER {
+            fail .Unsupported
+        }
+    }
+    if dec.renderer is .Some(r) {
+        let staged = r.clone_state()
+        staged.set_target(target, limits)?
+        dec.renderer = .Some(move staged)
+    }
+    dec.options.render.target = target
+}
+
+/// Returns the current output `media.core.ChannelLayout`.
+pub fn Decoder.output_layout(dec: Decoder) -> media.core.ChannelLayout {
+    target_channel_layout(dec.options.render.target)
+}
+
+priv fn has_side_data_entry(
+    items: [media.core.SideData],
+    kind: media.core.SideDataKind,
+    tag: str,
+) -> bool {
+    for i in 0u64..items.len() {
+        if items[i].kind == kind && items[i].tag == tag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Decoder.collect_metadata_side_data(
+    dec: Decoder,
+    incoming: [media.core.SideData],
+    extra: [media.core.SideData],
+    oam_raw: Option<Vec<u8>>,
+    hoa_raw: Option<Vec<u8>>,
+    uni_drc_raw: Option<Vec<u8>>,
+) -> Vec<media.core.SideData> fails { media.core.Error } {
+    let limits = copy_limits(dec.options.limits)
+    let used: u64 = 0
+    let out = clone_incoming_side_data(incoming, dec.options.preserve_side_data, mut used, limits)?
+    if !dec.options.preserve_side_data {
+        return out
+    }
+    for i in 0u64..extra.len() {
+        append_side_data_checked(mut out, mut used, extra[i].kind, extra[i].tag, extra[i].data, limits)?
+    }
+    if dec.raw_mhac is .Some(mb) && !has_side_data_entry(out, .MpegH3dConfig, SIDE_DATA_TAG_MHAC) {
+        append_side_data_checked(mut out, mut used, .MpegH3dConfig, SIDE_DATA_TAG_MHAC, mb, limits)?
+    } else if dec.raw_config is .Some(cb)
+        && !has_side_data_entry(out, .MpegH3dConfig, SIDE_DATA_TAG_MHAC)
+        && !has_side_data_entry(out, .MpegH3dConfig, SIDE_DATA_TAG_CONFIG)
+    {
+        append_side_data_checked(mut out, mut used, .MpegH3dConfig, SIDE_DATA_TAG_CONFIG, cb, limits)?
+    }
+    if dec.raw_scene_info is .Some(sb) && !has_side_data_entry(out, .Opaque, SIDE_DATA_TAG_SCENE_INFO) {
+        append_side_data_checked(mut out, mut used, .Opaque, SIDE_DATA_TAG_SCENE_INFO, sb, limits)?
+    }
+    if dec.raw_loudness_info is .Some(lb) && !has_side_data_entry(out, .LoudnessInfo, SIDE_DATA_TAG_LOUDNESS_INFO) {
+        append_side_data_checked(mut out, mut used, .LoudnessInfo, SIDE_DATA_TAG_LOUDNESS_INFO, lb, limits)?
+    }
+    if dec.raw_downmix is .Some(db) && !has_side_data_entry(out, .DownmixInfo, SIDE_DATA_TAG_DOWNMIX) {
+        append_side_data_checked(mut out, mut used, .DownmixInfo, SIDE_DATA_TAG_DOWNMIX, db, limits)?
+    }
+    if oam_raw is .Some(ob) {
+        append_side_data_checked(mut out, mut used, .Opaque, SIDE_DATA_TAG_OAM, ob, limits)?
+    }
+    if hoa_raw is .Some(hb) {
+        append_side_data_checked(mut out, mut used, .Opaque, SIDE_DATA_TAG_HOA, hb, limits)?
+    }
+    if uni_drc_raw is .Some(ud) {
+        append_side_data_checked(mut out, mut used, .Opaque, SIDE_DATA_TAG_UNI_DRC, ud, limits)?
+    }
+    out
+}
+
+priv fn split_core_channels(
+    cfg: Config,
+    move core_channels: Vec<Vec<f64>>,
+) -> (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f64>>) fails { media.core.Error } {
+    let sigs = cfg.framework.signals
+    let n_ch = sigs.num_audio_channels.to_u64()
+    let n_obj = sigs.num_audio_objects.to_u64()
+    let n_saoc = sigs.num_saoc_transport_channels.to_u64()
+    let n_hoa = sigs.num_hoa_transport_channels.to_u64()
+    let total = n_ch + n_obj + n_saoc + n_hoa
+    if core_channels.len() < total {
+        fail .Malformed
+    }
+    let ch_pcm: Vec<Vec<f64>> = []
+    let obj_pcm: Vec<Vec<f64>> = []
+    let hoa_pcm: Vec<Vec<f64>> = []
+    let src = move core_channels
+    let idx: u64 = 0
+    for gi in 0u64..sigs.groups.len() {
+        let g = sigs.groups[gi]
+        let cnt = g.num_signals.to_u64()
+        if idx > src.len() || cnt > src.len() - idx {
+            fail .Malformed
+        }
+        for _ in 0u64..cnt {
+            match g.group_type {
+                .Channels => ch_pcm.push(swap_vec_f64(mut src, idx, []))
+                .Object => obj_pcm.push(swap_vec_f64(mut src, idx, []))
+                .Hoa => hoa_pcm.push(swap_vec_f64(mut src, idx, []))
+                .Saoc => {}
+            }
+            idx += 1u64
+        }
+    }
+    if ch_pcm.len() != n_ch || obj_pcm.len() != n_obj || hoa_pcm.len() != n_hoa {
+        fail .Malformed
+    }
+    (move ch_pcm, move obj_pcm, move hoa_pcm)
+}
+
+priv fn Decoder.decode_raw_frame_staged(
+    mut dec: Decoder,
+    frame_bytes: [u8],
+    timing: media.core.Timestamp,
+    incoming_sd: [media.core.SideData],
+    extra_sd: [media.core.SideData],
+    remaining_output_bytes: u64,
+) -> (media.core.AudioFrame, u64) fails { media.core.Error } {
+    let limits = copy_limits(dec.options.limits)
+    let frame_limits = copy_limits(limits)
+    if remaining_output_bytes < frame_limits.max_output_bytes {
+        frame_limits.max_output_bytes = remaining_output_bytes
+    }
+    let .Some(cfg) = dec.config else {
+        fail .Malformed
+    }
+    if !(cfg.frame_length.sbr_ratio is .None) {
+        fail .Unsupported
+    }
+    let .Some(u) = dec.usac else {
+        fail .Unsupported
+    }
+    // Pre-check estimated output F32p PCM bytes against remaining budget before cloning USAC state.
+    let out_ch = target_channel_count(dec.options.render.target).to_u64()
+    let raw_samples = cfg.frame_length.output_frame_len.to_u64()
+    let est_samples = match dec.pending_truncation {
+        .Some(tr) => {
+            if tr.active && tr.sample_count.to_u64() >= raw_samples {
+                0u64
+            } else if tr.active {
+                raw_samples - tr.sample_count.to_u64()
+            } else {
+                raw_samples
+            }
+        }
+        .None => raw_samples
+    }
+    let _ = check_audio_buffer_limits(out_ch, est_samples, 4u64, frame_limits)?
+
+    let usac_staged = u.clone_state(limits)?
+    let parsed = usac_staged.decode_frame(frame_bytes, cfg, limits)?
+    dec.usac = .Some(move usac_staged)
+
+    let oam_frame: Option<OamFrame> = if parsed.oam_raw is .Some(raw) {
+        let .Some(od) = dec.oam_decoder else { fail .Malformed }
+        let od_staged = od.clone_state()
+        let of = od_staged.decode_frame(raw, cfg.frame_length.output_frame_len, parsed.independency_flag, limits)?
+        dec.oam_decoder = .Some(move od_staged)
+        dec.last_oam = .Some(clone_oam_frame(of))
+        .Some(move of)
+    } else {
+        .None
+    }
+    let hoa_frame: Option<HoaFrame> = if parsed.hoa_raw is .Some(raw) {
+        let .Some(hc) = dec.hoa_config else { fail .Malformed }
+        let hf = parse_hoa_frame(raw, hc, parsed.independency_flag, limits)?
+        dec.last_hoa = .Some(clone_hoa_frame(hf))
+        .Some(move hf)
+    } else {
+        .None
+    }
+
+    let side_data = dec.collect_metadata_side_data(
+        incoming_sd, extra_sd, parsed.oam_raw, parsed.hoa_raw, parsed.uni_drc_raw,
+    )?
+
+    let split = split_core_channels(cfg, move parsed.core_channels)?
+    let .Some(r) = dec.renderer else {
+        fail .Malformed
+    }
+    let r_staged = r.clone_state()
+    let scene_v: Option<view AudioSceneInfo> = if dec.scene_info is .Some(s) { .Some(s) } else { .None }
+    let rendered = r_staged.render(
+        cfg,
+        scene_v,
+        dec.selected_preset,
+        dec.overrides,
+        SceneInput {
+            channel_pcm: move split.0
+            object_pcm: move split.1
+            hoa_transport_pcm: move split.2
+            num_samples: cfg.frame_length.output_frame_len.to_u64()
+            oam_frame: move oam_frame
+            hoa_frame: move hoa_frame
+            truncation: dec.pending_truncation
+        },
+        frame_limits,
+    )?
+    dec.renderer = .Some(move r_staged)
+    dec.pending_truncation = .None
+    pack_f32p_frame(
+        rendered.0,
+        rendered.1,
+        cfg.sample_rate,
+        target_channel_layout(dec.options.render.target),
+        timing,
+        move side_data,
+        frame_limits,
+    )?
+}
+
+/// Processes a single MHAS-framed byte buffer (one or more sequential MHAS packets, e.g. one
+/// `mhm1` access unit or an entire MHAS elementary stream) and returns any emitted `AudioFrame`s.
+///
+/// Decoder state is committed atomically only when the entire buffer succeeds.
+pub fn Decoder.decode_mhas(
+    mut dec: Decoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    incoming_side_data: [media.core.SideData],
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    let limits = copy_limits(dec.options.limits)
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    if dec.options.preserve_side_data {
+        validate_incoming_side_data(incoming_side_data, limits)?
+    } else if incoming_side_data.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let packets = parse_mhas_stream(data, false, limits)?
+    let staged = dec.clone_state()?
+    let out: Vec<media.core.AudioFrame> = []
+    let out_bytes: u64 = 0
+    let extra_sd: Vec<media.core.SideData> = []
+    let extra_bytes: u64 = 0
+
+    for i in 0u64..packets.len() {
+        let pkt = packets[i]
+        if staged.options.verify_crc {
+            staged.crc_tracker.observe_and_verify(pkt, limits)?
+        }
+        match pkt.packet_type {
+            .Sync | .FillData | .Crc16 | .Crc32 | .GlobalCrc16 | .GlobalCrc32 => {}
+            .SyncGap => {
+                let _ = parse_sync_gap(pkt.payload)?
+            }
+            .BufferInfo => {
+                let _ = parse_buffer_info(pkt.payload)?
+            }
+            .AudioTruncation => {
+                staged.pending_truncation = .Some(parse_audio_truncation(pkt.payload)?)
+                if staged.options.preserve_side_data {
+                    append_side_data_checked(mut extra_sd, mut extra_bytes, .Opaque, SIDE_DATA_TAG_TRUNCATION, pkt.payload, limits)?
+                }
+            }
+            .Config => {
+                staged.apply_config_bytes(pkt.payload, .None)?
+            }
+            .AudioSceneInfo => {
+                let sc = parse_scene_info(pkt.payload, limits)?
+                staged.scene_info = .Some(move sc)
+                staged.raw_scene_info = .Some(clone_u8_vec(pkt.payload))
+            }
+            .LoudnessInfo => {
+                let li = parse_loudness_info_set(pkt.payload, limits)?
+                staged.loudness_info = .Some(move li)
+                staged.raw_loudness_info = .Some(clone_u8_vec(pkt.payload))
+            }
+            .Marker => {
+                if staged.options.preserve_side_data {
+                    append_side_data_checked(mut extra_sd, mut extra_bytes, .Opaque, SIDE_DATA_TAG_MARKER, pkt.payload, limits)?
+                }
+            }
+            .Descriptor => {
+                if staged.options.preserve_side_data {
+                    append_side_data_checked(mut extra_sd, mut extra_bytes, .Opaque, SIDE_DATA_TAG_DESCRIPTOR, pkt.payload, limits)?
+                }
+            }
+            .UserInteraction => {
+                if staged.options.preserve_side_data {
+                    append_side_data_checked(mut extra_sd, mut extra_bytes, .Opaque, SIDE_DATA_TAG_USER_INTERACTION, pkt.payload, limits)?
+                }
+            }
+            .GenData => {
+                if staged.options.preserve_side_data {
+                    append_side_data_checked(mut extra_sd, mut extra_bytes, .Opaque, SIDE_DATA_TAG_GENDATA, pkt.payload, limits)?
+                }
+            }
+            .Frame => {
+                if out_bytes > limits.max_output_bytes {
+                    fail .LimitExceeded
+                }
+                let rem_out = limits.max_output_bytes - out_bytes
+                let emitted = staged.decode_raw_frame_staged(pkt.payload, timing, incoming_side_data, extra_sd, rem_out)?
+                out_bytes = add_u64_checked(out_bytes, emitted.1)?
+                media.core.check_byte_limit(out_bytes, limits.max_output_bytes)?
+                out.push(move emitted.0)
+                extra_sd.clear()
+                extra_bytes = 0
+            }
+            .Unknown { .. } => {
+                // ISO/IEC 23008-3 §14.3: unknown/outside-ISO MHAS packet types are skipped.
+            }
+        }
+    }
+
+    dec = move staged
+    out
+}
+
+/// Decodes one `media.core.Packet` (either raw `mpegh3daFrame` when already configured and not
+/// MHAS-framed, or an MHAS-framed stream when `is_mhas_sync` matches or unconfigured).
+///
+/// Any `SideDataKind.MpegH3dConfig` attached to `packet` (tag `"mhaC"` or `"mpegh3da_config"`)
+/// is staged and applied before decoding `packet.data`. Decoder state updates atomically on success.
+pub fn Decoder.decode_packet(
+    mut dec: Decoder,
+    packet: media.core.Packet,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    let limits = copy_limits(dec.options.limits)
+    media.core.check_byte_limit(packet.data.len(), limits.max_packet_bytes)?
+    if packet.data.is_empty() {
+        fail .Truncated
+    }
+    if dec.options.preserve_side_data {
+        validate_incoming_side_data(packet.side_data, limits)?
+    } else if packet.side_data.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let staged = dec.clone_state()?
+    for i in 0u64..packet.side_data.len() {
+        let sd = packet.side_data[i]
+        if sd.kind is .MpegH3dConfig {
+            if sd.tag == SIDE_DATA_TAG_MHAC {
+                let rec = parse_mhac(sd.data, limits)?
+                staged.apply_config_bytes(rec.config_bytes, .Some(clone_u8_vec(sd.data)))?
+            } else {
+                staged.apply_config_bytes(sd.data, .None)?
+            }
+        }
+    }
+    if is_mhas_sync(packet.data) || staged.config.is_none() {
+        let frames = staged.decode_mhas(packet.data, packet.timing, packet.side_data)?
+        dec = move staged
+        return frames
+    }
+    let emitted = staged.decode_raw_frame_staged(packet.data, packet.timing, packet.side_data, [], limits.max_output_bytes)?
+    dec = move staged
+    [move emitted.0]
+}
+
+/// Directly renders caller-supplied planar `f64` scene PCM (`SceneInput`) through this decoder's
+/// active `Config`, `AudioSceneInfo`, selected preset, overrides, and `SceneRenderer`, emitting
+/// a packed `F32p` `AudioFrame` carrying preserved metadata `SideData`.
+pub fn Decoder.render_scene_frame(
+    mut dec: Decoder,
+    input: SceneInput,
+    timing: media.core.Timestamp,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let limits = copy_limits(dec.options.limits)
+    let .Some(cfg) = dec.config else {
+        fail .Malformed
+    }
+    let .Some(r) = dec.renderer else {
+        fail .Malformed
+    }
+    let r_staged = r.clone_state()
+    let scene_v: Option<view AudioSceneInfo> = if dec.scene_info is .Some(s) { .Some(s) } else { .None }
+    let rendered = r_staged.render(
+        cfg,
+        scene_v,
+        dec.selected_preset,
+        dec.overrides,
+        input,
+        limits,
+    )?
+    let side_data = dec.collect_metadata_side_data([], [], .None, .None, .None)?
+    let packed = pack_f32p_frame(
+        rendered.0,
+        rendered.1,
+        cfg.sample_rate,
+        target_channel_layout(dec.options.render.target),
+        timing,
+        move side_data,
+        limits,
+    )?
+    dec.renderer = .Some(move r_staged)
+    move packed.0
+}
+
+/// Backwards-compatible stateless packet decode entry point.
+///
+/// For continuous multi-frame playback, preset switching, CRC tracking across packets, or
+/// custom `CoreTables` / `HrtfSet`, construct a stateful [`Decoder`].
+pub fn decode_packet(
+    packet: media.core.Packet,
+    config: media.audio.DecodeConfig,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    let dec = Decoder.new(DecodeOptions.from_audio_config(config))
+    dec.decode_packet(packet)?
 }
