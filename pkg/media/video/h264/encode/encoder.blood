@@ -1,0 +1,873 @@
+/// Stateful progressive H.264 / AVC encoder (`Encoder`) and convenience `encode_all`,
+/// supporting I/P/B anchor reordering, accurate `pts`/`dts` timing, SEI emission + lossless
+/// `SideData` preservation, zero-trust `Limits`, and atomic error state on `encode`/`flush`.
+namespace media.video.h264
+
+/// Validated, padded input frame queued for B-frame anchor reordering.
+priv struct EncPendingFrame {
+    pub y: Vec<u16>
+    pub cb: Vec<u16>
+    pub cr: Vec<u16>
+    pub gop_poc: i32
+    pub timing: media.core.Timestamp
+    pub sei_nal: Option<Vec<u8>>
+    pub side_data: Vec<media.core.SideData>
+    pub complexity: f64
+    pub mem_bytes: u64
+}
+
+/// Undo journal recording DPB mutations during a staged batch emit for atomic rollback on error.
+priv struct EncDpbUndo {
+    pub added_pic_ids: Vec<u64>
+    pub evicted: Vec<Picture>
+    pub evicted_bytes: u64
+    pub prev_ref_frame_num: u32
+    pub has_prev_ref: bool
+    pub prev_max_lt: i32
+    pub prev_next_pic_id: u64
+    pub prev_next_seq_order: u64
+}
+
+/// Stateful pure-Blood H.264 / AVC encoder.
+pub struct Encoder {
+    priv options: EncodeOptions
+    priv params: EncParams
+    priv sps: Sps
+    priv pps: Pps
+    priv sps_nal: Vec<u8>
+    priv pps_nal: Vec<u8>
+    priv extradata: Vec<u8>
+    priv cavlc_tbl: EncCavlcTables
+    priv dpb: Dpb
+    priv pending: Vec<EncPendingFrame>
+    priv pending_bytes: u64
+    priv dts_queue: Vec<Option<i64>>
+    priv rc: EncRcState
+    priv input_count: u64
+    priv gop_pos: u64
+    priv next_ref_frame_num: u32
+    priv idr_pic_id: u32
+    priv emitted_bytes: u64
+    priv emitted_sd_items: u64
+    priv emitted_sd_bytes: u64
+    priv flushed: bool
+}
+
+/// Creates and validates a new H.264 / AVC [`Encoder`], prebuilding SPS, PPS, and `avcC` extradata.
+pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error } {
+    let params = enc_resolve_params(options)?
+    let sps_rbsp = enc_write_sps_rbsp(options, params)?
+    let pps_rbsp = enc_write_pps_rbsp(options, params)?
+    let sps_nal = enc_wrap_nal(3, NAL_SPS, sps_rbsp.view_of(), options.limits.max_extradata_bytes)?
+    let pps_nal = enc_wrap_nal(3, NAL_PPS, pps_rbsp.view_of(), options.limits.max_extradata_bytes)?
+    let extradata = enc_build_avcc(sps_nal.view_of(), pps_nal.view_of(), params, options.limits.max_extradata_bytes)?
+
+    let sps = parse_sps(sps_rbsp.view_of(), options.limits)?
+    let _ = pic_check_sps_limits(sps, 0, options.limits)?
+    let sps_tbl: Vec<Option<Sps>> = Vec.filled(32, Option<Sps>.None)
+    sps_tbl[0] = .Some(sps.clone())
+    let pps = parse_pps(pps_rbsp.view_of(), sps_tbl.view_of(), options.limits)?
+    let cavlc_tbl = enc_cavlc_tables_new()
+    let rc = enc_rc_new(options, params)
+
+    Encoder {
+        options: enc_clone_options(options)
+        params
+        sps
+        pps
+        sps_nal
+        pps_nal
+        extradata
+        cavlc_tbl
+        dpb: dpb_new()
+        pending: []
+        pending_bytes: 0
+        dts_queue: []
+        rc
+        input_count: 0
+        gop_pos: 0
+        next_ref_frame_num: 0
+        idr_pic_id: 0
+        emitted_bytes: 0
+        emitted_sd_items: 0
+        emitted_sd_bytes: 0
+        flushed: false
+    }
+}
+
+priv fn enc_clone_options(o: EncodeOptions) -> EncodeOptions {
+    EncodeOptions {
+        width: o.width
+        height: o.height
+        pixel_format: o.pixel_format
+        frame_rate: o.frame_rate
+        color: o.color
+        sample_aspect_ratio: o.sample_aspect_ratio
+        qp: o.qp
+        crf: o.crf
+        bitrate_bps: o.bitrate_bps
+        vbv_max_rate_bps: o.vbv_max_rate_bps
+        vbv_buffer_bits: o.vbv_buffer_bits
+        lossless: o.lossless
+        profile: o.profile
+        entropy: o.entropy
+        gop_size: o.gop_size
+        max_b_frames: o.max_b_frames
+        ref_frames: o.ref_frames
+        deblock: o.deblock
+        deblock_alpha: o.deblock_alpha
+        deblock_beta: o.deblock_beta
+        avcc_framing: o.avcc_framing
+        stream_index: o.stream_index
+        limits: o.limits.clone()
+    }
+}
+
+/// Returns the ISO/IEC 14496-15 `AVCDecoderConfigurationRecord` (`avcC`) bytes.
+pub fn Encoder.extradata(enc: Encoder) -> Vec<u8> {
+    enc.extradata.clone()
+}
+
+/// Returns the raw escaped SPS NAL unit (header byte + payload, without start code).
+pub fn Encoder.sps_nal(enc: Encoder) -> Vec<u8> {
+    enc.sps_nal.clone()
+}
+
+/// Returns the raw escaped PPS NAL unit (header byte + payload, without start code).
+pub fn Encoder.pps_nal(enc: Encoder) -> Vec<u8> {
+    enc.pps_nal.clone()
+}
+
+/// Resets encoder DPB, reorder queue, timing queue, rate control, and cumulative byte counters.
+pub fn Encoder.reset(mut enc: Encoder) {
+    dpb_reset(mut enc.dpb)
+    enc.dpb.next_pic_id = 1
+    enc.dpb.next_seq_order = 1
+    enc.pending.clear()
+    enc.pending_bytes = 0
+    enc.dts_queue.clear()
+    enc.rc = enc_rc_new(enc.options, enc.params)
+    enc.input_count = 0
+    enc.gop_pos = 0
+    enc.next_ref_frame_num = 0
+    enc.idr_pic_id = 0
+    enc.emitted_bytes = 0
+    enc.emitted_sd_items = 0
+    enc.emitted_sd_bytes = 0
+    enc.flushed = false
+}
+
+/// Alias for [`Encoder.encode_frame`].
+pub fn Encoder.encode(mut enc: Encoder, frame: media.core.VideoFrame) -> Vec<media.core.Packet> fails { media.core.Error } {
+    enc.encode_frame(frame)?
+}
+
+/// Submits one display-ordered `VideoFrame`, returning zero or more coded-order `Packet`s.
+///
+/// Atomic on error: if validation, encoding, or any `Limits` check fails, `enc` is left in its
+/// exact prior state. Fails `.Eof` if called after [`Encoder.flush`] without [`Encoder.reset`].
+pub fn Encoder.encode_frame(mut enc: Encoder, frame: media.core.VideoFrame) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if enc.flushed {
+        fail .Eof
+    }
+    let lim = enc.options.limits
+    // Validate frame layout (zero allocations) and cumulative side-data counters first.
+    enc_validate_frame_layout(frame, enc.options, enc.params)?
+    let in_sd = frame.side_data.view_of()
+    let in_sd_items = checked_add_u64(enc.emitted_sd_items, in_sd.len())?
+    if in_sd_items > lim.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let rem_sd_budget = if enc.emitted_sd_bytes >= lim.max_side_data_bytes {
+        0u64
+    } else {
+        lim.max_side_data_bytes - enc.emitted_sd_bytes
+    }
+    let in_sd_bytes = side_data_used_bytes(in_sd, rem_sd_budget)?
+    let src_bytes = enc_src_plane_bytes(enc.params)?
+    let dpb_bytes = dpb_live_bytes(enc.dpb)
+    let base_live = checked_add_u64(dpb_bytes, enc.pending_bytes)?
+    let min_next_live = checked_add_u64(checked_add_u64(base_live, src_bytes)?, in_sd_bytes)?
+    media.core.check_byte_limit(min_next_live, lim.max_output_bytes)?
+    let pending_item = enc_ingest_frame(frame, enc.options, enc.params, enc.gop_pos, src_bytes, base_live)?
+    let next_pending_bytes = checked_add_u64(enc.pending_bytes, pending_item.mem_bytes)?
+    media.core.check_byte_limit(checked_add_u64(dpb_bytes, next_pending_bytes)?, lim.max_output_bytes)?
+
+    // Prepare staged DTS queue updates without mutating `enc.dts_queue`.
+    let staged_dts = enc.dts_queue.clone()
+    if enc.params.has_reorder && enc.input_count == 0 {
+        if frame.timing.pts is .Some(p0) {
+            let step = enc_estimate_frame_step(frame.timing, enc.options.frame_rate)
+            staged_dts.push(.Some(enc_sat_sub_i64(p0, step)))
+        } else {
+            staged_dts.push(.None)
+        }
+    }
+    staged_dts.push(frame.timing.pts)
+
+    let is_idr = enc.gop_pos == 0 || frame.keyframe
+    if is_idr {
+        pending_item.gop_poc = 0
+    }
+    let gop_size = enc.options.gop_size.to_u64()
+    let max_b = enc.options.max_b_frames.to_u64()
+
+    // Case 1: buffer as B-frame candidate (no packets emitted yet).
+    if !is_idr && enc.params.has_reorder && enc.pending.len() < max_b && enc.gop_pos + 1 < gop_size {
+        enc.pending_bytes = next_pending_bytes
+        enc.pending.push(move pending_item)
+        enc.dts_queue = move staged_dts
+        enc.input_count += 1
+        enc.gop_pos += 1
+        enc.emitted_sd_items = in_sd_items
+        enc.emitted_sd_bytes += in_sd_bytes
+        return []
+    }
+
+    // Case 2: emit one or more pictures atomically using a DPB undo journal.
+    let undo = enc_dpb_begin(enc.dpb)
+    let staged_rc = enc.rc
+    let staged_fn = enc.next_ref_frame_num
+    let staged_idr_id = enc.idr_pic_id
+    let staged_bytes = enc.emitted_bytes
+    let out: Vec<media.core.Packet> = []
+    let batch_res = try {
+        if is_idr {
+            // Close any open mini-GOP before starting a new closed-GOP IDR.
+            if !enc.pending.is_empty() {
+                enc_emit_mini_gop(
+                    mut enc.dpb, mut undo, enc.pending.view_of(), enc.pending.len(), next_pending_bytes,
+                    enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+                    enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+                    mut staged_dts, mut out,
+                )?
+            }
+            enc_emit_one_frame(
+                mut enc.dpb, mut undo, pending_item, .I, true, next_pending_bytes,
+                enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+                enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+                mut staged_dts, mut out,
+            )?
+        } else if enc.pending.is_empty() {
+            enc_emit_one_frame(
+                mut enc.dpb, mut undo, pending_item, .P, false, next_pending_bytes,
+                enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+                enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+                mut staged_dts, mut out,
+            )?
+        } else {
+            // Encode incoming anchor as P, then all buffered pending frames as non-ref B.
+            enc_emit_one_frame(
+                mut enc.dpb, mut undo, pending_item, .P, false, next_pending_bytes,
+                enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+                enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+                mut staged_dts, mut out,
+            )?
+            for i in 0..enc.pending.len() {
+                enc_emit_one_frame(
+                    mut enc.dpb, mut undo, enc.pending[i], .B, false, next_pending_bytes,
+                    enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+                    enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+                    mut staged_dts, mut out,
+                )?
+            }
+        }
+    }
+    match batch_res {
+        .Ok(_) => {
+            enc.pending.clear()
+            enc.pending_bytes = 0
+            enc.dts_queue = move staged_dts
+            enc.rc = staged_rc
+            enc.next_ref_frame_num = staged_fn
+            enc.idr_pic_id = staged_idr_id
+            enc.emitted_bytes = staged_bytes
+            enc.emitted_sd_items = in_sd_items
+            enc.emitted_sd_bytes += in_sd_bytes
+            enc.input_count += 1
+            if is_idr {
+                enc.gop_pos = if gop_size == 1 { 0 } else { 1 }
+            } else {
+                let next_pos = enc.gop_pos + 1
+                enc.gop_pos = if next_pos >= gop_size { 0 } else { next_pos }
+            }
+            out
+        }
+        .Err(e) => {
+            enc_dpb_rollback(mut enc.dpb, move undo)
+            fail e
+        }
+    }
+}
+
+/// Flushes any buffered reordered frames (promoting the last pending frame to a `P` anchor),
+/// marking the encoder flushed until [`Encoder.reset`]. Atomic on error; idempotent once flushed.
+pub fn Encoder.flush(mut enc: Encoder) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if enc.flushed {
+        return []
+    }
+    if enc.pending.is_empty() {
+        enc.dts_queue.clear()
+        enc.flushed = true
+        return []
+    }
+    let undo = enc_dpb_begin(enc.dpb)
+    let staged_rc = enc.rc
+    let staged_fn = enc.next_ref_frame_num
+    let staged_idr_id = enc.idr_pic_id
+    let staged_bytes = enc.emitted_bytes
+    let staged_dts = enc.dts_queue.clone()
+    let out: Vec<media.core.Packet> = []
+    let res = try {
+        enc_emit_mini_gop(
+            mut enc.dpb, mut undo, enc.pending.view_of(), enc.pending.len(), enc.pending_bytes,
+            enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+            enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+            mut staged_dts, mut out,
+        )?
+    }
+    match res {
+        .Ok(_) => {
+            enc.pending.clear()
+            enc.pending_bytes = 0
+            enc.dts_queue.clear()
+            enc.rc = staged_rc
+            enc.next_ref_frame_num = staged_fn
+            enc.idr_pic_id = staged_idr_id
+            enc.emitted_bytes = staged_bytes
+            enc.flushed = true
+            out
+        }
+        .Err(e) => {
+            enc_dpb_rollback(mut enc.dpb, move undo)
+            fail e
+        }
+    }
+}
+
+/// Convenience helper that encodes all `frames` and flushes the encoder in one call.
+pub fn encode_all(options: EncodeOptions, frames: [media.core.VideoFrame]) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if frames.len() > options.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let enc = Encoder.new(options)?
+    let out: Vec<media.core.Packet> = []
+    for i in 0..frames.len() {
+        let pkts = enc.encode_frame(frames[i])?
+        for p in move pkts {
+            out.push(move p)
+        }
+    }
+    let tail = enc.flush()?
+    for p in move tail {
+        out.push(move p)
+    }
+    out
+}
+
+priv fn enc_sat_sub_i64(a: i64, b: i64) -> i64 {
+    let min_i64 = -9_223_372_036_854_775_807i64 - 1i64
+    if b > 0 && a < min_i64 + b {
+        min_i64
+    } else if b < 0 && a > 9_223_372_036_854_775_807i64 + b {
+        9_223_372_036_854_775_807i64
+    } else {
+        a - b
+    }
+}
+
+priv fn enc_estimate_frame_step(timing: media.core.Timestamp, frame_rate: media.core.Rational) -> i64 {
+    if timing.duration is .Some(d) {
+        if d > 0 {
+            return d
+        }
+    }
+    if timing.time_base.is_positive() {
+        let inv_res = try {
+            let inv = frame_rate.invert()?
+            media.core.rescale_ts(1, inv, timing.time_base, .NearHalfUp)?
+        }
+        if inv_res is .Ok(v) {
+            if v > 0 {
+                return v
+            }
+        }
+    }
+    1
+}
+
+/// Returns the exact padded `u16` source plane byte footprint for `params` (checked `u64` math).
+priv fn enc_src_plane_bytes(params: EncParams) -> u64 fails { media.core.Error } {
+    let y_bytes = checked_mul_u64(checked_mul_u64(params.coded_w.to_u64(), params.coded_h.to_u64())?, 2)?
+    let c_bytes = if params.chroma_format_idc == 0 {
+        0u64
+    } else {
+        checked_mul_u64(checked_mul_u64(params.chroma_w.to_u64(), params.chroma_h.to_u64())?, 4)?
+    }
+    checked_add_u64(y_bytes, c_bytes)?
+}
+
+/// Validates `frame` dimensions, pixel format, plane counts, strides, and backing lengths without allocating.
+priv fn enc_validate_frame_layout(
+    frame: media.core.VideoFrame,
+    options: EncodeOptions,
+    params: EncParams,
+) fails { media.core.Error } {
+    if frame.width != params.width || frame.height != params.height || frame.format != options.pixel_format {
+        fail .InvalidArgument
+    }
+    let np = params.num_planes.to_u64()
+    if frame.planes.len() != np || frame.strides.len() != np {
+        fail .InvalidArgument
+    }
+    let bps: u64 = if params.bit_depth > 8 { 2 } else { 1 }
+    let w = params.width.to_u64()
+    let h = params.height.to_u64()
+    let y_row_bytes = checked_mul_u64(w, bps)?
+    let y_need = enc_checked_plane_bytes(frame.strides[0], y_row_bytes, h)?
+    if frame.planes[0].len() < y_need {
+        fail .InvalidArgument
+    }
+    if np == 3 {
+        let cw_disp = w / params.sub_w.to_u64()
+        let ch_disp = h / params.sub_h.to_u64()
+        let c_row_bytes = checked_mul_u64(cw_disp, bps)?
+        let cb_need = enc_checked_plane_bytes(frame.strides[1], c_row_bytes, ch_disp)?
+        let cr_need = enc_checked_plane_bytes(frame.strides[2], c_row_bytes, ch_disp)?
+        if frame.planes[1].len() < cb_need || frame.planes[2].len() < cr_need {
+            fail .InvalidArgument
+        }
+    }
+}
+
+/// Serializes SEI / remaining side data and copies `frame` planes into edge-replicated coded-size
+/// `u16` buffers, verifying post-escaping `base_live + src_bytes + sei_bytes + rem_sd_bytes <= max_output_bytes`
+/// before allocating the padded planes.
+priv fn enc_ingest_frame(
+    frame: media.core.VideoFrame,
+    options: EncodeOptions,
+    params: EncParams,
+    gop_pos: u64,
+    src_bytes: u64,
+    base_live: u64,
+) -> EncPendingFrame fails { media.core.Error } {
+    let lim = options.limits
+    let pre_sd_live = checked_add_u64(base_live, src_bytes)?
+    if pre_sd_live > lim.max_output_bytes {
+        fail .LimitExceeded
+    }
+    let sd_headroom = lim.max_output_bytes - pre_sd_live
+    let sei_lim = lim.clone()
+    if sd_headroom < sei_lim.max_packet_bytes {
+        sei_lim.max_packet_bytes = sd_headroom
+    }
+    if sd_headroom < sei_lim.max_side_data_bytes {
+        sei_lim.max_side_data_bytes = sd_headroom
+    }
+    let (sei_nal, side_data) = enc_encode_sei_and_side_data(frame.side_data.view_of(), sei_lim)?
+    let sei_bytes: u64 = match sei_nal {
+        .Some(s) => s.len()
+        .None => 0u64
+    }
+    let rem_sd_bytes = side_data_used_bytes(side_data.view_of(), lim.max_side_data_bytes)?
+    let sd_mem = checked_add_u64(sei_bytes, rem_sd_bytes)?
+    let mem_bytes = checked_add_u64(src_bytes, sd_mem)?
+    media.core.check_byte_limit(checked_add_u64(base_live, mem_bytes)?, lim.max_output_bytes)?
+
+    let np = params.num_planes.to_u64()
+    let w = params.width.to_u64()
+    let h = params.height.to_u64()
+    let cw_disp = w / params.sub_w.to_u64()
+    let ch_disp = h / params.sub_h.to_u64()
+    let high_bd = params.bit_depth > 8
+    let y = enc_unpack_pad_plane(frame.planes[0].view_of(), frame.strides[0], w, h, params.coded_w.to_u64(), params.coded_h.to_u64(), high_bd)?
+    let cb: Vec<u16> = if np == 3 {
+        enc_unpack_pad_plane(frame.planes[1].view_of(), frame.strides[1], cw_disp, ch_disp, params.chroma_w.to_u64(), params.chroma_h.to_u64(), high_bd)?
+    } else {
+        []
+    }
+    let cr: Vec<u16> = if np == 3 {
+        enc_unpack_pad_plane(frame.planes[2].view_of(), frame.strides[2], cw_disp, ch_disp, params.chroma_w.to_u64(), params.chroma_h.to_u64(), high_bd)?
+    } else {
+        []
+    }
+
+    let complexity = enc_rc_complexity(y.view_of(), params.coded_w, params.coded_h, params.bit_depth)
+    // Wrap POC modulo 2^30 (even spacing `2 * gop_pos`); `poc_lsb` is taken mod 256.
+    let gop_poc = ((gop_pos & 0x1FFF_FFFFu64) * 2).to_i32()
+    EncPendingFrame {
+        y
+        cb
+        cr
+        gop_poc
+        timing: frame.timing
+        sei_nal
+        side_data
+        complexity
+        mem_bytes
+    }
+}
+
+priv fn enc_unpack_pad_plane(
+    src: [u8],
+    stride: u64,
+    disp_w: u64,
+    disp_h: u64,
+    coded_w: u64,
+    coded_h: u64,
+    high_bd: bool,
+) -> Vec<u16> fails { media.core.Error } {
+    let out: Vec<u16> = Vec.filled(coded_w * coded_h, 0u16)
+    for r in 0..disp_h {
+        let srow = r * stride
+        let drow = r * coded_w
+        if high_bd {
+            for c in 0..disp_w {
+                let v = std.bytes.load_u16_le(src, srow + c * 2)
+                if v > 1_023 {
+                    fail .InvalidArgument
+                }
+                out[drow + c] = v
+            }
+        } else {
+            for c in 0..disp_w {
+                out[drow + c] = src[srow + c].to_u16()
+            }
+        }
+        let last = out[drow + disp_w - 1]
+        for c in disp_w..coded_w {
+            out[drow + c] = last
+        }
+    }
+    let last_row = (disp_h - 1) * coded_w
+    for r in disp_h..coded_h {
+        let drow = r * coded_w
+        for c in 0..coded_w {
+            out[drow + c] = out[last_row + c]
+        }
+    }
+    out
+}
+
+priv fn enc_dpb_begin(dpb: Dpb) -> EncDpbUndo {
+    EncDpbUndo {
+        added_pic_ids: []
+        evicted: []
+        evicted_bytes: 0
+        prev_ref_frame_num: dpb.prev_ref_frame_num
+        has_prev_ref: dpb.has_prev_ref
+        prev_max_lt: dpb.max_long_term_frame_idx
+        prev_next_pic_id: dpb.next_pic_id
+        prev_next_seq_order: dpb.next_seq_order
+    }
+}
+
+priv fn enc_id_in(ids: [u64], target: u64) -> bool {
+    for k in 0..ids.len() {
+        if ids[k] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn enc_dpb_rollback(mut dpb: Dpb, move undo: EncDpbUndo) {
+    let u = move undo
+    let i: u64 = 0
+    while i < dpb.slots.len() {
+        if enc_id_in(u.added_pic_ids.view_of(), dpb.slots[i].pic_id) {
+            let _ = try { let _ = dpb.slots.swap_remove(i)?; true }
+                catch { std.NotFound { .. } => { break } }
+        } else {
+            i += 1
+        }
+    }
+    for p in move u.evicted {
+        if !enc_id_in(u.added_pic_ids.view_of(), p.pic_id) {
+            dpb.slots.push(move p)
+        }
+    }
+    dpb.prev_ref_frame_num = u.prev_ref_frame_num
+    dpb.has_prev_ref = u.has_prev_ref
+    dpb.max_long_term_frame_idx = u.prev_max_lt
+    dpb.next_pic_id = u.prev_next_pic_id
+    dpb.next_seq_order = u.prev_next_seq_order
+}
+
+/// Inserts a reconstructed reference picture into `dpb` with undo logging for atomic rollback.
+priv fn enc_dpb_insert_tx(
+    mut dpb: Dpb,
+    mut undo: EncDpbUndo,
+    move pic: Picture,
+    hdr: SliceHeader,
+    sps: Sps,
+) {
+    if hdr.nal_ref_idc == 0 {
+        return
+    }
+    let cur = move pic
+    cur.needed_for_output = false
+    let max_fn: u32 = 1u32 << (sps.log2_max_frame_num_minus4.to_u32() + 4)
+    if hdr.idr_pic_flag {
+        while !dpb.slots.is_empty() {
+            let pop_res = try { dpb.slots.pop()? }
+            match pop_res {
+                .Ok(old) => {
+                    let m = old.mem_bytes
+                    undo.evicted_bytes = if m > std.u64.MAX - undo.evicted_bytes { std.u64.MAX } else { undo.evicted_bytes + m }
+                    undo.evicted.push(move old)
+                }
+                .Err(_) => { break }
+            }
+        }
+        dpb.max_long_term_frame_idx = -1
+    } else {
+        dpb_update_pic_nums(mut dpb, hdr.frame_num, max_fn)
+        let limit = if sps.max_num_ref_frames == 0 { 1u32 } else { sps.max_num_ref_frames }
+        let ref_count: u32 = 0
+        let min_idx: Option<u64> = .None
+        let min_pn: i32 = 2_147_483_647
+        for i in 0..dpb.slots.len() {
+            if dpb.slots[i].ref_kind != REF_UNUSED {
+                ref_count += 1
+                if dpb.slots[i].ref_kind == REF_SHORT_TERM {
+                    if min_idx.is_none() || dpb.slots[i].pic_num < min_pn {
+                        min_pn = dpb.slots[i].pic_num
+                        min_idx = .Some(i)
+                    }
+                }
+            }
+        }
+        if ref_count >= limit {
+            if min_idx is .Some(idx) {
+                let rm = try { dpb.slots.swap_remove(idx)? }
+                if rm is .Ok(old) {
+                    let m = old.mem_bytes
+                    undo.evicted_bytes = if m > std.u64.MAX - undo.evicted_bytes { std.u64.MAX } else { undo.evicted_bytes + m }
+                    undo.evicted.push(move old)
+                }
+            }
+        }
+    }
+    cur.ref_kind = REF_SHORT_TERM
+    dpb.prev_ref_frame_num = cur.frame_num
+    dpb.has_prev_ref = true
+    undo.added_pic_ids.push(cur.pic_id)
+    dpb.slots.push(move cur)
+}
+
+/// Emits `items[count - 1]` as a `P` anchor followed by `items[0..count - 1]` as non-ref `B` frames.
+priv fn enc_emit_mini_gop(
+    mut dpb: Dpb,
+    mut undo: EncDpbUndo,
+    items: [EncPendingFrame],
+    count: u64,
+    live_pending_bytes: u64,
+    options: EncodeOptions,
+    params: EncParams,
+    sps: Sps,
+    pps: Pps,
+    sps_nal: [u8],
+    pps_nal: [u8],
+    tbl: EncCavlcTables,
+    mut rc: EncRcState,
+    mut next_ref_fn: u32,
+    mut idr_pic_id: u32,
+    mut emitted_bytes: u64,
+    mut dts_queue: Vec<Option<i64>>,
+    mut out: Vec<media.core.Packet>,
+) fails { media.core.Error } {
+    if count == 0 {
+        return
+    }
+    enc_emit_one_frame(
+        mut dpb, mut undo, items[count - 1], .P, false, live_pending_bytes,
+        options, params, sps, pps, sps_nal, pps_nal, tbl,
+        mut rc, mut next_ref_fn, mut idr_pic_id, mut emitted_bytes, mut dts_queue, mut out,
+    )?
+    for i in 0..count - 1 {
+        enc_emit_one_frame(
+            mut dpb, mut undo, items[i], .B, false, live_pending_bytes,
+            options, params, sps, pps, sps_nal, pps_nal, tbl,
+            mut rc, mut next_ref_fn, mut idr_pic_id, mut emitted_bytes, mut dts_queue, mut out,
+        )?
+    }
+}
+
+/// Counts currently active short-term reference slots in `dpb`.
+priv fn enc_count_refs(dpb: Dpb) -> u8 {
+    let n: u8 = 0
+    for i in 0..dpb.slots.len() {
+        if dpb.slots[i].ref_kind != REF_UNUSED && !dpb.slots[i].non_existing && n < 16 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn enc_pop_dts(mut dts_queue: Vec<Option<i64>>) -> Option<i64> {
+    if dts_queue.is_empty() {
+        return .None
+    }
+    match try { dts_queue.remove(0)? } {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+/// Encodes one frame into a `Packet`, appends to `out`, and inserts references into `dpb` (with undo).
+priv fn enc_emit_one_frame(
+    mut dpb: Dpb,
+    mut undo: EncDpbUndo,
+    item: EncPendingFrame,
+    slice_type: SliceType,
+    is_idr: bool,
+    live_pending_bytes: u64,
+    options: EncodeOptions,
+    params: EncParams,
+    sps: Sps,
+    pps: Pps,
+    sps_nal: [u8],
+    pps_nal: [u8],
+    tbl: EncCavlcTables,
+    mut rc: EncRcState,
+    mut next_ref_fn: u32,
+    mut idr_pic_id: u32,
+    mut emitted_bytes: u64,
+    mut dts_queue: Vec<Option<i64>>,
+    mut out: Vec<media.core.Packet>,
+) fails { media.core.Error } {
+    let lim = options.limits
+    let max_fn: u32 = 1u32 << (sps.log2_max_frame_num_minus4.to_u32() + 4)
+    let max_poc_lsb: u32 = 1u32 << (sps.log2_max_pic_order_cnt_lsb_minus4.to_u32() + 4)
+    let is_ref = is_idr || !(slice_type is .B)
+    let nal_ref_idc: u8 = if is_idr { 3 } else if is_ref { 2 } else { 0 }
+    let frame_num: u32 = if is_idr { 0 } else { next_ref_fn }
+    let poc: i32 = if is_idr { 0 } else { item.gop_poc }
+    let poc_lsb = (poc.to_u32()) & (max_poc_lsb - 1)
+    let cur_idr_id: u32 = if is_idr { idr_pic_id } else { 0 }
+
+    let avail_refs = enc_count_refs(dpb)
+    let want_ref = if options.ref_frames > 16 { 16u8 } else { options.ref_frames.to_u8() }
+    let eff_slice_type: SliceType = if (slice_type is .P | .B) && avail_refs == 0 { .I } else { slice_type }
+    let n_l0: u8 = if eff_slice_type is .P | .B {
+        let m = if want_ref < avail_refs { want_ref } else { avail_refs }
+        if m == 0 { 1 } else { m }
+    } else {
+        0
+    }
+    let n_l1: u8 = if eff_slice_type is .B { 1 } else { 0 }
+
+    let qp_prime = enc_rc_choose_qp_prime(rc, eff_slice_type, item.complexity)
+    let qp_bd = params.qp_bd_offset.to_i32()
+    let slice_qp_y = clip3(-qp_bd, 51, qp_prime - qp_bd)
+    let init_qp = 26 + pps.pic_init_qp_minus26.to_i32()
+    let slice_qp_delta = slice_qp_y - init_qp
+    let dis_db: u8 = if params.lossless || !options.deblock { 1 } else { 0 }
+    let alpha_off: i32 = if dis_db == 1 { 0 } else { options.deblock_alpha.to_i32() * 2 }
+    let beta_off: i32 = if dis_db == 1 { 0 } else { options.deblock_beta.to_i32() * 2 }
+
+    let hdr = SliceHeader {
+        first_mb_in_slice: 0
+        slice_type: eff_slice_type
+        pps_id: 0
+        frame_num
+        idr_pic_flag: is_idr
+        idr_pic_id: cur_idr_id
+        nal_ref_idc
+        pic_order_cnt_lsb: poc_lsb
+        direct_spatial_mv_pred_flag: eff_slice_type is .B
+        num_ref_idx_l0_active: n_l0
+        num_ref_idx_l1_active: n_l1
+        cabac_init_idc: 0
+        slice_qp_delta
+        slice_qp_y
+        disable_deblocking_filter_idc: dis_db
+        slice_alpha_c0_offset: alpha_off
+        slice_beta_offset: beta_off
+        poc
+    }
+
+    // Build prefix NALs (inline SPS/PPS on Annex-B IDR, plus optional SEI) under `max_packet_bytes`
+    // and reserve remaining `Packet.side_data` bytes against cumulative `max_output_bytes`.
+    let rem_sd_bytes = side_data_used_bytes(item.side_data.view_of(), lim.max_side_data_bytes)?
+    let rem_out_raw = if emitted_bytes >= lim.max_output_bytes {
+        0u64
+    } else {
+        lim.max_output_bytes - emitted_bytes
+    }
+    if rem_sd_bytes > rem_out_raw {
+        fail .LimitExceeded
+    }
+    let rem_out = rem_out_raw - rem_sd_bytes
+    let pkt_budget = if lim.max_packet_bytes < rem_out { lim.max_packet_bytes } else { rem_out }
+    let pkt_buf = std.bytes.Bytes.new()
+    if is_idr && !options.avcc_framing {
+        enc_append_framed_nal(mut pkt_buf, sps_nal, false, pkt_budget)?
+        enc_append_framed_nal(mut pkt_buf, pps_nal, false, pkt_budget)?
+    }
+    if item.sei_nal is .Some(sei) {
+        enc_append_framed_nal(mut pkt_buf, sei.view_of(), options.avcc_framing, pkt_budget)?
+    }
+    let prefix_and_hdr = checked_add_u64(pkt_buf.len(), 4)?
+    if prefix_and_hdr >= pkt_budget {
+        fail .LimitExceeded
+    }
+    let slice_nal_budget = pkt_budget - prefix_and_hdr
+
+    let pid = dpb.next_pic_id
+    dpb.next_pic_id += 1
+    let seq = dpb.next_seq_order
+    dpb.next_seq_order += 1
+    let live_dpb = checked_add_u64(dpb_live_bytes(dpb), undo.evicted_bytes)?
+    let live_buf = checked_add_u64(live_dpb, live_pending_bytes)?
+    let pic = pic_alloc(sps, pid, seq, item.timing, options.color, [], live_buf, lim)?
+    pic.frame_num = frame_num
+    pic.pic_num = frame_num.to_i32()
+    pic.poc = poc
+    pic.keyframe = is_idr
+
+    let lists = dpb_build_ref_lists(mut dpb, hdr, sps)
+    let ref_l0 = lists.0
+    let ref_l1 = lists.1
+
+    let slice_nal = enc_encode_slice_nal(
+        item.y.view_of(), item.cb.view_of(), item.cr.view_of(),
+        mut pic, dpb, ref_l0.view_of(), ref_l1.view_of(),
+        hdr, sps, pps, params, tbl, slice_nal_budget,
+    )?
+    enc_append_framed_nal(mut pkt_buf, slice_nal.view_of(), options.avcc_framing, pkt_budget)?
+
+    let data = std.bytes.Bytes.into_vec(move pkt_buf)
+    let pkt_len = data.len()
+    emitted_bytes = checked_add_u64(checked_add_u64(emitted_bytes, pkt_len)?, rem_sd_bytes)?
+    media.core.check_byte_limit(emitted_bytes, lim.max_output_bytes)?
+
+    enc_rc_update(mut rc, pkt_len * 8, item.complexity)
+    if is_ref {
+        next_ref_fn = (frame_num + 1) % max_fn
+    }
+    if is_idr {
+        idr_pic_id = (idr_pic_id + 1) & 0xFFFFu32
+    }
+    enc_dpb_insert_tx(mut dpb, mut undo, move pic, hdr, sps)
+
+    let out_dts = enc_pop_dts(mut dts_queue)
+    let clamped_dts: Option<i64> = match (out_dts, item.timing.pts) {
+        (.Some(d), .Some(p)) => .Some(if d > p { p } else { d })
+        (d, _) => d
+    }
+    let out_timing = media.core.Timestamp {
+        pts: item.timing.pts
+        dts: clamped_dts
+        duration: item.timing.duration
+        time_base: item.timing.time_base
+    }
+    out.push(media.core.Packet {
+        stream_index: options.stream_index
+        timing: out_timing
+        keyframe: is_idr
+        data
+        side_data: clone_side_data_list(item.side_data.view_of())
+    })
+}
