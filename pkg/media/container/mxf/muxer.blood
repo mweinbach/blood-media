@@ -1,0 +1,888 @@
+/// SMPTE ST 377-1 / ST 378 MXF OP1a muxer (`caps: []`, zero `unsafe`).
+///
+/// Writes a Closed/Complete Header Partition (OP1a, `kag_size = 512`), Primer Pack,
+/// complete structural Metadata Local Sets (Preface, Identification, ContentStorage,
+/// MaterialPackage, SourcePackage, Timecode/Picture/Sound Tracks, Sequences,
+/// SourceClips, TimecodeComponent, MultipleDescriptor + CDCI/MPEGVideo/WaveAudio
+/// descriptors with CICP color ULs and optional HDR10 MDCV/CLLI dynamic tags,
+/// EssenceContainerData), Closed/Complete Body Partition (`body_sid = 1`) with
+/// frame-wrapped Essence Elements (PCM S16/S24/S32 LE/BE, MPEG-2, H.264, ProRes,
+/// DNxHD/DNxHR, JPEG 2000, FFV1, RawVideo), Closed/Complete Footer Partition with
+/// Index Table Segment (`index_sid = 2`), and Random Index Pack (RIP).
+/// `write_header`, `write_packet`, and `write_trailer` are atomic on error.
+namespace media.container
+
+priv const MXF_MUX_INIT: u8 = 0
+priv const MXF_MUX_STARTED: u8 = 1
+priv const MXF_MUX_FINISHED: u8 = 2
+
+priv struct MxfMuxStream {
+    pub index: u32
+    pub track_id: u32
+    pub track_number: u32
+    pub element_key: MxfUl
+    pub essence_container: MxfUl
+    pub essence_compression: MxfUl
+    pub kind: media.core.MediaKind
+    pub codec: media.core.CodecId
+    pub edit_rate: media.core.Rational
+    pub time_base: media.core.Rational
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub component_depth: u32 = 8
+    pub horiz_sub: u32 = 2
+    pub vert_sub: u32 = 1
+    pub color: media.core.ColorDescriptor = media.core.ColorDescriptor {}
+    pub mdcv: Option<media.hdr.MasteringDisplay> = .None
+    pub cll: Option<media.hdr.ContentLightLevel> = .None
+    pub sample_rate: u32 = 0
+    pub channels: u32 = 0
+    pub bits: u32 = 16
+    pub block_align: u16 = 2
+    pub avg_bps: u32 = 96_000
+    pub is_mpeg_desc: bool = false
+    pub pkt_count: u64 = 0
+}
+
+priv struct MxfMuxPacket {
+    pub stream_index: u32
+    pub pts: i64
+    pub dts: i64
+    pub keyframe: bool
+    pub data: Vec<u8>
+}
+
+/// Pure, in-memory MXF OP1a muxer implementing `MemoryMuxer` and `Muxer`.
+pub struct MxfMuxer {
+    priv options: MuxOptions
+    priv state: u8 = MXF_MUX_INIT
+    priv streams: Vec<MxfMuxStream>
+    priv edit_rate: media.core.Rational
+    priv tc_start: i64 = 0
+    priv tc_drop: bool = false
+    priv packets: Vec<MxfMuxPacket>
+    priv buffered_bytes: u64 = 0
+    priv out_buf: std.bytes.Bytes
+}
+
+/// Creates a new `MxfMuxer` with `MuxOptions.default()`.
+pub fn MxfMuxer.new() -> MxfMuxer {
+    MxfMuxer {
+        options: MuxOptions.default()
+        streams: []
+        edit_rate: media.core.Rational { num: 25, den: 1 }
+        packets: []
+        out_buf: std.bytes.Bytes.new()
+    }
+}
+
+impl MemoryMuxer for MxfMuxer {
+    fn from_options(options: MuxOptions) -> MxfMuxer fails { media.core.Error } {
+        MxfMuxer {
+            options: options.clone()
+            streams: []
+            edit_rate: media.core.Rational { num: 25, den: 1 }
+            packets: []
+            out_buf: std.bytes.Bytes.new()
+        }
+    }
+
+    fn as_bytes(m: MxfMuxer) -> [u8] {
+        m.out_buf.view_of()
+    }
+
+    fn into_bytes(move m: MxfMuxer) -> Vec<u8> {
+        std.bytes.Bytes.into_vec(move m.out_buf)
+    }
+}
+
+impl Muxer for MxfMuxer {
+    fn write_header(mut m: MxfMuxer, info: Info) fails { media.core.Error } {
+        if m.state != MXF_MUX_INIT {
+            fail .InvalidArgument
+        }
+        validate_info(info, m.options.limits)?
+        let sd_cnt: u64 = 0
+        let sd_bytes: u64 = 0
+        mxf_check_side_data_budget(info.side_data, mut sd_cnt, mut sd_bytes, m.options.limits)?
+        if info.streams.is_empty() {
+            fail .InvalidArgument
+        }
+        if info.streams.len() > 16 {
+            fail .Unsupported
+        }
+        // Determine primary package edit rate (from first video stream frame rate, else 25/1).
+        let pkg_er = media.core.Rational { num: 25, den: 1 }
+        for i in 0u64..info.streams.len() {
+            let s = info.streams[i]
+            if s.kind == .Video {
+                if s.params is .Video(vp) && vp.frame_rate.is_positive() {
+                    pkg_er = vp.frame_rate
+                    break
+                } else if s.time_base.is_positive() {
+                    pkg_er = media.core.Rational { num: s.time_base.den, den: s.time_base.num }
+                    break
+                }
+            }
+        }
+        mxf_check_rat_i32(pkg_er)?
+        let tc_base_est = mxf_tc_base_from_rate(pkg_er)
+        let tc_start: i64 = 0
+        let tc_drop = false
+        let saw_tc_sd = false
+        for i in 0u64..info.side_data.len() {
+            let sd = info.side_data[i]
+            if sd.kind is .Timecode && !saw_tc_sd {
+                if mxf_parse_timecode_bytes(sd.data, tc_base_est) is .Some((sf, df)) {
+                    tc_start = sf
+                    tc_drop = df
+                    saw_tc_sd = true
+                } else if m.options.strict_side_data {
+                    fail .Unsupported
+                }
+            } else if m.options.strict_side_data {
+                fail .Unsupported
+            }
+        }
+        let vid_cnt: u8 = 0
+        let aud_cnt: u8 = 0
+        for i in 0u64..info.streams.len() {
+            if info.streams[i].kind == .Video { vid_cnt += 1 }
+            else if info.streams[i].kind == .Audio { aud_cnt += 1 }
+        }
+        let vid_seq: u8 = 0
+        let aud_seq: u8 = 0
+        let configured: Vec<MxfMuxStream> = Vec.with_capacity(info.streams.len())
+        for i in 0u64..info.streams.len() {
+            let s = info.streams[i]
+            mxf_check_side_data_budget(s.side_data, mut sd_cnt, mut sd_bytes, m.options.limits)?
+            let track_id = (i + 2).to_u32() // track_id 1 reserved for timecode track
+            let (ms, next_vs, next_as) = mxf_configure_mux_stream(s, track_id, vid_cnt, aud_cnt, vid_seq, aud_seq, pkg_er, m.options)?
+            vid_seq = next_vs
+            aud_seq = next_as
+            configured.push(move ms)
+        }
+        // Probe minimum output size so write_header fails atomically under tiny max_output_bytes.
+        let min_bytes = mxf_build_file(configured, pkg_er, tc_start, tc_drop, [], m.options.limits)?
+        media.core.check_byte_limit(min_bytes.len(), m.options.limits.max_output_bytes)?
+
+        m.streams = move configured
+        m.edit_rate = pkg_er
+        m.tc_start = tc_start
+        m.tc_drop = tc_drop
+        m.packets.clear()
+        m.buffered_bytes = 0
+        m.out_buf.clear()
+        m.state = MXF_MUX_STARTED
+    }
+
+    fn write_packet(mut m: MxfMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if m.state != MXF_MUX_STARTED {
+            fail .InvalidArgument
+        }
+        validate_packet(packet, m.streams.len().to_u32(), m.options.limits)?
+        let sd_cnt: u64 = 0
+        let sd_bytes: u64 = 0
+        mxf_check_side_data_budget(packet.side_data, mut sd_cnt, mut sd_bytes, m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        if m.packets.len() >= m.options.limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let next_buf = mxf_add_u64(m.buffered_bytes, packet.data.len())?
+        media.core.check_byte_limit(next_buf, m.options.limits.max_output_bytes)?
+        let si = packet.stream_index.to_u64()
+        let dts = match packet.timing.dts {
+            .Some(d) => d
+            .None => match packet.timing.pts {
+                .Some(p) => p
+                .None => m.streams[si].pkt_count.to_i64()
+            }
+        }
+        let pts = match packet.timing.pts {
+            .Some(p) => p
+            .None => dts
+        }
+        let owned = Vec.with_capacity_u8(packet.data.len())
+        if !packet.data.is_empty() { owned.push_bytes(packet.data) }
+        m.packets.push(MxfMuxPacket {
+            stream_index: packet.stream_index
+            pts
+            dts
+            keyframe: packet.keyframe
+            data: move owned
+        })
+        m.buffered_bytes = next_buf
+        m.streams[si].pkt_count += 1
+    }
+
+    fn flush(mut m: MxfMuxer) fails { media.core.Error } {
+        if m.state == MXF_MUX_INIT {
+            fail .InvalidArgument
+        }
+    }
+
+    fn write_trailer(mut m: MxfMuxer) fails { media.core.Error } {
+        if m.state != MXF_MUX_STARTED {
+            fail .InvalidArgument
+        }
+        let built = mxf_build_file(m.streams, m.edit_rate, m.tc_start, m.tc_drop, m.packets, m.options.limits)?
+        m.out_buf = std.bytes.Bytes.from_vec(move built)
+        m.packets.clear()
+        m.buffered_bytes = 0
+        m.state = MXF_MUX_FINISHED
+    }
+}
+
+// --- Internal MXF muxing helpers ---
+
+priv fn mxf_configure_mux_stream(
+    s: media.core.StreamInfo,
+    track_id: u32,
+    vid_cnt: u8,
+    aud_cnt: u8,
+    vid_seq: u8,
+    aud_seq: u8,
+    pkg_er: media.core.Rational,
+    options: MuxOptions,
+) -> (MxfMuxStream, u8, u8) fails { media.core.Error } {
+    let limits = options.limits
+    let mdcv: Option<media.hdr.MasteringDisplay> = .None
+    let cll: Option<media.hdr.ContentLightLevel> = .None
+    let cicp_override: Option<media.core.ColorDescriptor> = .None
+    for i in 0u64..s.side_data.len() {
+        let sd = s.side_data[i]
+        if s.kind == .Video && sd.kind is .MasteringDisplay {
+            if sd.data.len() != 24 || mdcv is .Some(_) {
+                if options.strict_side_data { fail .Unsupported }
+            } else {
+                mdcv = .Some(media.hdr.MasteringDisplay.from_mdcv_bytes(sd.data)?)
+            }
+        } else if s.kind == .Video && sd.kind is .ContentLightLevel {
+            if sd.data.len() != 4 || cll is .Some(_) {
+                if options.strict_side_data { fail .Unsupported }
+            } else {
+                cll = .Some(media.hdr.ContentLightLevel.from_clli_bytes(sd.data)?)
+            }
+        } else if s.kind == .Video && sd.kind is .Cicp {
+            if sd.data.len() < 3 || cicp_override is .Some(_) || (sd.data.len() >= 4 && sd.data[3] != 0) {
+                if options.strict_side_data { fail .Unsupported }
+            } else {
+                let c = media.core.ColorDescriptor {
+                    primaries: media.core.ColorPrimaries.from_cicp(sd.data[0])
+                    transfer: media.core.ColorTransfer.from_cicp(sd.data[1])
+                    space: media.core.ColorSpace.from_cicp(sd.data[2])
+                }
+                cicp_override = .Some(c)
+            }
+        } else if options.strict_side_data {
+            fail .Unsupported
+        }
+    }
+
+    if s.kind == .Video {
+        let vp = match s.params {
+            .Video(v) => v
+            _ => fail .InvalidArgument
+        }
+        let _ = limits.check_dimensions(vp.width, vp.height)?
+        if vp.width > std.i32.MAX.to_u32() || vp.height > std.i32.MAX.to_u32() { fail .InvalidArgument }
+        let (ec, pc, elem_type, is_mpeg) = match s.codec {
+            .Mpeg2Video => (MXF_EC_MPEG_ES_FRAME, MXF_PC_MPEG2, 0x05u8, true)
+            .H264 => (MXF_EC_AVC_FRAME, MXF_PC_AVC, 0x05u8, false)
+            .ProRes => (MXF_EC_PRORES_FRAME, MXF_PC_PRORES, 0x17u8, false)
+            .Dnxhd | .Dnxhr => (MXF_EC_DNX_FRAME, MXF_PC_DNX, 0x0Cu8, false)
+            .Jpeg2000 => (MXF_EC_J2K_FRAME, MXF_PC_J2K, 0x08u8, false)
+            .Ffv1 => (MXF_EC_FFV1_FRAME, MXF_PC_FFV1, 0x1Du8, false)
+            .RawVideo => (MXF_EC_UNC_FRAME, MXF_PC_RAW, 0x01u8, false)
+            _ => fail .Unsupported
+        }
+        let ekey = MxfUl { bytes: [0x06, 0x0E, 0x2B, 0x34, 0x01, 0x02, 0x01, 0x01, 0x0D, 0x01, 0x03, 0x01, 0x15, vid_cnt, elem_type, vid_seq] }
+        let tn = mxf_track_number_from_key(ekey)
+        let depth: u32 = match vp.format.bit_depth() {
+            0 => 8
+            d => d.to_u32()
+        }
+        let (hsub, vsub) = match vp.format {
+            .Yuv420p | .Yuv420p10Le | .Yuv420p12Le | .Yuv420p16Le => (2u32, 2u32)
+            .Yuv444p | .Yuv444p10Le | .Yuv444p12Le | .Yuv444p16Le => (1u32, 1u32)
+            _ => (2u32, 1u32)
+        }
+        let fr = if vp.frame_rate.is_positive() { vp.frame_rate } else { pkg_er }
+        mxf_check_rat_i32(fr)?
+        let ms = MxfMuxStream {
+            index: s.index
+            track_id
+            track_number: tn
+            element_key: ekey
+            essence_container: ec
+            essence_compression: pc
+            kind: .Video
+            codec: s.codec
+            edit_rate: fr
+            time_base: media.core.Rational { num: fr.den, den: fr.num }
+            width: vp.width
+            height: vp.height
+            component_depth: depth
+            horiz_sub: hsub
+            vert_sub: vsub
+            color: match cicp_override { .Some(c) => c, .None => vp.color }
+            mdcv
+            cll
+            is_mpeg_desc: is_mpeg
+        }
+        (move ms, vid_seq + 1, aud_seq)
+    } else if s.kind == .Audio {
+        let ap = match s.params {
+            .Audio(a) => a
+            _ => fail .InvalidArgument
+        }
+        let ch = ap.layout.channels_checked()
+        if ch == 0 { fail .InvalidArgument }
+        if ch > limits.max_channels.to_u32() { fail .LimitExceeded }
+        let sr = if ap.sample_rate > 0 { ap.sample_rate } else { 48_000 }
+        if sr > limits.max_sample_rate { fail .LimitExceeded }
+        if sr > std.i32.MAX.to_u32() { fail .InvalidArgument }
+        let (sc, bits) = match s.codec {
+            .PcmS16Le => (MXF_SC_PCM_LE, 16u32)
+            .PcmS24Le => (MXF_SC_PCM_LE, 24u32)
+            .PcmS32Le => (MXF_SC_PCM_LE, 32u32)
+            .PcmS16Be => (MXF_SC_PCM_BE, 16u32)
+            .PcmS24Be => (MXF_SC_PCM_BE, 24u32)
+            .PcmS32Be => (MXF_SC_PCM_BE, 32u32)
+            _ => fail .Unsupported
+        }
+        let bps = bits / 8
+        let ba_u32 = ch * bps
+        if ba_u32 > 65_535 { fail .LimitExceeded }
+        let avg_bps_u64 = sr.to_u64() * ba_u32.to_u64()
+        let avg_bps = if avg_bps_u64 > std.u32.MAX.to_u64() { std.u32.MAX } else { avg_bps_u64.to_u32() }
+        let ekey = MxfUl { bytes: [0x06, 0x0E, 0x2B, 0x34, 0x01, 0x02, 0x01, 0x01, 0x0D, 0x01, 0x03, 0x01, 0x16, aud_cnt, 0x01, aud_seq] }
+        let tn = mxf_track_number_from_key(ekey)
+        let ms = MxfMuxStream {
+            index: s.index
+            track_id
+            track_number: tn
+            element_key: ekey
+            essence_container: MXF_EC_BWF_FRAME
+            essence_compression: sc
+            kind: .Audio
+            codec: s.codec
+            edit_rate: pkg_er
+            time_base: media.core.Rational { num: 1, den: sr.to_i64() }
+            sample_rate: sr
+            channels: ch
+            bits
+            block_align: ba_u32.to_u16()
+            avg_bps
+        }
+        (move ms, vid_seq, aud_seq + 1)
+    } else {
+        fail .Unsupported
+    }
+}
+
+priv fn mxf_push_tag_u8(mut b: std.bytes.Bytes, tag: u16, v: u8) {
+    b.push_u16_be(tag); b.push_u16_be(1); b.push_byte(v)
+}
+
+priv fn mxf_push_tag_u16(mut b: std.bytes.Bytes, tag: u16, v: u16) {
+    b.push_u16_be(tag); b.push_u16_be(2); b.push_u16_be(v)
+}
+
+priv fn mxf_push_tag_u32(mut b: std.bytes.Bytes, tag: u16, v: u32) {
+    b.push_u16_be(tag); b.push_u16_be(4); b.push_u32_be(v)
+}
+
+priv fn mxf_push_tag_i64(mut b: std.bytes.Bytes, tag: u16, v: i64) {
+    b.push_u16_be(tag); b.push_u16_be(8); b.push_u64_be(v.to_u64())
+}
+
+priv fn mxf_check_rat_i32(r: media.core.Rational) fails { media.core.Error } {
+    if r.num < 1 || r.num > std.i32.MAX.to_i64() || r.den < 1 || r.den > std.i32.MAX.to_i64() {
+        fail .InvalidArgument
+    }
+}
+
+priv fn mxf_tc_base_from_rate(r: media.core.Rational) -> u16 {
+    if !r.is_positive() { return 25 }
+    let num = r.num.to_u64()
+    let den = r.den.to_u64()
+    let rounded = (num + den / 2) / den
+    if rounded == 0 { 25 } else if rounded > 65_535 { 60 } else { rounded.to_u16() }
+}
+
+priv fn mxf_push_tag_rat(mut b: std.bytes.Bytes, tag: u16, r: media.core.Rational) {
+    b.push_u16_be(tag); b.push_u16_be(8)
+    b.push_u32_be(r.num.to_u32()); b.push_u32_be(r.den.to_u32())
+}
+
+priv fn mxf_push_tag_ul(mut b: std.bytes.Bytes, tag: u16, ul: MxfUl) {
+    b.push_u16_be(tag); b.push_u16_be(16); ul.write_into(mut b)
+}
+
+priv fn mxf_push_tag_umid(mut b: std.bytes.Bytes, tag: u16, umid: [u8; 32]) {
+    b.push_u16_be(tag); b.push_u16_be(32); b.push_bytes(umid)
+}
+
+priv fn mxf_push_tag_bytes(mut b: std.bytes.Bytes, tag: u16, data: [u8]) {
+    b.push_u16_be(tag); b.push_u16_be(data.len().to_u16()); b.push_bytes(data)
+}
+
+priv fn mxf_push_tag_ul_batch(mut b: std.bytes.Bytes, tag: u16, uls: [MxfUl]) {
+    let sz = (8 + uls.len() * 16).to_u16()
+    b.push_u16_be(tag); b.push_u16_be(sz)
+    b.push_u32_be(uls.len().to_u32()); b.push_u32_be(16)
+    for i in 0u64..uls.len() { uls[i].write_into(mut b) }
+}
+
+priv fn mxf_write_partition_pack_klv(
+    mut out: std.bytes.Bytes,
+    key: MxfUl,
+    this_p: u64,
+    prev_p: u64,
+    ftr_p: u64,
+    hdr_bc: u64,
+    idx_bc: u64,
+    idx_sid: u32,
+    body_sid: u32,
+    op_ul: MxfUl,
+    ecs: [MxfUl],
+) {
+    let body = std.bytes.Bytes.with_capacity(88 + ecs.len() * 16)
+    body.push_u16_be(1) // major_version
+    body.push_u16_be(3) // minor_version
+    body.push_u32_be(MXF_DEFAULT_KAG_SIZE)
+    body.push_u64_be(this_p)
+    body.push_u64_be(prev_p)
+    body.push_u64_be(ftr_p)
+    body.push_u64_be(hdr_bc)
+    body.push_u64_be(idx_bc)
+    body.push_u32_be(idx_sid)
+    body.push_u64_be(0) // body_offset
+    body.push_u32_be(body_sid)
+    op_ul.write_into(mut body)
+    body.push_u32_be(ecs.len().to_u32())
+    body.push_u32_be(16)
+    for i in 0u64..ecs.len() { ecs[i].write_into(mut body) }
+    mxf_write_klv(mut out, key, body.view_of())
+    mxf_write_kag_fill(mut out, MXF_DEFAULT_KAG_SIZE)
+}
+
+priv fn mxf_collect_essence_containers(streams: [MxfMuxStream]) -> Vec<MxfUl> {
+    let out: Vec<MxfUl> = []
+    for i in 0u64..streams.len() {
+        let ec = streams[i].essence_container
+        let seen = for j in 0u64..out.len() {
+            if out[j] == ec { break true }
+        } else {
+            false
+        }
+        if !seen { out.push(ec) }
+    }
+    if streams.len() > 1 {
+        out.push(MXF_EC_MULTIPLE)
+    }
+    out
+}
+
+priv fn mxf_build_metadata(streams: [MxfMuxStream], edit_rate: media.core.Rational, tc_start: i64, tc_drop: bool, duration_eu: i64, ecs: [MxfUl]) -> Vec<u8> fails { media.core.Error } {
+    let out = std.bytes.Bytes.new()
+    let has_hdr_dyn = false
+    for i in 0u64..streams.len() {
+        if streams[i].mdcv.is_some() || streams[i].cll.is_some() {
+            has_hdr_dyn = true
+        }
+    }
+    // Primer Pack.
+    let p_entries = mxf_default_primer_entries()
+    if has_hdr_dyn {
+        p_entries.push((0x8101, MXF_UL_MDCV_PRIMARIES.bytes))
+        p_entries.push((0x8102, MXF_UL_MDCV_WHITE.bytes))
+        p_entries.push((0x8103, MXF_UL_MDCV_MAX_LUM.bytes))
+        p_entries.push((0x8104, MXF_UL_MDCV_MIN_LUM.bytes))
+        p_entries.push((0x8105, MXF_UL_CLLI_MAX_CLL.bytes))
+        p_entries.push((0x8106, MXF_UL_CLLI_MAX_FALL.bytes))
+    }
+    let pbody = std.bytes.Bytes.with_capacity(8 + p_entries.len() * 18)
+    pbody.push_u32_be(p_entries.len().to_u32())
+    pbody.push_u32_be(18)
+    for i in 0u64..p_entries.len() {
+        pbody.push_u16_be(p_entries[i].0)
+        pbody.push_bytes(p_entries[i].1)
+    }
+    mxf_write_klv(mut out, MXF_KEY_PRIMER_PACK, pbody.view_of())
+
+    let op_ul = if streams.len() > 1 { MXF_OP1A_UL } else { MXF_OP1A_SINGLE_UL }
+    let mat_umid = mxf_make_umid(0)
+    let src_umid = mxf_make_umid(1)
+    let zero_umid: [u8; 32] = [0; 32]
+    let uid_preface = mxf_make_uid(0x000B, 0)
+    let uid_ident = mxf_make_uid(0x000C, 0)
+    let uid_storage = mxf_make_uid(0x000D, 0)
+    let uid_mat = mxf_make_uid(0x0001, 0)
+    let uid_src = mxf_make_uid(0x0002, 1)
+    let uid_ecd = mxf_make_uid(0x0010, 0)
+    let uid_multidesc = mxf_make_uid(0x0007, 0)
+
+    // Preface (0x2F).
+    let pref = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut pref, 0x3C0A, uid_preface)
+    mxf_push_tag_bytes(mut pref, 0x3B02, [0, 0, 0, 0, 0, 0, 0, 0]) // LastModifiedDate
+    mxf_push_tag_u16(mut pref, 0x3B05, 0x0103) // Version 1.3
+    mxf_push_tag_u32(mut pref, 0x3B07, 1) // ObjectModelVersion
+    mxf_push_tag_ul_batch(mut pref, 0x3B06, [uid_ident])
+    mxf_push_tag_ul(mut pref, 0x3B03, uid_storage)
+    mxf_push_tag_ul(mut pref, 0x3B09, op_ul)
+    mxf_push_tag_ul_batch(mut pref, 0x3B0A, ecs)
+    mxf_push_tag_ul_batch(mut pref, 0x3B0B, [])
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x2F), pref.view_of())
+
+    // Identification (0x30).
+    let idb = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut idb, 0x3C0A, uid_ident)
+    mxf_push_tag_ul(mut idb, 0x3C09, mxf_make_uid(0x000C, 1))
+    mxf_push_tag_bytes(mut idb, 0x3C01, mxf_encode_utf16be("blood-media", 128)?)
+    mxf_push_tag_bytes(mut idb, 0x3C02, mxf_encode_utf16be("OP1a Muxer", 128)?)
+    mxf_push_tag_bytes(mut idb, 0x3C03, [0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    mxf_push_tag_bytes(mut idb, 0x3C04, mxf_encode_utf16be("0.1.0", 64)?)
+    mxf_push_tag_ul(mut idb, 0x3C05, mxf_make_uid(0x000C, 2))
+    mxf_push_tag_bytes(mut idb, 0x3C06, [0, 0, 0, 0, 0, 0, 0, 0])
+    mxf_push_tag_bytes(mut idb, 0x3C07, [0, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    mxf_push_tag_bytes(mut idb, 0x3C08, mxf_encode_utf16be("blood", 64)?)
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x30), idb.view_of())
+
+    // ContentStorage (0x18).
+    let cs = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut cs, 0x3C0A, uid_storage)
+    mxf_push_tag_ul_batch(mut cs, 0x1901, [uid_mat, uid_src])
+    mxf_push_tag_ul_batch(mut cs, 0x1902, [uid_ecd])
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x18), cs.view_of())
+
+    let tc_base = mxf_tc_base_from_rate(edit_rate)
+
+    // MaterialPackage (0x36) + Tracks (TC + streams).
+    let mat_tracks: Vec<MxfUl> = [mxf_make_uid(0x0009, 0)]
+    for i in 0u64..streams.len() { mat_tracks.push(mxf_make_uid(0x0009, (i + 1).to_u32())) }
+    let mp = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut mp, 0x3C0A, uid_mat)
+    mxf_push_tag_umid(mut mp, 0x4401, mat_umid)
+    mxf_push_tag_bytes(mut mp, 0x4405, [0, 0, 0, 0, 0, 0, 0, 0])
+    mxf_push_tag_bytes(mut mp, 0x4404, [0, 0, 0, 0, 0, 0, 0, 0])
+    mxf_push_tag_ul_batch(mut mp, 0x4403, mat_tracks)
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x36), mp.view_of())
+    mxf_write_tc_track(mut out, 0, edit_rate, tc_start, tc_drop, duration_eu, tc_base)
+    for i in 0u64..streams.len() {
+        let s = streams[i]
+        let dd = if s.kind == .Video { MXF_DD_PICTURE } else { MXF_DD_SOUND }
+        mxf_write_essence_track(mut out, (i + 1).to_u32(), s.track_id, 0, edit_rate, duration_eu, dd, src_umid, s.track_id)
+    }
+
+    // SourcePackage (0x37) + Tracks + Descriptors.
+    let src_off: u32 = 100
+    let src_tracks: Vec<MxfUl> = [mxf_make_uid(0x0009, src_off)]
+    for i in 0u64..streams.len() { src_tracks.push(mxf_make_uid(0x0009, src_off + (i + 1).to_u32())) }
+    let sp = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut sp, 0x3C0A, uid_src)
+    mxf_push_tag_umid(mut sp, 0x4401, src_umid)
+    mxf_push_tag_bytes(mut sp, 0x4405, [0, 0, 0, 0, 0, 0, 0, 0])
+    mxf_push_tag_bytes(mut sp, 0x4404, [0, 0, 0, 0, 0, 0, 0, 0])
+    mxf_push_tag_ul_batch(mut sp, 0x4403, src_tracks)
+    let top_desc = if streams.len() > 1 { uid_multidesc } else { mxf_make_uid(0x000E, 0) }
+    mxf_push_tag_ul(mut sp, 0x4701, top_desc)
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x37), sp.view_of())
+
+    if streams.len() > 1 {
+        let sub_uids: Vec<MxfUl> = []
+        for i in 0u64..streams.len() { sub_uids.push(mxf_make_uid(0x000E, i.to_u32())) }
+        let md = std.bytes.Bytes.new()
+        mxf_push_tag_ul(mut md, 0x3C0A, uid_multidesc)
+        mxf_push_tag_rat(mut md, 0x3001, edit_rate)
+        mxf_push_tag_ul(mut md, 0x3004, MXF_EC_MULTIPLE)
+        mxf_push_tag_ul_batch(mut md, 0x3F01, sub_uids)
+        mxf_write_klv(mut out, mxf_metadata_set_key(0x44), md.view_of())
+    }
+    mxf_write_tc_track(mut out, src_off, edit_rate, tc_start, tc_drop, duration_eu, tc_base)
+    for i in 0u64..streams.len() {
+        let s = streams[i]
+        let dd = if s.kind == .Video { MXF_DD_PICTURE } else { MXF_DD_SOUND }
+        mxf_write_essence_track(mut out, src_off + (i + 1).to_u32(), s.track_id, s.track_number, edit_rate, duration_eu, dd, zero_umid, 0)
+        mxf_write_descriptor(mut out, s, i.to_u32(), duration_eu)
+    }
+
+    // EssenceContainerData (0x23).
+    let ecd = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut ecd, 0x3C0A, uid_ecd)
+    mxf_push_tag_umid(mut ecd, 0x2701, src_umid)
+    mxf_push_tag_u32(mut ecd, 0x3F07, 1) // BodySID
+    mxf_push_tag_u32(mut ecd, 0x3F06, 2) // IndexSID
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x23), ecd.view_of())
+
+    mxf_write_kag_fill(mut out, MXF_DEFAULT_KAG_SIZE)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mxf_write_tc_track(mut out: std.bytes.Bytes, slot: u32, er: media.core.Rational, tc_start: i64, tc_drop: bool, dur: i64, tc_base: u16) {
+    let uid_tr = mxf_make_uid(0x0009, slot)
+    let uid_sq = mxf_make_uid(0x0006, slot)
+    let uid_tc = mxf_make_uid(0x0004, slot)
+    let tr = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut tr, 0x3C0A, uid_tr)
+    mxf_push_tag_u32(mut tr, 0x4801, 1)
+    mxf_push_tag_u32(mut tr, 0x4804, 0)
+    mxf_push_tag_rat(mut tr, 0x4B01, er)
+    mxf_push_tag_i64(mut tr, 0x4B02, 0)
+    mxf_push_tag_ul(mut tr, 0x4803, uid_sq)
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x3B), tr.view_of())
+
+    let sq = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut sq, 0x3C0A, uid_sq)
+    mxf_push_tag_ul(mut sq, 0x0201, MXF_DD_TIMECODE)
+    mxf_push_tag_i64(mut sq, 0x0202, dur)
+    mxf_push_tag_ul_batch(mut sq, 0x1001, [uid_tc])
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x0F), sq.view_of())
+
+    let tc = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut tc, 0x3C0A, uid_tc)
+    mxf_push_tag_ul(mut tc, 0x0201, MXF_DD_TIMECODE)
+    mxf_push_tag_i64(mut tc, 0x0202, dur)
+    mxf_push_tag_i64(mut tc, 0x1501, tc_start)
+    mxf_push_tag_u16(mut tc, 0x1502, tc_base)
+    mxf_push_tag_u8(mut tc, 0x1503, if tc_drop { 1u8 } else { 0u8 })
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x14), tc.view_of())
+}
+
+priv fn mxf_write_essence_track(
+    mut out: std.bytes.Bytes,
+    slot: u32,
+    track_id: u32,
+    track_number: u32,
+    er: media.core.Rational,
+    dur: i64,
+    dd: MxfUl,
+    src_umid: [u8; 32],
+    src_track_id: u32,
+) {
+    let uid_tr = mxf_make_uid(0x0009, slot)
+    let uid_sq = mxf_make_uid(0x0006, slot)
+    let uid_sc = mxf_make_uid(0x0003, slot)
+    let tr = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut tr, 0x3C0A, uid_tr)
+    mxf_push_tag_u32(mut tr, 0x4801, track_id)
+    mxf_push_tag_u32(mut tr, 0x4804, track_number)
+    mxf_push_tag_rat(mut tr, 0x4B01, er)
+    mxf_push_tag_i64(mut tr, 0x4B02, 0)
+    mxf_push_tag_ul(mut tr, 0x4803, uid_sq)
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x3B), tr.view_of())
+
+    let sq = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut sq, 0x3C0A, uid_sq)
+    mxf_push_tag_ul(mut sq, 0x0201, dd)
+    mxf_push_tag_i64(mut sq, 0x0202, dur)
+    mxf_push_tag_ul_batch(mut sq, 0x1001, [uid_sc])
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x0F), sq.view_of())
+
+    let sc = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut sc, 0x3C0A, uid_sc)
+    mxf_push_tag_ul(mut sc, 0x0201, dd)
+    mxf_push_tag_i64(mut sc, 0x0202, dur)
+    mxf_push_tag_i64(mut sc, 0x1201, 0)
+    mxf_push_tag_umid(mut sc, 0x1101, src_umid)
+    mxf_push_tag_u32(mut sc, 0x1102, src_track_id)
+    mxf_write_klv(mut out, mxf_metadata_set_key(0x11), sc.view_of())
+}
+
+priv fn mxf_write_descriptor(mut out: std.bytes.Bytes, s: MxfMuxStream, idx: u32, duration_eu: i64) {
+    let d = std.bytes.Bytes.new()
+    mxf_push_tag_ul(mut d, 0x3C0A, mxf_make_uid(0x000E, idx))
+    mxf_push_tag_u32(mut d, 0x3006, s.track_id)
+    if s.kind == .Video {
+        mxf_push_tag_rat(mut d, 0x3001, s.edit_rate)
+        mxf_push_tag_i64(mut d, 0x3002, duration_eu)
+        mxf_push_tag_ul(mut d, 0x3004, s.essence_container)
+        mxf_push_tag_u32(mut d, 0x3203, s.width)
+        mxf_push_tag_u32(mut d, 0x3202, s.height)
+        mxf_push_tag_u32(mut d, 0x3205, s.width)
+        mxf_push_tag_u32(mut d, 0x3204, s.height)
+        mxf_push_tag_u32(mut d, 0x3209, s.width)
+        mxf_push_tag_u32(mut d, 0x3208, s.height)
+        mxf_push_tag_u32(mut d, 0x3301, s.component_depth)
+        mxf_push_tag_u32(mut d, 0x3302, s.horiz_sub)
+        mxf_push_tag_u32(mut d, 0x3308, s.vert_sub)
+        mxf_push_tag_u8(mut d, 0x320C, 0) // FULL_FRAME
+        mxf_push_tag_bytes(mut d, 0x320D, [0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0])
+        mxf_push_tag_rat(mut d, 0x320E, media.core.Rational { num: s.width.to_i64(), den: s.height.to_i64() })
+        mxf_push_tag_ul(mut d, 0x3201, s.essence_compression)
+        if mxf_primaries_to_ul(s.color.primaries) is .Some(pul) { mxf_push_tag_ul(mut d, 0x3219, pul) }
+        if mxf_transfer_to_ul(s.color.transfer) is .Some(tul) { mxf_push_tag_ul(mut d, 0x3210, tul) }
+        if mxf_color_space_to_ul(s.color.space) is .Some(cul) { mxf_push_tag_ul(mut d, 0x321A, cul) }
+        if s.mdcv is .Some(md) {
+            let pb = std.bytes.Bytes.with_capacity(12)
+            pb.push_u16_be(md.red_x); pb.push_u16_be(md.red_y)
+            pb.push_u16_be(md.green_x); pb.push_u16_be(md.green_y)
+            pb.push_u16_be(md.blue_x); pb.push_u16_be(md.blue_y)
+            mxf_push_tag_bytes(mut d, 0x8101, pb.view_of())
+            let wb = std.bytes.Bytes.with_capacity(4)
+            wb.push_u16_be(md.white_x); wb.push_u16_be(md.white_y)
+            mxf_push_tag_bytes(mut d, 0x8102, wb.view_of())
+            mxf_push_tag_u32(mut d, 0x8103, md.max_luminance)
+            mxf_push_tag_u32(mut d, 0x8104, md.min_luminance)
+        }
+        if s.cll is .Some(cl) {
+            mxf_push_tag_u16(mut d, 0x8105, cl.max_content_light_level)
+            mxf_push_tag_u16(mut d, 0x8106, cl.max_frame_average_light_level)
+        }
+        let cls: u8 = if s.is_mpeg_desc { 0x51 } else { 0x28 }
+        mxf_write_klv(mut out, mxf_metadata_set_key(cls), d.view_of())
+    } else {
+        mxf_push_tag_rat(mut d, 0x3001, media.core.Rational { num: s.sample_rate.to_i64(), den: 1 })
+        mxf_push_tag_ul(mut d, 0x3004, s.essence_container)
+        mxf_push_tag_rat(mut d, 0x3D03, media.core.Rational { num: s.sample_rate.to_i64(), den: 1 })
+        mxf_push_tag_u8(mut d, 0x3D02, 1) // Locked
+        mxf_push_tag_u32(mut d, 0x3D07, s.channels)
+        mxf_push_tag_u32(mut d, 0x3D01, s.bits)
+        mxf_push_tag_u32(mut d, 0x3D09, s.avg_bps)
+        mxf_push_tag_u16(mut d, 0x3D0A, s.block_align)
+        mxf_push_tag_ul(mut d, 0x3D06, s.essence_compression)
+        mxf_write_klv(mut out, mxf_metadata_set_key(0x48), d.view_of())
+    }
+}
+
+priv fn mxf_build_file(
+    streams: [MxfMuxStream],
+    edit_rate: media.core.Rational,
+    tc_start: i64,
+    tc_drop: bool,
+    packets: [MxfMuxPacket],
+    limits: media.core.Limits,
+) -> Vec<u8> fails { media.core.Error } {
+    let ecs = mxf_collect_essence_containers(streams)
+    let op_ul = if streams.len() > 1 { MXF_OP1A_UL } else { MXF_OP1A_SINGLE_UL }
+    // Count primary edit units (from stream 0, or max packet count across streams).
+    let duration_eu: u64 = 0
+    for i in 0u64..packets.len() {
+        if packets[i].stream_index == 0 { duration_eu += 1 }
+    }
+    if duration_eu == 0 && !packets.is_empty() {
+        duration_eu = packets.len()
+    }
+
+    // Build body essence KLV stream (relative offsets from body essence start) & index entries.
+    let body_buf = std.bytes.Bytes.new()
+    let idx_offsets: Vec<u64> = []
+    let idx_flags: Vec<u8> = []
+    let idx_temp: Vec<i8> = []
+    for i in 0u64..packets.len() {
+        let p = packets[i]
+        let si = p.stream_index.to_u64()
+        let rel = body_buf.len()
+        if p.stream_index == 0 {
+            idx_offsets.push(rel)
+            idx_flags.push(if p.keyframe { 0x80u8 } else { 0x22u8 })
+            let toff: i8 = if p.pts >= p.dts {
+                if p.dts < 0 && p.pts > std.i64.MAX + p.dts { 127 }
+                else {
+                    let diff = p.pts - p.dts
+                    if diff > 127 { 127 } else { diff.to_i8() }
+                }
+            } else {
+                if p.pts < 0 && p.dts > std.i64.MAX + p.pts { -128 }
+                else {
+                    let diff = p.pts - p.dts
+                    if diff < -128 { -128 } else { diff.to_i8() }
+                }
+            }
+            idx_temp.push(toff)
+        }
+        let klv_hdr: u64 = if p.data.len() <= 0xFF_FFFF { 20 } else { 25 }
+        let after_klv = mxf_add_u64(body_buf.len(), mxf_add_u64(klv_hdr, p.data.len())?)?
+        let after_pad = mxf_add_u64(after_klv, mxf_kag_fill_bytes(after_klv, MXF_DEFAULT_KAG_SIZE))?
+        media.core.check_byte_limit(after_pad, limits.max_output_bytes)?
+        mxf_write_klv(mut body_buf, streams[si].element_key, p.data)
+        mxf_write_kag_fill(mut body_buf, MXF_DEFAULT_KAG_SIZE)
+    }
+
+    // Build Index Table Segment (single-slice VBR indexing stream 0 content packages).
+    let idx_buf = std.bytes.Bytes.new()
+    if !idx_offsets.is_empty() {
+        let iseg = std.bytes.Bytes.new()
+        mxf_push_tag_ul(mut iseg, 0x3C0A, mxf_make_uid(0x000F, 0))
+        mxf_push_tag_rat(mut iseg, 0x3F0B, edit_rate)
+        mxf_push_tag_i64(mut iseg, 0x3F0C, 0)
+        mxf_push_tag_i64(mut iseg, 0x3F0D, idx_offsets.len().to_i64())
+        mxf_push_tag_u32(mut iseg, 0x3F05, 0) // VBR
+        mxf_push_tag_u32(mut iseg, 0x3F06, 2) // IndexSID
+        mxf_push_tag_u32(mut iseg, 0x3F07, 1) // BodySID
+        mxf_push_tag_u8(mut iseg, 0x3F08, 0)  // SliceCount
+        // DeltaEntryArray (1 entry, 6 bytes each).
+        let dea = std.bytes.Bytes.with_capacity(14)
+        dea.push_u32_be(1); dea.push_u32_be(6)
+        dea.push_byte(0); dea.push_byte(0); dea.push_u32_be(0)
+        mxf_push_tag_bytes(mut iseg, 0x3F09, dea.view_of())
+        // IndexEntryArray (11 bytes each: temp_off(1), kf_off(1), flags(1), stream_off(8)).
+        let iea_len = 8 + idx_offsets.len() * 11
+        if iea_len <= 65_535 {
+            let iea = std.bytes.Bytes.with_capacity(iea_len)
+            iea.push_u32_be(idx_offsets.len().to_u32())
+            iea.push_u32_be(11)
+            let last_kf: i64 = 0
+            for j in 0u64..idx_offsets.len() {
+                if (idx_flags[j] & 0x80) != 0 { last_kf = j.to_i64() }
+                let kdiff = last_kf - j.to_i64()
+                let kfo: i8 = if kdiff < -128 { -128 } else { kdiff.to_i8() }
+                iea.push_byte(idx_temp[j].to_u8())
+                iea.push_byte(kfo.to_u8())
+                iea.push_byte(idx_flags[j])
+                iea.push_u64_be(idx_offsets[j])
+            }
+            mxf_push_tag_bytes(mut iseg, 0x3F0A, iea.view_of())
+        }
+        mxf_write_klv(mut idx_buf, MXF_KEY_INDEX_SEGMENT, iseg.view_of())
+        mxf_write_kag_fill(mut idx_buf, MXF_DEFAULT_KAG_SIZE)
+    }
+
+    let meta_bytes = mxf_build_metadata(streams, edit_rate, tc_start, tc_drop, duration_eu.to_i64(), ecs)?
+    let hdr_bc = meta_bytes.len()
+    let idx_bc = idx_buf.len()
+    let has_body = !body_buf.is_empty()
+
+    // Measure single partition pack padded size (all 3 partitions share the same EC batch).
+    let pp_probe = std.bytes.Bytes.new()
+    mxf_write_partition_pack_klv(mut pp_probe, MXF_KEY_HEADER_CLOSED_COMPLETE, 0, 0, 0, 0, 0, 0, 0, op_ul, ecs)
+    let pp_len = pp_probe.len()
+
+    let body_pos = mxf_add_u64(pp_len, hdr_bc)?
+    let ftr_pos = if has_body { mxf_add_u64(mxf_add_u64(body_pos, pp_len)?, body_buf.len())? } else { body_pos }
+    let rip_entries_count: u64 = if has_body { 3 } else { 2 }
+    let rip_val_len = rip_entries_count * 12 + 4
+    let rip_total_len = 20 + rip_val_len
+    let total_len = mxf_add_u64(mxf_add_u64(mxf_add_u64(ftr_pos, pp_len)?, idx_bc)?, rip_total_len)?
+    media.core.check_byte_limit(total_len, limits.max_output_bytes)?
+
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    // Header Partition Pack + Metadata.
+    mxf_write_partition_pack_klv(mut out, MXF_KEY_HEADER_CLOSED_COMPLETE, 0, 0, ftr_pos, hdr_bc, 0, 0, 0, op_ul, ecs)
+    out.push_bytes(meta_bytes)
+    // Body Partition Pack + Essence.
+    if has_body {
+        mxf_write_partition_pack_klv(mut out, MXF_KEY_BODY_CLOSED_COMPLETE, body_pos, 0, ftr_pos, 0, 0, 0, 1, op_ul, ecs)
+        out.push_bytes(body_buf.view_of())
+    }
+    // Footer Partition Pack + Index Table Segment.
+    let ftr_prev = if has_body { body_pos } else { 0 }
+    let ftr_idx_sid: u32 = if idx_bc > 0 { 2 } else { 0 }
+    mxf_write_partition_pack_klv(mut out, MXF_KEY_FOOTER_CLOSED_COMPLETE, ftr_pos, ftr_prev, ftr_pos, 0, idx_bc, ftr_idx_sid, 0, op_ul, ecs)
+    out.push_bytes(idx_buf.view_of())
+    // Random Index Pack (RIP).
+    let rip_body = std.bytes.Bytes.with_capacity(rip_val_len)
+    rip_body.push_u32_be(0); rip_body.push_u64_be(0)
+    if has_body {
+        rip_body.push_u32_be(1); rip_body.push_u64_be(body_pos)
+    }
+    rip_body.push_u32_be(0); rip_body.push_u64_be(ftr_pos)
+    rip_body.push_u32_be(rip_total_len.to_u32())
+    mxf_write_klv(mut out, MXF_KEY_RIP, rip_body.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}

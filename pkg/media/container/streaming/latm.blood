@@ -1,0 +1,1233 @@
+/// ISO/IEC 14496-3 §1.7.3 LOAS/LATM (`AudioSyncStream`, 11-bit sync `0x2B7`)
+/// demuxer and muxer (`caps: []`, zero `unsafe`).
+///
+/// Parses and writes `AudioSyncStream` (11-bit `0x2B7` + 13-bit
+/// `audioMuxLengthBytes`), `AudioMuxElement`, and `StreamMuxConfig` (extracting
+/// `AudioSpecificConfig`, sample rate, channel configuration, and AOT into
+/// `StreamInfo.extradata`), supporting AAC-LC, Main, SSR, LTP, HE-AAC (SBR),
+/// and HE-AACv2 (PS). Emits either full framed LOAS packets (default, matching
+/// `ffprobe -f latm`) or stripped raw-AAC payloads (`LatmOptions.strip_headers`).
+namespace media.container
+
+/// 11-bit LOAS `AudioSyncStream` syncword (`0x2B7`).
+pub const LATM_SYNCWORD: u16 = 0x02B7
+
+/// Fixed 3-byte LOAS `AudioSyncStream` header size.
+pub const LATM_SYNC_HEADER_LEN: u64 = 3
+
+/// Maximum 13-bit `audioMuxLengthBytes` payload size.
+pub const LATM_MAX_MUX_LEN: u64 = 8_191
+
+priv const LATM_SAMPLE_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000,
+    24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350,
+]
+
+priv const LATM_MUX_INIT: u8 = 0
+priv const LATM_MUX_STARTED: u8 = 1
+priv const LATM_MUX_FINISHED: u8 = 2
+priv const LATM_MAX_I64_U64: u64 = 9_223_372_036_854_775_807
+
+/// Configuration options for `LatmDemuxer` and `LatmMuxer`.
+@derive(Copy, Eq, Show)
+pub struct LatmOptions {
+    /// When `true`, `LatmDemuxer` strips LOAS/LATM framing and emits raw AAC
+    /// `PayloadMux` bytes per subframe; `LatmMuxer` always wraps raw AAC payloads.
+    pub strip_headers: bool = false
+    /// When `true`, `LatmMuxer` always wraps incoming packets even if they begin
+    /// with a matching `0x2B7` LOAS sync header.
+    pub always_wrap: bool = false
+    /// Emit `StreamMuxConfig` (`useSameStreamMux = 0`) every `smc_interval` frames
+    /// (`0` emits only on frame 0; `1` emits on every frame for independent seeking).
+    pub smc_interval: u32 = 1
+}
+
+/// Default `LatmOptions` (preserve full LOAS frames; emit `StreamMuxConfig` per frame on mux).
+pub fn LatmOptions.default() -> LatmOptions { LatmOptions {} }
+
+/// Parsed 3-byte LOAS `AudioSyncStream` header (2 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+pub struct LatmSyncHeader {
+    pub mux_length: u16
+}
+
+/// Total LOAS frame length in bytes (`3 + mux_length`).
+pub fn LatmSyncHeader.total_len(h: LatmSyncHeader) -> u64 {
+    LATM_SYNC_HEADER_LEN + h.mux_length.to_u64()
+}
+
+/// Parsed ISO/IEC 14496-3 `AudioSpecificConfig` metadata and raw bytes.
+@derive(Eq, Show)
+pub struct LatmAudioSpecificConfig {
+    pub audio_object_type: u8
+    pub sampling_frequency_index: u8
+    pub sample_rate: u32
+    pub channel_configuration: u8
+    pub extension_aot: u8 = 0
+    pub extension_sfi: u8 = 0
+    pub extension_sample_rate: u32 = 0
+    pub sbr_present: bool = false
+    pub ps_present: bool = false
+    pub frame_length_flag: bool = false
+    pub raw: Vec<u8>
+    pub bit_len: u32
+}
+
+/// Effective output sample rate accounting for explicit SBR (`extension_sample_rate`).
+pub fn LatmAudioSpecificConfig.effective_sample_rate(asc: LatmAudioSpecificConfig) -> u32 {
+    if asc.sbr_present && asc.extension_sample_rate > 0 {
+        asc.extension_sample_rate
+    } else {
+        asc.sample_rate
+    }
+}
+
+/// Effective decoded PCM samples per AAC access unit in `effective_sample_rate` units.
+pub fn LatmAudioSpecificConfig.samples_per_frame(asc: LatmAudioSpecificConfig) -> u32 {
+    let base: u32 = if asc.frame_length_flag { 960 } else { 1_024 }
+    if asc.sbr_present && asc.extension_sample_rate > asc.sample_rate {
+        base * 2
+    } else {
+        base
+    }
+}
+
+/// Parsed `StreamMuxConfig` (single program, single layer).
+@derive(Eq, Show)
+pub struct LatmStreamMuxConfig {
+    pub audio_mux_version: u8
+    pub audio_mux_version_a: u8
+    pub tara_buffer_fullness: u32
+    pub all_streams_same_time_framing: bool
+    pub num_sub_frames: u8
+    pub num_program: u8
+    pub num_layer: u8
+    pub frame_length_type: u8
+    pub latm_buffer_fullness: u8
+    pub fixed_frame_length: u16
+    pub other_data_present: bool
+    pub other_data_len_bits: u32
+    pub crc_check_present: bool
+    pub crc_check_sum: u8
+    pub asc: LatmAudioSpecificConfig
+}
+
+@derive(Copy, Eq, Show)
+priv struct LatmFrameRef {
+    pub frame_pos: u64
+    pub frame_len: u32
+    pub smc_index: u32
+    pub use_same_stream_mux: bool
+    pub payload_bit_offset: u32
+    pub payload_byte_len: u32
+    pub pts: i64
+    pub duration: u32
+    pub is_keyframe: bool
+}
+
+/// Parses a 3-byte LOAS `AudioSyncStream` header at byte 0 of `data`.
+pub fn latm_parse_sync_header(data: [u8]) -> LatmSyncHeader fails { media.core.Error } {
+    if data.len() < LATM_SYNC_HEADER_LEN {
+        fail .Truncated
+    }
+    let w = (data[0].to_u32() << 16) | (data[1].to_u32() << 8) | data[2].to_u32()
+    let sync = ((w >> 13) & 0x7FF).to_u16()
+    if sync != LATM_SYNCWORD {
+        fail .Malformed
+    }
+    let mux_length = (w & 0x1FFF).to_u16()
+    LatmSyncHeader { mux_length }
+}
+
+/// Maps an ISO/IEC 14496-3 `channelConfiguration` (plus optional PS stereo) to `ChannelLayout`.
+pub fn latm_channel_layout(channel_config: u8, ps_present: bool) -> media.core.ChannelLayout fails { media.core.Error } {
+    if ps_present && channel_config == 1 {
+        return .Stereo
+    }
+    match channel_config {
+        0 => .Unspecified { channels: 0 }
+        1 => .Mono
+        2 => .Stereo
+        3 => .Surround30
+        4 => .Surround40
+        5 => .Surround50
+        6 => .Surround51
+        7 => .Surround71
+        11 => .Surround61
+        12 | 14 => .Surround71
+        13 => .Surround222
+        _ => fail .Malformed
+    }
+}
+
+/// Parses an ISO/IEC 14496-3 `AudioSpecificConfig` starting at `pos` inside `data`.
+/// When `max_bits` is `.Some(n)`, parses strictly within `n` bits and also checks
+/// optional backward-compatible SBR/PS sync extensions (`0x2B7` / `0x548`).
+pub fn latm_parse_asc(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    max_bits: Option<u64>,
+) -> LatmAudioSpecificConfig fails { media.core.Error } {
+    let start_bit = pos.bit_offset
+    let limit_bit = match max_bits {
+        .Some(mb) => {
+            if mb > pos.remaining_bits(data) { fail .Truncated }
+            start_bit + mb
+        }
+        .None => data.len() * 8
+    }
+    let aot = latm_read_aot(data, mut pos, limit_bit)?
+    let (sfi, sr) = latm_read_sample_rate(data, mut pos, limit_bit)?
+    let ch_cfg = latm_read_bits_lim(data, mut pos, 4, limit_bit)?.to_u8()
+    let ext_aot: u8 = 0
+    let ext_sfi: u8 = 0
+    let ext_sr: u32 = 0
+    let sbr = false
+    let ps = false
+    let core_aot = aot
+    if aot == 5 || aot == 29 {
+        ext_aot = 5
+        sbr = true
+        if aot == 29 { ps = true }
+        let (esfi, esr) = latm_read_sample_rate(data, mut pos, limit_bit)?
+        ext_sfi = esfi
+        ext_sr = esr
+        core_aot = latm_read_aot(data, mut pos, limit_bit)?
+        if core_aot == 22 {
+            let _ = latm_read_bits_lim(data, mut pos, 4, limit_bit)?
+        }
+    }
+    let frame_len_flag = false
+    if core_aot == 1 || core_aot == 2 || core_aot == 3 || core_aot == 4
+        || core_aot == 6 || core_aot == 7 || core_aot == 17
+        || core_aot == 19 || core_aot == 20 || core_aot == 21
+        || core_aot == 22 || core_aot == 23 {
+        frame_len_flag = latm_read_bits_lim(data, mut pos, 1, limit_bit)? != 0
+        let depends = latm_read_bits_lim(data, mut pos, 1, limit_bit)? != 0
+        if depends {
+            let _ = latm_read_bits_lim(data, mut pos, 14, limit_bit)?
+        }
+        let ext_flag = latm_read_bits_lim(data, mut pos, 1, limit_bit)? != 0
+        if ch_cfg == 0 {
+            latm_skip_pce(data, mut pos, limit_bit)?
+        }
+        if core_aot == 6 || core_aot == 20 {
+            let _ = latm_read_bits_lim(data, mut pos, 3, limit_bit)?
+        }
+        if ext_flag {
+            if core_aot == 22 {
+                let _ = latm_read_bits_lim(data, mut pos, 16, limit_bit)?
+            }
+            if core_aot == 17 || core_aot == 19 || core_aot == 20 || core_aot == 23 {
+                let _ = latm_read_bits_lim(data, mut pos, 3, limit_bit)?
+            }
+            let _ = latm_read_bits_lim(data, mut pos, 1, limit_bit)?
+        }
+    } else if !((core_aot == 39 || core_aot == 42) && max_bits.is_some()) {
+        fail .Unsupported
+    }
+    if core_aot == 17 || core_aot == 19 || core_aot == 20 || core_aot == 21
+        || core_aot == 22 || core_aot == 23 {
+        let ep_cfg = latm_read_bits_lim(data, mut pos, 2, limit_bit)?
+        if ep_cfg == 2 || ep_cfg == 3 {
+            if max_bits.is_none() { fail .Unsupported }
+        }
+    }
+    if max_bits is .Some(_) && ext_aot != 5 && limit_bit >= pos.bit_offset && limit_bit - pos.bit_offset >= 16 {
+        let saved = pos
+        let sync_ext = latm_read_bits_lim(data, mut pos, 11, limit_bit)?
+        if sync_ext == 0x2B7 {
+            let ea = latm_read_aot(data, mut pos, limit_bit)?
+            if ea == 5 {
+                let sp = latm_read_bits_lim(data, mut pos, 1, limit_bit)? != 0
+                if sp {
+                    sbr = true
+                    ext_aot = 5
+                    let (esfi, esr) = latm_read_sample_rate(data, mut pos, limit_bit)?
+                    ext_sfi = esfi
+                    ext_sr = esr
+                    if limit_bit - pos.bit_offset >= 12 {
+                        let se2 = latm_read_bits_lim(data, mut pos, 11, limit_bit)?
+                        if se2 == 0x548 {
+                            ps = latm_read_bits_lim(data, mut pos, 1, limit_bit)? != 0
+                        }
+                    }
+                }
+            }
+        } else {
+            pos = saved
+        }
+    }
+    let final_end = match max_bits {
+        .Some(_) => {
+            pos.bit_offset = limit_bit
+            limit_bit
+        }
+        .None => pos.bit_offset
+    }
+    let bit_len = final_end - start_bit
+    if bit_len > 65_536 { fail .LimitExceeded }
+    let raw = latm_extract_bits_padded(data, start_bit, bit_len)
+    LatmAudioSpecificConfig {
+        audio_object_type: aot
+        sampling_frequency_index: sfi
+        sample_rate: sr
+        channel_configuration: ch_cfg
+        extension_aot: ext_aot
+        extension_sfi: ext_sfi
+        extension_sample_rate: ext_sr
+        sbr_present: sbr
+        ps_present: ps
+        frame_length_flag: frame_len_flag
+        raw: move raw
+        bit_len: bit_len.to_u32()
+    }
+}
+
+/// Builds a compact 2-byte (or 5-byte explicit-rate) `AudioSpecificConfig` for AAC.
+pub fn latm_build_asc(aot: u8, sample_rate: u32, channel_config: u8) -> (Vec<u8>, u32) fails { media.core.Error } {
+    if aot == 0 || aot > 4 || channel_config > 14 {
+        fail .InvalidArgument
+    }
+    let bw = media.bitstream.BitWriter.new()
+    bw.write_bits_be(aot.to_u64(), 5)?
+    let sfi_opt: Option<u8> = .None
+    for i in 0u64..13 {
+        if LATM_SAMPLE_RATES[i] == sample_rate {
+            sfi_opt = .Some(i.to_u8())
+            break
+        }
+    }
+    let bits: u32 = match sfi_opt {
+        .Some(sfi) => {
+            bw.write_bits_be(sfi.to_u64(), 4)?
+            16
+        }
+        .None => {
+            if sample_rate == 0 || sample_rate > 0xFF_FFFF { fail .InvalidArgument }
+            bw.write_bits_be(15, 4)?
+            bw.write_bits_be(sample_rate.to_u64(), 24)?
+            40
+        }
+    }
+    bw.write_bits_be(channel_config.to_u64(), 4)?
+    bw.write_bits_be(0, 3)? // GASpecificConfig: frameLengthFlag=0, dependsOnCoreCoder=0, extensionFlag=0
+    bw.align_zero()
+    (bw.into_bytes(), bits)
+}
+
+/// Parses a `StreamMuxConfig` starting at `pos` inside an `AudioMuxElement` slice.
+pub fn latm_parse_stream_mux_config(
+    mux_data: [u8],
+    mut pos: media.bitstream.BitPos,
+    limits: media.core.Limits,
+) -> LatmStreamMuxConfig fails { media.core.Error } {
+    let total_bits = mux_data.len() * 8
+    let ver = latm_read_bits_lim(mux_data, mut pos, 1, total_bits)?.to_u8()
+    let ver_a: u8 = if ver == 1 {
+        latm_read_bits_lim(mux_data, mut pos, 1, total_bits)?.to_u8()
+    } else {
+        0
+    }
+    if ver_a != 0 {
+        fail .Unsupported
+    }
+    let tara: u32 = if ver == 1 {
+        latm_get_value(mux_data, mut pos, total_bits)?
+    } else {
+        0
+    }
+    let same_time = latm_read_bits_lim(mux_data, mut pos, 1, total_bits)? != 0
+    if !same_time {
+        fail .Unsupported
+    }
+    let num_sub = latm_read_bits_lim(mux_data, mut pos, 6, total_bits)?.to_u8()
+    let num_prog = latm_read_bits_lim(mux_data, mut pos, 4, total_bits)?.to_u8()
+    if num_prog != 0 {
+        fail .Unsupported
+    }
+    let num_layer = latm_read_bits_lim(mux_data, mut pos, 3, total_bits)?.to_u8()
+    if num_layer != 0 {
+        fail .Unsupported
+    }
+    let asc = if ver == 0 {
+        latm_parse_asc(mux_data, mut pos, .None)?
+    } else {
+        let asc_len = latm_get_value(mux_data, mut pos, total_bits)?.to_u64()
+        let before = pos.bit_offset
+        let parsed = latm_parse_asc(mux_data, mut pos, .Some(asc_len))?
+        if pos.bit_offset < before + asc_len {
+            pos.bit_offset = before + asc_len
+        }
+        parsed
+    }
+    media.core.check_byte_limit(asc.raw.len(), limits.max_extradata_bytes)?
+    let flt = latm_read_bits_lim(mux_data, mut pos, 3, total_bits)?.to_u8()
+    let buf_full: u8 = 0
+    let fixed_len: u16 = 0
+    if flt == 0 {
+        buf_full = latm_read_bits_lim(mux_data, mut pos, 8, total_bits)?.to_u8()
+    } else if flt == 1 {
+        fixed_len = latm_read_bits_lim(mux_data, mut pos, 9, total_bits)?.to_u16()
+    } else {
+        fail .Unsupported
+    }
+    let other_present = latm_read_bits_lim(mux_data, mut pos, 1, total_bits)? != 0
+    let other_bits: u32 = 0
+    if other_present {
+        if ver == 1 {
+            other_bits = latm_get_value(mux_data, mut pos, total_bits)?
+        } else {
+            let acc: u32 = 0
+            loop {
+                if acc > 0x00FF_FFFF { fail .LimitExceeded }
+                let esc = latm_read_bits_lim(mux_data, mut pos, 1, total_bits)?
+                let tmp = latm_read_bits_lim(mux_data, mut pos, 8, total_bits)?.to_u32()
+                acc = (acc << 8) + tmp
+                if esc == 0 { break }
+            }
+            other_bits = acc
+        }
+    }
+    let crc_present = latm_read_bits_lim(mux_data, mut pos, 1, total_bits)? != 0
+    let crc_sum: u8 = if crc_present {
+        latm_read_bits_lim(mux_data, mut pos, 8, total_bits)?.to_u8()
+    } else {
+        0
+    }
+    LatmStreamMuxConfig {
+        audio_mux_version: ver
+        audio_mux_version_a: ver_a
+        tara_buffer_fullness: tara
+        all_streams_same_time_framing: same_time
+        num_sub_frames: num_sub
+        num_program: num_prog
+        num_layer: num_layer
+        frame_length_type: flt
+        latm_buffer_fullness: buf_full
+        fixed_frame_length: fixed_len
+        other_data_present: other_present
+        other_data_len_bits: other_bits
+        crc_check_present: crc_present
+        crc_check_sum: crc_sum
+        asc: move asc
+    }
+}
+
+/// Pure, in-memory LOAS/LATM demuxer implementing `MemoryDemuxer` and `Demuxer`.
+pub struct LatmDemuxer {
+    priv options: DemuxOptions
+    priv latm_options: LatmOptions
+    priv data: Vec<u8>
+    priv meta: Info
+    priv smcs: Vec<LatmStreamMuxConfig>
+    priv frames: Vec<LatmFrameRef>
+    priv seek_idx: SeekTable
+    priv cursor: u64 = 0
+}
+
+/// Borrows the initial parsed `StreamMuxConfig`.
+pub fn LatmDemuxer.stream_mux_config(d: LatmDemuxer) -> view LatmStreamMuxConfig {
+    d.smcs[0]
+}
+
+/// Borrows the pre-scanned `SeekTable`.
+pub fn LatmDemuxer.seek_table(d: LatmDemuxer) -> view SeekTable {
+    d.seek_idx
+}
+
+/// Opens a `LatmDemuxer` with explicit `LatmOptions`.
+pub fn LatmDemuxer.from_bytes_with_options(
+    data: [u8],
+    options: DemuxOptions,
+    latm_options: LatmOptions,
+) -> LatmDemuxer fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), options.limits.max_output_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    if options.limits.max_streams == 0 {
+        fail .LimitExceeded
+    }
+    let owned = Vec.with_capacity_u8(data.len())
+    owned.push_bytes(data)
+
+    let smcs: Vec<LatmStreamMuxConfig> = []
+    let frames: Vec<LatmFrameRef> = []
+    let seek_cap_by_bytes = options.limits.max_packet_bytes / SEEK_ENTRY_ACCOUNTING_BYTES
+    let seek_cap = if seek_cap_by_bytes < options.limits.max_index_entries {
+        seek_cap_by_bytes
+    } else {
+        options.limits.max_index_entries
+    }
+    let seek_idx = SeekTable.with_max_entries(seek_cap)
+
+    let pos: u64 = 0
+    let end = owned.len()
+    let cur_sample: u64 = 0
+    let cur_smc_idx: Option<u32> = .None
+    let total_audio_bytes: u64 = 0
+
+    while pos < end {
+        let hdr = latm_parse_sync_header(owned[pos..end])?
+        let fl = hdr.total_len()
+        if end - pos < fl {
+            fail .Truncated
+        }
+        let mux_start = pos + LATM_SYNC_HEADER_LEN
+        let mux_end = pos + fl
+        let mux_len = hdr.mux_length.to_u64()
+        if mux_len == 0 {
+            fail .Malformed
+        }
+        let mux_slice = owned[mux_start..mux_end]
+        let bpos = media.bitstream.BitPos.new()
+        let total_bits = mux_len * 8
+        let use_same = latm_read_bits_lim(mux_slice, mut bpos, 1, total_bits)? != 0
+        if !use_same {
+            if smcs.len() >= options.limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            let smc = latm_parse_stream_mux_config(mux_slice, mut bpos, options.limits)?
+            let sr = smc.asc.effective_sample_rate()
+            if sr == 0 || sr > options.limits.max_sample_rate {
+                if sr == 0 { fail .Malformed }
+                fail .LimitExceeded
+            }
+            let lay = latm_channel_layout(smc.asc.channel_configuration, smc.asc.ps_present)?
+            if lay.channels_checked() > options.limits.max_channels.to_u32() {
+                fail .LimitExceeded
+            }
+            cur_smc_idx = .Some(smcs.len().to_u32())
+            smcs.push(move smc)
+        }
+        let .Some(si) = cur_smc_idx else {
+            fail .Malformed
+        }
+        let smc_ref = smcs[si.to_u64()]
+        let n_sub = smc_ref.num_sub_frames.to_u64() + 1
+        let spf = smc_ref.asc.samples_per_frame()
+        let flt = smc_ref.frame_length_type
+        let fixed_len = smc_ref.fixed_frame_length.to_u64()
+        let other_present = smc_ref.other_data_present
+        let other_bits = smc_ref.other_data_len_bits.to_u64()
+
+        if !latm_options.strip_headers {
+            media.core.check_byte_limit(fl, options.limits.max_packet_bytes)?
+            // Validate subframe payload bounds while emitting one full LOAS packet.
+            for _ in 0u64..n_sub {
+                let plen = latm_read_payload_len(mux_slice, mut bpos, flt, fixed_len, total_bits)?
+                if plen > (total_bits - bpos.bit_offset) / 8 {
+                    fail .Truncated
+                }
+                bpos.bit_offset += plen * 8
+            }
+            if other_present {
+                if other_bits > total_bits - bpos.bit_offset {
+                    fail .Truncated
+                }
+                bpos.bit_offset += other_bits
+            }
+            if frames.len() >= options.limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            let dur_u64 = n_sub * spf.to_u64()
+            if cur_sample > LATM_MAX_I64_U64 || dur_u64 > std.u32.MAX.to_u64() {
+                fail .LimitExceeded
+            }
+            let pts = cur_sample.to_i64()
+            let is_kf = !use_same
+            if options.build_index {
+                seek_idx.push(SeekEntry {
+                    stream_index: 0
+                    pts
+                    dts: pts
+                    pos
+                    size: fl.to_u32()
+                    is_keyframe: is_kf
+                })?
+            }
+            frames.push(LatmFrameRef {
+                frame_pos: pos
+                frame_len: fl.to_u32()
+                smc_index: si
+                use_same_stream_mux: use_same
+                payload_bit_offset: 0
+                payload_byte_len: fl.to_u32()
+                pts
+                duration: dur_u64.to_u32()
+                is_keyframe: is_kf
+            })
+            if cur_sample > LATM_MAX_I64_U64 - dur_u64 {
+                fail .LimitExceeded
+            }
+            cur_sample += dur_u64
+        } else {
+            for sub_i in 0u64..n_sub {
+                let plen = latm_read_payload_len(mux_slice, mut bpos, flt, fixed_len, total_bits)?
+                if plen > (total_bits - bpos.bit_offset) / 8 {
+                    fail .Truncated
+                }
+                media.core.check_byte_limit(plen, options.limits.max_packet_bytes)?
+                if frames.len() >= options.limits.max_index_entries {
+                    fail .LimitExceeded
+                }
+                if cur_sample > LATM_MAX_I64_U64 {
+                    fail .LimitExceeded
+                }
+                let pts = cur_sample.to_i64()
+                let pbit = bpos.bit_offset.to_u32()
+                bpos.bit_offset += plen * 8
+                if options.build_index {
+                    seek_idx.push(SeekEntry {
+                        stream_index: 0
+                        pts
+                        dts: pts
+                        pos: pos + sub_i
+                        size: plen.to_u32()
+                        is_keyframe: true
+                    })?
+                }
+                frames.push(LatmFrameRef {
+                    frame_pos: pos
+                    frame_len: fl.to_u32()
+                    smc_index: si
+                    use_same_stream_mux: use_same
+                    payload_bit_offset: pbit
+                    payload_byte_len: plen.to_u32()
+                    pts
+                    duration: spf
+                    is_keyframe: true
+                })
+                if cur_sample > LATM_MAX_I64_U64 - spf.to_u64() {
+                    fail .LimitExceeded
+                }
+                cur_sample += spf.to_u64()
+            }
+            if other_present {
+                if other_bits > total_bits - bpos.bit_offset {
+                    fail .Truncated
+                }
+                bpos.bit_offset += other_bits
+            }
+        }
+        total_audio_bytes += fl
+        pos = mux_end
+    }
+
+    if smcs.is_empty() || frames.is_empty() {
+        fail .Truncated
+    }
+    let first_asc = smcs[0].asc
+    let eff_sr = first_asc.effective_sample_rate()
+    let layout = latm_channel_layout(first_asc.channel_configuration, first_asc.ps_present)?
+    let (codec_id, profile_name) = latm_codec_for_asc(first_asc)
+    let tb = media.core.Rational { num: 1, den: eff_sr.to_i64() }
+    let avg_br: Option<u64> = if cur_sample > 0 && total_audio_bytes <= std.u64.MAX / 8 {
+        let bits = total_audio_bytes * 8
+        let sr_u = eff_sr.to_u64()
+        if bits <= std.u64.MAX / sr_u {
+            .Some((bits * sr_u) / cur_sample)
+        } else {
+            .Some((bits / cur_sample) * sr_u)
+        }
+    } else {
+        .None
+    }
+    let sb = StreamBuilder.new(0, .Audio, codec_id)
+        .with_profile(profile_name)
+        .with_time_base(tb)
+        .with_default(true)
+        .with_extradata(first_asc.raw.clone())
+        .with_duration(cur_sample.to_i64())
+        .with_audio(media.core.AudioParams {
+            sample_rate: eff_sr
+            layout
+            frame_size: first_asc.samples_per_frame()
+        })
+    let sb2 = match avg_br {
+        .Some(br) => sb.with_bit_rate(br)
+        .None => move sb
+    }
+    let stream = sb2.finish_checked(options.limits)?
+
+    let meta = Info.new(.Latm, "loas", "audio/mp4")
+    meta.seekable = options.build_index
+    meta.bit_rate = avg_br
+    meta.duration_us = try {
+        .Some(media.core.rescale_ts(cur_sample.to_i64(), tb, TIME_BASE_US, .NearHalfUp)?)
+    } catch {
+        media.core.Error.LimitExceeded | media.core.Error.InvalidArgument
+        | media.core.Error.Eof | media.core.Error.Again | media.core.Error.Truncated
+        | media.core.Error.Malformed | media.core.Error.Unsupported | media.core.Error.ChecksumMismatch
+        | media.core.Error.BufferTooSmall | media.core.Error.NotFound | media.core.Error.Io
+        | media.core.Error.Canceled => .None
+    }
+    meta.streams.push(move stream)
+
+    LatmDemuxer {
+        options: options.clone()
+        latm_options
+        data: move owned
+        meta: move meta
+        smcs: move smcs
+        frames: move frames
+        seek_idx: move seek_idx
+        cursor: 0
+    }
+}
+
+impl MemoryDemuxer for LatmDemuxer {
+    fn from_bytes(data: [u8], options: DemuxOptions) -> LatmDemuxer fails { media.core.Error } {
+        LatmDemuxer.from_bytes_with_options(data, options, LatmOptions.default())?
+    }
+}
+
+impl Demuxer for LatmDemuxer {
+    fn info(d: LatmDemuxer) -> view Info { d.meta }
+
+    fn read_packet(mut d: LatmDemuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+        if d.cursor >= d.frames.len() {
+            return .None
+        }
+        let fr = d.frames[d.cursor]
+        let plen = fr.payload_byte_len.to_u64()
+        media.core.check_byte_limit(plen, d.options.limits.max_packet_bytes)?
+        let payload = if !d.latm_options.strip_headers {
+            if fr.frame_pos > d.data.len() || plen > d.data.len() - fr.frame_pos {
+                fail .Truncated
+            }
+            let v = Vec.with_capacity_u8(plen)
+            v.push_bytes(d.data[fr.frame_pos..(fr.frame_pos + plen)])
+            move v
+        } else {
+            let mux_start = fr.frame_pos + LATM_SYNC_HEADER_LEN
+            let start_bit = mux_start * 8 + fr.payload_bit_offset.to_u64()
+            if start_bit + plen * 8 > d.data.len() * 8 {
+                fail .Truncated
+            }
+            latm_extract_bytes_unaligned(d.data, start_bit, plen)
+        }
+        d.cursor += 1
+        .Some(media.core.Packet {
+            stream_index: 0
+            timing: media.core.Timestamp {
+                pts: .Some(fr.pts)
+                dts: .Some(fr.pts)
+                duration: .Some(fr.duration.to_i64())
+                time_base: d.meta.streams[0].time_base
+            }
+            pos: .Some(fr.frame_pos)
+            keyframe: fr.is_keyframe
+            data: move payload
+            side_data: []
+        })
+    }
+
+    fn seek(mut d: LatmDemuxer, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error } {
+        if !d.meta.seekable {
+            fail .Unsupported
+        }
+        if stream_index is .Some(si) && si != 0 {
+            fail .InvalidArgument
+        }
+        if flags.byte_offset {
+            if timestamp < 0 { fail .InvalidArgument }
+            let target_pos = timestamp.to_u64()
+            let best = latm_find_frame_by_pos(d.frames, target_pos, flags)
+            let .Some(idx) = best else { fail .NotFound }
+            d.cursor = idx
+            return
+        }
+        let tb = d.meta.streams[0].time_base
+        let target: i64 = match stream_index {
+            .Some(_) => timestamp
+            .None => {
+                if !tb.is_positive() { fail .InvalidArgument }
+                if flags.exact {
+                    let lo = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, .Down)?
+                    let hi = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, .Up)?
+                    if lo != hi { fail .NotFound }
+                    lo
+                } else {
+                    let rounding: media.core.Rounding = if flags.backward { .Down } else { .Up }
+                    media.core.rescale_ts(timestamp, TIME_BASE_US, tb, rounding)?
+                }
+            }
+        }
+        let .Some(entry) = d.seek_idx.find_by_pts(0, target, flags)? else {
+            fail .NotFound
+        }
+        let found: Option<u64> = for i in 0u64..d.frames.len() {
+            if d.frames[i].pts == entry.pts && (flags.any_frame || d.frames[i].is_keyframe) {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let .Some(idx) = found else { fail .NotFound }
+        d.cursor = idx
+    }
+}
+
+/// Pure, in-memory LOAS/LATM muxer implementing `MemoryMuxer` and `Muxer`.
+pub struct LatmMuxer {
+    priv options: MuxOptions
+    priv latm_options: LatmOptions
+    priv state: u8 = LATM_MUX_INIT
+    priv asc_bytes: Vec<u8>
+    priv asc_bit_len: u32 = 0
+    priv frame_count: u64 = 0
+    priv out_buf: std.bytes.Bytes
+}
+
+/// Creates a new `LatmMuxer` with default options.
+pub fn LatmMuxer.new() -> LatmMuxer {
+    LatmMuxer {
+        options: MuxOptions.default()
+        latm_options: LatmOptions.default()
+        asc_bytes: []
+        out_buf: std.bytes.Bytes.new()
+    }
+}
+
+/// Creates a new `LatmMuxer` with explicit `MuxOptions` and `LatmOptions`.
+pub fn LatmMuxer.from_options_with_latm(options: MuxOptions, latm_options: LatmOptions) -> LatmMuxer {
+    LatmMuxer {
+        options: options.clone()
+        latm_options
+        asc_bytes: []
+        out_buf: std.bytes.Bytes.new()
+    }
+}
+
+impl MemoryMuxer for LatmMuxer {
+    fn from_options(options: MuxOptions) -> LatmMuxer fails { media.core.Error } {
+        LatmMuxer.from_options_with_latm(options, LatmOptions.default())
+    }
+
+    fn as_bytes(m: LatmMuxer) -> [u8] {
+        m.out_buf.view_of()
+    }
+
+    fn into_bytes(move m: LatmMuxer) -> Vec<u8> {
+        std.bytes.Bytes.into_vec(move m.out_buf)
+    }
+}
+
+impl Muxer for LatmMuxer {
+    fn write_header(mut m: LatmMuxer, info: Info) fails { media.core.Error } {
+        if m.state != LATM_MUX_INIT {
+            fail .InvalidArgument
+        }
+        validate_info(info, m.options.limits)?
+        latm_check_side_data_all(info, m.options)?
+        if info.streams.len() != 1 {
+            fail .Unsupported
+        }
+        let s = info.streams[0]
+        if !(s.kind is .Audio) {
+            fail .Unsupported
+        }
+        if !(s.codec is .Aac | .HeAac | .HeAacV2 | .XheAac) {
+            fail .Unsupported
+        }
+        let ap = match s.params {
+            .Audio(a) => a
+            _ => media.core.AudioParams {}
+        }
+        let ch = ap.layout.channels_checked()
+        if ch > m.options.limits.max_channels.to_u32() {
+            fail .LimitExceeded
+        }
+        if ap.sample_rate > m.options.limits.max_sample_rate {
+            fail .LimitExceeded
+        }
+        let (asc_raw, asc_bits) = if !s.extradata.is_empty() {
+            let bpos = media.bitstream.BitPos.new()
+            let parsed = latm_parse_asc(s.extradata, mut bpos, .None)?
+            if parsed.effective_sample_rate() > m.options.limits.max_sample_rate {
+                fail .LimitExceeded
+            }
+            let pl = latm_channel_layout(parsed.channel_configuration, parsed.ps_present)?
+            if pl.channels_checked() > m.options.limits.max_channels.to_u32() {
+                fail .LimitExceeded
+            }
+            (move parsed.raw, parsed.bit_len)
+        } else {
+            if ap.sample_rate == 0 {
+                fail .InvalidArgument
+            }
+            let ch_cfg: u8 = match ch {
+                0 => 0
+                1 => 1
+                2 => 2
+                3 => 3
+                4 => 4
+                5 => 5
+                6 => 6
+                7 => 11
+                8 => 7
+                _ => fail .Unsupported
+            }
+            latm_build_asc(2, ap.sample_rate, ch_cfg)?
+        }
+        m.asc_bytes = move asc_raw
+        m.asc_bit_len = asc_bits
+        m.frame_count = 0
+        m.out_buf.clear()
+        m.state = LATM_MUX_STARTED
+    }
+
+    fn write_packet(mut m: LatmMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if m.state != LATM_MUX_STARTED {
+            fail .InvalidArgument
+        }
+        validate_packet(packet, 1, m.options.limits)?
+        latm_check_side_data_slice(packet.side_data, m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        if packet.data.is_empty() {
+            fail .InvalidArgument
+        }
+        let lim = m.options.limits.max_output_bytes
+        if !m.latm_options.always_wrap && !m.latm_options.strip_headers && packet.data.len() >= LATM_SYNC_HEADER_LEN {
+            let hdr_opt: Option<LatmSyncHeader> = try {
+                .Some(latm_parse_sync_header(packet.data)?)
+            } catch {
+                media.core.Error.Malformed | media.core.Error.Truncated
+                | media.core.Error.Eof | media.core.Error.Again | media.core.Error.Unsupported
+                | media.core.Error.ChecksumMismatch | media.core.Error.InvalidArgument
+                | media.core.Error.LimitExceeded | media.core.Error.BufferTooSmall
+                | media.core.Error.NotFound | media.core.Error.Io | media.core.Error.Canceled => .None
+            }
+            if hdr_opt is .Some(h) && h.total_len() == packet.data.len() && h.mux_length > 0 {
+                if packet.data.len() > lim || m.out_buf.len() > lim - packet.data.len() {
+                    fail .LimitExceeded
+                }
+                m.out_buf.push_bytes(packet.data)
+                m.frame_count += 1
+                return
+            }
+        }
+        let emit_smc = m.frame_count == 0
+            || (m.latm_options.smc_interval > 0 && (m.frame_count % m.latm_options.smc_interval.to_u64()) == 0)
+        let bw = media.bitstream.BitWriter.new()
+        if emit_smc {
+            bw.write_bits_be(0, 1)? // useSameStreamMux = 0
+            bw.write_bits_be(0, 1)? // audioMuxVersion = 0
+            bw.write_bits_be(1, 1)? // allStreamsSameTimeFraming = 1
+            bw.write_bits_be(0, 6)? // numSubFrames = 0
+            bw.write_bits_be(0, 4)? // numProgram = 0
+            bw.write_bits_be(0, 3)? // numLayer = 0
+            latm_write_bits_from_bytes(mut bw, m.asc_bytes, m.asc_bit_len.to_u64())?
+            bw.write_bits_be(0, 3)?    // frameLengthType = 0
+            bw.write_bits_be(0xFF, 8)? // latmBufferFullness = 0xFF (VBR)
+            bw.write_bits_be(0, 1)?    // otherDataPresent = 0
+            bw.write_bits_be(0, 1)?    // crcCheckPresent = 0
+        } else {
+            bw.write_bits_be(1, 1)? // useSameStreamMux = 1
+        }
+        // PayloadLengthInfo (255-terminated byte length)
+        let rem = packet.data.len()
+        if rem > LATM_MAX_MUX_LEN {
+            fail .LimitExceeded
+        }
+        while rem >= 255 {
+            bw.write_bits_be(255, 8)?
+            rem -= 255
+        }
+        bw.write_bits_be(rem, 8)?
+        for i in 0u64..packet.data.len() {
+            bw.write_bits_be(packet.data[i].to_u64(), 8)?
+        }
+        bw.align_zero()
+        let mux_bytes = bw.into_bytes()
+        if mux_bytes.len() > LATM_MAX_MUX_LEN {
+            fail .LimitExceeded
+        }
+        let need = LATM_SYNC_HEADER_LEN + mux_bytes.len()
+        if need > lim || m.out_buf.len() > lim - need {
+            fail .LimitExceeded
+        }
+        let ml = mux_bytes.len().to_u32()
+        m.out_buf.push_byte(((LATM_SYNCWORD.to_u32() >> 3) & 0xFF).to_u8())
+        m.out_buf.push_byte((((LATM_SYNCWORD.to_u32() & 0x07) << 5) | ((ml >> 8) & 0x1F)).to_u8())
+        m.out_buf.push_byte((ml & 0xFF).to_u8())
+        m.out_buf.push_bytes(mux_bytes)
+        m.frame_count += 1
+    }
+
+    fn flush(mut m: LatmMuxer) fails { media.core.Error } {
+        if m.state == LATM_MUX_INIT {
+            fail .InvalidArgument
+        }
+    }
+
+    fn write_trailer(mut m: LatmMuxer) fails { media.core.Error } {
+        if m.state != LATM_MUX_STARTED {
+            fail .InvalidArgument
+        }
+        if m.out_buf.len() > m.options.limits.max_output_bytes {
+            fail .LimitExceeded
+        }
+        m.state = LATM_MUX_FINISHED
+    }
+}
+
+// --- Internal LATM bit & validation helpers ---
+
+priv fn latm_read_bits_lim(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    count: u8,
+    limit_bit: u64,
+) -> u64 fails { media.core.Error } {
+    let want = count.to_u64()
+    if pos.bit_offset > limit_bit || limit_bit - pos.bit_offset < want {
+        fail .Truncated
+    }
+    media.bitstream.read_bits_be(data, mut pos, count)?
+}
+
+priv fn latm_read_aot(data: [u8], mut pos: media.bitstream.BitPos, limit_bit: u64) -> u8 fails { media.core.Error } {
+    let aot = latm_read_bits_lim(data, mut pos, 5, limit_bit)?
+    if aot == 31 {
+        let ext = latm_read_bits_lim(data, mut pos, 6, limit_bit)?
+        (32 + ext).to_u8()
+    } else {
+        aot.to_u8()
+    }
+}
+
+priv fn latm_read_sample_rate(data: [u8], mut pos: media.bitstream.BitPos, limit_bit: u64) -> (u8, u32) fails { media.core.Error } {
+    let sfi = latm_read_bits_lim(data, mut pos, 4, limit_bit)?.to_u8()
+    if sfi == 15 {
+        let sr = latm_read_bits_lim(data, mut pos, 24, limit_bit)?.to_u32()
+        if sr == 0 { fail .Malformed }
+        (sfi, sr)
+    } else if sfi <= 12 {
+        (sfi, LATM_SAMPLE_RATES[sfi.to_u64()])
+    } else {
+        fail .Malformed
+    }
+}
+
+priv fn latm_get_value(data: [u8], mut pos: media.bitstream.BitPos, limit_bit: u64) -> u32 fails { media.core.Error } {
+    let n_bytes = latm_read_bits_lim(data, mut pos, 2, limit_bit)? + 1
+    let val: u32 = 0
+    for _ in 0u64..n_bytes {
+        let b = latm_read_bits_lim(data, mut pos, 8, limit_bit)?.to_u32()
+        val = (val << 8) | b
+    }
+    val
+}
+
+priv fn latm_skip_pce(data: [u8], mut pos: media.bitstream.BitPos, limit_bit: u64) fails { media.core.Error } {
+    let _ = latm_read_bits_lim(data, mut pos, 4, limit_bit)? // element_instance_tag
+    let _ = latm_read_bits_lim(data, mut pos, 2, limit_bit)? // object_type
+    let _ = latm_read_bits_lim(data, mut pos, 4, limit_bit)? // sampling_frequency_index
+    let num_front = latm_read_bits_lim(data, mut pos, 4, limit_bit)?
+    let num_side = latm_read_bits_lim(data, mut pos, 4, limit_bit)?
+    let num_back = latm_read_bits_lim(data, mut pos, 4, limit_bit)?
+    let num_lfe = latm_read_bits_lim(data, mut pos, 2, limit_bit)?
+    let num_assoc = latm_read_bits_lim(data, mut pos, 3, limit_bit)?
+    let num_valid_cc = latm_read_bits_lim(data, mut pos, 4, limit_bit)?
+    if latm_read_bits_lim(data, mut pos, 1, limit_bit)? != 0 {
+        let _ = latm_read_bits_lim(data, mut pos, 4, limit_bit)?
+    }
+    if latm_read_bits_lim(data, mut pos, 1, limit_bit)? != 0 {
+        let _ = latm_read_bits_lim(data, mut pos, 4, limit_bit)?
+    }
+    if latm_read_bits_lim(data, mut pos, 1, limit_bit)? != 0 {
+        let _ = latm_read_bits_lim(data, mut pos, 3, limit_bit)?
+    }
+    let skip_bits = (num_front + num_side + num_back + num_valid_cc) * 5 + (num_lfe + num_assoc) * 4
+    if pos.bit_offset > limit_bit || limit_bit - pos.bit_offset < skip_bits { fail .Truncated }
+    pos.bit_offset += skip_bits
+    pos.align_byte()
+    let comment_bytes = latm_read_bits_lim(data, mut pos, 8, limit_bit)?
+    let cb = comment_bytes * 8
+    if pos.bit_offset > limit_bit || limit_bit - pos.bit_offset < cb { fail .Truncated }
+    pos.bit_offset += cb
+}
+
+priv fn latm_read_payload_len(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    flt: u8,
+    fixed_len: u64,
+    limit_bit: u64,
+) -> u64 fails { media.core.Error } {
+    if flt == 0 {
+        let acc: u64 = 0
+        loop {
+            let tmp = latm_read_bits_lim(data, mut pos, 8, limit_bit)?
+            acc += tmp
+            if acc > LATM_MAX_MUX_LEN { fail .Malformed }
+            if tmp != 255 { break }
+        }
+        acc
+    } else if flt == 1 {
+        fixed_len + 20
+    } else {
+        fail .Unsupported
+    }
+}
+
+priv fn latm_extract_bits_padded(data: [u8], start_bit: u64, bit_len: u64) -> Vec<u8> {
+    let n_bytes = (bit_len + 7) / 8
+    let out = Vec.with_capacity_u8(n_bytes)
+    for bi in 0u64..n_bytes {
+        let byte_val: u8 = 0
+        for k in 0u64..8 {
+            let rel = bi * 8 + k
+            if rel < bit_len {
+                let abs = start_bit + rel
+                let src_b = data[abs >> 3]
+                let shift = (7 - (abs & 7)).to_u8()
+                let bit = (src_b >> shift) & 1
+                byte_val |= bit << (7 - k).to_u8()
+            }
+        }
+        out.push(byte_val)
+    }
+    out
+}
+
+priv fn latm_extract_bytes_unaligned(data: [u8], start_bit: u64, n_bytes: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(n_bytes)
+    let byte_off = start_bit >> 3
+    let bit_off = (start_bit & 7).to_u8()
+    if bit_off == 0 {
+        if n_bytes > 0 {
+            out.push_bytes(data[byte_off..(byte_off + n_bytes)])
+        }
+        return out
+    }
+    let inv = 8 - bit_off
+    for i in 0u64..n_bytes {
+        let b0 = data[byte_off + i]
+        let b1 = data[byte_off + i + 1]
+        out.push((b0 << bit_off) | (b1 >> inv))
+    }
+    out
+}
+
+priv fn latm_write_bits_from_bytes(mut bw: media.bitstream.BitWriter, src: [u8], bit_len: u64) fails { media.core.Error } {
+    for i in 0u64..bit_len {
+        let b = src[i >> 3]
+        let shift = (7 - (i & 7)).to_u8()
+        bw.write_bits_be(((b >> shift) & 1).to_u64(), 1)?
+    }
+}
+
+priv fn latm_codec_for_asc(asc: LatmAudioSpecificConfig) -> (media.core.CodecId, str) {
+    if asc.ps_present || asc.audio_object_type == 29 {
+        (.HeAacV2, "HE-AACv2")
+    } else if asc.sbr_present || asc.audio_object_type == 5 {
+        (.HeAac, "HE-AAC")
+    } else if asc.audio_object_type == 42 {
+        (.XheAac, "xHE-AAC")
+    } else if asc.audio_object_type == 1 {
+        (.Aac, "Main")
+    } else if asc.audio_object_type == 2 {
+        (.Aac, "LC")
+    } else if asc.audio_object_type == 3 {
+        (.Aac, "SSR")
+    } else if asc.audio_object_type == 4 {
+        (.Aac, "LTP")
+    } else if asc.audio_object_type == 23 {
+        (.Aac, "LD")
+    } else if asc.audio_object_type == 39 {
+        (.Aac, "ELD")
+    } else {
+        (.Aac, "")
+    }
+}
+
+priv fn latm_find_frame_by_pos(frames: [LatmFrameRef], target_pos: u64, flags: SeekFlags) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0u64..frames.len() {
+        let f = frames[i]
+        if !flags.any_frame && !f.is_keyframe { continue }
+        let ok = if flags.exact {
+            f.frame_pos == target_pos
+        } else if flags.backward {
+            f.frame_pos <= target_pos
+        } else {
+            f.frame_pos >= target_pos
+        }
+        if !ok { continue }
+        best = match best {
+            .None => .Some(i)
+            .Some(bi) => {
+                if flags.backward && f.frame_pos > frames[bi].frame_pos {
+                    .Some(i)
+                } else {
+                    .Some(bi)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn latm_check_side_data_slice(items: [media.core.SideData], limits: media.core.Limits) fails { media.core.Error } {
+    let max_items = if limits.max_side_data_items < MAX_SIDE_DATA_ITEMS {
+        limits.max_side_data_items
+    } else {
+        MAX_SIDE_DATA_ITEMS
+    }
+    if items.len() > max_items { fail .LimitExceeded }
+    let total: u64 = 0
+    for i in 0u64..items.len() {
+        let tlen = items[i].tag.len()
+        let dlen = items[i].data.len()
+        if tlen > limits.max_side_data_bytes || total > limits.max_side_data_bytes - tlen { fail .LimitExceeded }
+        total += tlen
+        if dlen > limits.max_side_data_bytes || total > limits.max_side_data_bytes - dlen { fail .LimitExceeded }
+        total += dlen
+    }
+}
+
+priv fn latm_check_side_data_all(info: Info, options: MuxOptions) fails { media.core.Error } {
+    let limits = options.limits
+    let max_items = if limits.max_side_data_items < MAX_SIDE_DATA_ITEMS {
+        limits.max_side_data_items
+    } else {
+        MAX_SIDE_DATA_ITEMS
+    }
+    let count: u64 = 0
+    let total: u64 = 0
+    for i in 0u64..info.side_data.len() {
+        if count >= max_items { fail .LimitExceeded }
+        count += 1
+        let tlen = info.side_data[i].tag.len()
+        let dlen = info.side_data[i].data.len()
+        if tlen > limits.max_side_data_bytes || total > limits.max_side_data_bytes - tlen { fail .LimitExceeded }
+        total += tlen
+        if dlen > limits.max_side_data_bytes || total > limits.max_side_data_bytes - dlen { fail .LimitExceeded }
+        total += dlen
+    }
+    if options.strict_side_data && !info.side_data.is_empty() {
+        fail .Unsupported
+    }
+    for si in 0u64..info.streams.len() {
+        let sd = info.streams[si].side_data
+        for j in 0u64..sd.len() {
+            if count >= max_items { fail .LimitExceeded }
+            count += 1
+            let tlen = sd[j].tag.len()
+            let dlen = sd[j].data.len()
+            if tlen > limits.max_side_data_bytes || total > limits.max_side_data_bytes - tlen { fail .LimitExceeded }
+            total += tlen
+            if dlen > limits.max_side_data_bytes || total > limits.max_side_data_bytes - dlen { fail .LimitExceeded }
+            total += dlen
+        }
+        if options.strict_side_data && !sd.is_empty() {
+            fail .Unsupported
+        }
+    }
+}

@@ -1,0 +1,683 @@
+/// SMPTE ST 377-1 / ST 378 / ST 390 MXF OP1a / OP1b / OPAtom demuxer (`caps: []`, zero `unsafe`).
+///
+/// Supports Run-In skipping (`<= 65,536` bytes), Header/Body/Footer Partition Packs,
+/// Primer Pack, Metadata Local Sets (Preface, Identification, ContentStorage,
+/// MaterialPackage/SourcePackage, Tracks, Sequence, SourceClip, TimecodeComponent,
+/// CDCI/RGBA/MPEG/Wave/AES3 descriptors, CICP color ULs, MDCV/CLLI dynamic HDR10 ULs),
+/// Index Table Segments (VBR & CBR), Random Index Pack (RIP), and both frame-wrapped
+/// and clip-wrapped essence extraction (including OPAtom video via VBR index and OPAtom
+/// PCM audio chunked by package edit rate).
+namespace media.container
+
+@derive(Copy, Eq, Show)
+priv struct MxfPacketRef {
+    pub stream_index: u32
+    pub offset: u64
+    pub len: u32
+    pub pos: u64
+    pub pts: i64
+    pub dts: i64
+    pub duration: i64
+    pub is_keyframe: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct MxfEssenceKlv {
+    pub klv_pos: u64
+    pub val_off: u64
+    pub val_len: u64
+    pub body_sid: u32
+    pub rel_body_off: u64
+    pub track_number: u32
+    pub item_type: u8
+}
+
+/// Pure, in-memory MXF demuxer implementing `MemoryDemuxer` and `Demuxer`.
+pub struct MxfDemuxer {
+    priv options: DemuxOptions
+    priv data: Vec<u8>
+    priv meta: Info
+    priv op: MxfOperationalPattern
+    priv partitions: Vec<MxfPartitionPack>
+    priv index_segments: Vec<MxfIndexSegment>
+    priv rip: Vec<MxfRipEntry>
+    priv packets: Vec<MxfPacketRef>
+    priv seek_idx: SeekTable
+    priv cursor: u64 = 0
+}
+
+/// Returns the classified MXF Operational Pattern.
+pub fn MxfDemuxer.operational_pattern(d: MxfDemuxer) -> MxfOperationalPattern { d.op }
+
+/// Borrows the parsed Partition Packs in file order.
+pub fn MxfDemuxer.partitions(d: MxfDemuxer) -> [MxfPartitionPack] { d.partitions }
+
+/// Borrows the parsed Index Table Segments.
+pub fn MxfDemuxer.index_segments(d: MxfDemuxer) -> [MxfIndexSegment] { d.index_segments }
+
+/// Borrows the parsed Random Index Pack entries (empty if absent).
+pub fn MxfDemuxer.rip(d: MxfDemuxer) -> [MxfRipEntry] { d.rip }
+
+/// Borrows the internal `SeekTable`.
+pub fn MxfDemuxer.seek_table(d: MxfDemuxer) -> view SeekTable { d.seek_idx }
+
+impl MemoryDemuxer for MxfDemuxer {
+    fn from_bytes(data: [u8], options: DemuxOptions) -> MxfDemuxer fails { media.core.Error } {
+        media.core.check_byte_limit(data.len(), options.limits.max_output_bytes)?
+        if data.is_empty() {
+            fail .Truncated
+        }
+        let limits = options.limits
+        let run_in = mxf_find_header_partition(data)?
+        let owned = Vec.with_capacity_u8(data.len())
+        owned.push_bytes(data)
+
+        let partitions: Vec<MxfPartitionPack> = []
+        let index_segments: Vec<MxfIndexSegment> = []
+        let total_index_entries: u64 = 0
+        let rip: Vec<MxfRipEntry> = []
+        let ess_klvs: Vec<MxfEssenceKlv> = []
+
+        let primer = MxfPrimer.new()
+        let store = mxf_meta_store_new()
+        let saw_header = false
+        let header_was_closed = false
+        let saw_footer = false
+        let saw_rip = false
+        let saw_primer_in_part = false
+        let in_header_meta_part = false
+        let replace_meta_in_footer = false
+        let cur_body_sid: u32 = 0
+        let cur_body_base: u64 = 0
+        let cur_body_off_base: u64 = 0
+        let waiting_body_start = false
+
+        let pos = run_in
+        let end = owned.len()
+        let klv_count: u64 = 0
+        let max_klvs = if limits.max_index_entries > std.u64.MAX / 4 - 4_096 {
+            std.u64.MAX
+        } else {
+            limits.max_index_entries * 4 + 4_096
+        }
+
+        while pos < end {
+            klv_count += 1
+            if klv_count > max_klvs { fail .LimitExceeded }
+            let kh = mxf_read_klv_header(owned, pos, end)?
+            let val_end = kh.value_offset + kh.value_len
+            let val = owned[kh.value_offset..val_end]
+
+            if mxf_classify_partition_key(kh.key) is .Some((pkind, pstatus)) {
+                if partitions.len() >= limits.max_index_entries { fail .LimitExceeded }
+                let pp = mxf_parse_partition_pack(pos - run_in, pkind, pstatus, val, limits)?
+                saw_primer_in_part = false
+                replace_meta_in_footer = false
+                match pkind {
+                    .Header => {
+                        if saw_header { fail .Malformed }
+                        saw_header = true
+                        header_was_closed = pstatus is .ClosedComplete | .ClosedIncomplete
+                        in_header_meta_part = true
+                    }
+                    .Body => {
+                        if !saw_header || saw_footer { fail .Malformed }
+                        in_header_meta_part = false
+                    }
+                    .Footer => {
+                        if !saw_header || saw_footer { fail .Malformed }
+                        saw_footer = true
+                        // Allow repeated header metadata in Footer Partition only if Header was open.
+                        if pp.header_byte_count > 0 && !header_was_closed {
+                            primer = MxfPrimer.new()
+                            store = mxf_meta_store_new()
+                            in_header_meta_part = true
+                            replace_meta_in_footer = true
+                        } else {
+                            in_header_meta_part = false
+                        }
+                    }
+                }
+                if pp.body_sid > 0 {
+                    cur_body_sid = pp.body_sid
+                    cur_body_off_base = pp.body_offset
+                    waiting_body_start = true
+                } else {
+                    cur_body_sid = 0
+                    waiting_body_start = false
+                }
+                partitions.push(move pp)
+                pos = val_end
+                continue
+            }
+
+            if mxf_is_fill_key(kh.key) {
+                pos = val_end
+                continue
+            }
+
+            if waiting_body_start {
+                if mxf_essence_item_type(kh.key).is_some() {
+                    cur_body_base = pos
+                    waiting_body_start = false
+                }
+            }
+
+            if mxf_is_primer_key(kh.key) {
+                if in_header_meta_part {
+                    if saw_primer_in_part { fail .Malformed }
+                    saw_primer_in_part = true
+                    primer = mxf_parse_primer(val, limits)?
+                }
+            } else if mxf_is_metadata_set_key(kh.key) {
+                if in_header_meta_part {
+                    mxf_parse_metadata_set(kh.key.bytes[14], val, primer, mut store, options)?
+                }
+            } else if mxf_is_index_segment_key(kh.key) {
+                if index_segments.len() >= limits.max_index_entries { fail .LimitExceeded }
+                let seg_lim = limits.clone()
+                seg_lim.max_index_entries = limits.max_index_entries - total_index_entries
+                let seg = mxf_parse_index_segment(val, seg_lim)?
+                total_index_entries += seg.index_entries.len()
+                index_segments.push(move seg)
+            } else if mxf_is_rip_key(kh.key) {
+                if saw_rip { fail .Malformed }
+                saw_rip = true
+                rip = mxf_parse_rip(val, limits)?
+            } else if mxf_essence_item_type(kh.key) is .Some(it) {
+                let max_ess = if limits.max_index_entries > std.u64.MAX / 4 - 64 {
+                    std.u64.MAX
+                } else {
+                    limits.max_index_entries * 4 + 64
+                }
+                if ess_klvs.len() >= max_ess { fail .LimitExceeded }
+                let rel_off = if cur_body_sid > 0 && pos >= cur_body_base {
+                    mxf_add_u64(cur_body_off_base, pos - cur_body_base)?
+                } else {
+                    pos - run_in
+                }
+                ess_klvs.push(MxfEssenceKlv {
+                    klv_pos: pos
+                    val_off: kh.value_offset
+                    val_len: kh.value_len
+                    body_sid: if cur_body_sid > 0 { cur_body_sid } else { 1 }
+                    rel_body_off: rel_off
+                    track_number: mxf_track_number_from_key(kh.key)
+                    item_type: it
+                })
+            }
+            let _ = replace_meta_in_footer
+            pos = val_end
+        }
+
+        if !saw_header || partitions.is_empty() {
+            fail .Malformed
+        }
+        let hp = partitions[0]
+        if hp.header_byte_count > 0 && !store.has_preface {
+            fail .Truncated
+        }
+        if hp.footer_partition > 0 && (hp.footer_partition > end - run_in || !saw_footer) {
+            fail .Truncated
+        }
+        let op_ul = if store.operational_pattern != MXF_UL_ZERO {
+            store.operational_pattern
+        } else {
+            partitions[0].operational_pattern
+        }
+        let op = mxf_classify_op(op_ul)
+        let (resolved, tc_rate) = mxf_resolve_streams(mut store, op, options)?
+        let packets = mxf_build_packet_list(resolved, ess_klvs, index_segments, tc_rate, limits)?
+
+        let streams: Vec<media.core.StreamInfo> = Vec.with_capacity(resolved.len())
+        let max_dur_us: Option<i64> = .None
+        for i in 0u64..resolved.len() {
+            let rt = resolved[i]
+            let s = rt.stream.clone()
+            if rt.duration_units > 0 && rt.edit_rate.is_positive() {
+                let er_tb = media.core.Rational { num: rt.edit_rate.den, den: rt.edit_rate.num }
+                let dur_us_opt: Option<i64> = try {
+                    .Some(media.core.rescale_ts(rt.duration_units, er_tb, TIME_BASE_US, .NearHalfUp)?)
+                } catch {
+                    media.core.Error.LimitExceeded | media.core.Error.InvalidArgument
+                    | media.core.Error.Eof | media.core.Error.Again | media.core.Error.Truncated
+                    | media.core.Error.Malformed | media.core.Error.Unsupported | media.core.Error.ChecksumMismatch
+                    | media.core.Error.BufferTooSmall | media.core.Error.NotFound | media.core.Error.Io
+                    | media.core.Error.Canceled => .None
+                }
+                if dur_us_opt is .Some(du) {
+                    max_dur_us = match max_dur_us {
+                        .None => .Some(du)
+                        .Some(prev) => if du > prev { .Some(du) } else { .Some(prev) }
+                    }
+                }
+            }
+            streams.push(move s)
+        }
+
+        let meta = Info.new(.Mxf, "mxf", "application/mxf")
+        meta.seekable = options.build_index
+        meta.duration_us = max_dur_us
+        if max_dur_us is .Some(du) && du > 0 && owned.len() <= std.u64.MAX / 8_000_000 {
+            meta.bit_rate = .Some((owned.len() * 8_000_000) / du.to_u64())
+        }
+        meta.streams = move streams
+        meta.tags = move store.tags
+        meta.side_data = move store.side_data
+
+        let seek_cap_by_bytes = limits.max_packet_bytes / SEEK_ENTRY_ACCOUNTING_BYTES
+        let seek_cap = if seek_cap_by_bytes < limits.max_index_entries { seek_cap_by_bytes } else { limits.max_index_entries }
+        let seek_idx = SeekTable.with_max_entries(seek_cap)
+        if options.build_index {
+            for i in 0u64..packets.len() {
+                let pr = packets[i]
+                seek_idx.push(SeekEntry {
+                    stream_index: pr.stream_index
+                    pts: pr.pts
+                    dts: pr.dts
+                    pos: pr.pos
+                    size: pr.len
+                    is_keyframe: pr.is_keyframe
+                })?
+            }
+            seek_idx.sort()
+        }
+
+        MxfDemuxer {
+            options: options.clone()
+            data: move owned
+            meta: move meta
+            op
+            partitions: move partitions
+            index_segments: move index_segments
+            rip: move rip
+            packets: move packets
+            seek_idx: move seek_idx
+            cursor: 0
+        }
+    }
+}
+
+impl Demuxer for MxfDemuxer {
+    fn info(d: MxfDemuxer) -> view Info { d.meta }
+
+    fn read_packet(mut d: MxfDemuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+        if d.cursor >= d.packets.len() {
+            return .None
+        }
+        let pr = d.packets[d.cursor]
+        let plen = pr.len.to_u64()
+        media.core.check_byte_limit(plen, d.options.limits.max_packet_bytes)?
+        if pr.offset > d.data.len() || plen > d.data.len() - pr.offset {
+            fail .Truncated
+        }
+        let payload = Vec.with_capacity_u8(plen)
+        if plen > 0 {
+            payload.push_bytes(d.data[pr.offset..(pr.offset + plen)])
+        }
+        d.cursor += 1
+        let tb = d.meta.streams[pr.stream_index.to_u64()].time_base
+        .Some(media.core.Packet {
+            stream_index: pr.stream_index
+            timing: media.core.Timestamp {
+                pts: .Some(pr.pts)
+                dts: .Some(pr.dts)
+                duration: if pr.duration > 0 { .Some(pr.duration) } else { .None }
+                time_base: tb
+            }
+            pos: .Some(pr.pos)
+            keyframe: pr.is_keyframe
+            data: move payload
+            side_data: []
+        })
+    }
+
+    fn seek(mut d: MxfDemuxer, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error } {
+        if !d.meta.seekable {
+            fail .Unsupported
+        }
+        let n_streams = d.meta.streams.len().to_u32()
+        if stream_index is .Some(si) && si >= n_streams {
+            fail .InvalidArgument
+        }
+        if flags.byte_offset {
+            if timestamp < 0 { fail .InvalidArgument }
+            let target_pos = timestamp.to_u64()
+            let .Some(idx) = mxf_find_pkt_by_pos(d.packets, stream_index, target_pos, flags) else {
+                fail .NotFound
+            }
+            d.cursor = idx
+            return
+        }
+        let chosen_si: u32 = match stream_index {
+            .Some(si) => si
+            .None => {
+                if n_streams == 0 { fail .NotFound }
+                mxf_default_stream_index(d.meta.streams)
+            }
+        }
+        let tb = d.meta.streams[chosen_si.to_u64()].time_base
+        let target: i64 = match stream_index {
+            .Some(_) => timestamp
+            .None => {
+                if !tb.is_positive() { fail .InvalidArgument }
+                if flags.exact {
+                    let lo = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, .Down)?
+                    let hi = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, .Up)?
+                    if lo != hi { fail .NotFound }
+                    lo
+                } else {
+                    let rounding: media.core.Rounding = if flags.backward { .Down } else { .Up }
+                    media.core.rescale_ts(timestamp, TIME_BASE_US, tb, rounding)?
+                }
+            }
+        }
+        let .Some(entry) = d.seek_idx.find_by_pts(chosen_si, target, flags)? else {
+            fail .NotFound
+        }
+        let found: Option<u64> = for i in 0u64..d.packets.len() {
+            let p = d.packets[i]
+            if p.stream_index == entry.stream_index && p.pts == entry.pts && p.pos == entry.pos
+                && (flags.any_frame || p.is_keyframe) {
+                break .Some(i)
+            }
+        } else {
+            .None
+        }
+        let .Some(idx) = found else { fail .NotFound }
+        d.cursor = idx
+    }
+}
+
+// --- Internal packet builder ---
+
+priv fn mxf_find_resolved_for_klv(resolved: [MxfResolvedTrack], k: MxfEssenceKlv) -> Option<u64> {
+    for i in 0u64..resolved.len() {
+        if resolved[i].track_number == k.track_number
+            && (resolved[i].body_sid == 0 || resolved[i].body_sid == k.body_sid) {
+            return .Some(i)
+        }
+    }
+    // Single-track fallback when track_number is zeroed in metadata.
+    if resolved.len() == 1 && resolved[0].track_number == 0 {
+        let is_pic = k.item_type == 0x05 || k.item_type == 0x15
+        let is_snd = k.item_type == 0x06 || k.item_type == 0x16
+        let is_dat = k.item_type == 0x07 || k.item_type == 0x17
+        if (is_pic && resolved[0].kind == .Video)
+            || (is_snd && resolved[0].kind == .Audio)
+            || (is_dat && resolved[0].kind == .Data) {
+            return .Some(0)
+        }
+    }
+    .None
+}
+
+priv fn mxf_find_index_for_sid(segs: [MxfIndexSegment], body_sid: u32, index_sid: u32) -> Option<u64> {
+    for i in 0u64..segs.len() {
+        if index_sid > 0 && segs[i].index_sid == index_sid { return .Some(i) }
+    }
+    for i in 0u64..segs.len() {
+        if segs[i].body_sid == body_sid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mxf_build_packet_list(
+    resolved: [MxfResolvedTrack],
+    ess_klvs: [MxfEssenceKlv],
+    index_segments: [MxfIndexSegment],
+    tc_rate: Option<media.core.Rational>,
+    limits: media.core.Limits,
+) -> Vec<MxfPacketRef> fails { media.core.Error } {
+    let out: Vec<MxfPacketRef> = []
+    let n_tracks = resolved.len()
+    let counts: Vec<u64> = Vec.with_capacity(n_tracks)
+    let cursors: Vec<i64> = Vec.with_capacity(n_tracks)
+    for _ in 0u64..n_tracks {
+        counts.push(0)
+        cursors.push(0)
+    }
+    for i in 0u64..ess_klvs.len() {
+        let k = ess_klvs[i]
+        if k.item_type == 0x04 || k.item_type == 0x14 { continue } // system item
+        if mxf_find_resolved_for_klv(resolved, k) is .Some(ri) {
+            counts[ri] += 1
+        }
+    }
+
+    for i in 0u64..ess_klvs.len() {
+        let k = ess_klvs[i]
+        if k.item_type == 0x04 || k.item_type == 0x14 { continue }
+        let .Some(ri) = mxf_find_resolved_for_klv(resolved, k) else { continue }
+        let rt = resolved[ri]
+        let use_clip = rt.clip_wrapped && counts[ri] == 1
+        if use_clip {
+            mxf_slice_clip_wrapped(rt, k, index_segments, tc_rate, mut out, limits)?
+        } else {
+            media.core.check_byte_limit(k.val_len, limits.max_packet_bytes)?
+            if k.val_len > std.u32.MAX.to_u64() { fail .LimitExceeded }
+            if out.len() >= limits.max_index_entries { fail .LimitExceeded }
+            let dts = cursors[ri]
+            let dur: i64 = if rt.kind == .Audio {
+                let ba = rt.block_align.to_u64()
+                if ba > 0 { (k.val_len / ba).to_i64() } else { 1 }
+            } else {
+                1
+            }
+            let pts = dts
+            let is_kf = true
+            if rt.kind == .Video {
+                if mxf_find_index_for_sid(index_segments, rt.body_sid, rt.index_sid) is .Some(isi) {
+                    let seg = index_segments[isi]
+                    if seg.index_start_position >= 0 && dts >= seg.index_start_position {
+                        let frame_idx = (dts - seg.index_start_position).to_u64()
+                        if frame_idx < seg.index_entries.len() {
+                            let ie = seg.index_entries[frame_idx]
+                            let toff = ie.temporal_offset.to_i64()
+                            if (toff >= 0 && dts <= std.i64.MAX - toff) || (toff < 0 && dts >= std.i64.MIN - toff) {
+                                pts = dts + toff
+                            }
+                            if ie.flags != 0 {
+                                is_kf = ie.is_random_access() || ie.key_frame_offset == 0
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(MxfPacketRef {
+                stream_index: rt.stream_index
+                offset: k.val_off
+                len: k.val_len.to_u32()
+                pos: k.klv_pos
+                pts
+                dts
+                duration: dur
+                is_keyframe: is_kf
+            })
+            if dur > 0 && cursors[ri] <= std.i64.MAX - dur {
+                cursors[ri] += dur
+            }
+        }
+    }
+    out
+}
+
+priv fn mxf_slice_clip_wrapped(
+    rt: MxfResolvedTrack,
+    k: MxfEssenceKlv,
+    index_segments: [MxfIndexSegment],
+    tc_rate: Option<media.core.Rational>,
+    mut out: Vec<MxfPacketRef>,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    if rt.kind == .Audio {
+        let ba = rt.block_align.to_u64()
+        let sr: u64 = match rt.stream.params {
+            .Audio(ap) => if ap.sample_rate > 0 { ap.sample_rate.to_u64() } else { 48_000 }
+            _ => 48_000
+        }
+        let samples_per_chunk: u64 = match tc_rate {
+            .Some(tr) => {
+                if tr.is_positive() && (sr * tr.den.to_u64()) % tr.num.to_u64() == 0 {
+                    (sr * tr.den.to_u64()) / tr.num.to_u64()
+                } else {
+                    1_920
+                }
+            }
+            .None => 1_920
+        }
+        let chunk_bytes = if ba > 0 && samples_per_chunk > 0 {
+            if samples_per_chunk > limits.max_packet_bytes / ba {
+                let fitted = (limits.max_packet_bytes / ba) * ba
+                if fitted == 0 { fail .LimitExceeded }
+                fitted
+            } else {
+                samples_per_chunk * ba
+            }
+        } else {
+            limits.max_packet_bytes
+        }
+        let off: u64 = 0
+        let sample_pos: i64 = 0
+        while off < k.val_len {
+            if out.len() >= limits.max_index_entries { fail .LimitExceeded }
+            let rem = k.val_len - off
+            let take = if rem > chunk_bytes { chunk_bytes } else { rem }
+            media.core.check_byte_limit(take, limits.max_packet_bytes)?
+            if take > std.u32.MAX.to_u64() { fail .LimitExceeded }
+            let dur = if ba > 0 { (take / ba).to_i64() } else { 1 }
+            out.push(MxfPacketRef {
+                stream_index: rt.stream_index
+                offset: k.val_off + off
+                len: take.to_u32()
+                pos: k.val_off + off
+                pts: sample_pos
+                dts: sample_pos
+                duration: dur
+                is_keyframe: true
+            })
+            off += take
+            if dur > 0 {
+                if sample_pos > std.i64.MAX - dur { fail .LimitExceeded }
+                sample_pos += dur
+            }
+        }
+        return
+    }
+    // Video/data clip-wrapped: use VBR IndexTableSegment stream_offsets if available, else CBR.
+    if mxf_find_index_for_sid(index_segments, rt.body_sid, rt.index_sid) is .Some(isi) {
+        let seg = index_segments[isi]
+        if !seg.index_entries.is_empty() {
+            let n = seg.index_entries.len()
+            for j in 0u64..n {
+                let ie = seg.index_entries[j]
+                let start = ie.stream_offset
+                let next_off = if j + 1 < n { seg.index_entries[j + 1].stream_offset } else { k.val_len }
+                if start > k.val_len || next_off < start || next_off > k.val_len { fail .Malformed }
+                let take = next_off - start
+                media.core.check_byte_limit(take, limits.max_packet_bytes)?
+                if take > std.u32.MAX.to_u64() { fail .LimitExceeded }
+                if out.len() >= limits.max_index_entries { fail .LimitExceeded }
+                if seg.index_start_position < 0 || seg.index_start_position > std.i64.MAX - j.to_i64() { fail .LimitExceeded }
+                let dts = seg.index_start_position + j.to_i64()
+                let toff = ie.temporal_offset.to_i64()
+                let pts = if (toff >= 0 && dts <= std.i64.MAX - toff) || (toff < 0 && dts >= std.i64.MIN - toff) {
+                    dts + toff
+                } else {
+                    dts
+                }
+                let is_kf = ie.flags == 0 || ie.is_random_access() || ie.key_frame_offset == 0
+                out.push(MxfPacketRef {
+                    stream_index: rt.stream_index
+                    offset: k.val_off + start
+                    len: take.to_u32()
+                    pos: k.val_off + start
+                    pts
+                    dts
+                    duration: 1
+                    is_keyframe: is_kf
+                })
+            }
+            return
+        } else if seg.edit_unit_byte_count > 0 {
+            let step = seg.edit_unit_byte_count.to_u64()
+            let off: u64 = 0
+            let idx: i64 = seg.index_start_position
+            while off < k.val_len {
+                let rem = k.val_len - off
+                let take = if rem > step { step } else { rem }
+                media.core.check_byte_limit(take, limits.max_packet_bytes)?
+                if take > std.u32.MAX.to_u64() { fail .LimitExceeded }
+                if out.len() >= limits.max_index_entries { fail .LimitExceeded }
+                out.push(MxfPacketRef {
+                    stream_index: rt.stream_index
+                    offset: k.val_off + off
+                    len: take.to_u32()
+                    pos: k.val_off + off
+                    pts: idx
+                    dts: idx
+                    duration: 1
+                    is_keyframe: true
+                })
+                off += take
+                if idx == std.i64.MAX { fail .LimitExceeded }
+                idx += 1
+            }
+            return
+        }
+    }
+    // Single unindexed clip packet.
+    media.core.check_byte_limit(k.val_len, limits.max_packet_bytes)?
+    if k.val_len > std.u32.MAX.to_u64() { fail .LimitExceeded }
+    if out.len() >= limits.max_index_entries { fail .LimitExceeded }
+    out.push(MxfPacketRef {
+        stream_index: rt.stream_index
+        offset: k.val_off
+        len: k.val_len.to_u32()
+        pos: k.klv_pos
+        pts: 0
+        dts: 0
+        duration: 1
+        is_keyframe: true
+    })
+}
+
+priv fn mxf_default_stream_index(streams: [media.core.StreamInfo]) -> u32 {
+    for i in 0u64..streams.len() {
+        if streams[i].kind == .Video { return streams[i].index }
+    }
+    0
+}
+
+priv fn mxf_find_pkt_by_pos(
+    packets: [MxfPacketRef],
+    stream_index: Option<u32>,
+    target_pos: u64,
+    flags: SeekFlags,
+) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0u64..packets.len() {
+        let p = packets[i]
+        if stream_index is .Some(si) && p.stream_index != si { continue }
+        if !flags.any_frame && !p.is_keyframe { continue }
+        let ok = if flags.exact {
+            p.pos == target_pos
+        } else if flags.backward {
+            p.pos <= target_pos
+        } else {
+            p.pos >= target_pos
+        }
+        if !ok { continue }
+        best = match best {
+            .None => .Some(i)
+            .Some(bi) => {
+                if flags.backward {
+                    if p.pos > packets[bi].pos { .Some(i) } else { .Some(bi) }
+                } else {
+                    if p.pos < packets[bi].pos { .Some(i) } else { .Some(bi) }
+                }
+            }
+        }
+    }
+    best
+}
