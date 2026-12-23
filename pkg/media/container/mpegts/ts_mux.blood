@@ -1,0 +1,697 @@
+/// MPEG-2 Transport Stream (188-byte) and BDAV M2TS (192-byte) muxer
+/// (ISO/IEC 13818-1, BDAV, Dolby Vision in MPEG-TS).
+namespace media.container
+
+priv struct TsMuxStream {
+    pub pid: u16
+    pub stream_id: u8
+    pub stream_type: u8
+    pub is_video: bool
+    pub time_base: media.core.Rational
+    pub cc: u8 = 0
+    pub descriptors: Vec<u8>
+}
+
+/// In-memory MPEG-TS (188-byte) and BDAV M2TS (192-byte) muxer implementing
+/// `MemoryMuxer` and `Muxer`.
+pub struct MpegTsMuxer {
+    priv options: MuxOptions
+    priv config: MpegTsMuxConfig
+    priv out: std.bytes.Bytes
+    priv header_written: bool = false
+    priv finalized: bool = false
+    priv pmt_pid: u16 = 0x1000
+    priv pcr_pid: u16 = MPEGTS_PID_NULL
+    priv is_m2ts: bool = false
+    priv is_hdmv: bool = false
+    priv streams: Vec<TsMuxStream>
+    priv pat_cc: u8 = 0
+    priv pmt_cc: u8 = 0
+    priv total_packets: u64 = 0
+    priv packets_since_pat: u64 = 0
+    priv packets_since_pcr: u64 = 0
+    priv pcr_emitted: bool = false
+    priv last_pcr_ticks: u64 = 0
+    priv arrival_ticks: u64 = 0
+}
+
+/// Creates a muxer with explicit `MpegTsMuxConfig` (e.g. `MpegTsMuxConfig.m2ts()`).
+pub fn MpegTsMuxer.with_config(options: MuxOptions, config: MpegTsMuxConfig) -> MpegTsMuxer fails { media.core.Error } {
+    if config.copy_permission > 3 {
+        fail .InvalidArgument
+    }
+    if config.program_number == 0 {
+        fail .InvalidArgument
+    }
+    if config.pmt_pid == MPEGTS_PID_PAT || config.pmt_pid >= MPEGTS_PID_NULL {
+        fail .InvalidArgument
+    }
+    MpegTsMuxer {
+        options: options.clone()
+        config
+        out: std.bytes.Bytes.new()
+        pmt_pid: config.pmt_pid
+        is_m2ts: config.format is .M2ts192
+        streams: []
+    }
+}
+
+/// Number of transport packets emitted so far.
+pub fn MpegTsMuxer.packet_count(m: MpegTsMuxer) -> u64 { m.total_packets }
+
+/// Effective PMT PID chosen by `write_header`.
+pub fn MpegTsMuxer.pmt_pid(m: MpegTsMuxer) -> u16 { m.pmt_pid }
+
+/// Effective PCR PID chosen by `write_header`.
+pub fn MpegTsMuxer.pcr_pid(m: MpegTsMuxer) -> u16 { m.pcr_pid }
+
+impl MemoryMuxer for MpegTsMuxer {
+    fn from_options(options: MuxOptions) -> MpegTsMuxer fails { media.core.Error } {
+        MpegTsMuxer.with_config(options, MpegTsMuxConfig.default())?
+    }
+
+    fn as_bytes(m: MpegTsMuxer) -> [u8] { m.out }
+
+    fn into_bytes(move m: MpegTsMuxer) -> Vec<u8> { std.bytes.Bytes.into_vec(move m.out) }
+}
+
+impl Muxer for MpegTsMuxer {
+    fn write_header(mut m: MpegTsMuxer, info: Info) fails { media.core.Error } {
+        if m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_info(info, m.options.limits)?
+        if m.options.strict_side_data && !info.side_data.is_empty() {
+            fail .Unsupported
+        }
+        let is_m2ts = m.is_m2ts || (info.format is .M2ts)
+        let is_hdmv = is_m2ts
+            || (find_tag(info.tags, "registration") is .Some(rv) && rv == "HDMV")
+
+        let used_pids = ts_bitset_new()
+        let req_pids = ts_bitset_new()
+        for reserved in 0..0x0020 {
+            let _ = ts_bitset_insert(mut used_pids, reserved.to_u16())
+            let _ = ts_bitset_insert(mut req_pids, reserved.to_u16())
+        }
+        let _ = ts_bitset_insert(mut used_pids, MPEGTS_PID_NULL)
+        let _ = ts_bitset_insert(mut req_pids, MPEGTS_PID_NULL)
+        for i in 0..info.streams.len() {
+            let sid = info.streams[i].id
+            if sid >= 0x0020 && sid < MPEGTS_PID_NULL.to_i64() {
+                let _ = ts_bitset_insert(mut req_pids, sid.to_u16())
+            }
+        }
+
+        // Reserve PMT PID, scanning cleanly to an unrequested free slot if any stream asks for it.
+        let pmt_cand = m.config.pmt_pid
+        let pmt_pid = if ts_bitset_insert(mut req_pids, pmt_cand) {
+            pmt_cand
+        } else {
+            let alt: u16 = if pmt_cand == 0x1000 { 0x0100 } else { 0x1000 }
+            ts_alloc_free_pid(mut req_pids, mut alt) ?? pmt_cand
+        }
+        let _ = ts_bitset_insert(mut used_pids, pmt_pid)
+
+        // Assign ES PIDs (preserving valid caller stream.id such as 0x1011 BL / 0x1015 EL).
+        let assigned_pids: Vec<u16> = Vec.with_capacity(info.streams.len())
+        let next_pid: u16 = if m.config.first_es_pid >= 0x0020 && m.config.first_es_pid < MPEGTS_PID_NULL {
+            m.config.first_es_pid
+        } else {
+            0x0100
+        }
+        for i in 0..info.streams.len() {
+            let req = info.streams[i].id
+            let chosen: Option<u16> = if req >= 0x0020 && req < MPEGTS_PID_NULL.to_i64() {
+                let cand = req.to_u16()
+                if ts_bitset_insert(mut used_pids, cand) {
+                    .Some(cand)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            match chosen {
+                .Some(pid) => assigned_pids.push(pid)
+                .None => {
+                    let pid = ts_alloc_free_pid(mut used_pids, mut next_pid)?
+                    assigned_pids.push(pid)
+                }
+            }
+        }
+
+        let first_video_pid: Option<u16> = .None
+        let prog_has_dovi = false
+        let prog_has_bl = false
+        for i in 0..info.streams.len() {
+            if info.streams[i].kind is .Video && first_video_pid.is_none() {
+                first_video_pid = .Some(assigned_pids[i])
+            }
+            if assigned_pids[i] == MPEGTS_PID_BDAV_VIDEO_BL {
+                prog_has_bl = true
+            }
+            if find_side_data(info.streams[i].side_data, .DolbyVisionConfig).is_some() {
+                prog_has_dovi = true
+            }
+        }
+
+        let next_video_id: u8 = 0xE0
+        let next_audio_id: u8 = 0xC0
+        let mux_streams: Vec<TsMuxStream> = Vec.with_capacity(info.streams.len())
+        let pkt_fmt: MpegTsPacketFormat = if is_m2ts { .M2ts192 } else { .Ts188 }
+        for i in 0..info.streams.len() {
+            let s = info.streams[i]
+            let pid = assigned_pids[i]
+            if s.params is .Audio(ap) {
+                let ch = ap.layout.channels_checked()
+                if ch > m.options.limits.max_channels.to_u32() {
+                    fail .LimitExceeded
+                }
+            }
+            let latm = find_tag(s.tags, "aac_framing") is .Some(v) && v == "latm"
+            let stream_type = mpegts_stream_type_for_codec(s.codec, latm, pkt_fmt)?
+            let is_video = s.kind is .Video
+            let pes_id: u8 = if is_video {
+                if s.codec is .Vc1 {
+                    MPEGTS_PES_EXTENDED
+                } else {
+                    let id = next_video_id
+                    if next_video_id < 0xEF { next_video_id += 1 }
+                    id
+                }
+            } else if s.codec is .Mp1 | .Mp2 | .Mp3 | .Aac | .HeAac | .HeAacV2 {
+                let id = next_audio_id
+                if next_audio_id < 0xDF { next_audio_id += 1 }
+                id
+            } else {
+                MPEGTS_PES_PRIVATE_1
+            }
+            let descs = ts_encode_stream_descriptors(
+                s,
+                pid,
+                first_video_pid,
+                is_m2ts,
+                is_hdmv || prog_has_dovi,
+                m.options.strict_side_data,
+                prog_has_bl,
+            )?
+            mux_streams.push(TsMuxStream {
+                pid
+                stream_id: pes_id
+                stream_type
+                is_video
+                time_base: s.time_base
+                descriptors: move descs
+            })
+        }
+
+        let pcr_pid = match m.config.pcr_pid {
+            .Some(explicit) => explicit & 0x1FFF
+            .None => match first_video_pid {
+                .Some(vp) => vp
+                .None => if !mux_streams.is_empty() { mux_streams[0].pid } else { MPEGTS_PID_NULL }
+            }
+        }
+        // Validate PAT + PMT sizes and total output byte budget before mutating `m`.
+        let (pat_vec, pmt_vec) = ts_mux_build_pat_pmt(m.config, pmt_pid, pcr_pid, is_hdmv, mux_streams)?
+        let total_pkts = ts_psi_packet_count(pat_vec.len()) + ts_psi_packet_count(pmt_vec.len())
+        let _ = ts_checked_add_limit(m.out.len(), total_pkts * pkt_fmt.packet_size(), m.options.limits.max_output_bytes)?
+
+        m.is_m2ts = is_m2ts
+        m.is_hdmv = is_hdmv
+        m.pmt_pid = pmt_pid
+        m.pcr_pid = pcr_pid
+        m.streams = move mux_streams
+        let pat_cc = m.pat_cc
+        ts_mux_write_psi_section(mut m, MPEGTS_PID_PAT, pat_vec, mut pat_cc)?
+        m.pat_cc = pat_cc
+        let pmt_cc = m.pmt_cc
+        ts_mux_write_psi_section(mut m, pmt_pid, pmt_vec, mut pmt_cc)?
+        m.pmt_cc = pmt_cc
+        m.packets_since_pat = 0
+        m.header_written = true
+    }
+
+    fn write_packet(mut m: MpegTsMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        let stream_count = m.streams.len().to_u32()
+        validate_packet(packet, stream_count, m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        if m.config.pat_interval_packets > 0 && m.packets_since_pat >= m.config.pat_interval_packets {
+            ts_mux_emit_pat_pmt(mut m)?
+        }
+        let si = packet.stream_index.to_u64()
+        let pid = m.streams[si].pid
+        let stream_id = m.streams[si].stream_id
+        let is_video = m.streams[si].is_video
+        let src_tb = if packet.timing.time_base.is_positive() {
+            packet.timing.time_base
+        } else {
+            m.streams[si].time_base
+        }
+        let pts_opt: Option<u64> = match packet.timing.pts {
+            .Some(p) => .Some(ts_rescale_to_90k(p, src_tb)?)
+            .None => .None
+        }
+        let dts_opt: Option<u64> = match packet.timing.dts {
+            .Some(d) => .Some(ts_rescale_to_90k(d, src_tb)?)
+            .None => .None
+        }
+        let eff_pts: Option<u64> = match pts_opt {
+            .Some(p) => .Some(p)
+            .None => dts_opt
+        }
+        let unbounded = is_video && (m.config.unbounded_video_pes || packet.data.len() > 65_500)
+        let pes_hdr = std.bytes.Bytes.with_capacity(20)
+        mpegts_encode_pes_header(
+            stream_id,
+            packet.data.len(),
+            MpegTsPesFlags { unbounded, data_alignment: true },
+            eff_pts,
+            dts_opt,
+            mut pes_hdr,
+        )?
+        let pes_hdr_len = pes_hdr.len()
+        let total_len = ts_checked_add_u64(pes_hdr_len, packet.data.len())?
+
+        let is_pcr_stream = pid == m.pcr_pid && m.pcr_pid != MPEGTS_PID_NULL
+        let base_pcr_90k: Option<u64> = match dts_opt {
+            .Some(d) => .Some(d)
+            .None => eff_pts
+        }
+        let offset: u64 = 0
+        let first_pkt = true
+        while offset < total_len {
+            let rem = total_len - offset
+            let want_rai = first_pkt && packet.keyframe
+            let want_pcr = is_pcr_stream && (!m.pcr_emitted || want_rai || (m.config.pcr_interval_packets > 0 && m.packets_since_pcr >= m.config.pcr_interval_packets))
+            let min_af_total: u64 = if want_pcr {
+                8 // 1 len + 1 flags + 6 PCR
+            } else if want_rai {
+                2 // 1 len + 1 flags
+            } else {
+                0
+            }
+            let max_payload = 184 - min_af_total
+            let take = if rem < max_payload { rem } else { max_payload }
+            let pad = max_payload - take
+            let af_total = min_af_total + pad
+            let cc = m.streams[si].cc
+            m.streams[si].cc = (cc + 1) & 0x0F
+
+            let pcr_val: Option<MpegTsPcr> = if want_pcr {
+                let pcr = ts_mux_next_pcr(mut m, base_pcr_90k)
+                m.pcr_emitted = true
+                m.packets_since_pcr = 0
+                .Some(pcr)
+            } else {
+                .None
+            }
+            ts_mux_begin_packet(mut m, pid, first_pkt, af_total > 0, true, cc, pcr_val)?
+            if af_total == 1 {
+                m.out.push_byte(0x00)
+            } else if af_total >= 2 {
+                let af_len = (af_total - 1).to_u8()
+                m.out.push_byte(af_len)
+                let flags: u8 = (if want_rai { 0x40 } else { 0 }) | (if pcr_val.is_some() { 0x10 } else { 0 })
+                m.out.push_byte(flags)
+                let used: u64 = 1
+                if pcr_val is .Some(pv) {
+                    mpegts_encode_pcr(pv, mut m.out)
+                    used += 6
+                }
+                let stuff = af_len.to_u64() - used
+                for _ in 0..stuff {
+                    m.out.push_byte(0xFF)
+                }
+            }
+            // Write `take` bytes spanning `pes_hdr` then `packet.data`.
+            let written: u64 = 0
+            if offset < pes_hdr_len {
+                let h_avail = pes_hdr_len - offset
+                let h_take = if take < h_avail { take } else { h_avail }
+                m.out.push_bytes(pes_hdr.view_range(offset, offset + h_take))
+                written += h_take
+            }
+            if written < take {
+                let d_off = (offset + written) - pes_hdr_len
+                let d_take = take - written
+                m.out.push_bytes(packet.data[d_off..(d_off + d_take)])
+            }
+            offset += take
+            first_pkt = false
+        }
+    }
+
+    fn flush(mut m: MpegTsMuxer) fails { media.core.Error } {
+        if m.finalized {
+            fail .InvalidArgument
+        }
+    }
+
+    fn write_trailer(mut m: MpegTsMuxer) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        m.finalized = true
+    }
+}
+
+// --- Private mux helpers (`ts_`-prefixed) ---
+
+priv fn ts_alloc_free_pid(mut used: Vec<u8>, mut next: u16) -> u16 fails { media.core.Error } {
+    for _ in 0..TS_PID_SPACE {
+        let cand = next
+        next += 1
+        if next >= MPEGTS_PID_NULL {
+            next = 0x0020
+        }
+        if cand >= 0x0020 && cand < MPEGTS_PID_NULL && ts_bitset_insert(mut used, cand) {
+            return cand
+        }
+    }
+    fail .LimitExceeded
+}
+
+priv fn ts_encode_stream_descriptors(
+    s: media.core.StreamInfo,
+    pid: u16,
+    first_video_pid: Option<u16>,
+    is_m2ts: bool,
+    allow_bdav_el: bool,
+    strict_side_data: bool,
+    prog_has_bl: bool,
+) -> Vec<u8> fails { media.core.Error } {
+    let out = std.bytes.Bytes.new()
+    // Codec registration / extension descriptors.
+    match s.codec {
+        .Opus => {
+            ts_push_reg_desc(mut out, TS_FOURCC_OPUS)
+            let ch: u8 = if s.params is .Audio(ap) {
+                let c = ap.layout.channels_checked()
+                if c >= 1 && c <= 8 { c.to_u8() } else { 2 }
+            } else {
+                2
+            }
+            out.push_byte(TS_DESC_DVB_EXTENSION)
+            out.push_byte(2)
+            out.push_byte(TS_EXT_OPUS)
+            out.push_byte(ch)
+        }
+        .Av1 => ts_push_reg_desc(mut out, TS_FOURCC_AV01)
+        .Ac3 => ts_push_reg_desc(mut out, TS_FOURCC_AC3)
+        .Eac3 | .Eac3Joc => {
+            if !is_m2ts {
+                ts_push_reg_desc(mut out, TS_FOURCC_EAC3)
+            }
+        }
+        .Ac4 => {
+            ts_push_reg_desc(mut out, TS_FOURCC_AC4)
+            out.push_byte(TS_DESC_DVB_EXTENSION)
+            out.push_byte(1)
+            out.push_byte(TS_EXT_AC4)
+        }
+        .Dts | .DtsEs | .Dts9624 | .DtsExpress => ts_push_reg_desc(mut out, TS_FOURCC_DTS1)
+        .Vc1 => ts_push_reg_desc(mut out, TS_FOURCC_VC1)
+        .DvbSubtitle => {
+            out.push_byte(TS_DESC_DVB_SUBTITLING)
+            out.push_byte(8)
+            ts_push_lang_bytes(mut out, s.language)
+            out.push_byte(0x10) // normal DVB subtitle
+            out.push_u16_be(1)  // composition_page_id
+            out.push_u16_be(1)  // ancillary_page_id
+        }
+        .DvbTeletext => {
+            out.push_byte(TS_DESC_DVB_TELETEXT)
+            out.push_byte(5)
+            ts_push_lang_bytes(mut out, s.language)
+            out.push_byte(0x08) // initial teletext page, mag 1
+            out.push_byte(0x00) // page 00
+        }
+        _ => {}
+    }
+    // ISO 639 language descriptor.
+    if s.language.len() == 3
+        && ts_is_ascii_lang(s.language.byte(0), s.language.byte(1), s.language.byte(2))
+        && !(s.codec is .DvbSubtitle | .DvbTeletext)
+    {
+        out.push_byte(TS_DESC_ISO639_LANG)
+        out.push_byte(4)
+        out.push_byte(s.language.byte(0))
+        out.push_byte(s.language.byte(1))
+        out.push_byte(s.language.byte(2))
+        out.push_byte(0x00) // undefined audio type
+    }
+    // Side data: DolbyVisionConfig (0xB0) and DolbyVisionEnhancementLayer.
+    let el_dep_pid: Option<u16> = .None
+    let has_el_sd = false
+    let has_dovi_cfg = false
+    for i in 0..s.side_data.len() {
+        let sd = s.side_data[i]
+        if sd.kind == .DolbyVisionEnhancementLayer {
+            has_el_sd = true
+            if sd.data.len() >= 2 {
+                el_dep_pid = .Some(std.bytes.load_u16_be(sd.data, 0) & 0x1FFF)
+            }
+        } else if sd.kind == .DolbyVisionConfig {
+            has_dovi_cfg = true
+        }
+    }
+    let el_consumed_by_cfg = false
+    for i in 0..s.side_data.len() {
+        let sd = s.side_data[i]
+        if sd.kind == .DolbyVisionConfig {
+            let cfg = media.hdr.DolbyVisionConfig.from_bytes(sd.data)?
+            let dep: Option<u16> = if !cfg.bl_present {
+                el_consumed_by_cfg = true
+                match el_dep_pid {
+                    .Some(dp) => .Some(dp)
+                    .None => match first_video_pid {
+                        .Some(vp) => if vp != pid { .Some(vp) } else { .Some(MPEGTS_PID_BDAV_VIDEO_BL) }
+                        .None => .Some(MPEGTS_PID_BDAV_VIDEO_BL)
+                    }
+                }
+            } else {
+                .None
+            }
+            ts_push_reg_desc(mut out, TS_FOURCC_DOVI)
+            mpegts_encode_dovi_descriptor(MpegTsDoviDescriptor { config: cfg, dependency_pid: dep }, mut out)?
+        } else if sd.kind == .DolbyVisionEnhancementLayer {
+            let dep_matches_bl = el_dep_pid.is_none() || el_dep_pid == .Some(MPEGTS_PID_BDAV_VIDEO_BL)
+            let can_preserve_via_bdav = (allow_bdav_el || has_dovi_cfg)
+                && prog_has_bl
+                && dep_matches_bl
+                && pid == MPEGTS_PID_BDAV_VIDEO_EL
+                && (s.codec is .Hevc | .H264)
+            if has_dovi_cfg {
+                // Handled in the DolbyVisionConfig branch when `!bl_present` (checked below).
+            } else if !can_preserve_via_bdav && strict_side_data {
+                fail .Unsupported
+            }
+        } else if strict_side_data {
+            fail .Unsupported
+        }
+    }
+    if has_el_sd && has_dovi_cfg && !el_consumed_by_cfg && strict_side_data {
+        fail .Unsupported
+    }
+    if out.len() > 0x0FFF {
+        fail .LimitExceeded
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ts_push_reg_desc(mut out: std.bytes.Bytes, fourcc: u32) {
+    out.push_byte(TS_DESC_REGISTRATION)
+    out.push_byte(4)
+    out.push_u32_be(fourcc)
+}
+
+priv fn ts_push_lang_bytes(mut out: std.bytes.Bytes, lang: str) {
+    if lang.len() == 3 && ts_is_ascii_lang(lang.byte(0), lang.byte(1), lang.byte(2)) {
+        out.push_byte(lang.byte(0))
+        out.push_byte(lang.byte(1))
+        out.push_byte(lang.byte(2))
+    } else {
+        out.push_bytes(b"und")
+    }
+}
+
+priv fn ts_psi_packet_count(section_len: u64) -> u64 {
+    if section_len == 0 {
+        return 0
+    }
+    if section_len <= 183 {
+        return 1
+    }
+    1 + (section_len - 183 + 183) / 184
+}
+
+priv fn ts_mux_build_pat_pmt(
+    config: MpegTsMuxConfig,
+    pmt_pid: u16,
+    pcr_pid: u16,
+    is_hdmv: bool,
+    streams: [TsMuxStream],
+) -> (Vec<u8>, Vec<u8>) fails { media.core.Error } {
+    // Build PAT section.
+    let pat = std.bytes.Bytes.with_capacity(16)
+    let pat_sec_len: u16 = 5 + 4 + 4 // header_ext(5) + 1 program(4) + crc(4)
+    pat.push_byte(MPEGTS_TABLE_PAT)
+    pat.push_u16_be(0xB000 | pat_sec_len)
+    pat.push_u16_be(config.transport_stream_id)
+    pat.push_byte(0xC1) // reserved(2)=11, version=0, current_next=1
+    pat.push_byte(0x00) // section_number
+    pat.push_byte(0x00) // last_section_number
+    pat.push_u16_be(config.program_number)
+    pat.push_u16_be(0xE000 | (pmt_pid & 0x1FFF))
+    let pat_crc = media.bitstream.crc32_mpeg2(pat.view_of())
+    pat.push_u32_be(pat_crc)
+
+    // Build PMT section and validate section_length before returning.
+    let prog_desc = std.bytes.Bytes.new()
+    if is_hdmv {
+        ts_push_reg_desc(mut prog_desc, TS_FOURCC_HDMV)
+    }
+    let es_bytes = std.bytes.Bytes.new()
+    for i in 0..streams.len() {
+        let st = streams[i]
+        es_bytes.push_byte(st.stream_type)
+        es_bytes.push_u16_be(0xE000 | (st.pid & 0x1FFF))
+        es_bytes.push_u16_be(0xF000 | (st.descriptors.len().to_u16() & 0x0FFF))
+        es_bytes.push_bytes(st.descriptors)
+    }
+    let pmt_sec_len_u64 = 9 + prog_desc.len() + es_bytes.len() + 4
+    if pmt_sec_len_u64 > MPEGTS_MAX_PSI_SECTION_LEN {
+        fail .LimitExceeded
+    }
+    let pmt = std.bytes.Bytes.with_capacity(3 + pmt_sec_len_u64)
+    pmt.push_byte(MPEGTS_TABLE_PMT)
+    pmt.push_u16_be(0xB000 | pmt_sec_len_u64.to_u16())
+    pmt.push_u16_be(config.program_number)
+    pmt.push_byte(0xC1)
+    pmt.push_byte(0x00)
+    pmt.push_byte(0x00)
+    pmt.push_u16_be(0xE000 | (pcr_pid & 0x1FFF))
+    pmt.push_u16_be(0xF000 | (prog_desc.len().to_u16() & 0x0FFF))
+    pmt.push_bytes(prog_desc.view_of())
+    pmt.push_bytes(es_bytes.view_of())
+    let pmt_crc = media.bitstream.crc32_mpeg2(pmt.view_of())
+    pmt.push_u32_be(pmt_crc)
+    (std.bytes.Bytes.into_vec(move pat), std.bytes.Bytes.into_vec(move pmt))
+}
+
+priv fn ts_mux_emit_pat_pmt(mut m: MpegTsMuxer) fails { media.core.Error } {
+    let (pat_vec, pmt_vec) = ts_mux_build_pat_pmt(m.config, m.pmt_pid, m.pcr_pid, m.is_hdmv, m.streams)?
+    let pkt_size = if m.is_m2ts { MPEGTS_M2TS_PACKET_SIZE } else { MPEGTS_PACKET_SIZE }
+    let total_pkts = ts_psi_packet_count(pat_vec.len()) + ts_psi_packet_count(pmt_vec.len())
+    let _ = ts_checked_add_limit(m.out.len(), total_pkts * pkt_size, m.options.limits.max_output_bytes)?
+    let pat_cc = m.pat_cc
+    ts_mux_write_psi_section(mut m, MPEGTS_PID_PAT, pat_vec, mut pat_cc)?
+    m.pat_cc = pat_cc
+    let pmt_cc = m.pmt_cc
+    ts_mux_write_psi_section(mut m, m.pmt_pid, pmt_vec, mut pmt_cc)?
+    m.pmt_cc = pmt_cc
+    m.packets_since_pat = 0
+}
+
+priv fn ts_mux_write_psi_section(
+    mut m: MpegTsMuxer,
+    pid: u16,
+    section: [u8],
+    mut cc: u8,
+) fails { media.core.Error } {
+    let off: u64 = 0
+    let first = true
+    while off < section.len() {
+        let cur_cc = cc
+        cc = (cc + 1) & 0x0F
+        ts_mux_begin_packet(mut m, pid, first, false, true, cur_cc, .None)?
+        let cap: u64 = if first {
+            m.out.push_byte(0x00) // pointer_field
+            183
+        } else {
+            184
+        }
+        let rem = section.len() - off
+        let take = if rem < cap { rem } else { cap }
+        m.out.push_bytes(section[off..(off + take)])
+        let stuff = cap - take
+        for _ in 0..stuff {
+            m.out.push_byte(0xFF)
+        }
+        off += take
+        first = false
+    }
+}
+
+priv fn ts_mux_next_pcr(mut m: MpegTsMuxer, hint_90k: Option<u64>) -> MpegTsPcr {
+    let step_ticks = ts_mux_packet_ticks_27mhz(m.config.bit_rate)
+    let proposed = match hint_90k {
+        .Some(base90) => (base90 & MPEGTS_PTS_MASK) * 300
+        .None => m.last_pcr_ticks + step_ticks
+    }
+    let ticks = if m.pcr_emitted && proposed <= m.last_pcr_ticks {
+        let next = m.last_pcr_ticks + step_ticks
+        if next == m.last_pcr_ticks { next + 1 } else { next }
+    } else {
+        proposed
+    }
+    m.last_pcr_ticks = ticks
+    let base = (ticks / 300) & MPEGTS_PTS_MASK
+    let ext = (ticks % 300).to_u16()
+    MpegTsPcr { base, extension: ext }
+}
+
+priv fn ts_mux_packet_ticks_27mhz(bit_rate: u64) -> u64 {
+    if bit_rate == 0 {
+        return 1
+    }
+    let ticks = (MPEGTS_PACKET_SIZE * 8 * 27_000_000) / bit_rate
+    if ticks == 0 { 1 } else { ticks }
+}
+
+priv fn ts_mux_begin_packet(
+    mut m: MpegTsMuxer,
+    pid: u16,
+    pusi: bool,
+    has_af: bool,
+    has_payload: bool,
+    cc: u8,
+    pcr_hint: Option<MpegTsPcr>,
+) fails { media.core.Error } {
+    let pkt_size = if m.is_m2ts { MPEGTS_M2TS_PACKET_SIZE } else { MPEGTS_PACKET_SIZE }
+    let _ = ts_checked_add_limit(m.out.len(), pkt_size, m.options.limits.max_output_bytes)?
+    if m.is_m2ts {
+        let ats = match pcr_hint {
+            .Some(pv) => {
+                let t = pv.to_ticks_27mhz()
+                if t > m.arrival_ticks { m.arrival_ticks = t } else { m.arrival_ticks += ts_mux_packet_ticks_27mhz(m.config.bit_rate) }
+                m.arrival_ticks
+            }
+            .None => {
+                let cur = m.arrival_ticks
+                m.arrival_ticks += ts_mux_packet_ticks_27mhz(m.config.bit_rate)
+                cur
+            }
+        }
+        let word = ((m.config.copy_permission & 0x03).to_u32() << 30) | (ats & 0x3FFF_FFFF).to_u32()
+        m.out.push_u32_be(word)
+    }
+    m.out.push_byte(MPEGTS_SYNC_BYTE)
+    let b1 = (if pusi { 0x40 } else { 0 }) | ((pid >> 8) & 0x1F).to_u8()
+    let b2 = (pid & 0xFF).to_u8()
+    let afc: u8 = (if has_af { 0x20 } else { 0 }) | (if has_payload { 0x10 } else { 0 })
+    let b3 = afc | (cc & 0x0F)
+    m.out.push_byte(b1)
+    m.out.push_byte(b2)
+    m.out.push_byte(b3)
+    m.total_packets += 1
+    m.packets_since_pat += 1
+    m.packets_since_pcr += 1
+}
