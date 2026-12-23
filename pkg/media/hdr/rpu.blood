@@ -1,0 +1,1686 @@
+/// Dolby Vision Reference Processing Unit (RPU) parser, validator, transformer, and writer.
+///
+/// Implements the public ETSI GS CCM 001 / SMPTE ST 2094-10 / `UNSPEC62` bitstream syntax and
+/// AV1 ITU-T T.35 (`0xB5`/`0x003B`) EMDF framing.
+///
+/// Note on honest boundaries: this module does NOT implement or claim certified proprietary
+/// Dolby Vision Display Management (CMv4.0) trim-generation algorithms or undocumented
+/// Dolby Vision 2 (2026) internals; unknown extension metadata blocks are preserved losslessly
+/// as raw bytes.
+namespace media.hdr
+
+/// HEVC NAL unit prefix bytes for `UNSPEC62` (NAL type 62, layer 0, temporal_id_plus1 = 1).
+pub const RPU_HEVC_NAL_BYTE0: u8 = 0x7C
+pub const RPU_HEVC_NAL_BYTE1: u8 = 0x01
+
+/// Leading RPU prefix byte inside an `UNSPEC62` NAL payload (`0x19` = 25).
+pub const RPU_NAL_PREFIX: u8 = 0x19
+
+/// Trailing RBSP terminator byte immediately following the 4-byte CRC-32-MPEG2.
+pub const RPU_TRAILING_BYTE: u8 = 0x80
+
+/// ITU-T T.35 terminal provider code for Dolby Laboratories (`0x003B`).
+pub const RPU_T35_PROVIDER_CODE: u16 = 0x003B
+
+/// EMDF payload ID carrying a Dolby Vision RPU inside AV1 ITU-T T.35 metadata (`0x0100` = 256).
+pub const RPU_EMDF_PAYLOAD_ID: u64 = 0x0100
+
+/// Options controlling `write_rpu` framing.
+@derive(Copy, Eq, Show)
+pub struct RpuWriteOptions {
+    /// Prefix with the 2-byte HEVC `UNSPEC62` NAL header (`0x7C 0x01`).
+    pub include_hevc_nal_header: bool = false
+    /// Prefix the RBSP body with `0x19` (outside the CRC-32-MPEG2 span).
+    pub include_rpu_prefix: bool = true
+    /// Insert `0x00 0x00 0x03` emulation-prevention bytes into the NAL body.
+    pub rbsp_escape: bool = true
+}
+
+/// RPU reshaping / NLQ coefficient stored losslessly for both fixed-point (`coef_data_type == 0`)
+/// and IEEE-754 binary32 (`coef_data_type == 1`).
+@derive(Copy, Eq, Show)
+pub struct RpuCoef {
+    pub is_float: bool = false
+    pub int_part: i64 = 0
+    pub frac_part: u64 = 0
+    pub float_bits: u32 = 0
+}
+
+/// Converts an `RpuCoef` to `f64` using `coef_log2_denom` for fixed-point entries.
+pub fn RpuCoef.to_f64(c: RpuCoef, coef_log2_denom: u8) -> f64 {
+    if c.is_float {
+        std.f32.from_bits(c.float_bits).to_f64()
+    } else {
+        let scale = std.f64.exp2(coef_log2_denom.to_f64())
+        c.int_part.to_f64() + c.frac_part.to_f64() / scale
+    }
+}
+
+/// Builds a fixed-point `RpuCoef` from an `f64` value and `coef_log2_denom` (`0..=32`).
+/// Returns zero for `NaN`, saturates to the signed Exp-Golomb range (`±(2^62 - 1)`), and
+/// carries into `int_part` when rounding the fractional part reaches `2^shift`.
+pub fn RpuCoef.from_fixed_f64(value: f64, coef_log2_denom: u8) -> RpuCoef {
+    if std.f64.is_nan(value) {
+        return RpuCoef {}
+    }
+    let shift = if coef_log2_denom > 32 { 32 } else { coef_log2_denom }
+    let scale_u64 = 1u64 << shift.to_u64()
+    let limit_int: i64 = 0x3FFF_FFFF_FFFF_FFFF
+    // Largest IEEE-754 f64 strictly less than 2^62 (exact `2^62 - 1024`).
+    let limit_f = 0x3FFF_FFFF_FFFF_FC00u64.to_f64()
+    if value >= limit_f {
+        return RpuCoef { is_float: false, int_part: limit_int, frac_part: scale_u64 - 1, float_bits: 0 }
+    }
+    if value <= -limit_f {
+        return RpuCoef { is_float: false, int_part: -limit_int, frac_part: 0, float_bits: 0 }
+    }
+    let scale = scale_u64.to_f64()
+    let fl = std.f64.floor(value)
+    let int_part = fl.to_i64()
+    let rem = clamp01(value - fl)
+    let frac = round_to_u64(rem * scale, 0, scale_u64)
+    if frac >= scale_u64 {
+        if int_part < limit_int {
+            int_part += 1
+            frac = 0
+        } else {
+            frac = scale_u64 - 1
+        }
+    }
+    RpuCoef { is_float: false, int_part, frac_part: frac, float_bits: 0 }
+}
+
+/// Builds a floating-point `RpuCoef` from an `f32`.
+pub fn RpuCoef.from_f32(value: f32) -> RpuCoef {
+    RpuCoef { is_float: true, int_part: 0, frac_part: 0, float_bits: value.to_bits() }
+}
+
+/// Mapping method for a single reshaping pivot segment.
+@derive(Copy, Eq, Show)
+pub enum RpuMappingKind {
+    Polynomial
+    Mmr
+}
+
+/// Reshaping curve parameters for a single pivot segment `(cmp, pivot_idx)`.
+@derive(Eq, Show)
+pub struct RpuMappingPiece {
+    pub mapping_kind: RpuMappingKind = .Polynomial
+    pub mapping_param_pred_flag: bool = false
+    pub diff_pred_part_idx_mapping_minus1: u64 = 0
+    /// Polynomial order minus 1 (`0..=2` -> order 1, 2, or 3).
+    pub poly_order_minus1: u8 = 0
+    /// When `poly_order_minus1 == 0`, indicates piecewise linear interpolation across pivot knots.
+    pub linear_interp_flag: bool = false
+    /// Polynomial coefficients (or linear-interp knots) in ascending order.
+    pub poly_coefs: Vec<RpuCoef> = []
+    /// MMR order minus 1 (`0..=2` -> order 1, 2, or 3).
+    pub mmr_order_minus1: u8 = 0
+    /// MMR constant term (when `mapping_kind == .Mmr`).
+    pub mmr_constant: RpuCoef = RpuCoef {}
+    /// MMR matrix coefficients (`7 * (mmr_order_minus1 + 1)` entries).
+    pub mmr_coefs: Vec<RpuCoef> = []
+}
+
+/// Reshaping pieces for one `(x, y)` partition (3 color components: Y/I, Cb/Ct, Cr/Cp).
+@derive(Eq, Show)
+pub struct RpuPartitionMapping {
+    /// Always 3 elements (one `Vec<RpuMappingPiece>` per component).
+    pub components: Vec<Vec<RpuMappingPiece>>
+}
+
+/// Non-linear inverse quantization (NLQ) linear-deadzone parameters for one component.
+@derive(Eq, Show)
+pub struct RpuNlqComponent {
+    pub nlq_offset: u16 = 0
+    pub vdr_in_max: RpuCoef = RpuCoef {}
+    pub linear_deadzone_slope: RpuCoef = RpuCoef {}
+    pub linear_deadzone_threshold: RpuCoef = RpuCoef {}
+}
+
+/// Parsed Dolby Vision `rpu_data_header` and reshaping partition/pivot layout.
+@derive(Eq, Show)
+pub struct RpuHeader {
+    pub rpu_type: u8 = 2
+    pub rpu_format: u16 = 18
+    pub vdr_rpu_profile: u8 = 4
+    pub vdr_rpu_level: u8 = 0
+    pub vdr_seq_info_present: bool = true
+    pub chroma_resampling_explicit_filter_flag: bool = false
+    /// `0` = fixed-point, `1` = IEEE-754 float32.
+    pub coef_data_type: u8 = 0
+    pub coef_log2_denom: u8 = 23
+    pub vdr_rpu_normalized_idc: u8 = 1
+    pub bl_video_full_range_flag: bool = false
+    pub bl_bit_depth_minus8: u8 = 2
+    pub el_bit_depth_minus8: u8 = 2
+    pub vdr_bit_depth_minus8: u8 = 4
+    pub spatial_resampling_filter_flag: bool = false
+    pub reserved_zero_3bits: u8 = 0
+    pub el_spatial_resampling_filter_flag: bool = false
+    pub disable_residual_flag: bool = true
+    pub vdr_dm_metadata_present_flag: bool = true
+    pub use_prev_vdr_rpu_flag: bool = false
+    pub prev_vdr_rpu_id: u64 = 0
+    pub vdr_rpu_id: u64 = 0
+    pub mapping_color_space: u64 = 0
+    pub mapping_chroma_format_idc: u64 = 0
+    /// `num_pivots_minus2` for each of the 3 components.
+    pub num_pivots_minus2: Vec<u8> = []
+    /// Raw delta-coded `pred_pivot_value` entries (`num_pivots_minus2[c] + 2` per component).
+    pub pred_pivot_value: Vec<Vec<u16>> = []
+    /// Present when `(rpu_format & 0x0700) == 0 && !disable_residual_flag`.
+    pub nlq_method_idc: Option<u8> = .None
+    /// Implicit `0` (1 NLQ segment) when `nlq_method_idc` is present in standard RPU format.
+    pub nlq_num_pivots_minus2: Option<u8> = .None
+    pub num_x_partitions_minus1: u64 = 0
+    pub num_y_partitions_minus1: u64 = 0
+}
+
+/// CMv2.9 Level 1: dynamic min/max/avg 12-bit PQ luminance statistics (5 bytes).
+@derive(Copy, Eq, Show)
+pub struct DmLevel1 {
+    pub min_pq: u16 = 0
+    pub max_pq: u16 = 0
+    pub avg_pq: u16 = 0
+    pub trailing_bits: u8 = 0
+}
+
+/// CMv2.9 Level 2: target display creative trim metadata (11 bytes).
+@derive(Copy, Eq, Show)
+pub struct DmLevel2 {
+    pub target_max_pq: u16 = 0
+    pub trim_slope: u16 = 2_048
+    pub trim_offset: u16 = 2_048
+    pub trim_power: u16 = 2_048
+    pub trim_chroma_weight: u16 = 2_048
+    pub trim_saturation_gain: u16 = 2_048
+    pub ms_weight: i16 = 2_048
+    pub trailing_bits: u8 = 0
+}
+
+/// CMv4.0 Level 3: dynamic L1 PQ offsets (5 bytes).
+@derive(Copy, Eq, Show)
+pub struct DmLevel3 {
+    pub min_pq_offset: u16 = 2_048
+    pub max_pq_offset: u16 = 2_048
+    pub avg_pq_offset: u16 = 2_048
+    pub trailing_bits: u8 = 0
+}
+
+/// CMv2.9 Level 4: global dimming anchor parameters (3 bytes).
+@derive(Copy, Eq, Show)
+pub struct DmLevel4 {
+    pub anchor_pq: u16 = 0
+    pub anchor_power: u16 = 0
+}
+
+/// CMv2.9 Level 5: active area crop offsets in pixels (7 bytes, 13 bits each).
+@derive(Copy, Eq, Show)
+pub struct DmLevel5 {
+    pub left_offset: u16 = 0
+    pub right_offset: u16 = 0
+    pub top_offset: u16 = 0
+    pub bottom_offset: u16 = 0
+    pub trailing_bits: u8 = 0
+}
+
+/// CMv2.9 Level 6: HDR10 fallback MaxDML/MinDML/MaxCLL/MaxFALL (8 bytes).
+@derive(Copy, Eq, Show)
+pub struct DmLevel6 {
+    pub max_display_mastering_luminance: u16 = 1_000
+    pub min_display_mastering_luminance: u16 = 1
+    pub max_content_light_level: u16 = 0
+    pub max_frame_average_light_level: u16 = 0
+}
+
+/// CMv4.0 Level 8: extended target display creative trims (10, 12, 13, 19, or 25 bytes).
+@derive(Eq, Show)
+pub struct DmLevel8 {
+    pub length: u8 = 10
+    pub target_display_index: u8 = 1
+    pub trim_slope: u16 = 2_048
+    pub trim_offset: u16 = 2_048
+    pub trim_power: u16 = 2_048
+    pub trim_chroma_weight: u16 = 2_048
+    pub trim_saturation_gain: u16 = 2_048
+    pub ms_weight: u16 = 2_048
+    pub target_mid_contrast: u16 = 2_048
+    /// Trailing 4 padding bits when `length == 12`.
+    pub trailing_bits: u8 = 0
+    pub clip_trim: u16 = 2_048
+    pub saturation_vector_field: Vec<u8> = []
+    pub hue_vector_field: Vec<u8> = []
+    pub extra_bytes: Vec<u8> = []
+}
+
+/// CMv4.0 Level 9: mastering display source primaries (1 or 17 bytes).
+@derive(Eq, Show)
+pub struct DmLevel9 {
+    pub length: u8 = 1
+    pub source_primary_index: u8 = 0
+    /// Optional 8 entries `[rx, ry, gx, gy, bx, by, wx, wy]` when `length >= 17`.
+    pub primaries: Vec<u16> = []
+    pub extra_bytes: Vec<u8> = []
+}
+
+/// CMv4.0 Level 10: target display color gamut & luminance (5 or 21 bytes).
+@derive(Eq, Show)
+pub struct DmLevel10 {
+    pub length: u8 = 5
+    pub target_display_index: u8 = 0
+    pub target_max_pq: u16 = 0
+    pub target_min_pq: u16 = 0
+    pub target_primary_index: u8 = 0
+    /// Optional 8 entries `[rx, ry, gx, gy, bx, by, wx, wy]` when `length >= 21`.
+    pub primaries: Vec<u16> = []
+    pub extra_bytes: Vec<u8> = []
+}
+
+/// CMv4.0 Level 11: content type and viewing intent (4 bytes).
+@derive(Copy, Eq, Show)
+pub struct DmLevel11 {
+    pub content_type: u8 = 0
+    pub whitepoint: u8 = 0
+    pub reference_mode_dark: bool = false
+    pub reserved_byte1_bits: u8 = 0
+    pub reserved_byte2: u8 = 0
+    pub reserved_byte3: u8 = 0
+}
+
+/// CMv4.0 Level 254: display management / CM version marker (2 bytes).
+@derive(Copy, Eq, Show)
+pub struct DmLevel254 {
+    pub dm_mode: u8 = 0
+    pub dm_version_index: u8 = 2
+}
+
+/// Level 255: display management run mode / debug metadata (6 bytes).
+@derive(Copy, Eq, Show)
+pub struct DmLevel255 {
+    pub dm_run_mode: u8 = 0
+    pub dm_run_version: u8 = 0
+    pub dm_debug0: u8 = 0
+    pub dm_debug1: u8 = 0
+    pub dm_debug2: u8 = 0
+    pub dm_debug3: u8 = 0
+}
+
+/// Tagged Dolby Vision display-management extension metadata block.
+/// Unknown levels and non-standard lengths are retained verbatim in `Unknown` for lossless round-trip.
+@derive(Eq, Show)
+pub enum DmExtBlock {
+    Level0 { data: Vec<u8> }
+    Level1(DmLevel1)
+    Level2(DmLevel2)
+    Level3(DmLevel3)
+    Level4(DmLevel4)
+    Level5(DmLevel5)
+    Level6(DmLevel6)
+    Level8(DmLevel8)
+    Level9(DmLevel9)
+    Level10(DmLevel10)
+    Level11(DmLevel11)
+    Level254(DmLevel254)
+    Level255(DmLevel255)
+    Unknown { level: u8, data: Vec<u8> }
+}
+
+/// Dolby Vision `vdr_dm_data_payload` header plus CMv2.9 and optional CMv4.0 extension blocks.
+@derive(Eq, Show)
+pub struct VdrDmData {
+    pub affected_dm_metadata_id: u64 = 0
+    pub current_dm_metadata_id: u64 = 0
+    pub scene_refresh_flag: u64 = 0
+    /// 3x3 row-major signed 16-bit YCC-to-RGB matrix coefficients.
+    pub ycc_to_rgb_coef: Vec<i16> = []
+    /// 3-element unsigned 32-bit YCC-to-RGB offsets.
+    pub ycc_to_rgb_offset: Vec<u32> = []
+    /// 3x3 row-major signed 16-bit RGB-to-LMS matrix coefficients.
+    pub rgb_to_lms_coef: Vec<i16> = []
+    pub signal_eotf: u16 = 0xFFFF
+    pub signal_eotf_param0: u16 = 0
+    pub signal_eotf_param1: u16 = 0
+    pub signal_eotf_param2: u32 = 0
+    pub signal_bit_depth: u8 = 12
+    /// `0` = YCbCr, `1` = RGB, `2` = IPT.
+    pub signal_color_space: u8 = 0
+    /// `0` = 4:2:0, `1` = 4:2:2, `2` = 4:4:4.
+    pub signal_chroma_format: u8 = 0
+    pub source_min_pq: u16 = 0
+    pub source_max_pq: u16 = 3_079
+    pub source_diagonal: u16 = 42
+    /// Primary CMv2.9 extension metadata block list.
+    pub ext_blocks: Vec<DmExtBlock> = []
+    /// Optional trailing CMv4.0 extension metadata block list (typically starts with L254).
+    pub ext_blocks_v4: Vec<DmExtBlock> = []
+}
+
+/// Complete parsed Dolby Vision RPU payload.
+@derive(Eq, Show)
+pub struct DolbyVisionRpu {
+    pub header: RpuHeader
+    /// One `RpuPartitionMapping` per `(x, y)` partition (`(nx+1)*(ny+1)` when `!use_prev_vdr_rpu_flag`).
+    pub mappings: Vec<RpuPartitionMapping> = []
+    /// One entry per component (`3` total per NLQ segment) when residual / EL is enabled.
+    pub nlq: Vec<RpuNlqComponent> = []
+    pub dm_data: Option<VdrDmData> = .None
+    /// CRC-32-MPEG2 parsed from or verified against the payload (`0` if omitted in AV1 EMDF).
+    pub crc32: u32 = 0
+}
+
+/// Returns the standard BT.2020 NCL limited-range 3x3 YCC-to-RGB matrix coefficients.
+pub fn bt2020_ycc_to_rgb_coef() -> Vec<i16> {
+    [9_574, 0, 14_746, 9_574, -1_646, -5_714, 9_574, 18_814, 0]
+}
+
+/// Returns the standard BT.2020 10-bit limited-range YCC-to-RGB offsets.
+pub fn bt2020_ycc_to_rgb_offset() -> Vec<u32> {
+    [16_809_984, 536_870_912, 536_870_912]
+}
+
+/// Returns the standard BT.2020 RGB-to-LMS 3x3 matrix coefficients.
+pub fn bt2020_rgb_to_lms_coef() -> Vec<i16> {
+    [7_222, 8_771, 390, 2_654, 12_430, 1_300, 0, 422, 15_962]
+}
+
+/// Returns a default BT.2020 PQ `VdrDmData` structure (for Profile 7/8).
+pub fn VdrDmData.default_pq() -> VdrDmData {
+    VdrDmData {
+        ycc_to_rgb_coef: bt2020_ycc_to_rgb_coef()
+        ycc_to_rgb_offset: bt2020_ycc_to_rgb_offset()
+        rgb_to_lms_coef: bt2020_rgb_to_lms_coef()
+        signal_eotf: 0xFFFF
+        signal_bit_depth: 12
+        signal_color_space: 0
+        signal_chroma_format: 0
+        source_min_pq: 0
+        source_max_pq: 3_079
+        source_diagonal: 42
+    }
+}
+
+/// Returns the cumulative (non-delta) pivot thresholds for component `cmp` (`0..=2`).
+pub fn RpuHeader.cumulative_pivots(h: RpuHeader, cmp: u64) -> Vec<u32> fails { media.core.Error } {
+    if cmp >= h.pred_pivot_value.len() {
+        fail .InvalidArgument
+    }
+    let deltas = h.pred_pivot_value[cmp]
+    let out = Vec.with_capacity<u32>(deltas.len())
+    let acc: u32 = 0
+    for i in 0..deltas.len() {
+        acc += deltas[i].to_u32()
+        out.push(acc)
+    }
+    out
+}
+
+/// Infers the Dolby Vision profile number (`4`, `5`, `7`, `8`, or `0` if unrecognized) from an RPU.
+pub fn DolbyVisionRpu.inferred_profile(rpu: DolbyVisionRpu) -> u8 {
+    let h = rpu.header
+    if h.vdr_rpu_profile == 1 {
+        4
+    } else if h.vdr_rpu_profile == 2 {
+        if h.disable_residual_flag { 5 } else { 7 }
+    } else if h.vdr_rpu_profile == 4 {
+        if h.disable_residual_flag { 8 } else { 7 }
+    } else {
+        0
+    }
+}
+
+/// Parses a raw Dolby Vision RPU (`UNSPEC62`) NAL payload.
+///
+/// Automatically strips an optional leading `0x7C 0x01` HEVC NAL header, removes `0x00 0x00 0x03`
+/// emulation-prevention bytes, strips an optional leading `0x19` RPU prefix, locates the trailing
+/// `0x80` terminator, and verifies the 4-byte CRC-32-MPEG2 over the RBSP body (excluding `0x19`,
+/// the CRC itself, and `0x80`).
+pub fn parse_rpu(raw: [u8], limits: media.core.Limits) -> DolbyVisionRpu fails { media.core.Error } {
+    check_side_data_limit(raw.len(), limits)?
+    if raw.is_empty() {
+        fail .Truncated
+    }
+    let start: u64 = if raw.len() >= 2 && raw[0] == RPU_HEVC_NAL_BYTE0 && raw[1] == RPU_HEVC_NAL_BYTE1 {
+        2
+    } else {
+        0
+    }
+    let unesc_buf = std.bytes.Bytes.with_capacity(raw.len() - start)
+    media.bitstream.rbsp_unescape_into(raw[start..raw.len()], mut unesc_buf)
+    let unesc = std.bytes.Bytes.into_vec(move unesc_buf)
+    parse_rpu_unescaped(unesc, limits)?
+}
+
+/// Parses an already-RBSP-unescaped Dolby Vision RPU payload (optional `0x19` prefix, body,
+/// 4-byte CRC-32-MPEG2, and `0x80` terminator with optional trailing zero padding).
+pub fn parse_rpu_unescaped(rbsp: [u8], limits: media.core.Limits) -> DolbyVisionRpu fails { media.core.Error } {
+    check_side_data_limit(rbsp.len(), limits)?
+    let end = rbsp.len()
+    while end > 0 && rbsp[end - 1] == 0 {
+        end -= 1
+    }
+    if end == 0 {
+        fail .Truncated
+    }
+    let body_start: u64 = if rbsp[0] == RPU_NAL_PREFIX { 1 } else { 0 }
+    if end - body_start < 6 {
+        fail .Truncated
+    }
+    if rbsp[end - 1] != RPU_TRAILING_BYTE {
+        fail .Malformed
+    }
+    let crc_offset = end - 5
+    let stored_crc = std.bytes.load_u32_be(rbsp, crc_offset)
+    let payload = rbsp[body_start..crc_offset]
+    let computed_crc = crc32_mpeg2(payload)
+    if stored_crc != computed_crc {
+        fail .ChecksumMismatch
+    }
+    let rpu = parse_rpu_body(payload, limits)?
+    rpu.crc32 = stored_crc
+    rpu
+}
+
+/// Parses a Dolby Vision RPU wrapped in an AV1 ITU-T T.35 (`0xB5`/`0x003B`) EMDF container.
+///
+/// Accepts raw RPU payloads (as emitted by AV1 streams without `0x19`, CRC-32, or `0x80`).
+/// When an EMDF payload ends with `0x80` preceded by a matching CRC-32-MPEG2, the trailing
+/// CRC and terminator are stripped and recorded in `crc32`; otherwise parsing falls through to
+/// `parse_rpu_body` because standard AV1 EMDF payloads omit both CRC and `0x80`.
+pub fn parse_rpu_av1_emdf(t35_payload: [u8], limits: media.core.Limits) -> DolbyVisionRpu fails { media.core.Error } {
+    check_side_data_limit(t35_payload.len(), limits)?
+    let parsed_hdr = ItuTT35Header.parse(t35_payload, false)?
+    let hdr = parsed_hdr.0
+    if hdr.country_code != 0xB5 || hdr.terminal_provider_code != RPU_T35_PROVIDER_CODE {
+        fail .Malformed
+    }
+    let at = parsed_hdr.1
+    if t35_payload.len() - at < 4 {
+        fail .Truncated
+    }
+    let oriented32 = std.bytes.load_u32_be(t35_payload, at)
+    if oriented32 != 0x0000_0800 {
+        fail .Unsupported
+    }
+    let emdf = t35_payload[at + 4..t35_payload.len()]
+    let pos = media.bitstream.BitPos.new()
+    let emdf_version = read_u8_bits(emdf, mut pos, 2)?
+    if emdf_version == 3 {
+        let _ = read_emdf_variable_bits(emdf, mut pos, 2)?
+    }
+    let key_id_base = read_u8_bits(emdf, mut pos, 3)?
+    if key_id_base == 7 {
+        let _ = read_emdf_variable_bits(emdf, mut pos, 3)?
+    }
+    let max_payloads: u64 = 32
+    for _ in 0..max_payloads {
+        let pid_base = media.bitstream.read_bits_be(emdf, mut pos, 5)?
+        if pid_base == 0 {
+            fail .NotFound
+        }
+        let pid = if pid_base == 31 {
+            31 + read_emdf_variable_bits(emdf, mut pos, 5)?
+        } else {
+            pid_base
+        }
+        // `emdf_payload_config()`
+        if read_bool(emdf, mut pos)? {
+            // `smploffste`
+            let _ = media.bitstream.read_bits_be(emdf, mut pos, 12)?
+        }
+        if read_bool(emdf, mut pos)? {
+            // `duratione`
+            let _ = read_emdf_variable_bits(emdf, mut pos, 11)?
+        }
+        if read_bool(emdf, mut pos)? {
+            // `groupide`
+            let _ = read_emdf_variable_bits(emdf, mut pos, 11)?
+        }
+        if read_bool(emdf, mut pos)? {
+            // `codecdatae`
+            let _ = read_u8_bits(emdf, mut pos, 8)?
+        }
+        let _discard_unknown = read_bool(emdf, mut pos)?
+        let payload_size = read_emdf_variable_bits(emdf, mut pos, 8)?
+        let payload = read_unaligned_bytes(emdf, mut pos, payload_size, limits)?
+        if pid == RPU_EMDF_PAYLOAD_ID {
+            let start: u64 = if !payload.is_empty() && payload[0] == RPU_NAL_PREFIX { 1 } else { 0 }
+            let inner = payload[start..payload.len()]
+            if inner.len() >= 6 && inner[inner.len() - 1] == RPU_TRAILING_BYTE {
+                let stored = std.bytes.load_u32_be(inner, inner.len() - 5)
+                let body = inner[0..inner.len() - 5]
+                if crc32_mpeg2(body) == stored {
+                    let rpu = parse_rpu_body(body, limits)?
+                    rpu.crc32 = stored
+                    return rpu
+                }
+            }
+            return parse_rpu_body(inner, limits)?
+        }
+    }
+    fail .LimitExceeded
+}
+
+/// Serializes `DolbyVisionRpu` as an AV1 ITU-T T.35 (`0xB5`/`0x003B`) EMDF metadata payload.
+pub fn write_rpu_av1_emdf(rpu: DolbyVisionRpu) -> Vec<u8> fails { media.core.Error } {
+    let body = write_rpu_body(rpu)?
+    let out = std.bytes.Bytes.with_capacity(16 + body.len())
+    out.push_byte(0xB5)
+    out.push_u16_be(RPU_T35_PROVIDER_CODE)
+    out.push_u32_be(0x0000_0800)
+    let bw = media.bitstream.BitWriter.new()
+    bw.write_bits_be(0, 2)? // emdf_version = 0
+    bw.write_bits_be(6, 3)? // key_id = 6
+    bw.write_bits_be(31, 5)?
+    write_emdf_variable_bits(mut bw, RPU_EMDF_PAYLOAD_ID - 31, 5)?
+    bw.write_bits_be(0, 5)? // smploffste/duratione/groupide/codecdatae/discard_unknown = 0
+    write_emdf_variable_bits(mut bw, body.len(), 8)?
+    write_unaligned_bytes(mut bw, body)?
+    bw.write_bits_be(0, 5)? // emdf_payload_id = 0 (terminator)
+    bw.write_bits_be(0, 2)? // protection_length_primary = 0
+    bw.write_bits_be(0, 2)? // protection_bits_secondary = 0
+    let emdf_bytes = bw.into_bytes()
+    out.push_bytes(emdf_bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Validates and serializes a `DolbyVisionRpu`, recomputing CRC-32-MPEG2, appending `0x80`,
+/// optionally applying RBSP emulation-prevention, and prepending `0x19` and/or `0x7C 0x01`.
+pub fn write_rpu(rpu: DolbyVisionRpu, options: RpuWriteOptions) -> Vec<u8> fails { media.core.Error } {
+    let body = write_rpu_body(rpu)?
+    let crc = crc32_mpeg2(body)
+    let raw_rbsp = std.bytes.Bytes.with_capacity(body.len() + 6)
+    if options.include_rpu_prefix {
+        raw_rbsp.push_byte(RPU_NAL_PREFIX)
+    }
+    raw_rbsp.push_bytes(body)
+    raw_rbsp.push_u32_be(crc)
+    raw_rbsp.push_byte(RPU_TRAILING_BYTE)
+    let rbsp_vec = std.bytes.Bytes.into_vec(move raw_rbsp)
+
+    let out = std.bytes.Bytes.with_capacity(rbsp_vec.len() + 8)
+    if options.include_hevc_nal_header {
+        out.push_byte(RPU_HEVC_NAL_BYTE0)
+        out.push_byte(RPU_HEVC_NAL_BYTE1)
+    }
+    if options.rbsp_escape {
+        rbsp_escape_into(rbsp_vec, mut out)
+    } else {
+        out.push_bytes(rbsp_vec)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses an unescaped RPU RBSP body (starting at `rpu_type`, ending before CRC-32).
+priv fn parse_rpu_body(payload: [u8], limits: media.core.Limits) -> DolbyVisionRpu fails { media.core.Error } {
+    let pos = media.bitstream.BitPos.new()
+    let rpu_type = read_u8_bits(payload, mut pos, 6)?
+    if rpu_type != 2 {
+        fail .Unsupported
+    }
+    let rpu_format = read_u16_bits(payload, mut pos, 11)?
+    let vdr_rpu_profile = read_u8_bits(payload, mut pos, 4)?
+    let vdr_rpu_level = read_u8_bits(payload, mut pos, 4)?
+    let vdr_seq_info_present = read_bool(payload, mut pos)?
+
+    let header = RpuHeader {
+        rpu_type
+        rpu_format
+        vdr_rpu_profile
+        vdr_rpu_level
+        vdr_seq_info_present
+    }
+    if vdr_seq_info_present {
+        header.chroma_resampling_explicit_filter_flag = read_bool(payload, mut pos)?
+        header.coef_data_type = read_u8_bits(payload, mut pos, 2)?
+        if header.coef_data_type > 1 {
+            fail .Unsupported
+        }
+        if header.coef_data_type == 0 {
+            header.coef_log2_denom = read_ue_bounded(payload, mut pos, 32)?.to_u8()
+        } else {
+            header.coef_log2_denom = 0
+        }
+        header.vdr_rpu_normalized_idc = read_u8_bits(payload, mut pos, 2)?
+        header.bl_video_full_range_flag = read_bool(payload, mut pos)?
+        if (rpu_format & 0x0700) == 0 {
+            header.bl_bit_depth_minus8 = read_ue_bounded(payload, mut pos, 8)?.to_u8()
+            header.el_bit_depth_minus8 = read_ue_bounded(payload, mut pos, 8)?.to_u8()
+            header.vdr_bit_depth_minus8 = read_ue_bounded(payload, mut pos, 8)?.to_u8()
+            header.spatial_resampling_filter_flag = read_bool(payload, mut pos)?
+            header.reserved_zero_3bits = read_u8_bits(payload, mut pos, 3)?
+            header.el_spatial_resampling_filter_flag = read_bool(payload, mut pos)?
+            header.disable_residual_flag = read_bool(payload, mut pos)?
+        }
+    }
+    header.vdr_dm_metadata_present_flag = read_bool(payload, mut pos)?
+    header.use_prev_vdr_rpu_flag = read_bool(payload, mut pos)?
+
+    let mappings: Vec<RpuPartitionMapping> = []
+    let nlq: Vec<RpuNlqComponent> = []
+    if header.use_prev_vdr_rpu_flag {
+        header.prev_vdr_rpu_id = read_ue_bounded(payload, mut pos, 65_535)?
+    } else {
+        header.vdr_rpu_id = read_ue_bounded(payload, mut pos, 65_535)?
+        header.mapping_color_space = read_ue_bounded(payload, mut pos, 65_535)?
+        header.mapping_chroma_format_idc = read_ue_bounded(payload, mut pos, 65_535)?
+        let bl_bits = header.bl_bit_depth_minus8 + 8
+        let num_pivots_list = Vec.with_capacity<u8>(3)
+        let pivots_all = Vec.with_capacity<Vec<u16>>(3)
+        for _ in 0..3 {
+            // Spec allows up to 9 pivots (8 segments); cap at 16 (`minus2 <= 14`) defensively.
+            let npm2 = read_ue_bounded(payload, mut pos, 14)?.to_u8()
+            num_pivots_list.push(npm2)
+            let count = npm2.to_u64() + 2
+            let vals = Vec.with_capacity<u16>(count)
+            for _ in 0..count {
+                vals.push(read_u16_bits(payload, mut pos, bl_bits)?)
+            }
+            pivots_all.push(move vals)
+        }
+        header.num_pivots_minus2 = num_pivots_list
+        header.pred_pivot_value = pivots_all
+        let has_nlq = (rpu_format & 0x0700) == 0 && !header.disable_residual_flag
+        if has_nlq {
+            header.nlq_method_idc = .Some(read_u8_bits(payload, mut pos, 3)?)
+            header.nlq_num_pivots_minus2 = .Some(0)
+        }
+        header.num_x_partitions_minus1 = read_ue_bounded(payload, mut pos, 15)?
+        header.num_y_partitions_minus1 = read_ue_bounded(payload, mut pos, 15)?
+        let num_parts = (header.num_x_partitions_minus1 + 1) * (header.num_y_partitions_minus1 + 1)
+        if num_parts > 16 {
+            fail .LimitExceeded
+        }
+        for _ in 0..num_parts {
+            let comps = Vec.with_capacity<Vec<RpuMappingPiece>>(3)
+            for cmp in 0..3 {
+                let npm2 = header.num_pivots_minus2[cmp].to_u64()
+                let num_pieces = npm2 + 1
+                let pieces = Vec.with_capacity<RpuMappingPiece>(num_pieces)
+                for pivot_idx in 0..num_pieces {
+                    let piece = read_mapping_piece(
+                        payload,
+                        mut pos,
+                        header.coef_data_type,
+                        header.coef_log2_denom,
+                        pivot_idx == npm2,
+                    )?
+                    pieces.push(move piece)
+                }
+                comps.push(move pieces)
+            }
+            mappings.push(RpuPartitionMapping { components: comps })
+        }
+        if has_nlq {
+            let method = header.nlq_method_idc ?? 0
+            if method != 0 {
+                fail .Unsupported
+            }
+            let el_bits = header.el_bit_depth_minus8 + 8
+            for _ in 0..3 {
+                let nlq_offset = read_u16_bits(payload, mut pos, el_bits)?
+                let vdr_in_max = read_rpu_coef(payload, mut pos, header.coef_data_type, header.coef_log2_denom)?
+                let linear_deadzone_slope = read_rpu_coef(payload, mut pos, header.coef_data_type, header.coef_log2_denom)?
+                let linear_deadzone_threshold = read_rpu_coef(payload, mut pos, header.coef_data_type, header.coef_log2_denom)?
+                nlq.push(RpuNlqComponent {
+                    nlq_offset
+                    vdr_in_max
+                    linear_deadzone_slope
+                    linear_deadzone_threshold
+                })
+            }
+        }
+    }
+
+    let dm_data: Option<VdrDmData> = if header.vdr_dm_metadata_present_flag {
+        .Some(read_dm_data(payload, mut pos, limits)?)
+    } else {
+        .None
+    }
+    DolbyVisionRpu {
+        header
+        mappings
+        nlq
+        dm_data
+        crc32: 0
+    }
+}
+
+priv fn read_rpu_coef(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    coef_data_type: u8,
+    coef_log2_denom: u8,
+) -> RpuCoef fails { media.core.Error } {
+    if coef_data_type == 1 {
+        let bits = read_u32_bits(data, mut pos, 32)?
+        RpuCoef { is_float: true, int_part: 0, frac_part: 0, float_bits: bits }
+    } else {
+        let int_part = media.bitstream.read_se(data, mut pos)?
+        let frac_part = media.bitstream.read_bits_be(data, mut pos, coef_log2_denom)?
+        RpuCoef { is_float: false, int_part, frac_part, float_bits: 0 }
+    }
+}
+
+priv fn write_rpu_coef(
+    mut bw: media.bitstream.BitWriter,
+    coef: RpuCoef,
+    coef_data_type: u8,
+    coef_log2_denom: u8,
+) fails { media.core.Error } {
+    if coef_data_type == 1 {
+        bw.write_bits_be(coef.float_bits.to_u64(), 32)?
+    } else {
+        if coef_log2_denom < 64 && coef.frac_part >= (1u64 << coef_log2_denom.to_u64()) {
+            fail .InvalidArgument
+        }
+        write_se(mut bw, coef.int_part)?
+        bw.write_bits_be(coef.frac_part, coef_log2_denom)?
+    }
+}
+
+priv fn read_mapping_piece(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    coef_data_type: u8,
+    coef_log2_denom: u8,
+    is_last_pivot: bool,
+) -> RpuMappingPiece fails { media.core.Error } {
+    let mapping_idc = read_ue_bounded(data, mut pos, 1)?
+    let mapping_param_pred_flag = read_bool(data, mut pos)?
+    if mapping_param_pred_flag {
+        let diff = read_ue_bounded(data, mut pos, 15)?
+        return RpuMappingPiece {
+            mapping_kind: if mapping_idc == 0 { .Polynomial } else { .Mmr }
+            mapping_param_pred_flag: true
+            diff_pred_part_idx_mapping_minus1: diff
+        }
+    }
+    if mapping_idc == 0 {
+        let poly_order_minus1 = read_ue_bounded(data, mut pos, 2)?.to_u8()
+        let linear_interp_flag = if poly_order_minus1 == 0 {
+            read_bool(data, mut pos)?
+        } else {
+            false
+        }
+        let count: u64 = if poly_order_minus1 == 0 && linear_interp_flag {
+            if is_last_pivot { 2 } else { 1 }
+        } else {
+            poly_order_minus1.to_u64() + 2
+        }
+        let poly_coefs = Vec.with_capacity<RpuCoef>(count)
+        for _ in 0..count {
+            poly_coefs.push(read_rpu_coef(data, mut pos, coef_data_type, coef_log2_denom)?)
+        }
+        RpuMappingPiece {
+            mapping_kind: .Polynomial
+            poly_order_minus1
+            linear_interp_flag
+            poly_coefs
+        }
+    } else {
+        let mmr_order_minus1 = read_u8_bits(data, mut pos, 2)?
+        if mmr_order_minus1 > 2 {
+            fail .Malformed
+        }
+        let mmr_constant = read_rpu_coef(data, mut pos, coef_data_type, coef_log2_denom)?
+        let count = 7 * (mmr_order_minus1.to_u64() + 1)
+        let mmr_coefs = Vec.with_capacity<RpuCoef>(count)
+        for _ in 0..count {
+            mmr_coefs.push(read_rpu_coef(data, mut pos, coef_data_type, coef_log2_denom)?)
+        }
+        RpuMappingPiece {
+            mapping_kind: .Mmr
+            mmr_order_minus1
+            mmr_constant
+            mmr_coefs
+        }
+    }
+}
+
+priv fn write_mapping_piece(
+    mut bw: media.bitstream.BitWriter,
+    piece: RpuMappingPiece,
+    coef_data_type: u8,
+    coef_log2_denom: u8,
+    is_last_pivot: bool,
+) fails { media.core.Error } {
+    let idc: u64 = match piece.mapping_kind {
+        .Polynomial => 0
+        .Mmr => 1
+    }
+    write_ue(mut bw, idc)?
+    write_bool(mut bw, piece.mapping_param_pred_flag)?
+    if piece.mapping_param_pred_flag {
+        write_ue(mut bw, piece.diff_pred_part_idx_mapping_minus1)?
+        return
+    }
+    match piece.mapping_kind {
+        .Polynomial => {
+            if piece.poly_order_minus1 > 2 {
+                fail .InvalidArgument
+            }
+            write_ue(mut bw, piece.poly_order_minus1.to_u64())?
+            if piece.poly_order_minus1 == 0 {
+                write_bool(mut bw, piece.linear_interp_flag)?
+            }
+            let want: u64 = if piece.poly_order_minus1 == 0 && piece.linear_interp_flag {
+                if is_last_pivot { 2 } else { 1 }
+            } else {
+                piece.poly_order_minus1.to_u64() + 2
+            }
+            if piece.poly_coefs.len() != want {
+                fail .InvalidArgument
+            }
+            for i in 0..want {
+                write_rpu_coef(mut bw, piece.poly_coefs[i], coef_data_type, coef_log2_denom)?
+            }
+        }
+        .Mmr => {
+            if piece.mmr_order_minus1 > 2 {
+                fail .InvalidArgument
+            }
+            bw.write_bits_be(piece.mmr_order_minus1.to_u64(), 2)?
+            write_rpu_coef(mut bw, piece.mmr_constant, coef_data_type, coef_log2_denom)?
+            let want = 7 * (piece.mmr_order_minus1.to_u64() + 1)
+            if piece.mmr_coefs.len() != want {
+                fail .InvalidArgument
+            }
+            for i in 0..want {
+                write_rpu_coef(mut bw, piece.mmr_coefs[i], coef_data_type, coef_log2_denom)?
+            }
+        }
+    }
+}
+
+priv fn read_dm_data(data: [u8], mut pos: media.bitstream.BitPos, limits: media.core.Limits) -> VdrDmData fails { media.core.Error } {
+    let affected_dm_metadata_id = read_ue_bounded(data, mut pos, 65_535)?
+    let current_dm_metadata_id = read_ue_bounded(data, mut pos, 65_535)?
+    let scene_refresh_flag = read_ue_bounded(data, mut pos, 65_535)?
+    let ycc_to_rgb_coef = Vec.with_capacity<i16>(9)
+    for _ in 0..9 {
+        ycc_to_rgb_coef.push(read_i64_bits(data, mut pos, 16)?.to_i16())
+    }
+    let ycc_to_rgb_offset = Vec.with_capacity<u32>(3)
+    for _ in 0..3 {
+        ycc_to_rgb_offset.push(read_u32_bits(data, mut pos, 32)?)
+    }
+    let rgb_to_lms_coef = Vec.with_capacity<i16>(9)
+    for _ in 0..9 {
+        rgb_to_lms_coef.push(read_i64_bits(data, mut pos, 16)?.to_i16())
+    }
+    let signal_eotf = read_u16_bits(data, mut pos, 16)?
+    let signal_eotf_param0 = read_u16_bits(data, mut pos, 16)?
+    let signal_eotf_param1 = read_u16_bits(data, mut pos, 16)?
+    let signal_eotf_param2 = read_u32_bits(data, mut pos, 32)?
+    let signal_bit_depth = read_u8_bits(data, mut pos, 5)?
+    let signal_color_space = read_u8_bits(data, mut pos, 2)?
+    let signal_chroma_format = read_u8_bits(data, mut pos, 2)?
+    let source_min_pq = read_u16_bits(data, mut pos, 12)?
+    let source_max_pq = read_u16_bits(data, mut pos, 12)?
+    let source_diagonal = read_u16_bits(data, mut pos, 10)?
+
+    let ext_blocks = read_dm_ext_block_list(data, mut pos, limits)?
+    // CMv4.0 appends a second extension-block list after the CMv2.9 blocks when bytes remain before CRC.
+    let align_bits = (8 - (pos.bit_offset & 7)) & 7
+    let ext_blocks_v4: Vec<DmExtBlock> = if pos.remaining_bits(data) > align_bits {
+        pos.align_byte()
+        read_dm_ext_block_list(data, mut pos, limits)?
+    } else {
+        []
+    }
+    VdrDmData {
+        affected_dm_metadata_id
+        current_dm_metadata_id
+        scene_refresh_flag
+        ycc_to_rgb_coef
+        ycc_to_rgb_offset
+        rgb_to_lms_coef
+        signal_eotf
+        signal_eotf_param0
+        signal_eotf_param1
+        signal_eotf_param2
+        signal_bit_depth
+        signal_color_space
+        signal_chroma_format
+        source_min_pq
+        source_max_pq
+        source_diagonal
+        ext_blocks
+        ext_blocks_v4
+    }
+}
+
+priv fn read_dm_ext_block_list(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    limits: media.core.Limits,
+) -> Vec<DmExtBlock> fails { media.core.Error } {
+    let num_ext_blocks = read_ue_bounded(data, mut pos, 255)?
+    if num_ext_blocks == 0 {
+        return []
+    }
+    pos.align_byte()
+    let blocks = Vec.with_capacity<DmExtBlock>(num_ext_blocks)
+    for _ in 0..num_ext_blocks {
+        let block_len = read_ue_bounded(data, mut pos, 1_023)?
+        let level = read_u8_bits(data, mut pos, 8)?
+        let raw = read_unaligned_bytes(data, mut pos, block_len, limits)?
+        blocks.push(decode_dm_ext_block(level, raw)?)
+    }
+    blocks
+}
+
+priv fn write_dm_ext_block_list(mut bw: media.bitstream.BitWriter, blocks: [DmExtBlock]) fails { media.core.Error } {
+    if blocks.len() > 255 {
+        fail .InvalidArgument
+    }
+    write_ue(mut bw, blocks.len())?
+    if blocks.is_empty() {
+        return
+    }
+    bw.align_zero()
+    for i in 0..blocks.len() {
+        let enc = encode_dm_ext_block(blocks[i])?
+        write_ue(mut bw, enc.1.len())?
+        bw.write_bits_be(enc.0.to_u64(), 8)?
+        write_unaligned_bytes(mut bw, enc.1)?
+    }
+}
+
+priv fn decode_dm_ext_block(level: u8, raw: [u8]) -> DmExtBlock fails { media.core.Error } {
+    let len = raw.len()
+    let pos = media.bitstream.BitPos.new()
+    match level {
+        0 => DmExtBlock.Level0 { data: copy_slice(raw, 0, len) }
+        1 if len == 5 => {
+            let min_pq = read_u16_bits(raw, mut pos, 12)?
+            let max_pq = read_u16_bits(raw, mut pos, 12)?
+            let avg_pq = read_u16_bits(raw, mut pos, 12)?
+            let trailing_bits = read_u8_bits(raw, mut pos, 4)?
+            DmExtBlock.Level1(DmLevel1 { min_pq, max_pq, avg_pq, trailing_bits })
+        }
+        2 if len == 11 => {
+            let target_max_pq = read_u16_bits(raw, mut pos, 12)?
+            let trim_slope = read_u16_bits(raw, mut pos, 12)?
+            let trim_offset = read_u16_bits(raw, mut pos, 12)?
+            let trim_power = read_u16_bits(raw, mut pos, 12)?
+            let trim_chroma_weight = read_u16_bits(raw, mut pos, 12)?
+            let trim_saturation_gain = read_u16_bits(raw, mut pos, 12)?
+            let ms_weight = read_i64_bits(raw, mut pos, 13)?.to_i16()
+            let trailing_bits = read_u8_bits(raw, mut pos, 3)?
+            DmExtBlock.Level2(DmLevel2 {
+                target_max_pq
+                trim_slope
+                trim_offset
+                trim_power
+                trim_chroma_weight
+                trim_saturation_gain
+                ms_weight
+                trailing_bits
+            })
+        }
+        3 if len == 5 => {
+            let min_pq_offset = read_u16_bits(raw, mut pos, 12)?
+            let max_pq_offset = read_u16_bits(raw, mut pos, 12)?
+            let avg_pq_offset = read_u16_bits(raw, mut pos, 12)?
+            let trailing_bits = read_u8_bits(raw, mut pos, 4)?
+            DmExtBlock.Level3(DmLevel3 { min_pq_offset, max_pq_offset, avg_pq_offset, trailing_bits })
+        }
+        4 if len == 3 => {
+            let anchor_pq = read_u16_bits(raw, mut pos, 12)?
+            let anchor_power = read_u16_bits(raw, mut pos, 12)?
+            DmExtBlock.Level4(DmLevel4 { anchor_pq, anchor_power })
+        }
+        5 if len == 7 => {
+            let left_offset = read_u16_bits(raw, mut pos, 13)?
+            let right_offset = read_u16_bits(raw, mut pos, 13)?
+            let top_offset = read_u16_bits(raw, mut pos, 13)?
+            let bottom_offset = read_u16_bits(raw, mut pos, 13)?
+            let trailing_bits = read_u8_bits(raw, mut pos, 4)?
+            DmExtBlock.Level5(DmLevel5 { left_offset, right_offset, top_offset, bottom_offset, trailing_bits })
+        }
+        6 if len == 8 => DmExtBlock.Level6(DmLevel6 {
+            max_display_mastering_luminance: std.bytes.load_u16_be(raw, 0)
+            min_display_mastering_luminance: std.bytes.load_u16_be(raw, 2)
+            max_content_light_level: std.bytes.load_u16_be(raw, 4)
+            max_frame_average_light_level: std.bytes.load_u16_be(raw, 6)
+        })
+        8 if len >= 10 && len <= 255 => {
+            let l8 = DmLevel8 {
+                length: len.to_u8()
+                target_display_index: read_u8_bits(raw, mut pos, 8)?
+                trim_slope: read_u16_bits(raw, mut pos, 12)?
+                trim_offset: read_u16_bits(raw, mut pos, 12)?
+                trim_power: read_u16_bits(raw, mut pos, 12)?
+                trim_chroma_weight: read_u16_bits(raw, mut pos, 12)?
+                trim_saturation_gain: read_u16_bits(raw, mut pos, 12)?
+                ms_weight: read_u16_bits(raw, mut pos, 12)?
+            }
+            if len == 11 {
+                l8.extra_bytes = copy_slice(raw, 10, 11)
+            } else if len >= 12 {
+                l8.target_mid_contrast = read_u16_bits(raw, mut pos, 12)?
+                if len == 12 {
+                    l8.trailing_bits = read_u8_bits(raw, mut pos, 4)?
+                } else {
+                    l8.clip_trim = read_u16_bits(raw, mut pos, 12)?
+                    if len >= 19 {
+                        for _ in 0..6 {
+                            l8.saturation_vector_field.push(read_u8_bits(raw, mut pos, 8)?)
+                        }
+                        if len >= 25 {
+                            for _ in 0..6 {
+                                l8.hue_vector_field.push(read_u8_bits(raw, mut pos, 8)?)
+                            }
+                            if len > 25 {
+                                l8.extra_bytes = copy_slice(raw, 25, len)
+                            }
+                        } else if len > 19 {
+                            l8.extra_bytes = copy_slice(raw, 19, len)
+                        }
+                    } else if len > 13 {
+                        l8.extra_bytes = copy_slice(raw, 13, len)
+                    }
+                }
+            }
+            DmExtBlock.Level8(move l8)
+        }
+        9 if len == 1 || (len >= 17 && len <= 255) => {
+            let source_primary_index = raw[0]
+            let primaries: Vec<u16> = []
+            let extra_bytes: Vec<u8> = []
+            if len >= 17 {
+                for i in 0..8 {
+                    primaries.push(std.bytes.load_u16_be(raw, 1 + i * 2))
+                }
+                if len > 17 {
+                    extra_bytes = copy_slice(raw, 17, len)
+                }
+            }
+            DmExtBlock.Level9(DmLevel9 { length: len.to_u8(), source_primary_index, primaries, extra_bytes })
+        }
+        10 if len == 5 || (len >= 21 && len <= 255) => {
+            let target_display_index = read_u8_bits(raw, mut pos, 8)?
+            let target_max_pq = read_u16_bits(raw, mut pos, 12)?
+            let target_min_pq = read_u16_bits(raw, mut pos, 12)?
+            let target_primary_index = read_u8_bits(raw, mut pos, 8)?
+            let primaries: Vec<u16> = []
+            let extra_bytes: Vec<u8> = []
+            if len >= 21 {
+                for i in 0..8 {
+                    primaries.push(std.bytes.load_u16_be(raw, 5 + i * 2))
+                }
+                if len > 21 {
+                    extra_bytes = copy_slice(raw, 21, len)
+                }
+            }
+            DmExtBlock.Level10(DmLevel10 {
+                length: len.to_u8()
+                target_display_index
+                target_max_pq
+                target_min_pq
+                target_primary_index
+                primaries
+                extra_bytes
+            })
+        }
+        11 if len == 4 => DmExtBlock.Level11(DmLevel11 {
+            content_type: raw[0] & 0x0F
+            whitepoint: (raw[0] >> 4) & 0x0F
+            reference_mode_dark: (raw[1] & 0x01) != 0
+            reserved_byte1_bits: (raw[1] >> 1) & 0x7F
+            reserved_byte2: raw[2]
+            reserved_byte3: raw[3]
+        })
+        254 if len == 2 => DmExtBlock.Level254(DmLevel254 { dm_mode: raw[0], dm_version_index: raw[1] })
+        255 if len == 6 => DmExtBlock.Level255(DmLevel255 {
+            dm_run_mode: raw[0]
+            dm_run_version: raw[1]
+            dm_debug0: raw[2]
+            dm_debug1: raw[3]
+            dm_debug2: raw[4]
+            dm_debug3: raw[5]
+        })
+        _ => DmExtBlock.Unknown { level, data: copy_slice(raw, 0, len) }
+    }
+}
+
+priv fn encode_dm_ext_block(block: DmExtBlock) -> (u8, Vec<u8>) fails { media.core.Error } {
+    match block {
+        .Level0 { data } => (0, copy_slice(data, 0, data.len()))
+        .Level1(b) => {
+            if b.min_pq > 0x0FFF || b.max_pq > 0x0FFF || b.avg_pq > 0x0FFF || b.trailing_bits > 0x0F {
+                fail .InvalidArgument
+            }
+            let bw = media.bitstream.BitWriter.new()
+            bw.write_bits_be(b.min_pq.to_u64(), 12)?
+            bw.write_bits_be(b.max_pq.to_u64(), 12)?
+            bw.write_bits_be(b.avg_pq.to_u64(), 12)?
+            bw.write_bits_be(b.trailing_bits.to_u64(), 4)?
+            (1, bw.into_bytes())
+        }
+        .Level2(b) => {
+            if b.target_max_pq > 0x0FFF || b.trim_slope > 0x0FFF || b.trim_offset > 0x0FFF
+                || b.trim_power > 0x0FFF || b.trim_chroma_weight > 0x0FFF
+                || b.trim_saturation_gain > 0x0FFF || b.trailing_bits > 0x07 {
+                fail .InvalidArgument
+            }
+            let bw = media.bitstream.BitWriter.new()
+            bw.write_bits_be(b.target_max_pq.to_u64(), 12)?
+            bw.write_bits_be(b.trim_slope.to_u64(), 12)?
+            bw.write_bits_be(b.trim_offset.to_u64(), 12)?
+            bw.write_bits_be(b.trim_power.to_u64(), 12)?
+            bw.write_bits_be(b.trim_chroma_weight.to_u64(), 12)?
+            bw.write_bits_be(b.trim_saturation_gain.to_u64(), 12)?
+            write_i64_bits(mut bw, b.ms_weight.to_i64(), 13)?
+            bw.write_bits_be(b.trailing_bits.to_u64(), 3)?
+            (2, bw.into_bytes())
+        }
+        .Level3(b) => {
+            if b.min_pq_offset > 0x0FFF || b.max_pq_offset > 0x0FFF || b.avg_pq_offset > 0x0FFF || b.trailing_bits > 0x0F {
+                fail .InvalidArgument
+            }
+            let bw = media.bitstream.BitWriter.new()
+            bw.write_bits_be(b.min_pq_offset.to_u64(), 12)?
+            bw.write_bits_be(b.max_pq_offset.to_u64(), 12)?
+            bw.write_bits_be(b.avg_pq_offset.to_u64(), 12)?
+            bw.write_bits_be(b.trailing_bits.to_u64(), 4)?
+            (3, bw.into_bytes())
+        }
+        .Level4(b) => {
+            if b.anchor_pq > 0x0FFF || b.anchor_power > 0x0FFF {
+                fail .InvalidArgument
+            }
+            let bw = media.bitstream.BitWriter.new()
+            bw.write_bits_be(b.anchor_pq.to_u64(), 12)?
+            bw.write_bits_be(b.anchor_power.to_u64(), 12)?
+            (4, bw.into_bytes())
+        }
+        .Level5(b) => {
+            if b.left_offset > 0x1FFF || b.right_offset > 0x1FFF || b.top_offset > 0x1FFF
+                || b.bottom_offset > 0x1FFF || b.trailing_bits > 0x0F {
+                fail .InvalidArgument
+            }
+            let bw = media.bitstream.BitWriter.new()
+            bw.write_bits_be(b.left_offset.to_u64(), 13)?
+            bw.write_bits_be(b.right_offset.to_u64(), 13)?
+            bw.write_bits_be(b.top_offset.to_u64(), 13)?
+            bw.write_bits_be(b.bottom_offset.to_u64(), 13)?
+            bw.write_bits_be(b.trailing_bits.to_u64(), 4)?
+            (5, bw.into_bytes())
+        }
+        .Level6(b) => {
+            let out = std.bytes.Bytes.with_capacity(8)
+            out.push_u16_be(b.max_display_mastering_luminance)
+            out.push_u16_be(b.min_display_mastering_luminance)
+            out.push_u16_be(b.max_content_light_level)
+            out.push_u16_be(b.max_frame_average_light_level)
+            (6, std.bytes.Bytes.into_vec(move out))
+        }
+        .Level8(b) => {
+            if b.length < 10 || b.trim_slope > 0x0FFF || b.trim_offset > 0x0FFF || b.trim_power > 0x0FFF
+                || b.trim_chroma_weight > 0x0FFF || b.trim_saturation_gain > 0x0FFF || b.ms_weight > 0x0FFF {
+                fail .InvalidArgument
+            }
+            let bw = media.bitstream.BitWriter.new()
+            bw.write_bits_be(b.target_display_index.to_u64(), 8)?
+            bw.write_bits_be(b.trim_slope.to_u64(), 12)?
+            bw.write_bits_be(b.trim_offset.to_u64(), 12)?
+            bw.write_bits_be(b.trim_power.to_u64(), 12)?
+            bw.write_bits_be(b.trim_chroma_weight.to_u64(), 12)?
+            bw.write_bits_be(b.trim_saturation_gain.to_u64(), 12)?
+            bw.write_bits_be(b.ms_weight.to_u64(), 12)?
+            if b.length == 11 {
+                if b.extra_bytes.len() != 1 { fail .InvalidArgument }
+                write_unaligned_bytes(mut bw, b.extra_bytes)?
+            } else if b.length >= 12 {
+                if b.target_mid_contrast > 0x0FFF { fail .InvalidArgument }
+                bw.write_bits_be(b.target_mid_contrast.to_u64(), 12)?
+                if b.length == 12 {
+                    if b.trailing_bits > 0x0F { fail .InvalidArgument }
+                    bw.write_bits_be(b.trailing_bits.to_u64(), 4)?
+                } else {
+                    if b.clip_trim > 0x0FFF { fail .InvalidArgument }
+                    bw.write_bits_be(b.clip_trim.to_u64(), 12)?
+                    if b.length >= 19 {
+                        if b.saturation_vector_field.len() != 6 { fail .InvalidArgument }
+                        write_unaligned_bytes(mut bw, b.saturation_vector_field)?
+                        if b.length >= 25 {
+                            if b.hue_vector_field.len() != 6 { fail .InvalidArgument }
+                            write_unaligned_bytes(mut bw, b.hue_vector_field)?
+                        }
+                    }
+                    if !b.extra_bytes.is_empty() {
+                        write_unaligned_bytes(mut bw, b.extra_bytes)?
+                    }
+                }
+            }
+            let raw = bw.into_bytes()
+            if raw.len() != b.length.to_u64() {
+                fail .InvalidArgument
+            }
+            (8, move raw)
+        }
+        .Level9(b) => {
+            if b.length != 1 && b.length < 17 {
+                fail .InvalidArgument
+            }
+            let out = std.bytes.Bytes.with_capacity(b.length.to_u64())
+            out.push_byte(b.source_primary_index)
+            if b.length >= 17 {
+                if b.primaries.len() != 8 { fail .InvalidArgument }
+                for i in 0..8 {
+                    out.push_u16_be(b.primaries[i])
+                }
+                if !b.extra_bytes.is_empty() {
+                    out.push_bytes(b.extra_bytes)
+                }
+            }
+            let raw = std.bytes.Bytes.into_vec(move out)
+            if raw.len() != b.length.to_u64() { fail .InvalidArgument }
+            (9, move raw)
+        }
+        .Level10(b) => {
+            if (b.length != 5 && b.length < 21) || b.target_max_pq > 0x0FFF || b.target_min_pq > 0x0FFF {
+                fail .InvalidArgument
+            }
+            let bw = media.bitstream.BitWriter.new()
+            bw.write_bits_be(b.target_display_index.to_u64(), 8)?
+            bw.write_bits_be(b.target_max_pq.to_u64(), 12)?
+            bw.write_bits_be(b.target_min_pq.to_u64(), 12)?
+            bw.write_bits_be(b.target_primary_index.to_u64(), 8)?
+            if b.length >= 21 {
+                if b.primaries.len() != 8 { fail .InvalidArgument }
+                for i in 0..8 {
+                    bw.write_bits_be(b.primaries[i].to_u64(), 16)?
+                }
+                if !b.extra_bytes.is_empty() {
+                    write_unaligned_bytes(mut bw, b.extra_bytes)?
+                }
+            }
+            let raw = bw.into_bytes()
+            if raw.len() != b.length.to_u64() { fail .InvalidArgument }
+            (10, move raw)
+        }
+        .Level11(b) => {
+            let b0 = (b.content_type & 0x0F) | ((b.whitepoint & 0x0F) << 4)
+            let b1 = (if b.reference_mode_dark { 1u8 } else { 0u8 }) | ((b.reserved_byte1_bits & 0x7F) << 1)
+            (11, [b0, b1, b.reserved_byte2, b.reserved_byte3])
+        }
+        .Level254(b) => (254, [b.dm_mode, b.dm_version_index])
+        .Level255(b) => (255, [b.dm_run_mode, b.dm_run_version, b.dm_debug0, b.dm_debug1, b.dm_debug2, b.dm_debug3])
+        .Unknown { level, data } => (level, copy_slice(data, 0, data.len()))
+    }
+}
+
+priv fn write_rpu_body(rpu: DolbyVisionRpu) -> Vec<u8> fails { media.core.Error } {
+    let h = rpu.header
+    if h.rpu_type != 2 || h.rpu_format > 0x07FF || h.vdr_rpu_profile > 0x0F || h.vdr_rpu_level > 0x0F {
+        fail .InvalidArgument
+    }
+    let bw = media.bitstream.BitWriter.new()
+    bw.write_bits_be(h.rpu_type.to_u64(), 6)?
+    bw.write_bits_be(h.rpu_format.to_u64(), 11)?
+    bw.write_bits_be(h.vdr_rpu_profile.to_u64(), 4)?
+    bw.write_bits_be(h.vdr_rpu_level.to_u64(), 4)?
+    write_bool(mut bw, h.vdr_seq_info_present)?
+    if h.vdr_seq_info_present {
+        if h.coef_data_type > 1 || h.coef_log2_denom > 32 || h.vdr_rpu_normalized_idc > 3 {
+            fail .InvalidArgument
+        }
+        write_bool(mut bw, h.chroma_resampling_explicit_filter_flag)?
+        bw.write_bits_be(h.coef_data_type.to_u64(), 2)?
+        if h.coef_data_type == 0 {
+            write_ue(mut bw, h.coef_log2_denom.to_u64())?
+        }
+        bw.write_bits_be(h.vdr_rpu_normalized_idc.to_u64(), 2)?
+        write_bool(mut bw, h.bl_video_full_range_flag)?
+        if (h.rpu_format & 0x0700) == 0 {
+            if h.bl_bit_depth_minus8 > 8 || h.el_bit_depth_minus8 > 8 || h.vdr_bit_depth_minus8 > 8 || h.reserved_zero_3bits > 7 {
+                fail .InvalidArgument
+            }
+            write_ue(mut bw, h.bl_bit_depth_minus8.to_u64())?
+            write_ue(mut bw, h.el_bit_depth_minus8.to_u64())?
+            write_ue(mut bw, h.vdr_bit_depth_minus8.to_u64())?
+            write_bool(mut bw, h.spatial_resampling_filter_flag)?
+            bw.write_bits_be(h.reserved_zero_3bits.to_u64(), 3)?
+            write_bool(mut bw, h.el_spatial_resampling_filter_flag)?
+            write_bool(mut bw, h.disable_residual_flag)?
+        }
+    }
+    let has_dm = rpu.dm_data.is_some()
+    if has_dm != h.vdr_dm_metadata_present_flag {
+        fail .InvalidArgument
+    }
+    write_bool(mut bw, has_dm)?
+    write_bool(mut bw, h.use_prev_vdr_rpu_flag)?
+    if h.use_prev_vdr_rpu_flag {
+        write_ue(mut bw, h.prev_vdr_rpu_id)?
+    } else {
+        if h.coef_data_type > 1 || h.coef_log2_denom > 32
+            || h.bl_bit_depth_minus8 > 8 || h.el_bit_depth_minus8 > 8
+            || h.num_pivots_minus2.len() != 3 || h.pred_pivot_value.len() != 3
+            || h.num_x_partitions_minus1 > 15 || h.num_y_partitions_minus1 > 15 {
+            fail .InvalidArgument
+        }
+        let num_parts = (h.num_x_partitions_minus1 + 1) * (h.num_y_partitions_minus1 + 1)
+        if num_parts > 16 || rpu.mappings.len() != num_parts {
+            fail .InvalidArgument
+        }
+        write_ue(mut bw, h.vdr_rpu_id)?
+        write_ue(mut bw, h.mapping_color_space)?
+        write_ue(mut bw, h.mapping_chroma_format_idc)?
+        let bl_bits = h.bl_bit_depth_minus8 + 8
+        for cmp in 0..3 {
+            let npm2 = h.num_pivots_minus2[cmp]
+            let vals = h.pred_pivot_value[cmp]
+            if vals.len() != npm2.to_u64() + 2 {
+                fail .InvalidArgument
+            }
+            write_ue(mut bw, npm2.to_u64())?
+            for i in 0..vals.len() {
+                bw.write_bits_be(vals[i].to_u64(), bl_bits)?
+            }
+        }
+        let has_nlq = (h.rpu_format & 0x0700) == 0 && !h.disable_residual_flag
+        if has_nlq {
+            let method = h.nlq_method_idc ?? 0
+            if method != 0 {
+                fail .Unsupported
+            }
+            bw.write_bits_be(method.to_u64(), 3)?
+        }
+        write_ue(mut bw, h.num_x_partitions_minus1)?
+        write_ue(mut bw, h.num_y_partitions_minus1)?
+        for p in 0..num_parts {
+            let part = rpu.mappings[p]
+            if part.components.len() != 3 {
+                fail .InvalidArgument
+            }
+            for cmp in 0..3 {
+                let npm2 = h.num_pivots_minus2[cmp].to_u64()
+                let pieces = part.components[cmp]
+                if pieces.len() != npm2 + 1 {
+                    fail .InvalidArgument
+                }
+                for pivot_idx in 0..pieces.len() {
+                    write_mapping_piece(mut bw, pieces[pivot_idx], h.coef_data_type, h.coef_log2_denom, pivot_idx == npm2)?
+                }
+            }
+        }
+        if has_nlq {
+            if rpu.nlq.len() != 3 {
+                fail .InvalidArgument
+            }
+            let el_bits = h.el_bit_depth_minus8 + 8
+            for cmp in 0..3 {
+                let nc = rpu.nlq[cmp]
+                bw.write_bits_be(nc.nlq_offset.to_u64(), el_bits)?
+                write_rpu_coef(mut bw, nc.vdr_in_max, h.coef_data_type, h.coef_log2_denom)?
+                write_rpu_coef(mut bw, nc.linear_deadzone_slope, h.coef_data_type, h.coef_log2_denom)?
+                write_rpu_coef(mut bw, nc.linear_deadzone_threshold, h.coef_data_type, h.coef_log2_denom)?
+            }
+        }
+    }
+    if rpu.dm_data is .Some(dm) {
+        if dm.ycc_to_rgb_coef.len() != 9 || dm.ycc_to_rgb_offset.len() != 3 || dm.rgb_to_lms_coef.len() != 9 {
+            fail .InvalidArgument
+        }
+        if dm.signal_bit_depth > 31 || dm.signal_color_space > 3 || dm.signal_chroma_format > 3
+            || dm.source_min_pq > 0x0FFF || dm.source_max_pq > 0x0FFF || dm.source_diagonal > 0x03FF {
+            fail .InvalidArgument
+        }
+        write_ue(mut bw, dm.affected_dm_metadata_id)?
+        write_ue(mut bw, dm.current_dm_metadata_id)?
+        write_ue(mut bw, dm.scene_refresh_flag)?
+        for i in 0..9 {
+            write_i64_bits(mut bw, dm.ycc_to_rgb_coef[i].to_i64(), 16)?
+        }
+        for i in 0..3 {
+            bw.write_bits_be(dm.ycc_to_rgb_offset[i].to_u64(), 32)?
+        }
+        for i in 0..9 {
+            write_i64_bits(mut bw, dm.rgb_to_lms_coef[i].to_i64(), 16)?
+        }
+        bw.write_bits_be(dm.signal_eotf.to_u64(), 16)?
+        bw.write_bits_be(dm.signal_eotf_param0.to_u64(), 16)?
+        bw.write_bits_be(dm.signal_eotf_param1.to_u64(), 16)?
+        bw.write_bits_be(dm.signal_eotf_param2.to_u64(), 32)?
+        bw.write_bits_be(dm.signal_bit_depth.to_u64(), 5)?
+        bw.write_bits_be(dm.signal_color_space.to_u64(), 2)?
+        bw.write_bits_be(dm.signal_chroma_format.to_u64(), 2)?
+        bw.write_bits_be(dm.source_min_pq.to_u64(), 12)?
+        bw.write_bits_be(dm.source_max_pq.to_u64(), 12)?
+        bw.write_bits_be(dm.source_diagonal.to_u64(), 10)?
+        write_dm_ext_block_list(mut bw, dm.ext_blocks)?
+        if !dm.ext_blocks_v4.is_empty() {
+            bw.align_zero()
+            write_dm_ext_block_list(mut bw, dm.ext_blocks_v4)?
+        }
+    }
+    bw.into_bytes()
+}
+
+/// Builds a single-segment identity polynomial reshaping mapping for Profile 8.1.
+pub fn new_identity_rpu_mapping(bl_bit_depth: u8) -> (Vec<u8>, Vec<Vec<u16>>, Vec<RpuPartitionMapping>) {
+    let bits = if bl_bit_depth < 8 { 8 } else if bl_bit_depth > 16 { 16 } else { bl_bit_depth }
+    let max_val = ((1u64 << bits.to_u64()) - 1).to_u16()
+    let num_pivots_minus2: Vec<u8> = [0, 0, 0]
+    let pred_pivot_value: Vec<Vec<u16>> = [
+        [0, max_val]
+        [0, max_val]
+        [0, max_val]
+    ]
+    let comps: Vec<Vec<RpuMappingPiece>> = []
+    for _ in 0..3 {
+        let piece = RpuMappingPiece {
+            mapping_kind: .Polynomial
+            poly_order_minus1: 0
+            linear_interp_flag: false
+            poly_coefs: [
+                RpuCoef { is_float: false, int_part: 0, frac_part: 0 }
+                RpuCoef { is_float: false, int_part: 1, frac_part: 0 }
+            ]
+        }
+        comps.push([move piece])
+    }
+    let mappings: Vec<RpuPartitionMapping> = [RpuPartitionMapping { components: comps }]
+    (move num_pivots_minus2, move pred_pivot_value, move mappings)
+}
+
+/// Converts a Dolby Vision Profile 7 (dual-layer BL+EL) RPU in place into a Profile 8.1
+/// (single-layer HDR10-compatible) RPU: drops EL/NLQ data, resets `vdr_rpu_profile = 4` and
+/// `disable_residual_flag = true`, installs an identity/no-op reshaping mapping, and aligns DM
+/// signaling to BT.2020 PQ while preserving extension blocks (L1/L2/L5/L6/CMv4.0).
+pub fn convert_p7_to_p81(mut rpu: DolbyVisionRpu) {
+    rpu.header.vdr_rpu_profile = 4
+    rpu.header.vdr_rpu_level = 0
+    rpu.header.vdr_seq_info_present = true
+    rpu.header.chroma_resampling_explicit_filter_flag = false
+    rpu.header.coef_data_type = 0
+    rpu.header.coef_log2_denom = 23
+    rpu.header.vdr_rpu_normalized_idc = 1
+    rpu.header.bl_video_full_range_flag = false
+    rpu.header.spatial_resampling_filter_flag = false
+    rpu.header.el_spatial_resampling_filter_flag = false
+    rpu.header.disable_residual_flag = true
+    rpu.header.use_prev_vdr_rpu_flag = false
+    rpu.header.mapping_color_space = 0
+    rpu.header.mapping_chroma_format_idc = 0
+    rpu.header.nlq_method_idc = .None
+    rpu.header.nlq_num_pivots_minus2 = .None
+    rpu.header.num_x_partitions_minus1 = 0
+    rpu.header.num_y_partitions_minus1 = 0
+
+    if rpu.header.bl_bit_depth_minus8 > 8 {
+        rpu.header.bl_bit_depth_minus8 = 8
+    }
+    let bl_bits = rpu.header.bl_bit_depth_minus8 + 8
+    let ident = new_identity_rpu_mapping(bl_bits)
+    rpu.header.num_pivots_minus2 = ident.0
+    rpu.header.pred_pivot_value = ident.1
+    rpu.mappings = ident.2
+    rpu.nlq = []
+    match move std.mem.replace(mut rpu.dm_data, .None) {
+        .Some(dm) => {
+            dm.signal_eotf = 0xFFFF
+            dm.signal_eotf_param0 = 0
+            dm.signal_eotf_param1 = 0
+            dm.signal_eotf_param2 = 0
+            dm.signal_color_space = 0
+            dm.signal_chroma_format = 0
+            if dm.ycc_to_rgb_coef.len() != 9 {
+                dm.ycc_to_rgb_coef = bt2020_ycc_to_rgb_coef()
+            }
+            if dm.ycc_to_rgb_offset.len() != 3 {
+                dm.ycc_to_rgb_offset = bt2020_ycc_to_rgb_offset()
+            }
+            if dm.rgb_to_lms_coef.len() != 9 {
+                dm.rgb_to_lms_coef = bt2020_rgb_to_lms_coef()
+            }
+            rpu.dm_data = .Some(move dm)
+        }
+        .None => {}
+    }
+    rpu.crc32 = 0
+}
+
+/// Converts a Dolby Vision Profile 8.1 RPU in place to Profile 8.4 (HLG-compatible base layer)
+/// metadata, replacing the luma reshaping curve with an 8-segment piecewise-linear BT.2100
+/// 1000-nit HLG-to-PQ mapping (keeping `vdr_rpu_profile = 4`, `disable_residual_flag = true`,
+/// identity chroma mapping, and clamping `source_max_pq` to 1000 nits when unset or higher).
+pub fn convert_p81_to_p84(mut rpu: DolbyVisionRpu) {
+    convert_p7_to_p81(mut rpu)
+    let denom: u8 = 23
+    let clamped_minus8 = if rpu.header.bl_bit_depth_minus8 > 8 { 8 } else { rpu.header.bl_bit_depth_minus8 }
+    let bl_bits = clamped_minus8 + 8
+    let max_code = ((1u64 << bl_bits.to_u64()) - 1).to_u16()
+    let max_f = max_code.to_f64()
+    // 9 uniformly spaced pivots (8 segments) over [0, max_code].
+    let knots: Vec<u16> = []
+    let deltas: Vec<u16> = []
+    let prev: u16 = 0
+    for i in 0..9 {
+        let k = if i == 8 { max_code } else { ((max_code.to_u64() * i) / 8).to_u16() }
+        knots.push(k)
+        deltas.push(k - prev)
+        prev = k
+    }
+    let y_pieces: Vec<RpuMappingPiece> = []
+    for s in 0..8 {
+        let x0 = knots[s].to_f64() / max_f
+        let x1 = knots[s + 1].to_f64() / max_f
+        let y0 = hlg_to_pq_1000(x0)
+        let y1 = hlg_to_pq_1000(x1)
+        let slope = if x1 > x0 { (y1 - y0) / (x1 - x0) } else { 1.0 }
+        let intercept = y0 - slope * x0
+        y_pieces.push(RpuMappingPiece {
+            mapping_kind: .Polynomial
+            poly_order_minus1: 0
+            linear_interp_flag: false
+            poly_coefs: [
+                RpuCoef.from_fixed_f64(intercept, denom)
+                RpuCoef.from_fixed_f64(slope, denom)
+            ]
+        })
+    }
+    rpu.header.num_pivots_minus2[0] = 7
+    rpu.header.pred_pivot_value[0] = deltas
+    rpu.mappings[0].components[0] = y_pieces
+    match move std.mem.replace(mut rpu.dm_data, .None) {
+        .Some(dm) => {
+            if dm.source_max_pq == 0 || dm.source_max_pq > 3_079 {
+                dm.source_max_pq = 3_079
+            }
+            rpu.dm_data = .Some(move dm)
+        }
+        .None => {}
+    }
+    rpu.crc32 = 0
+}
+
+priv fn hlg_to_pq_1000(hlg_signal: f64) -> f64 {
+    let scene = media.color.hlg_to_linear(clamp01(hlg_signal))
+    let display_nits = 1_000.0 * std.f64.pow(clamp01(scene), 1.2)
+    clamp01(media.color.pq_from_nits(display_nits))
+}
+
+/// Sets (or inserts) the Level 5 active-area crop offsets on `rpu.dm_data`.
+/// Fails `.InvalidArgument` if `dm_data` is absent or any offset exceeds the 13-bit max (`8191`).
+pub fn crop_l5(mut rpu: DolbyVisionRpu, left: u16, right: u16, top: u16, bottom: u16) fails { media.core.Error } {
+    if left > 0x1FFF || right > 0x1FFF || top > 0x1FFF || bottom > 0x1FFF {
+        fail .InvalidArgument
+    }
+    let l5 = DmLevel5 {
+        left_offset: left
+        right_offset: right
+        top_offset: top
+        bottom_offset: bottom
+        trailing_bits: 0
+    }
+    match move std.mem.replace(mut rpu.dm_data, .None) {
+        .None => fail .InvalidArgument
+        .Some(dm) => {
+            let replaced = false
+            for i in 0..dm.ext_blocks.len() {
+                if dm.ext_blocks[i] is .Level5(_) {
+                    let _ = std.mem.replace(mut dm.ext_blocks[i], DmExtBlock.Level5(l5))
+                    replaced = true
+                }
+            }
+            if !replaced {
+                dm.ext_blocks.push(DmExtBlock.Level5(l5))
+            }
+            rpu.dm_data = .Some(move dm)
+        }
+    }
+    rpu.crc32 = 0
+}
+
+/// Adjusts an existing Level 5 active-area block after cropping `(crop_left, crop_right, crop_top, crop_bottom)`
+/// pixels off the coded frame (saturating down to `0`). Creates an all-zero L5 block if none exists.
+pub fn adjust_crop_l5(
+    mut rpu: DolbyVisionRpu,
+    crop_left: u16,
+    crop_right: u16,
+    crop_top: u16,
+    crop_bottom: u16,
+) fails { media.core.Error } {
+    match move std.mem.replace(mut rpu.dm_data, .None) {
+        .None => fail .InvalidArgument
+        .Some(dm) => {
+            let found = false
+            for i in 0..dm.ext_blocks.len() {
+                if dm.ext_blocks[i] is .Level5(cur) {
+                    let updated = DmLevel5 {
+                        left_offset: if cur.left_offset > crop_left { cur.left_offset - crop_left } else { 0 }
+                        right_offset: if cur.right_offset > crop_right { cur.right_offset - crop_right } else { 0 }
+                        top_offset: if cur.top_offset > crop_top { cur.top_offset - crop_top } else { 0 }
+                        bottom_offset: if cur.bottom_offset > crop_bottom { cur.bottom_offset - crop_bottom } else { 0 }
+                        trailing_bits: cur.trailing_bits
+                    }
+                    let _ = std.mem.replace(mut dm.ext_blocks[i], DmExtBlock.Level5(updated))
+                    found = true
+                }
+            }
+            if !found {
+                dm.ext_blocks.push(DmExtBlock.Level5(DmLevel5 {}))
+            }
+            rpu.dm_data = .Some(move dm)
+        }
+    }
+    rpu.crc32 = 0
+}
+
+/// Updates `scene_refresh_flag` (`1` when `refresh` is true, `0` otherwise) on `rpu.dm_data`.
+pub fn set_scene_refresh(mut rpu: DolbyVisionRpu, refresh: bool) fails { media.core.Error } {
+    match move std.mem.replace(mut rpu.dm_data, .None) {
+        .None => fail .InvalidArgument
+        .Some(dm) => {
+            dm.scene_refresh_flag = if refresh { 1 } else { 0 }
+            rpu.dm_data = .Some(move dm)
+        }
+    }
+    rpu.crc32 = 0
+}
