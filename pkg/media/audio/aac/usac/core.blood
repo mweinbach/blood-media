@@ -1,0 +1,1230 @@
+/// MPEG-D USAC / xHE-AAC frequency-domain (FD) core coder, 768/1024 IMDCT filterbank,
+/// noise filling, M/S + complex-prediction stereo, and 2:1 eSBR integration
+/// (ISO/IEC 23003-3:2012/2020 subclauses 5.3.2, 6.2.9, 7.2, 7.4, 7.5, 7.7, and 7.9).
+namespace media.audio.aac
+
+/// Default USAC noise-filling LCG seed (`ISO/IEC 23003-3` subclause 7.2).
+priv const USAC_NF_INIT_SEED: u32 = 0x0000_3039u32
+
+/// Maximum scalefactor bands in any USAC FD window (matches `MAX_SWB = 51`).
+priv const USAC_MAX_SWB: u64 = 51
+/// Maximum `(group, sfb)` slots (`8 * 51 = 408`).
+priv const USAC_MAX_SFB_SLOTS: u64 = 8 * USAC_MAX_SWB
+
+/// Returns USAC scalefactor-band offsets for `core_sample_rate`, `is_short`, and `core_frame_len` (`768` or `1024`).
+/// Per ISO/IEC 23003-3:2012/Cor.1 subclause 6.2.9.4, `768`-sample transforms reuse the `1024`-based
+/// tables indexed at `core_sample_rate * 3 / 4`, clamped to `768` (long) or `96` (short).
+pub fn usac_swb_offsets(
+    core_sample_rate: u32,
+    is_short: bool,
+    core_frame_len: u64,
+) -> Vec<u16> fails { media.core.Error } {
+    if core_sample_rate == 0 {
+        fail .Malformed
+    }
+    let eff_rate: u32 = if core_frame_len == 768 {
+        let scaled = (core_sample_rate.to_u64() * 3u64) / 4u64
+        if scaled == 0 { 1u32 } else { scaled.to_u32() }
+    } else if core_frame_len == 1024 {
+        core_sample_rate
+    } else {
+        fail .InvalidArgument
+    }
+    let tbl_idx = rate_to_table_index(eff_rate)?
+    let base = swb_offsets(tbl_idx, is_short, false)
+    let max_bins: u16 = if is_short {
+        if core_frame_len == 768 { 96 } else { 128 }
+    } else if core_frame_len == 768 {
+        768
+    } else {
+        1024
+    }
+    clamp_swb_offsets(base, max_bins)
+}
+
+/// Returns the LFE `max_sfb` covering up to `16` (`ccfl = 1024`) or `12` (`ccfl = 768`) low-frequency bins.
+priv fn usac_lfe_max_sfb(offs: [u16], core_frame_len: u64) -> u8 {
+    let target: u16 = if core_frame_len == 768 { 12 } else { 16 }
+    let n_swb = if offs.len() > 1 { offs.len() - 1u64 } else { 0u64 }
+    let sfb: u64 = 0
+    while sfb < n_swb && offs[sfb] < target {
+        sfb += 1
+    }
+    if sfb > 63u64 { 63u8 } else { sfb.to_u8() }
+}
+
+/// Reusable USAC FD IMDCT + windowing + overlap-add filterbank (`768`/96 or `1024`/128).
+pub struct UsacFilterbank {
+    priv half_long: u64
+    priv half_short: u64
+    priv pad_short: u64
+    priv long_plan: media.dsp.MdctPlan
+    priv short_plan: media.dsp.MdctPlan
+    priv long_sine: Vec<f64>
+    priv long_kbd: Vec<f64>
+    priv short_sine: Vec<f64>
+    priv short_kbd: Vec<f64>
+}
+
+/// Builds a `UsacFilterbank` for `core_frame_len` (`768` or `1024`) with sine and KBD windows
+/// (`alpha = 4.0` long, `alpha = 6.0` short per ISO/IEC 14496-3 / ISO/IEC 23003-3 §7.9).
+pub fn UsacFilterbank.new(
+    core_frame_len: u64,
+    limits: media.core.Limits,
+) -> UsacFilterbank fails { media.core.Error } {
+    if core_frame_len != 768 && core_frame_len != 1024 {
+        fail .InvalidArgument
+    }
+    let half_long = core_frame_len
+    let half_short = core_frame_len / 8u64
+    let pad_short = (half_long - half_short) / 2u64
+    let n_long = half_long * 2u64
+    let n_short = half_short * 2u64
+
+    let long_plan = media.dsp.MdctPlan.new(n_long, limits)?
+    let short_plan = media.dsp.MdctPlan.new(n_short, limits)?
+
+    let long_sine = zeros_f64(n_long)
+    let ls = long_sine.slice_mut(0, n_long)
+    media.dsp.fill_window(.Sine, mut ls)
+    let long_kbd = media.dsp.kaiser_bessel_derived(n_long, 4.0, limits)?
+
+    let short_sine = zeros_f64(n_short)
+    let ss = short_sine.slice_mut(0, n_short)
+    media.dsp.fill_window(.Sine, mut ss)
+    let short_kbd = media.dsp.kaiser_bessel_derived(n_short, 6.0, limits)?
+
+    UsacFilterbank {
+        half_long
+        half_short
+        pad_short
+        long_plan: move long_plan
+        short_plan: move short_plan
+        long_sine: move long_sine
+        long_kbd: move long_kbd
+        short_sine: move short_sine
+        short_kbd: move short_kbd
+    }
+}
+
+priv fn usac_select_long_win(fb: UsacFilterbank, shape: WindowShape) -> [f64] {
+    match shape {
+        .Sine => fb.long_sine
+        .Kbd => fb.long_kbd
+    }
+}
+
+priv fn usac_select_short_win(fb: UsacFilterbank, shape: WindowShape) -> [f64] {
+    match shape {
+        .Sine => fb.short_sine
+        .Kbd => fb.short_kbd
+    }
+}
+
+/// Synthesizes one `half_long`-sample (`768` or `1024`) frame of normalized `f64` PCM from `spec`,
+/// updating `state`.
+priv fn usac_filterbank_synthesize(
+    fb: UsacFilterbank,
+    spec: [f64],
+    sequence: WindowSequence,
+    cur_shape: WindowShape,
+    mut state: ChannelState,
+) -> Vec<f64> fails { media.core.Error } {
+    let hl = fb.half_long
+    let hs = fb.half_short
+    let pad = fb.pad_short
+    let nl = hl * 2u64
+    let ns = hs * 2u64
+    let prev_shape = state.prev_shape
+    let z = zeros_f64(nl)
+
+    match sequence {
+        .OnlyLong => {
+            let td = fb.long_plan.inverse(spec)?
+            let wl = usac_select_long_win(fb, prev_shape)
+            let wr = usac_select_long_win(fb, cur_shape)
+            for i in 0..hl { z[i] = td[i] * wl[i] * IMDCT_PCM_SCALE }
+            for i in hl..nl { z[i] = td[i] * wr[i] * IMDCT_PCM_SCALE }
+        }
+        .LongStart => {
+            let td = fb.long_plan.inverse(spec)?
+            let wl = usac_select_long_win(fb, prev_shape)
+            let wr = usac_select_short_win(fb, cur_shape)
+            for i in 0..hl { z[i] = td[i] * wl[i] * IMDCT_PCM_SCALE }
+            let flat_end = hl + pad
+            for i in hl..flat_end { z[i] = td[i] * IMDCT_PCM_SCALE }
+            for i in 0..hs { z[flat_end + i] = td[flat_end + i] * wr[hs + i] * IMDCT_PCM_SCALE }
+        }
+        .LongStop => {
+            let td = fb.long_plan.inverse(spec)?
+            let wl = usac_select_short_win(fb, prev_shape)
+            let wr = usac_select_long_win(fb, cur_shape)
+            for i in 0..hs { z[pad + i] = td[pad + i] * wl[i] * IMDCT_PCM_SCALE }
+            let rise_end = pad + hs
+            for i in rise_end..hl { z[i] = td[i] * IMDCT_PCM_SCALE }
+            for i in hl..nl { z[i] = td[i] * wr[i] * IMDCT_PCM_SCALE }
+        }
+        .EightShort => {
+            let w0l = usac_select_short_win(fb, prev_shape)
+            let wc = usac_select_short_win(fb, cur_shape)
+            for w in 0u64..8u64 {
+                let s0 = w * hs
+                let td = fb.short_plan.inverse(spec[s0..(s0 + hs)])?
+                let dst = pad + w * hs
+                if w == 0 {
+                    for i in 0..hs { z[dst + i] += td[i] * w0l[i] * IMDCT_PCM_SCALE }
+                } else {
+                    for i in 0..hs { z[dst + i] += td[i] * wc[i] * IMDCT_PCM_SCALE }
+                }
+                for i in hs..ns { z[dst + i] += td[i] * wc[i] * IMDCT_PCM_SCALE }
+            }
+        }
+    }
+
+    let out = zeros_f64(hl)
+    for i in 0..hl {
+        out[i] = z[i] + state.overlap[i]
+        state.overlap[i] = z[hl + i]
+    }
+    state.prev_shape = cur_shape
+    out
+}
+
+/// Parses USAC `ics_info()` (ISO/IEC 23003-3 Table 26 — no reserved bit, no predictor flag).
+priv fn usac_parse_ics_info(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    core_sample_rate: u32,
+    core_frame_len: u64,
+) -> IcsInfo fails { media.core.Error } {
+    let seq_raw = read_bits_bounded(data, mut pos, end_bit, 2)?.to_u8()
+    let sequence: WindowSequence = match seq_raw {
+        0 => .OnlyLong
+        1 => .LongStart
+        2 => .EightShort
+        _ => .LongStop
+    }
+    let shape: WindowShape = if read_bits_bounded(data, mut pos, end_bit, 1)? == 1 {
+        .Kbd
+    } else {
+        .Sine
+    }
+    let is_short = sequence is .EightShort
+    let offs = usac_swb_offsets(core_sample_rate, is_short, core_frame_len)?
+    let num_swb = (offs.len() - 1u64).to_u8()
+
+    let max_sfb: u8 = 0
+    let num_windows: u8 = 1
+    let num_window_groups: u8 = 1
+    let group_lengths: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+
+    if is_short {
+        max_sfb = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+        if max_sfb > num_swb {
+            fail .Malformed
+        }
+        let grouping = read_bits_bounded(data, mut pos, end_bit, 7)?.to_u8()
+        num_windows = 8
+        for i in 0u8..7u8 {
+            let bit = (grouping >> (6u8 - i)) & 1u8
+            if bit == 0 {
+                num_window_groups += 1
+                group_lengths[(num_window_groups - 1u8).to_u64()] = 1
+            } else {
+                group_lengths[(num_window_groups - 1u8).to_u64()] += 1
+            }
+        }
+    } else {
+        max_sfb = read_bits_bounded(data, mut pos, end_bit, 6)?.to_u8()
+        if max_sfb > num_swb {
+            fail .Malformed
+        }
+    }
+
+    IcsInfo {
+        sequence
+        shape
+        max_sfb
+        num_swb
+        num_windows
+        num_window_groups
+        group_lengths
+        swb_offsets: move offs
+    }
+}
+
+/// Parses USAC `tns_data()` (allowing up to `TNS_MAX_ORDER_LONG_MAIN = 20` on long windows).
+priv fn usac_parse_tns_data(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    ics: IcsInfo,
+) -> TnsData fails { media.core.Error } {
+    let is_short = ics.sequence is .EightShort
+    let n_filt_bits: u8 = if is_short { 1 } else { 2 }
+    let len_bits: u8 = if is_short { 4 } else { 6 }
+    let order_bits: u8 = if is_short { 3 } else { 5 }
+    let max_allowed: u8 = if is_short { TNS_MAX_ORDER_SHORT } else { TNS_MAX_ORDER_LONG_MAIN }
+
+    let starts: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let counts: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let filters: Vec<TnsFilter> = []
+
+    for w in 0..ics.num_windows.to_u64() {
+        let n_filt = read_bits_bounded(data, mut pos, end_bit, n_filt_bits)?.to_u8()
+        starts[w] = filters.len().to_u8()
+        counts[w] = n_filt
+        let coef_res_bits: u8 = if n_filt > 0 {
+            if read_bits_bounded(data, mut pos, end_bit, 1)? == 1 { 4 } else { 3 }
+        } else {
+            3
+        }
+        for _ in 0..n_filt.to_u64() {
+            let length = read_bits_bounded(data, mut pos, end_bit, len_bits)?.to_u8()
+            let order = read_bits_bounded(data, mut pos, end_bit, order_bits)?.to_u8()
+            let direction_down = false
+            let coef_compress: u8 = 0
+            let coefs: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            if order > 0 {
+                if order > max_allowed {
+                    fail .Malformed
+                }
+                direction_down = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+                coef_compress = read_bits_bounded(data, mut pos, end_bit, 1)?.to_u8()
+                let tx_bits = coef_res_bits - coef_compress
+                for i in 0..order.to_u64() {
+                    coefs[i] = read_bits_bounded(data, mut pos, end_bit, tx_bits)?.to_u8()
+                }
+            }
+            filters.push(TnsFilter {
+                length
+                order
+                direction_down
+                coef_compress
+                coef_res_bits
+                coefs
+            })
+        }
+    }
+    TnsData {
+        present: true
+        window_filter_start: starts
+        window_filter_count: counts
+        filters: move filters
+    }
+}
+
+priv fn usac_clone_tns_data(tns: TnsData) -> TnsData {
+    let filters: Vec<TnsFilter> = Vec.with_capacity(tns.filters.len())
+    for i in 0..tns.filters.len() { filters.push(tns.filters[i]) }
+    TnsData {
+        present: tns.present
+        window_filter_start: tns.window_filter_start
+        window_filter_count: tns.window_filter_count
+        filters: move filters
+    }
+}
+
+/// Parses USAC `tw_data()` (Table 29); returns `true` when time-warping is active (unsupported).
+priv fn usac_parse_tw_data_active(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+) -> bool fails { media.core.Error } {
+    let present = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    if present {
+        // 16 warp-node ratio indices (3 bits each) per ISO/IEC 23003-3 Table 29.
+        let _ = read_bits_bounded(data, mut pos, end_bit, 48)?
+    }
+    present
+}
+
+/// Parsed `cplx_pred_data()` parameters (ISO/IEC 23003-3 Table 27).
+priv struct UsacCplxPred {
+    priv present: bool = false
+    priv pred_dir: bool = false
+    priv complex_coef: bool = false
+    priv use_prev_frame: bool = false
+    priv delta_code_time: bool = false
+    priv used: Vec<bool>
+    priv alpha_q_re: Vec<i16>
+    priv alpha_q_im: Vec<i16>
+}
+
+priv fn usac_empty_cplx_pred() -> UsacCplxPred {
+    UsacCplxPred { used: [], alpha_q_re: [], alpha_q_im: [] }
+}
+
+priv fn usac_zeros_bool(n: u64) -> Vec<bool> {
+    let v: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(false) }
+    v
+}
+
+/// Persistent complex-prediction coefficient history for `delta_code_time == 1`.
+priv struct UsacCplxPredState {
+    priv prev_re: Vec<i16>
+    priv prev_im: Vec<i16>
+}
+
+priv fn usac_cplx_pred_state_new() -> UsacCplxPredState {
+    UsacCplxPredState { prev_re: zeros_i16(USAC_MAX_SFB_SLOTS), prev_im: zeros_i16(USAC_MAX_SFB_SLOTS) }
+}
+
+priv fn usac_cplx_pred_state_reset(mut st: UsacCplxPredState) {
+    for v in mut st.prev_re { v = 0 }
+    for v in mut st.prev_im { v = 0 }
+}
+
+priv fn usac_cplx_pred_state_clone(st: UsacCplxPredState) -> UsacCplxPredState {
+    let re: Vec<i16> = Vec.with_capacity(st.prev_re.len())
+    for v in st.prev_re { re.push(v) }
+    let im: Vec<i16> = Vec.with_capacity(st.prev_im.len())
+    for v in st.prev_im { im.push(v) }
+    UsacCplxPredState { prev_re: move re, prev_im: move im }
+}
+
+priv fn usac_parse_cplx_pred_data(
+    books: Codebooks,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    num_groups: u64,
+    max_sfb_ste: u64,
+    indep_flag: bool,
+    mut state: UsacCplxPredState,
+) -> UsacCplxPred fails { media.core.Error } {
+    let used = usac_zeros_bool(USAC_MAX_SFB_SLOTS)
+    let alpha_re = zeros_i16(USAC_MAX_SFB_SLOTS)
+    let alpha_im = zeros_i16(USAC_MAX_SFB_SLOTS)
+    let pred_all = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    if pred_all {
+        for g in 0..num_groups {
+            for sfb in 0..max_sfb_ste {
+                used[g * USAC_MAX_SWB + sfb] = true
+            }
+        }
+    } else {
+        for g in 0..num_groups {
+            let sfb: u64 = 0
+            while sfb < max_sfb_ste {
+                let u = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+                used[g * USAC_MAX_SWB + sfb] = u
+                if sfb + 1u64 < max_sfb_ste {
+                    used[g * USAC_MAX_SWB + sfb + 1u64] = u
+                }
+                sfb += 2
+            }
+        }
+    }
+    let pred_dir = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    let complex_coef = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    let use_prev_frame = if complex_coef && !indep_flag {
+        read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    } else {
+        false
+    }
+    let delta_code_time = if indep_flag {
+        false
+    } else {
+        read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    }
+
+    for g in 0..num_groups {
+        let last_re: i32 = 0
+        let last_im: i32 = 0
+        let sfb: u64 = 0
+        while sfb < max_sfb_ste {
+            let slot = g * USAC_MAX_SWB + sfb
+            if delta_code_time {
+                last_re = if g > 0 { alpha_re[(g - 1u64) * USAC_MAX_SWB + sfb].to_i32() } else { state.prev_re[sfb].to_i32() }
+                last_im = if g > 0 { alpha_im[(g - 1u64) * USAC_MAX_SWB + sfb].to_i32() } else { state.prev_im[sfb].to_i32() }
+            }
+            if used[slot] {
+                let d_re = decode_sf_delta_bounded(books, data, mut pos, end_bit)?
+                last_re = last_re - d_re
+                if last_re < -512 || last_re > 512 {
+                    fail .Malformed
+                }
+                alpha_re[slot] = last_re.to_i16()
+                if sfb + 1u64 < max_sfb_ste {
+                    alpha_re[slot + 1u64] = last_re.to_i16()
+                }
+                if complex_coef {
+                    let d_im = decode_sf_delta_bounded(books, data, mut pos, end_bit)?
+                    last_im = last_im - d_im
+                    if last_im < -512 || last_im > 512 {
+                        fail .Malformed
+                    }
+                    alpha_im[slot] = last_im.to_i16()
+                    if sfb + 1u64 < max_sfb_ste {
+                        alpha_im[slot + 1u64] = last_im.to_i16()
+                    }
+                }
+            } else {
+                last_re = 0
+                last_im = 0
+            }
+            sfb += 2
+        }
+    }
+
+    // Store last window group's quantized prediction coefficients as next frame's time-delta base.
+    if num_groups > 0 {
+        let last_g = (num_groups - 1u64) * USAC_MAX_SWB
+        for sfb in 0..USAC_MAX_SWB {
+            state.prev_re[sfb] = if sfb < max_sfb_ste { alpha_re[last_g + sfb] } else { 0 }
+            state.prev_im[sfb] = if sfb < max_sfb_ste { alpha_im[last_g + sfb] } else { 0 }
+        }
+    }
+
+    UsacCplxPred {
+        present: true
+        pred_dir
+        complex_coef
+        use_prev_frame
+        delta_code_time
+        used: move used
+        alpha_q_re: move alpha_re
+        alpha_q_im: move alpha_im
+    }
+}
+
+/// Parsed `StereoCoreToolInfo()` (ISO/IEC 23003-3 Table 24 + Cor.1).
+priv struct UsacStereoInfo {
+    priv common_window: bool
+    priv common_tw: bool
+    priv common_tns: bool
+    priv tns_on_lr: bool
+    priv tns_present_0: bool
+    priv tns_present_1: bool
+    priv max_sfb_ste: u8
+    priv max_sfb_1: u8
+    priv ms_mask_present: u8
+    priv ms_used: Vec<bool>
+    priv cplx_pred: UsacCplxPred
+    priv shared_ics: Option<IcsInfo>
+    priv shared_tns: Option<TnsData>
+    priv tw_active: bool
+}
+
+priv fn usac_parse_stereo_info(
+    books: Codebooks,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    core_sample_rate: u32,
+    core_frame_len: u64,
+    tw_mdct: bool,
+    indep_flag: bool,
+    mut cplx_state: UsacCplxPredState,
+) -> UsacStereoInfo fails { media.core.Error } {
+    let tns_active = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    let common_window = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    let shared_ics: Option<IcsInfo> = .None
+    let max_sfb_1: u8 = 0
+    let max_sfb_ste: u8 = 0
+    let ms_mask_present: u8 = 0
+    let ms_used: Vec<bool> = []
+    let cplx_pred = usac_empty_cplx_pred()
+
+    if common_window {
+        let ics = usac_parse_ics_info(data, mut pos, end_bit, core_sample_rate, core_frame_len)?
+        let common_max_sfb = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        if common_max_sfb {
+            max_sfb_1 = ics.max_sfb
+        } else {
+            let bits: u8 = if ics.sequence is .EightShort { 4 } else { 6 }
+            max_sfb_1 = read_bits_bounded(data, mut pos, end_bit, bits)?.to_u8()
+            if max_sfb_1 > ics.num_swb {
+                fail .Malformed
+            }
+        }
+        max_sfb_ste = if ics.max_sfb >= max_sfb_1 { ics.max_sfb } else { max_sfb_1 }
+        ms_mask_present = read_bits_bounded(data, mut pos, end_bit, 2)?.to_u8()
+        if ms_mask_present == 1 {
+            ms_used = usac_zeros_bool(USAC_MAX_SFB_SLOTS)
+            for g in 0..ics.num_window_groups.to_u64() {
+                for sfb in 0..max_sfb_ste.to_u64() {
+                    ms_used[g * USAC_MAX_SWB + sfb] = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+                }
+            }
+            usac_cplx_pred_state_reset(mut cplx_state)
+        } else if ms_mask_present == 3 {
+            cplx_pred = usac_parse_cplx_pred_data(
+                books, data, mut pos, end_bit,
+                ics.num_window_groups.to_u64(), max_sfb_ste.to_u64(), indep_flag, mut cplx_state,
+            )?
+        } else {
+            usac_cplx_pred_state_reset(mut cplx_state)
+        }
+        shared_ics = .Some(move ics)
+    } else {
+        usac_cplx_pred_state_reset(mut cplx_state)
+    }
+
+    let common_tw = false
+    let tw_active = false
+    if tw_mdct {
+        common_tw = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        if common_tw {
+            tw_active = usac_parse_tw_data_active(data, mut pos, end_bit)?
+        }
+    }
+
+    let common_tns = false
+    let tns_on_lr = false
+    let tns_present_0 = false
+    let tns_present_1 = false
+    let shared_tns: Option<TnsData> = .None
+    if tns_active {
+        if common_window {
+            common_tns = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        }
+        tns_on_lr = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        if common_tns {
+            if shared_ics is .Some(ics_ref) {
+                shared_tns = .Some(usac_parse_tns_data(data, mut pos, end_bit, ics_ref)?)
+            }
+        } else {
+            let both = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+            if both {
+                tns_present_0 = true
+                tns_present_1 = true
+            } else {
+                tns_present_1 = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+                tns_present_0 = !tns_present_1
+            }
+        }
+    }
+
+    UsacStereoInfo {
+        common_window
+        common_tw
+        common_tns
+        tns_on_lr
+        tns_present_0
+        tns_present_1
+        max_sfb_ste
+        max_sfb_1
+        ms_mask_present
+        ms_used: move ms_used
+        cplx_pred: move cplx_pred
+        shared_ics: move shared_ics
+        shared_tns: move shared_tns
+        tw_active
+    }
+}
+
+/// Decoded USAC FD channel stream before stereo reconstruction / TNS / IMDCT.
+priv struct UsacFdChannel {
+    priv ics: IcsInfo
+    priv sf: Vec<i16>
+    priv tns: TnsData
+    priv quant: Vec<i32>
+    priv spec: Vec<f64>
+    priv noise_offset: u8
+    priv noise_level: u8
+    priv noise_filling: bool
+}
+
+/// Deterministic `+-1.0` generator for USAC spectral noise filling (ISO/IEC 23003-3 §7.2).
+@overflow(wrap)
+priv fn usac_nf_next_sign(mut seed: u32) -> f64 {
+    seed = seed * 1_664_525u32 + 1_013_904_223u32
+    if (seed & 0x8000u32) != 0 { -1.0 } else { 1.0 }
+}
+
+/// Inverse-quantizes `ch.quant`, applies ISO/IEC 23003-3 §7.2 noise filling (prior to rescaling),
+/// and applies scalefactor gains (`2^(0.25 * (sf - 100))`).
+priv fn usac_dequant_and_noise_fill(
+    books: Codebooks,
+    mut ch: UsacFdChannel,
+    core_frame_len: u64,
+    mut nf_seed: u32,
+) {
+    let win_len = core_frame_len / ch.ics.num_windows.to_u64()
+    let nf_start = (win_len / 32u64) * 5u64
+    let noise_val: f64 = if ch.noise_filling && ch.noise_level > 0 {
+        std.f64.exp2((ch.noise_level.to_i32() - 14).to_f64() / 3.0)
+    } else {
+        0.0
+    }
+    let sf_shift: i32 = ch.noise_offset.to_i32() - 16
+
+    let win_base: u64 = 0
+    for g in 0..ch.ics.num_window_groups.to_u64() {
+        let g_len = ch.ics.group_lengths[g].to_u64()
+        for sfb in 0..ch.ics.max_sfb.to_u64() {
+            let slot = g * USAC_MAX_SWB + sfb
+            let start = ch.ics.swb_offsets[sfb].to_u64()
+            let stop = ch.ics.swb_offsets[sfb + 1u64].to_u64()
+            let band_empty = true
+            for b in 0..g_len {
+                let row = (win_base + b) * win_len
+                for k in start..stop {
+                    if ch.quant[row + k] != 0 {
+                        band_empty = false
+                    }
+                }
+            }
+            let sf_idx = ch.sf[slot].to_i32()
+            if ch.noise_filling && ch.noise_level > 0 && band_empty {
+                sf_idx += sf_shift
+                ch.sf[slot] = sf_idx.to_i16()
+            }
+            let gain = std.f64.exp2(0.25 * (sf_idx - 100).to_f64())
+            for b in 0..g_len {
+                let row = (win_base + b) * win_len
+                for k in start..stop {
+                    let q = ch.quant[row + k]
+                    let unscaled: f64 = if q != 0 {
+                        inv_quant_sample(books, q)
+                    } else if ch.noise_filling && ch.noise_level > 0 && k >= nf_start {
+                        usac_nf_next_sign(mut nf_seed) * noise_val
+                    } else {
+                        0.0
+                    }
+                    ch.spec[row + k] = unscaled * gain
+                }
+            }
+        }
+        win_base += g_len
+    }
+}
+
+/// Parses USAC `fd_channel_stream()` (ISO/IEC 23003-3 Table 25) or `UsacLfeElement()` when `is_lfe == true`.
+priv fn usac_parse_fd_channel_stream(
+    books: Codebooks,
+    tables_opt: Option<UsacArithTables>,
+    mut arith_state: UsacArithState,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    core_sample_rate: u32,
+    core_frame_len: u64,
+    move common_ics: Option<IcsInfo>,
+    common_tw: bool,
+    tw_mdct: bool,
+    tns_present: bool,
+    move shared_tns: Option<TnsData>,
+    noise_filling: bool,
+    is_lfe: bool,
+    indep_flag: bool,
+) -> UsacFdChannel fails { media.core.Error } {
+    let global_gain = read_bits_bounded(data, mut pos, end_bit, 8)?.to_u8()
+    let noise_offset: u8 = 0
+    let noise_level: u8 = 0
+    if noise_filling && !is_lfe {
+        noise_offset = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u8()
+        noise_level = read_bits_bounded(data, mut pos, end_bit, 3)?.to_u8()
+    }
+    let ics = if is_lfe {
+        let offs = usac_swb_offsets(core_sample_rate, false, core_frame_len)?
+        let num_swb = (offs.len() - 1u64).to_u8()
+        let max_sfb = usac_lfe_max_sfb(offs, core_frame_len)
+        IcsInfo {
+            sequence: .OnlyLong
+            shape: .Sine
+            max_sfb
+            num_swb
+            num_windows: 1
+            num_window_groups: 1
+            group_lengths: [1, 0, 0, 0, 0, 0, 0, 0]
+            swb_offsets: move offs
+        }
+    } else {
+        match move common_ics {
+            .Some(existing) => move existing
+            .None => usac_parse_ics_info(data, mut pos, end_bit, core_sample_rate, core_frame_len)?
+        }
+    }
+    if tw_mdct && !common_tw && !is_lfe {
+        if usac_parse_tw_data_active(data, mut pos, end_bit)? {
+            fail .Unsupported
+        }
+    }
+
+    // `scale_factor_data()`: DPCM + AAC scalefactor Huffman codebook over all `(g, sfb < max_sfb)`.
+    let sf = zeros_i16(USAC_MAX_SFB_SLOTS)
+    let last_sf = global_gain.to_i32()
+    for g in 0..ics.num_window_groups.to_u64() {
+        for sfb in 0..ics.max_sfb.to_u64() {
+            let d = decode_sf_delta_bounded(books, data, mut pos, end_bit)?
+            last_sf += d
+            if last_sf < 0 || last_sf > 255 {
+                fail .Malformed
+            }
+            sf[g * USAC_MAX_SWB + sfb] = last_sf.to_i16()
+        }
+    }
+
+    let tns = match move shared_tns {
+        .Some(t) => move t
+        .None => if tns_present && !is_lfe {
+            usac_parse_tns_data(data, mut pos, end_bit, ics)?
+        } else {
+            TnsData { filters: [] }
+        }
+    }
+
+    // `ac_spectral_data()` (Table 37): read `arith_reset_flag` when `!indep_flag`.
+    let arith_reset = if indep_flag {
+        true
+    } else {
+        read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    }
+    let quant = zeros_i32(core_frame_len)
+    let win_len = core_frame_len / ics.num_windows.to_u64()
+    let lg = ics.swb_offsets[ics.max_sfb.to_u64()].to_u64()
+    let win_idx: u64 = 0
+    for g in 0..ics.num_window_groups.to_u64() {
+        let g_len = ics.group_lengths[g].to_u64()
+        for _ in 0..g_len {
+            let reset_now = arith_reset && win_idx == 0
+            let q_mut = quant.slice_mut(0, core_frame_len)
+            usac_decode_arith_data(
+                tables_opt, mut arith_state, data, mut pos, end_bit,
+                lg, win_len, reset_now, mut q_mut, win_idx * win_len,
+            )?
+            win_idx += 1
+        }
+    }
+
+    if !is_lfe {
+        let fac_present = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        if fac_present {
+            // Forward Aliasing Cancellation (FAC) accompanies FD<->LPD transitions (LPD unsupported).
+            fail .Unsupported
+        }
+    }
+
+    UsacFdChannel {
+        ics: move ics
+        sf: move sf
+        tns: move tns
+        quant: move quant
+        spec: zeros_f64(core_frame_len)
+        noise_offset
+        noise_level
+        noise_filling: noise_filling && !is_lfe
+    }
+}
+
+/// Applies all-pole TNS synthesis to `ch.spec` by reusing `decode_tns_lpc` and `tns_max_bands`.
+priv fn usac_apply_tns(
+    mut ch: UsacFdChannel,
+    table_index: u8,
+    core_frame_len: u64,
+) fails { media.core.Error } {
+    if !ch.tns.present {
+        return ()
+    }
+    let is_short = ch.ics.sequence is .EightShort
+    let max_order: u8 = if is_short { TNS_MAX_ORDER_SHORT } else { TNS_MAX_ORDER_LONG_MAIN }
+    let win_len = core_frame_len / ch.ics.num_windows.to_u64()
+    let raw_max_bands = tns_max_bands(table_index, is_short)
+    let max_bands = if raw_max_bands < ch.ics.num_swb { raw_max_bands } else { ch.ics.num_swb }
+    let band_cap = if max_bands < ch.ics.max_sfb { max_bands } else { ch.ics.max_sfb }
+
+    for w in 0..ch.ics.num_windows.to_u64() {
+        let bottom = ch.ics.num_swb
+        let f_start = ch.tns.window_filter_start[w].to_u64()
+        let f_count = ch.tns.window_filter_count[w].to_u64()
+        let row = w * win_len
+        for fi in 0..f_count {
+            let flt = ch.tns.filters[f_start + fi]
+            let top = bottom
+            bottom = if top > flt.length { top - flt.length } else { 0 }
+            let order = if flt.order < max_order { flt.order } else { max_order }
+            if order == 0 {
+                continue
+            }
+            let s_band = if bottom < band_cap { bottom } else { band_cap }
+            let e_band = if top < band_cap { top } else { band_cap }
+            let start = ch.ics.swb_offsets[s_band.to_u64()].to_u64()
+            let stop = ch.ics.swb_offsets[e_band.to_u64()].to_u64()
+            if stop <= start {
+                continue
+            }
+            let lpc = decode_tns_lpc(flt.coefs, order, flt.coef_res_bits, flt.coef_compress)?
+            let ord = order.to_u64()
+            let state = zeros_f64(ord)
+            let size = stop - start
+            let idx = if flt.direction_down { stop - 1u64 } else { start }
+            for step in 0..size {
+                let y = ch.spec[row + idx]
+                for k in 0..ord {
+                    y -= lpc[k + 1u64] * state[k]
+                }
+                let si = ord - 1u64
+                while si > 0 {
+                    state[si] = state[si - 1u64]
+                    si -= 1
+                }
+                state[0] = y
+                ch.spec[row + idx] = y
+                if step + 1u64 < size {
+                    if flt.direction_down { idx -= 1 } else { idx += 1 }
+                }
+            }
+        }
+    }
+}
+
+/// Applies USAC M/S stereo (`ms_mask_present` 1 or 2) or real complex prediction (`ms_mask_present == 3`).
+/// Fails `.Unsupported` when `cplx_pred.complex_coef == true` (imaginary MDST filter not approximated).
+priv fn usac_apply_stereo(
+    mut left: UsacFdChannel,
+    mut right: UsacFdChannel,
+    st: UsacStereoInfo,
+    core_frame_len: u64,
+) fails { media.core.Error } {
+    if !st.common_window || st.ms_mask_present == 0 {
+        return ()
+    }
+    let win_len = core_frame_len / left.ics.num_windows.to_u64()
+    if st.ms_mask_present == 1 || st.ms_mask_present == 2 {
+        let win_base: u64 = 0
+        for g in 0..left.ics.num_window_groups.to_u64() {
+            let g_len = left.ics.group_lengths[g].to_u64()
+            for sfb in 0..st.max_sfb_ste.to_u64() {
+                let use_ms = st.ms_mask_present == 2 || st.ms_used[g * USAC_MAX_SWB + sfb]
+                if !use_ms {
+                    continue
+                }
+                let start = left.ics.swb_offsets[sfb].to_u64()
+                let stop = left.ics.swb_offsets[sfb + 1u64].to_u64()
+                for b in 0..g_len {
+                    let row = (win_base + b) * win_len
+                    for k in start..stop {
+                        let m = left.spec[row + k]
+                        let s = right.spec[row + k]
+                        left.spec[row + k] = m + s
+                        right.spec[row + k] = m - s
+                    }
+                }
+            }
+            win_base += g_len
+        }
+        return ()
+    }
+    // `ms_mask_present == 3`: `cplx_pred` (ISO/IEC 23003-3 subclause 7.7.2).
+    if st.cplx_pred.complex_coef {
+        fail .Unsupported
+    }
+    let win_base: u64 = 0
+    for g in 0..left.ics.num_window_groups.to_u64() {
+        let g_len = left.ics.group_lengths[g].to_u64()
+        for sfb in 0..st.max_sfb_ste.to_u64() {
+            let slot = g * USAC_MAX_SWB + sfb
+            if !st.cplx_pred.used[slot] {
+                continue
+            }
+            let alpha_re = st.cplx_pred.alpha_q_re[slot].to_f64() * 0.1
+            let start = left.ics.swb_offsets[sfb].to_u64()
+            let stop = left.ics.swb_offsets[sfb + 1u64].to_u64()
+            for b in 0..g_len {
+                let row = (win_base + b) * win_len
+                for k in start..stop {
+                    let dmx = left.spec[row + k]
+                    let res = right.spec[row + k]
+                    let pred = res + alpha_re * dmx
+                    if st.cplx_pred.pred_dir {
+                        // Side-to-mid: `dmx = S`, `pred = M`.
+                        left.spec[row + k] = pred + dmx
+                        right.spec[row + k] = pred - dmx
+                    } else {
+                        // Mid-to-side: `dmx = M`, `pred = S`.
+                        left.spec[row + k] = dmx + pred
+                        right.spec[row + k] = dmx - pred
+                    }
+                }
+            }
+        }
+        win_base += g_len
+    }
+}
+
+/// Parsed in-frame USAC `SbrInfo()` (ISO/IEC 23003-3 Table 44).
+@derive(Copy, Eq, Show)
+pub struct UsacSbrInfo {
+    pub amp_res: bool = true
+    pub xover_band: u8 = 0
+    pub sbr_preprocessing: bool = false
+    pub pvc_mode: u8 = 0
+}
+
+/// Parses `SbrInfo()` starting at `pos`.
+pub fn UsacSbrInfo.parse_at(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    pvc_enabled: bool,
+) -> UsacSbrInfo fails { media.core.Error } {
+    usac_check_end_bit(data, end_bit)?
+    let amp_res = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    let xover_band = read_bits_bounded(data, mut pos, end_bit, 4)?.to_u8()
+    let sbr_preprocessing = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    let pvc_mode: u8 = if pvc_enabled {
+        read_bits_bounded(data, mut pos, end_bit, 2)?.to_u8()
+    } else {
+        0u8
+    }
+    UsacSbrInfo { amp_res, xover_band, sbr_preprocessing, pvc_mode }
+}
+
+/// USAC `sbr_dtdf()` parser: forces `df_env[0] = false` and `df_noise[0] = false` on independent frames.
+priv fn usac_sbr_parse_dtdf(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    indep_flag: bool,
+    mut ch: SbrChannel,
+) fails { media.core.Error } {
+    for e in 0..ch.num_env.to_u64() {
+        ch.df_env[e] = if indep_flag && e == 0 {
+            false
+        } else {
+            read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        }
+    }
+    for n in 0..ch.num_noise.to_u64() {
+        ch.df_noise[n] = if indep_flag && n == 0 {
+            false
+        } else {
+            read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        }
+    }
+}
+
+/// Persistent per-element eSBR state wrapping the existing 2:1 `SbrDecoder`.
+priv struct UsacSbrState {
+    priv cfg: UsacSbrConfig
+    priv info: UsacSbrInfo
+    priv sbr: SbrDecoder
+}
+
+priv fn usac_sbr_state_new(
+    cfg: UsacSbrConfig,
+    core_sr: u32,
+    out_sr: u32,
+    is_cpe: bool,
+    downsampled: bool,
+    core_frame_len: u64,
+    limits: media.core.Limits,
+) -> UsacSbrState fails { media.core.Error } {
+    let sd = SbrDecoder.new(
+        SbrConfig {
+            core_sample_rate: core_sr
+            sbr_sample_rate: out_sr
+            is_cpe
+            downsampled
+            low_delay: false
+            frame_len_core: core_frame_len
+        },
+        limits,
+    )?
+    let dflt = cfg.dflt_header.to_sbr_header(true, 0u8)
+    let tbl = sbr_build_band_tables(dflt, out_sr)?
+    sbr_restore_header_tables(mut sd, dflt, tbl)
+    UsacSbrState { cfg, info: UsacSbrInfo {}, sbr: move sd }
+}
+
+/// Parses `UsacSbrData()` for a 2:1 non-HBE, non-PVC, non-interTES eSBR element into `st.sbr`.
+/// Fails `.Unsupported` cleanly when harmonic transposition, PVC, inter-TES, or `xover_band > 7` is signaled.
+priv fn usac_sbr_parse_data_at(
+    mut st: UsacSbrState,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    indep_flag: bool,
+) fails { media.core.Error } {
+    if st.cfg.harmonic_sbr || st.cfg.inter_tes {
+        fail .Unsupported
+    }
+    let info_present = if indep_flag {
+        true
+    } else {
+        read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    }
+    let header_present = if indep_flag {
+        true
+    } else if info_present {
+        read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    } else {
+        false
+    }
+    let cur_info = st.info
+    if info_present {
+        cur_info = UsacSbrInfo.parse_at(data, mut pos, end_bit, st.cfg.pvc)?
+    }
+    if cur_info.pvc_mode != 0 || cur_info.xover_band > 7 {
+        fail .Unsupported
+    }
+    let cur_header = st.sbr.header
+    let had_header = st.sbr.has_header
+    let next_reset = false
+    if header_present {
+        let use_dflt = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        let raw_hdr = if use_dflt {
+            st.cfg.dflt_header
+        } else {
+            UsacSbrDfltHeader.parse_at(data, mut pos, end_bit)?
+        }
+        cur_header = raw_hdr.to_sbr_header(cur_info.amp_res, cur_info.xover_band)
+        if !had_header || sbr_header_needs_reset(st.sbr.header, cur_header) {
+            next_reset = true
+        }
+        let tables = sbr_build_band_tables(cur_header, st.sbr.sbr_sample_rate)?
+        if next_reset {
+            st.sbr.kx_prev = if had_header { st.sbr.tables.kx.to_u64() } else { 0u64 }
+            st.sbr.m_prev = if had_header { st.sbr.tables.m.to_u64() } else { 0u64 }
+            for ch in mut st.sbr.channels {
+                ch.has_prev_env = false
+            }
+        }
+        st.sbr.tables = move tables
+        st.sbr.header = cur_header
+        st.sbr.has_header = true
+    } else if info_present && (cur_info.amp_res != st.info.amp_res || cur_info.xover_band != st.info.xover_band) {
+        let updated = SbrHeader { amp_res: cur_info.amp_res, xover_band: cur_info.xover_band, ..cur_header }
+        if sbr_header_needs_reset(st.sbr.header, updated) {
+            next_reset = true
+            st.sbr.kx_prev = st.sbr.tables.kx.to_u64()
+            st.sbr.m_prev = st.sbr.tables.m.to_u64()
+            for ch in mut st.sbr.channels { ch.has_prev_env = false }
+            st.sbr.tables = sbr_build_band_tables(updated, st.sbr.sbr_sample_rate)?
+        }
+        cur_header = updated
+        st.sbr.header = updated
+    }
+    st.info = cur_info
+    st.sbr.reset_flag = next_reset
+
+    let tables = sbr_clone_band_tables(st.sbr.tables)
+    let n_q = tables.n_q.to_u64()
+    let n_high = tables.n_high.to_u64()
+    let n_slots = st.sbr.num_time_slots.to_u8()
+
+    if !st.sbr.is_cpe {
+        let data_extra = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        if data_extra {
+            let _ = read_bits_bounded(data, mut pos, end_bit, 4)?
+        }
+        sbr_parse_grid(data, mut pos, end_bit, n_slots, false, cur_header.amp_res, mut st.sbr.channels[0])?
+        usac_sbr_parse_dtdf(data, mut pos, end_bit, indep_flag, mut st.sbr.channels[0])?
+        sbr_parse_invf(data, mut pos, end_bit, n_q, mut st.sbr.channels[0])?
+        sbr_parse_and_delta_env(st.sbr.books, tables, false, data, mut pos, end_bit, mut st.sbr.channels[0])?
+        sbr_parse_and_delta_noise(st.sbr.books, n_q, false, data, mut pos, end_bit, mut st.sbr.channels[0])?
+        sbr_parse_sinusoidal(data, mut pos, end_bit, n_high, mut st.sbr.channels[0])?
+        sbr_dequant_single(tables, mut st.sbr.channels[0])
+        sbr_commit_prev_env(tables, mut st.sbr.channels[0])
+        st.sbr.coupling = false
+    } else {
+        let data_extra = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        if data_extra {
+            let _ = read_bits_bounded(data, mut pos, end_bit, 8)?
+        }
+        let coupling = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        st.sbr.coupling = coupling
+        if coupling {
+            sbr_parse_grid(data, mut pos, end_bit, n_slots, false, cur_header.amp_res, mut st.sbr.channels[0])?
+            let grid_src = SbrChannel {
+                amp_res: st.sbr.channels[0].amp_res
+                frame_class: st.sbr.channels[0].frame_class
+                num_env: st.sbr.channels[0].num_env
+                num_noise: st.sbr.channels[0].num_noise
+                pointer: st.sbr.channels[0].pointer
+                ld_transient_idx: st.sbr.channels[0].ld_transient_idx
+                t_e: st.sbr.channels[0].t_e
+                t_q: st.sbr.channels[0].t_q
+                freq_res: st.sbr.channels[0].freq_res
+                add_harmonic: []
+                prev_s_index: []
+                env_q: []
+                prev_env_q: []
+                noise_q: []
+                prev_noise_q: []
+                e_orig: []
+                q_orig: []
+                x_low_re: []
+                x_low_im: []
+                y_re: []
+                y_im: []
+                g_temp_hist: []
+                q_temp_hist: []
+            }
+            sbr_copy_grid(grid_src, mut st.sbr.channels[1])
+            usac_sbr_parse_dtdf(data, mut pos, end_bit, indep_flag, mut st.sbr.channels[0])?
+            usac_sbr_parse_dtdf(data, mut pos, end_bit, indep_flag, mut st.sbr.channels[1])?
+            sbr_parse_invf(data, mut pos, end_bit, n_q, mut st.sbr.channels[0])?
+            let invf0 = st.sbr.channels[0].invf_mode
+            st.sbr.channels[1].invf_mode = invf0
+            sbr_parse_and_delta_env(st.sbr.books, tables, false, data, mut pos, end_bit, mut st.sbr.channels[0])?
+            sbr_parse_and_delta_noise(st.sbr.books, n_q, false, data, mut pos, end_bit, mut st.sbr.channels[0])?
+            sbr_parse_and_delta_env(st.sbr.books, tables, true, data, mut pos, end_bit, mut st.sbr.channels[1])?
+            sbr_parse_and_delta_noise(st.sbr.books, n_q, true, data, mut pos, end_bit, mut st.sbr.channels[1])?
+            sbr_parse_sinusoidal(data, mut pos, end_bit, n_high, mut st.sbr.channels[0])?
+            sbr_parse_sinusoidal(data, mut pos, end_bit, n_high, mut st.sbr.channels[1])?
+            let c1 = try { st.sbr.channels.pop()? } catch { NotFound { .. } => fail .Malformed }
+            let c0 = try { st.sbr.channels.pop()? } catch { NotFound { .. } => fail .Malformed }
+            sbr_dequant_coupled(tables, mut c0, mut c1)
+            sbr_commit_prev_env(tables, mut c0)
+            sbr_commit_prev_env(tables, mut c1)
+            st.sbr.channels.push(move c0)
+            st.sbr.channels.push(move c1)
+        } else {
+            sbr_parse_grid(data, mut pos, end_bit, n_slots, false, cur_header.amp_res, mut st.sbr.channels[0])?
+            sbr_parse_grid(data, mut pos, end_bit, n_slots, false, cur_header.amp_res, mut st.sbr.channels[1])?
+            usac_sbr_parse_dtdf(data, mut pos, end_bit, indep_flag, mut st.sbr.channels[0])?
+            usac_sbr_parse_dtdf(data, mut pos, end_bit, indep_flag, mut st.sbr.channels[1])?
+            sbr_parse_invf(data, mut pos, end_bit, n_q, mut st.sbr.channels[0])?
+            sbr_parse_invf(data, mut pos, end_bit, n_q, mut st.sbr.channels[1])?
+            sbr_parse_and_delta_env(st.sbr.books, tables, false, data, mut pos, end_bit, mut st.sbr.channels[0])?
+            sbr_parse_and_delta_env(st.sbr.books, tables, false, data, mut pos, end_bit, mut st.sbr.channels[1])?
+            sbr_parse_and_delta_noise(st.sbr.books, n_q, false, data, mut pos, end_bit, mut st.sbr.channels[0])?
+            sbr_parse_and_delta_noise(st.sbr.books, n_q, false, data, mut pos, end_bit, mut st.sbr.channels[1])?
+            sbr_parse_sinusoidal(data, mut pos, end_bit, n_high, mut st.sbr.channels[0])?
+            sbr_parse_sinusoidal(data, mut pos, end_bit, n_high, mut st.sbr.channels[1])?
+            sbr_dequant_single(tables, mut st.sbr.channels[0])
+            sbr_dequant_single(tables, mut st.sbr.channels[1])
+            sbr_commit_prev_env(tables, mut st.sbr.channels[0])
+            sbr_commit_prev_env(tables, mut st.sbr.channels[1])
+        }
+    }
+    usac_sbr_parse_extended_data(data, mut pos, end_bit)?
+    if !st.sbr.is_cpe && (st.sbr.has_ps() || st.sbr.ps.is_some()) {
+        fail .Unsupported
+    }
+}
+
+/// Parses USAC `sbr_extension_data` (skipping unknown bounded extensions, rejecting HE-AAC v2 PS
+/// immediately without allocating a `PsDecoder`, since USAC uses MPS212 instead of PS).
+priv fn usac_sbr_parse_extended_data(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+) fails { media.core.Error } {
+    let has_ext = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    if !has_ext {
+        return ()
+    }
+    let cnt = read_bits_bounded(data, mut pos, end_bit, 4)?
+    if cnt == 15 {
+        cnt += read_bits_bounded(data, mut pos, end_bit, 8)?
+    }
+    let bits = cnt * 8u64
+    if pos.bit_offset > end_bit || end_bit - pos.bit_offset < bits {
+        fail .Truncated
+    }
+    let ext_end = pos.bit_offset + bits
+    if ext_end - pos.bit_offset > 7u64 {
+        let ext_id = read_bits_bounded(data, mut pos, ext_end, 2)?.to_u8()
+        if ext_id == EXTENSION_ID_PS {
+            fail .Unsupported
+        }
+    }
+    pos.bit_offset = ext_end
+}

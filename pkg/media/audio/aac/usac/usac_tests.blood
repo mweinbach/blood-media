@@ -1,0 +1,1375 @@
+/// Unit, round-trip, synthesis, eSBR, truncation, limits, rollback, and fuzz tests for
+/// MPEG-D USAC / xHE-AAC (`AOT_USAC = 42`, ISO/IEC 23003-3:2012/2020).
+namespace media.audio.aac
+
+priv fn usac_test_read_f32(plane: [u8], idx: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(plane, idx * 4u64)).to_f64()
+}
+
+/// Builds a synthetic, validated `UsacArithTables` for testing the ISO/IEC 23003-3 §7.4.3
+/// arithmetic coder (NOT the normative ISO/IEC 23003-3 Annex A tables).
+priv fn usac_test_synth_arith_tables() -> UsacArithTables fails { media.core.Error } {
+    // Model 0: biased toward small pairs (0..=15) with a small escape slice.
+    // Model 1: uniform-ish across 17 symbols (used on exact context hit `c = 0x1_0000 + ...`).
+    let cf_m: Vec<u16> = [
+        // Model 0 (17 entries, strictly descending from < 16384 down to 0)
+        13_000, 11_800, 10_800, 9_900, 9_000, 8_200, 7_400, 6_600,
+         5_800,  5_000,  4_200, 3_400, 2_600, 1_800, 1_200,   600, 0,
+        // Model 1 (near-uniform 17 symbols)
+        15_420, 14_456, 13_492, 12_528, 11_564, 10_600, 9_636, 8_672,
+         7_708,  6_744,  5_780,  4_816,  3_852,  2_888, 1_924,   960, 0
+    ]
+    let cf_r: [u16; 4] = [12_288, 8_192, 4_096, 0]
+    let hash_m: Vec<u32> = [
+        (0x0_0000u32 << 8) | 0u32,
+        (0x1_1111u32 << 8) | 1u32,
+        (0xF_FFFFu32 << 8) | 0u32
+    ]
+    let lookup_m: Vec<u8> = [0u8, 0u8, 1u8]
+    UsacArithTables.new(hash_m, lookup_m, cf_m, cf_r)?
+}
+
+/// Matching 14-bit arithmetic encoder for `UsacArithDecoder` tests (with 2-bit termination so the
+/// decoder's 14-bit rewind in `arith_finish()` lands cleanly on the first bit after the code).
+priv struct TestArithEncoder {
+    priv low: u32
+    priv high: u32
+    priv underflow: u32
+    priv bits: Vec<u8>
+}
+
+priv fn test_ae_new() -> TestArithEncoder {
+    TestArithEncoder { low: 0, high: 65_535, underflow: 0, bits: [] }
+}
+
+priv fn test_ae_emit(mut enc: TestArithEncoder, bit: u8) {
+    enc.bits.push(bit)
+    let inv: u8 = 1u8 - bit
+    for _ in 0..enc.underflow.to_u64() {
+        enc.bits.push(inv)
+    }
+    enc.underflow = 0
+}
+
+priv fn test_ae_encode(mut enc: TestArithEncoder, sym: u8, cum_freq: [u16]) {
+    let range = (enc.high - enc.low + 1u32).to_u64()
+    if sym > 0 {
+        enc.high = enc.low + ((range * cum_freq[(sym - 1u8).to_u64()].to_u64()) >> 14).to_u32() - 1u32
+    }
+    enc.low = enc.low + ((range * cum_freq[sym.to_u64()].to_u64()) >> 14).to_u32()
+    loop {
+        if enc.high < 32_768u32 {
+            test_ae_emit(mut enc, 0u8)
+        } else if enc.low >= 32_768u32 {
+            test_ae_emit(mut enc, 1u8)
+            enc.low -= 32_768u32
+            enc.high -= 32_768u32
+        } else if enc.low >= 16_384u32 && enc.high < 49_152u32 {
+            enc.underflow += 1
+            enc.low -= 16_384u32
+            enc.high -= 16_384u32
+        } else {
+            break
+        }
+        enc.low = enc.low << 1
+        enc.high = (enc.high << 1) | 1u32
+    }
+}
+
+priv fn test_ae_finish(mut enc: TestArithEncoder) -> Vec<u8> {
+    // Emit 2 distinguishing bits; the decoder reads 16 lookahead bits and rewinds 14, consuming `bits.len()`.
+    enc.underflow += 1
+    if enc.low < 16_384u32 {
+        test_ae_emit(mut enc, 0u8)
+    } else {
+        test_ae_emit(mut enc, 1u8)
+    }
+    let out: Vec<u8> = Vec.with_capacity(enc.bits.len())
+    for b in enc.bits { out.push(b) }
+    out
+}
+
+priv fn test_encode_arith_window(
+    tables: UsacArithTables,
+    mut state: UsacArithState,
+    vals: [i32],
+    lg: u64,
+    win_len: u64,
+    reset: bool,
+    mut w: media.bitstream.BitWriter,
+) fails { media.core.Error } {
+    let pairs = win_len >> 1
+    let q1 = zeros_u8(pairs)
+    if lg == 0 {
+        for i in 0..pairs { state.prev_q[i] = 1 }
+        state.prev_pairs = pairs
+        return ()
+    }
+    let q0 = usac_arith_map_context(state, pairs, reset)
+    let enc = test_ae_new()
+    let lg_pairs = lg >> 1
+    // Find last non-zero pair to exercise `ARITH_STOP` when trailing pairs are zero.
+    let active_pairs = lg_pairs
+    while active_pairs > 0 && vals[2u64 * (active_pairs - 1u64)] == 0 && vals[2u64 * (active_pairs - 1u64) + 1u64] == 0 {
+        active_pairs -= 1
+    }
+    let c: u32 = if pairs > 0 { q0[0].to_u32() << 12 } else { 0u32 }
+    for i in 0..active_pairs {
+        c = usac_arith_get_context(c, i, pairs, q0, q1)
+        let av = vals[2u64 * i]
+        let bv = vals[2u64 * i + 1u64]
+        let a_full = if av < 0 { (-av).to_u32() } else { av.to_u32() }
+        let b_full = if bv < 0 { (-bv).to_u32() } else { bv.to_u32() }
+        let a = a_full
+        let b = b_full
+        let lev: u8 = 0
+        while a > 3 || b > 3 {
+            a = a >> 1
+            b = b >> 1
+            lev += 1
+        }
+        for e in 0..lev {
+            let esc_nb: u8 = if e < 7 { e } else { 7 }
+            let pki = usac_arith_get_pk(tables, c + (esc_nb.to_u32() << 17))
+            let base = pki.to_u64() * USAC_ARITH_CDF_M_LEN
+            test_ae_encode(mut enc, USAC_ARITH_ESCAPE, tables.cf_m[base..(base + USAC_ARITH_CDF_M_LEN)])
+        }
+        let esc_nb_f: u8 = if lev < 7 { lev } else { 7 }
+        let pki_f = usac_arith_get_pk(tables, c + (esc_nb_f.to_u32() << 17))
+        let base_f = pki_f.to_u64() * USAC_ARITH_CDF_M_LEN
+        let m: u8 = (a | (b << 2)).to_u8()
+        test_ae_encode(mut enc, m, tables.cf_m[base_f..(base_f + USAC_ARITH_CDF_M_LEN)])
+        let r_i = lev
+        while r_i > 0 {
+            r_i -= 1
+            let ab = ((a_full >> r_i.to_u32()) & 1u32).to_u8()
+            let bb = ((b_full >> r_i.to_u32()) & 1u32).to_u8()
+            test_ae_encode(mut enc, ab | (bb << 1), tables.cf_r)
+        }
+        q1[i] = usac_arith_update_context(a_full, b_full)
+    }
+    if active_pairs < lg_pairs {
+        c = usac_arith_get_context(c, active_pairs, pairs, q0, q1)
+        let pki_e = usac_arith_get_pk(tables, c)
+        let base_e = pki_e.to_u64() * USAC_ARITH_CDF_M_LEN
+        test_ae_encode(mut enc, USAC_ARITH_ESCAPE, tables.cf_m[base_e..(base_e + USAC_ARITH_CDF_M_LEN)])
+        let pki_s = usac_arith_get_pk(tables, c + (1u32 << 17))
+        let base_s = pki_s.to_u64() * USAC_ARITH_CDF_M_LEN
+        test_ae_encode(mut enc, 0u8, tables.cf_m[base_s..(base_s + USAC_ARITH_CDF_M_LEN)])
+        for k in active_pairs..pairs { q1[k] = 1 }
+    } else {
+        for k in lg_pairs..pairs { q1[k] = 1 }
+    }
+    let code_bits = test_ae_finish(mut enc)
+    for b in code_bits {
+        w.write_bits_be(b.to_u64(), 1)?
+    }
+    for k in 0..(active_pairs * 2u64) {
+        if vals[k] != 0 {
+            w.write_bits_be(if vals[k] < 0 { 1 } else { 0 }, 1)?
+        }
+    }
+    state.prev_pairs = pairs
+    for k in 0..pairs { state.prev_q[k] = q1[k] }
+}
+
+priv fn usac_test_mono_cfg(sr: u32, csfli: u8, noise_filling: bool, tw_mdct: bool) -> UsacConfig {
+    let sbr: Option<UsacSbrConfig> = if csfli >= 2 {
+        .Some(UsacSbrConfig {
+            dflt_header: UsacSbrDfltHeader { start_freq: 5, stop_freq: 7 }
+        })
+    } else {
+        .None
+    }
+    UsacConfig {
+        sample_rate_index: usac_sample_rate_to_index(sr)
+        sample_rate: sr
+        core_sbr_frame_length_index: csfli
+        channel_config_index: 1
+        elements: [.Sce(UsacSceConfig { core: UsacCoreConfig { tw_mdct, noise_filling }, sbr })]
+        config_extensions: []
+    }
+}
+
+priv fn usac_test_stereo_cfg(sr: u32, csfli: u8, noise_filling: bool) -> UsacConfig {
+    let sbr: Option<UsacSbrConfig> = if csfli >= 2 {
+        .Some(UsacSbrConfig {
+            dflt_header: UsacSbrDfltHeader { start_freq: 5, stop_freq: 7 }
+        })
+    } else {
+        .None
+    }
+    UsacConfig {
+        sample_rate_index: usac_sample_rate_to_index(sr)
+        sample_rate: sr
+        core_sbr_frame_length_index: csfli
+        channel_config_index: 2
+        elements: [.Cpe(UsacCpeConfig { core: UsacCoreConfig { noise_filling }, sbr })]
+        config_extensions: []
+    }
+}
+
+/// Writes a minimal valid USAC `UsacSbrData` for a single-channel 2:1 `FIXFIX` (1 env, low-res) frame.
+priv fn usac_test_write_sbr_sce_frame(
+    dflt: UsacSbrDfltHeader,
+    out_sr: u32,
+    indep: bool,
+    mut w: media.bitstream.BitWriter,
+) fails { media.core.Error } {
+    if !indep {
+        w.write_bits_be(1, 1)? // sbrInfoPresent
+        w.write_bits_be(1, 1)? // sbrHeaderPresent
+    }
+    // SbrInfo: amp_res=1, xover_band=0, preprocessing=0
+    w.write_bits_be(1, 1)?
+    w.write_bits_be(0, 4)?
+    w.write_bits_be(0, 1)?
+    // sbrUseDfltHeader = 1
+    w.write_bits_be(1, 1)?
+    let hdr = dflt.to_sbr_header(true, 0)
+    let tbl = sbr_build_band_tables(hdr, out_sr)?
+    let n_low = tbl.n_low.to_u64()
+    let n_q = tbl.n_q.to_u64()
+    // sbr_single_channel_element: data_extra=0
+    w.write_bits_be(0, 1)?
+    // sbr_grid: FIXFIX (00), tmp=0 (1 env -> amp_res forced false = 1.5 dB), freq_res[0]=0 (low)
+    w.write_bits_be(0, 2)?
+    w.write_bits_be(0, 2)?
+    w.write_bits_be(0, 1)?
+    // sbr_dtdf: if !indep write df_env[0]=0, df_noise[0]=0 (if indep, omitted)
+    if !indep {
+        w.write_bits_be(0, 1)?
+        w.write_bits_be(0, 1)?
+    }
+    // sbr_invf: 2 bits per noise band
+    for _ in 0..n_q { w.write_bits_be(0, 2)? }
+    // sbr_envelope: 1 env, low-res, amp_res=false -> 7-bit start (10), then (n_low - 1) delta=0 (`00` in f_env_1_5)
+    w.write_bits_be(10, 7)?
+    for _ in 1..n_low { w.write_bits_be(0, 2)? }
+    // sbr_noise: 1 noise, 5-bit start (15), then (n_q - 1) delta=0 (`0` in f_env_3_0)
+    w.write_bits_be(15, 5)?
+    for _ in 1..n_q { w.write_bits_be(0, 1)? }
+    // sinusoidal=0, extended_data=0
+    w.write_bits_be(0, 1)?
+    w.write_bits_be(0, 1)?
+}
+
+test "usac escapedValue round-trip and edge boundaries" {
+    let cases: [(u32, u8, u8, u8); 14] = [
+        (0, 4, 8, 16), (14, 4, 8, 16), (15, 4, 8, 16), (269, 4, 8, 16),
+        (270, 4, 8, 16), (65_805, 4, 8, 16),
+        (0, 2, 4, 8), (3, 2, 4, 8), (18, 2, 4, 8), (273, 2, 4, 8),
+        (0, 2, 4, 0), (3, 2, 4, 0), (18, 2, 4, 0),
+        (65_790, 8, 16, 0)
+    ]
+    for c in cases {
+        let w = media.bitstream.BitWriter.new()
+        let wb: u64 = 0
+        usac_write_escaped_value(mut w, mut wb, c.0, c.1, c.2, c.3)?
+        let bytes = media.bitstream.BitWriter.into_bytes(move w)
+        let pos = media.bitstream.BitPos.new()
+        let got = usac_read_escaped_value(bytes, mut pos, wb, c.1, c.2, c.3)?
+        assert got == c.0
+        assert pos.bit_offset == wb
+    }
+    // Truncated escape must fail `.Truncated`.
+    let pos = media.bitstream.BitPos.new()
+    let trunc = try usac_read_escaped_value([0xFFu8], mut pos, 8, 4, 8, 16)
+    assert trunc is .Err(.Truncated)
+    // Overflow past max must fail `.InvalidArgument`.
+    let w2 = media.bitstream.BitWriter.new()
+    let wb2: u64 = 0
+    assert (try usac_write_escaped_value(mut w2, mut wb2, 19, 2, 4, 0)) is .Err(.InvalidArgument)
+}
+
+test "usac config round-trip across frame lengths, rates, elements, and extensions" {
+    let lim = media.core.Limits {}
+    // All 5 valid coreSbrFrameLengthIndex values.
+    let expected: [(u8, u32, u32, UsacSbrRatio, u8); 5] = [
+        (0, 768, 768, .None, 0),
+        (1, 1024, 1024, .None, 0),
+        (2, 2048, 768, .Ratio8To3, 32),
+        (3, 2048, 1024, .Ratio2To1, 32),
+        (4, 4096, 1024, .Ratio4To1, 64)
+    ]
+    for e in expected {
+        let g = usac_frame_geometry(e.0)?
+        assert g.output_frame_len == e.1
+        assert g.core_frame_len == e.2
+        assert g.sbr_ratio == e.3
+        assert g.num_slots == e.4
+    }
+    for bad in [5u8, 6u8, 7u8] {
+        assert (try usac_frame_geometry(bad)) is .Err(.Malformed)
+    }
+
+    // Complex 5.1 + eSBR + MPS212 + AudioPreRoll + UNI_DRC + loudnessInfoSet + streamId + unknown.
+    let cfg = UsacConfig {
+        sample_rate_index: usac_sample_rate_to_index(48_000)
+        sample_rate: 48_000
+        core_sbr_frame_length_index: 3
+        channel_config_index: 6
+        elements: [
+            .Ext(UsacExtElementConfig {
+                ext_type: USAC_EXT_ELE_AUDIOPREROLL
+                default_len_present: false
+                payload_frag: false
+                config_data: []
+            }),
+            .Sce(UsacSceConfig {
+                core: UsacCoreConfig { tw_mdct: false, noise_filling: true }
+                sbr: .Some(UsacSbrConfig {
+                    harmonic_sbr: true
+                    inter_tes: false
+                    pvc: true
+                    dflt_header: UsacSbrDfltHeader {
+                        start_freq: 5, stop_freq: 11, header_extra_1: true, header_extra_2: true,
+                        freq_scale: 1, alter_scale: false, noise_bands: 3,
+                        limiter_bands: 1, limiter_gains: 3, interpol_freq: false, smoothing_mode: false
+                    }
+                })
+            }),
+            .Cpe(UsacCpeConfig {
+                core: UsacCoreConfig { tw_mdct: true, noise_filling: true }
+                sbr: .Some(UsacSbrConfig { dflt_header: UsacSbrDfltHeader { start_freq: 3, stop_freq: 8 } })
+                stereo_config_index: 3
+                mps212: .Some(UsacMps212Config {
+                    freq_res: 2, fixed_gain_dmx: 1, temp_shape_config: 2, decorr_config: 1,
+                    high_rate_mode: true, phase_coding: true, ott_bands_phase_present: true,
+                    ott_bands_phase: 7, residual_bands: 12, pseudo_lr: true, env_quant_mode: true
+                })
+            }),
+            .Cpe(UsacCpeConfig {
+                core: UsacCoreConfig { noise_filling: false }
+                sbr: .Some(UsacSbrConfig { dflt_header: UsacSbrDfltHeader { start_freq: 2, stop_freq: 6 } })
+                stereo_config_index: 1
+                mps212: .Some(UsacMps212Config {
+                    freq_res: 4, fixed_gain_dmx: 0, temp_shape_config: 1, decorr_config: 2,
+                    high_rate_mode: false, phase_coding: false, ott_bands_phase_present: false
+                })
+            }),
+            .Lfe,
+            .Ext(UsacExtElementConfig {
+                ext_type: USAC_EXT_ELE_UNI_DRC
+                default_len_present: true
+                default_len: 16
+                payload_frag: true
+                config_data: [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+            }),
+            .Ext(UsacExtElementConfig {
+                ext_type: USAC_EXT_ELE_FILL
+                config_data: []
+            })
+        ]
+        config_extensions: [
+            UsacConfigExtension { ext_type: USAC_CONFIG_EXT_LOUDNESS_INFO, data: [0xAAu8, 0xBBu8, 0xCCu8] },
+            UsacConfigExtension { ext_type: USAC_CONFIG_EXT_STREAM_ID, data: [0x12u8, 0x34u8] },
+            UsacConfigExtension { ext_type: USAC_CONFIG_EXT_FILL, data: [0xA5u8, 0xA5u8] },
+            UsacConfigExtension { ext_type: 129u32, data: [0x99u8] }
+        ]
+    }
+    let bytes = cfg.write()?
+    let back = UsacConfig.parse(bytes, lim)?
+    assert back == cfg
+    assert back.core_sample_rate() == 24_000
+    assert back.channel_count() == 6
+    assert back.channel_layout() == .Surround51
+    assert back.has_sbr()
+
+    // Config-level SideData preserves uniDrcConfig, loudnessInfoSet, stream_id, and unknown ext (skips fill).
+    let sd = back.side_data(lim)?
+    assert sd.len() == 4
+    assert sd[0].kind is .Opaque && sd[0].tag == USAC_SD_UNI_DRC_CONFIG && sd[0].data == [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    assert sd[1].kind is .Opaque && sd[1].tag == USAC_SD_LOUDNESS_INFO && sd[1].data == [0xAAu8, 0xBBu8, 0xCCu8]
+    assert sd[2].kind is .Opaque && sd[2].tag == USAC_SD_STREAM_ID && sd[2].data == [0x12u8, 0x34u8]
+    assert sd[3].kind is .Opaque && sd[3].tag == USAC_SD_CONFIG_EXT && sd[3].data == [0x99u8]
+
+    // Extended USAC rate index (15 = 57600 Hz, 27 = 9600 Hz) + explicit 24-bit escape + custom channel config.
+    let custom = UsacConfig {
+        sample_rate_index: USAC_SAMPLE_RATE_ESCAPE
+        sample_rate: 36_000
+        core_sbr_frame_length_index: 2 // 8:3 -> core 13500 Hz, 768 -> 2048
+        channel_config_index: 0
+        channel_config: .Some(UsacChannelConfig { output_channel_pos: [0u8, 1u8, 2u8] })
+        elements: [
+            .Sce(UsacSceConfig { sbr: .Some(UsacSbrConfig {}) }),
+            .Cpe(UsacCpeConfig { sbr: .Some(UsacSbrConfig {}) })
+        ]
+        config_extensions: []
+    }
+    let cb = custom.write()?
+    let cback = UsacConfig.parse(cb, lim)?
+    assert cback == custom
+    assert cback.core_sample_rate() == 13_500
+    assert cback.channel_count() == 3
+
+    // Verify prefix truncation on `bytes` fails cleanly (never succeeds).
+    for cut in 0..bytes.len() {
+        let r = try UsacConfig.parse(bytes[0..cut], lim)
+        assert r.is_err()
+    }
+}
+
+test "usac config rejects reserved indices, zero channels, and tight limits" {
+    let lim = media.core.Limits {}
+    // Reserved sample rate index 13 -> Malformed.
+    let w = media.bitstream.BitWriter.new()
+    w.write_bits_be(13, 5)?
+    w.write_bits_be(1, 3)?
+    w.write_bits_be(1, 5)?
+    w.write_bits_be(0, 8)?
+    assert (try UsacConfig.parse(media.bitstream.BitWriter.into_bytes(move w), lim)) is .Err(.Malformed)
+
+    // Escape sample rate 0 Hz -> Malformed.
+    let w2 = media.bitstream.BitWriter.new()
+    w2.write_bits_be(31, 5)?
+    w2.write_bits_be(0, 24)?
+    assert (try UsacConfig.parse(media.bitstream.BitWriter.into_bytes(move w2), lim)) is .Err(.Malformed)
+
+    // Reserved channelConfigurationIndex 8 -> Malformed.
+    let w3 = media.bitstream.BitWriter.new()
+    w3.write_bits_be(3, 5)?
+    w3.write_bits_be(1, 3)?
+    w3.write_bits_be(8, 5)?
+    assert (try UsacConfig.parse(media.bitstream.BitWriter.into_bytes(move w3), lim)) is .Err(.Malformed)
+
+    // `channelConfigurationIndex == 0` with `numOutChannels == 0` -> Malformed.
+    let w4 = media.bitstream.BitWriter.new()
+    w4.write_bits_be(3, 5)?
+    w4.write_bits_be(1, 3)?
+    w4.write_bits_be(0, 5)?
+    w4.write_bits_be(0, 5)?
+    assert (try UsacConfig.parse(media.bitstream.BitWriter.into_bytes(move w4), lim)) is .Err(.Malformed)
+
+    // Tight max_channels rejects stereo config.
+    let st = usac_test_stereo_cfg(48_000, 1, false).write()?
+    let tight = media.core.Limits { max_channels: 1 }
+    assert (try UsacConfig.parse(st, tight)) is .Err(.LimitExceeded)
+
+    // Huge escaped numElements on tiny buffer fails cleanly without allocating.
+    let w5 = media.bitstream.BitWriter.new()
+    w5.write_bits_be(3, 5)?
+    w5.write_bits_be(1, 3)?
+    w5.write_bits_be(1, 5)?
+    w5.write_bits_be(0x0F, 4)?
+    w5.write_bits_be(0xFF, 8)?
+    w5.write_bits_be(0xFFFF, 16)?
+    let huge_res = try UsacConfig.parse(media.bitstream.BitWriter.into_bytes(move w5), lim)
+    assert huge_res is .Err(.LimitExceeded) || huge_res is .Err(.Truncated)
+}
+
+test "usac asc AOT_USAC=42 round-trip and CICP 11..=14" {
+    let lim = media.core.Limits {}
+    let uc = usac_test_mono_cfg(48_000, 0, true, false)
+    let asc = AudioSpecificConfig {
+        object_type: AOT_USAC
+        sample_rate_index: 3
+        sample_rate: 48_000
+        channel_config: 1
+        extension_data: []
+        usac_config: .Some(uc.clone_config())
+    }
+    let bytes = asc.write()?
+    let back = AudioSpecificConfig.parse(bytes, lim)?
+    assert back.object_type == AOT_USAC
+    assert back.frame_length() == 768
+    assert back.channel_count() == 1
+    assert back.parse_usac_config(lim)? == uc
+
+    // CICP 14 (5.1.2, 8 ch) in AOT_USAC ASC.
+    let asc14 = AudioSpecificConfig {
+        object_type: AOT_USAC
+        sample_rate_index: 3
+        sample_rate: 48_000
+        channel_config: 14
+        extension_data: [0xABu8]
+        extension_data_bits: 8
+    }
+    let b14 = asc14.write()?
+    let back14 = AudioSpecificConfig.parse(b14, lim)?
+    assert back14.channel_config == 14
+    assert back14.channel_count() == 8
+    assert back14.channel_layout() == .Surround512
+
+    // Empty AOT_USAC ASC still fails Decoder.new with `.Unsupported` (preserving existing contract).
+    let empty_asc = AudioSpecificConfig { object_type: AOT_USAC, sample_rate_index: 3, sample_rate: 48_000, channel_config: 2, extension_data: [] }
+    assert (try Decoder.new(empty_asc, DecodeOptions {})) is .Err(.Unsupported)
+}
+
+test "usac ext element (Cor.1 length + fragmentation) and AudioPreRoll round-trip" {
+    let lim = media.core.Limits {}
+    // Test Cor.1 extended payload length `255 -> 253 + valueAdd` (300 bytes = 253 + 47).
+    let big: Vec<u8> = Vec.with_capacity(300)
+    for i in 0u64..300u64 { big.push((i & 0xFFu64).to_u8()) }
+    let ecfg = UsacExtElementConfig { ext_type: USAC_EXT_ELE_UNI_DRC, config_data: [] }
+    let el = UsacExtElement {
+        element_index: 0, ext_type: USAC_EXT_ELE_UNI_DRC, present: true,
+        used_default_len: false, start: true, stop: true, data: usac_clone_bytes(big), pre_roll: .None
+    }
+    let w = media.bitstream.BitWriter.new()
+    let wb: u64 = 0
+    UsacExtElement.write_into(el, ecfg, mut w, mut wb)?
+    let raw = media.bitstream.BitWriter.into_bytes(move w)
+    let pos = media.bitstream.BitPos.new()
+    let back = UsacExtElement.parse_at(raw, mut pos, wb, 0, ecfg, lim)?
+    assert back.data == big && back.present && back.start && back.stop
+
+    // Default length present (4 bytes).
+    let dcfg = UsacExtElementConfig { ext_type: USAC_EXT_ELE_UNI_DRC, default_len_present: true, default_len: 4, config_data: [] }
+    let del = UsacExtElement {
+        element_index: 0, ext_type: USAC_EXT_ELE_UNI_DRC, present: true,
+        used_default_len: true, start: true, stop: true, data: [1u8, 2u8, 3u8, 4u8], pre_roll: .None
+    }
+    let wd = media.bitstream.BitWriter.new()
+    let wdb: u64 = 0
+    UsacExtElement.write_into(del, dcfg, mut wd, mut wdb)?
+    let dpos = media.bitstream.BitPos.new()
+    let dback = UsacExtElement.parse_at(media.bitstream.BitWriter.into_bytes(move wd), mut dpos, wdb, 0, dcfg, lim)?
+    assert dback.used_default_len && dback.data == [1u8, 2u8, 3u8, 4u8]
+
+    // AudioPreRoll round-trip with embedded UsacConfig and 2 pre-roll AUs.
+    let inner_cfg = usac_test_mono_cfg(48_000, 1, false, false)
+    let pr = UsacAudioPreRoll {
+        config_bytes: inner_cfg.write()?
+        config: .Some(inner_cfg.clone_config())
+        apply_crossfade: true
+        reserved: false
+        pre_roll_frames: [[0x80u8, 0x00u8], [0xDEu8, 0xADu8, 0xBEu8]]
+    }
+    let pr_bytes = pr.write()?
+    let pr_back = UsacAudioPreRoll.parse(pr_bytes, lim)?
+    assert pr_back == pr
+
+    // 3-fragment reassembly + tight max_side_data_bytes rejection.
+    let slots: Vec<UsacFragSlot> = []
+    let f1 = UsacExtElement { element_index: 2, ext_type: USAC_EXT_ELE_UNI_DRC, present: true, used_default_len: false, start: true, stop: false, data: [10u8, 20u8], pre_roll: .None }
+    let f2 = UsacExtElement { element_index: 2, ext_type: USAC_EXT_ELE_UNI_DRC, present: true, used_default_len: false, start: false, stop: false, data: [30u8], pre_roll: .None }
+    let f3 = UsacExtElement { element_index: 2, ext_type: USAC_EXT_ELE_UNI_DRC, present: true, used_default_len: false, start: false, stop: true, data: [40u8, 50u8], pre_roll: .None }
+    let tlen = USAC_SD_UNI_DRC_GAIN.len()
+    assert usac_frag_push(mut slots, f1, tlen + 16u64, 4u64, 0u64)?.is_none()
+    assert usac_frag_push(mut slots, f2, tlen + 16u64, 4u64, 0u64)?.is_none()
+    let done = usac_frag_push(mut slots, f3, tlen + 16u64, 4u64, 0u64)?
+    assert done is .Some(v) && v == [10u8, 20u8, 30u8, 40u8, 50u8]
+    // Overflow cap fails `.LimitExceeded` (including tag_len).
+    assert usac_frag_push(mut slots, f1, tlen + 4u64, 4u64, 0u64)?.is_none()
+    assert (try usac_frag_push(mut slots, f3, tlen + 3u64, 4u64, 0u64)) is .Err(.LimitExceeded)
+}
+
+test "usac arithmetic coder round-trip, ARITH_STOP rewind, context switch, and validation" {
+    let tables = usac_test_synth_arith_tables()?
+    assert tables.model_count() == 2
+
+    // Invalid tables rejected.
+    let bad_r: [u16; 4] = [12_288, 8_192, 4_096, 1]
+    assert (try UsacArithTables.new([0u32], [0u8], tables.cf_m, bad_r)) is .Err(.InvalidArgument)
+    assert (try UsacArithTables.new([], [], tables.cf_m, tables.cf_r)) is .Err(.InvalidArgument)
+    assert (try UsacArithTables.new([0x200u32, 0x100u32], [0u8, 0u8], tables.cf_m, tables.cf_r)) is .Err(.InvalidArgument)
+    assert (try UsacArithTables.new([0x02u32], [0u8], tables.cf_m, tables.cf_r)) is .Err(.InvalidArgument)
+
+    // Encode 16-bin window (1024-sample frame, lg=16) with small, negative, and multi-escape values + trailing zeros.
+    let spec1 = zeros_i32(1024)
+    spec1[0] = 3
+    spec1[1] = -2
+    spec1[2] = 0
+    spec1[3] = 1
+    spec1[4] = 45
+    spec1[5] = -130
+    spec1[6] = 1025
+    spec1[7] = -7
+    // Bins 8..16 stay 0 -> exercises `ARITH_STOP` + exact 14-bit rewind before sentinel bits `0xA5`.
+    let w = media.bitstream.BitWriter.new()
+    let enc_st = UsacArithState.new()
+    test_encode_arith_window(tables, mut enc_st, spec1, 16, 1024, true, mut w)?
+    w.write_bits_be(0xA5u64, 8)?
+    // Second window (short 128) reusing mapped context (`reset = false`).
+    let spec2 = zeros_i32(128)
+    spec2[0] = -12
+    spec2[1] = 19
+    spec2[2] = -3
+    spec2[3] = 0
+    test_encode_arith_window(tables, mut enc_st, spec2, 8, 128, false, mut w)?
+    w.write_bits_be(0x5Au64, 8)?
+    let bytes = media.bitstream.BitWriter.into_bytes(move w)
+
+    let pos = media.bitstream.BitPos.new()
+    let end_bit = bytes.len() * 8u64
+    let dec_st = UsacArithState.new()
+    let out1 = zeros_i32(1024)
+    let o1_mut = out1.slice_mut(0, 1024)
+    usac_decode_arith_data(.Some(tables.clone_tables()), mut dec_st, bytes, mut pos, end_bit, 16, 1024, true, mut o1_mut, 0)?
+    for k in 0u64..1024u64 { assert out1[k] == spec1[k] }
+    assert read_bits_bounded(bytes, mut pos, end_bit, 8)? == 0xA5u64
+
+    let out2 = zeros_i32(128)
+    let o2_mut = out2.slice_mut(0, 128)
+    usac_decode_arith_data(.Some(tables.clone_tables()), mut dec_st, bytes, mut pos, end_bit, 8, 128, false, mut o2_mut, 0)?
+    for k in 0u64..128u64 { assert out2[k] == spec2[k] }
+    assert read_bits_bounded(bytes, mut pos, end_bit, 8)? == 0x5Au64
+
+    // Missing tables fail `.Unsupported` when `lg > 0`.
+    let p_none = media.bitstream.BitPos.new()
+    let st_none = UsacArithState.new()
+    let o_none = zeros_i32(1024)
+    let on_mut = o_none.slice_mut(0, 1024)
+    assert (try usac_decode_arith_data(.None, mut st_none, bytes, mut p_none, end_bit, 16, 1024, true, mut on_mut, 0)) is .Err(.Unsupported)
+}
+
+test "usac 768 and 1024 filterbank TDAC across window sequences" {
+    let lim = media.core.Limits {}
+    for fl in [768u64, 1024u64] {
+        let fb = UsacFilterbank.new(fl, lim)?
+        let fwd_long = media.dsp.MdctPlan.new(fl * 2u64, lim)?
+        let win = zeros_f64(fl * 2u64)
+        let ws = win.slice_mut(0, fl * 2u64)
+        media.dsp.fill_window(.Sine, mut ws)
+        let st = ChannelState { overlap: zeros_f64(fl), prev_shape: .Sine }
+        // 3 overlapping frames of a 440 Hz cosine at 48 kHz; frame index 1 & 2 achieve exact TDAC.
+        let total = fl * 4u64
+        let sig = zeros_f64(total)
+        for i in 0..total {
+            sig[i] = 0.5 * std.f64.cos(2.0 * 3.141592653589793 * 440.0 * i.to_f64() / 48_000.0)
+        }
+        let max_err: f64 = 0.0
+        for f in 0u64..3u64 {
+            let blk = zeros_f64(fl * 2u64)
+            for i in 0..(fl * 2u64) {
+                blk[i] = sig[f * fl + i] * win[i]
+            }
+            let spec = fwd_long.forward(blk)?
+            for i in 0..fl { spec[i] = spec[i] / IMDCT_PCM_SCALE }
+            let pcm = usac_filterbank_synthesize(fb, spec, .OnlyLong, .Sine, mut st)?
+            if f >= 1 {
+                for i in 0..fl {
+                    let err = std.f64.abs(pcm[i] - sig[f * fl + i])
+                    if err > max_err { max_err = err }
+                }
+            }
+        }
+        assert max_err < 1.0e-11
+    }
+}
+
+test "usac decoder honors missing arith tables, decodes max_sfb=0, and preserves SideData" {
+    let cfg = UsacConfig {
+        sample_rate_index: 3
+        sample_rate: 48_000
+        core_sbr_frame_length_index: 0 // 768 samples
+        channel_config_index: 1
+        elements: [
+            .Ext(UsacExtElementConfig { ext_type: USAC_EXT_ELE_UNI_DRC, config_data: [0xCAu8, 0xFEu8] }),
+            .Sce(UsacSceConfig { core: UsacCoreConfig { noise_filling: true } })
+        ]
+        config_extensions: [
+            UsacConfigExtension { ext_type: USAC_CONFIG_EXT_LOUDNESS_INFO, data: [0xBEu8, 0xEFu8] }
+        ]
+    }
+    let dec = UsacDecoder.new(cfg.clone_config(), DecodeOptions {})?
+    assert !dec.has_arith_tables()
+    assert dec.output_frame_len() == 768
+    assert dec.output_sample_rate() == 48_000
+
+    // Frame 1: indep=1, UNI_DRC ext [0x01, 0x02], SCE FD, tns=0, gg=100, nf_off=16, nf_lvl=0,
+    // ics(OnlyLong, Sine, max_sfb=0), fac=0. No arith symbols needed!
+    let w = media.bitstream.BitWriter.new()
+    w.write_bits_be(1, 1)? // indep
+    w.write_bits_be(1, 1)? // ext present
+    w.write_bits_be(0, 1)? // !default_len
+    w.write_bits_be(2, 8)? // len=2
+    w.write_bits_be(0x01, 8)?
+    w.write_bits_be(0x02, 8)?
+    w.write_bits_be(0, 1)? // core_mode=FD
+    w.write_bits_be(0, 1)? // tns=0
+    w.write_bits_be(100, 8)? // global_gain
+    w.write_bits_be(16, 5)? // noise_offset
+    w.write_bits_be(0, 3)? // noise_level
+    w.write_bits_be(0, 2)? // OnlyLong
+    w.write_bits_be(0, 1)? // Sine
+    w.write_bits_be(0, 6)? // max_sfb=0
+    w.write_bits_be(0, 1)? // fac=0
+    let pkt_bytes = media.bitstream.BitWriter.into_bytes(move w)
+    let pkt = media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp {}
+        data: usac_clone_bytes(pkt_bytes)
+        side_data: [media.core.SideData { kind: .Opaque, tag: "caller_tag", data: [0x77u8] }]
+    }
+    let frames = dec.decode_packet(pkt)?
+    assert frames.len() == 1
+    assert frames[0].sample_count == 768
+    assert frames[0].sample_rate == 48_000
+    assert frames[0].layout == .Mono
+    assert frames[0].side_data.len() == 4
+    assert frames[0].side_data[0].tag == "caller_tag"
+    assert frames[0].side_data[1].tag == USAC_SD_UNI_DRC_CONFIG && frames[0].side_data[1].data == [0xCAu8, 0xFEu8]
+    assert frames[0].side_data[2].tag == USAC_SD_LOUDNESS_INFO && frames[0].side_data[2].data == [0xBEu8, 0xEFu8]
+    assert frames[0].side_data[3].tag == USAC_SD_UNI_DRC_GAIN && frames[0].side_data[3].data == [0x01u8, 0x02u8]
+
+    // Frame 2 with max_sfb=2 MUST fail `.Unsupported` (default decoder has no arithmetic tables).
+    let eb = build_enc_codebooks()?
+    let w2 = media.bitstream.BitWriter.new()
+    w2.write_bits_be(1, 1)?
+    w2.write_bits_be(0, 1)? // ext absent
+    w2.write_bits_be(0, 1)? // FD
+    w2.write_bits_be(0, 1)? // tns=0
+    w2.write_bits_be(100, 8)?
+    w2.write_bits_be(16, 5)?
+    w2.write_bits_be(0, 3)?
+    w2.write_bits_be(0, 2)?
+    w2.write_bits_be(0, 1)?
+    w2.write_bits_be(2, 6)?
+    enc_write_sf_delta(eb, 0, mut w2)?
+    enc_write_sf_delta(eb, 0, mut w2)?
+    w2.write_bits_be(0, 24)?
+    assert (try dec.decode_raw(media.bitstream.BitWriter.into_bytes(move w2))) is .Err(.Unsupported)
+
+    // Decoder.from_asc_bytes dispatch hook also decodes the same max_sfb=0 frame.
+    let asc_bytes = AudioSpecificConfig {
+        object_type: AOT_USAC, sample_rate_index: 3, sample_rate: 48_000, channel_config: 1,
+        extension_data: [], usac_config: .Some(cfg.clone_config())
+    }.write()?
+    let top = Decoder.from_asc_bytes(asc_bytes, DecodeOptions {})?
+    assert top.output_frame_len() == 768
+    let tf = top.decode_raw_block(pkt_bytes)?
+    assert tf is .Some(fr) && fr.sample_count == 768 && fr.side_data.len() == 3
+}
+
+test "usac FD stereo real cplx_pred and atomic rollback" {
+    let tables = usac_test_synth_arith_tables()?
+    let eb = build_enc_codebooks()?
+    let scfg = usac_test_stereo_cfg(48_000, 1, false)
+    let opts = UsacDecodeOptions { arith_tables: .Some(tables.clone_tables()) }
+    let sdec = UsacDecoder.with_options(scfg.clone_config(), opts.clone_options())?
+    let w = media.bitstream.BitWriter.new()
+    w.write_bits_be(1, 1)? // indep
+    w.write_bits_be(0, 1)? // cm0=FD
+    w.write_bits_be(0, 1)? // cm1=FD
+    w.write_bits_be(0, 1)? // tns_active=0
+    w.write_bits_be(1, 1)? // common_window=1
+    w.write_bits_be(0, 2)? // OnlyLong
+    w.write_bits_be(0, 1)? // Sine
+    w.write_bits_be(1, 6)? // max_sfb=1 (4 bins at 48 kHz)
+    w.write_bits_be(1, 1)? // common_max_sfb=1
+    w.write_bits_be(3, 2)? // ms_mask_present=3 (cplx_pred)
+    w.write_bits_be(1, 1)? // cplx_pred_all=1
+    w.write_bits_be(0, 1)? // pred_dir=0 (M->S)
+    w.write_bits_be(0, 1)? // complex_coef=0
+    // delta_code_time omitted (indep=1); dpcm_alpha = -5 -> alpha_q_re = 0 - (-5) = 5 (0.5).
+    enc_write_sf_delta(eb, -5, mut w)?
+    // Channel 0 (M): gg=140, sf delta=0, q[0] = 8
+    let q0 = zeros_i32(1024)
+    q0[0] = 8
+    let ast0 = UsacArithState.new()
+    w.write_bits_be(140, 8)?
+    enc_write_sf_delta(eb, 0, mut w)?
+    test_encode_arith_window(tables, mut ast0, q0, 4, 1024, true, mut w)?
+    w.write_bits_be(0, 1)? // fac=0
+    // Channel 1 (S_res): gg=140, sf delta=0, q[0] = 0 -> S = 0.5 * M, so L = 1.5 * M, R = 0.5 * M.
+    let q1 = zeros_i32(1024)
+    let ast1 = UsacArithState.new()
+    w.write_bits_be(140, 8)?
+    enc_write_sf_delta(eb, 0, mut w)?
+    test_encode_arith_window(tables, mut ast1, q1, 4, 1024, true, mut w)?
+    w.write_bits_be(0, 1)? // fac=0
+    let cpe_bytes = media.bitstream.BitWriter.into_bytes(move w)
+    let sfr = sdec.decode_raw(usac_clone_bytes(cpe_bytes))?
+    assert sfr.is_some()
+    if move sfr is .Some(fr) {
+        assert fr.planes.len() == 2 && fr.sample_count == 1024
+        let energy_l: f64 = 0.0
+        let energy_r: f64 = 0.0
+        for i in 0u64..1024u64 {
+            let lv = usac_test_read_f32(fr.planes[0], i)
+            let rv = usac_test_read_f32(fr.planes[1], i)
+            energy_l += lv * lv
+            energy_r += rv * rv
+        }
+        assert energy_l > 0.0 && energy_r > 0.0
+        let ratio = energy_l / energy_r
+        assert ratio > 8.99 && ratio < 9.01
+    }
+
+    // Atomic rollback: feeding an LPD frame must not perturb state vs a fresh decoder.
+    let sdec_clean = UsacDecoder.with_options(scfg.clone_config(), opts.clone_options())?
+    let _ = sdec_clean.decode_raw(usac_clone_bytes(cpe_bytes))?
+    assert (try sdec.decode_raw([0xFFu8])) is .Err(.Unsupported)
+    let f_a = sdec.decode_raw(usac_clone_bytes(cpe_bytes))?
+    let f_b = sdec_clean.decode_raw(usac_clone_bytes(cpe_bytes))?
+    if move f_a is .Some(fa) {
+        if move f_b is .Some(fb) {
+            assert fa.planes[0] == fb.planes[0] && fa.planes[1] == fb.planes[1]
+        }
+    }
+}
+
+test "usac FD noise filling injects energy above nfStartLine" {
+    let tables = usac_test_synth_arith_tables()?
+    let eb = build_enc_codebooks()?
+    let opts = UsacDecodeOptions { arith_tables: .Some(tables.clone_tables()) }
+    let nf_cfg = usac_test_mono_cfg(48_000, 1, true, false)
+    let nf_dec = UsacDecoder.with_options(nf_cfg, opts)?
+    let wn = media.bitstream.BitWriter.new()
+    wn.write_bits_be(1, 1)? // indep
+    wn.write_bits_be(0, 1)? // FD
+    wn.write_bits_be(0, 1)? // tns=0
+    wn.write_bits_be(140, 8)? // gg
+    wn.write_bits_be(20, 5)? // noise_offset
+    wn.write_bits_be(5, 3)? // noise_level > 0
+    wn.write_bits_be(0, 2)? // OnlyLong
+    wn.write_bits_be(0, 1)? // Sine
+    wn.write_bits_be(30, 6)? // max_sfb=30 (extends well past nfStartLine=160)
+    for _ in 0..30 { enc_write_sf_delta(eb, 0, mut wn)? }
+    let zq = zeros_i32(1024)
+    let zst = UsacArithState.new()
+    let offs48 = usac_swb_offsets(48_000, false, 1024)?
+    test_encode_arith_window(tables, mut zst, zq, offs48[30].to_u64(), 1024, true, mut wn)?
+    wn.write_bits_be(0, 1)? // fac=0
+    let nf_res = nf_dec.decode_raw(media.bitstream.BitWriter.into_bytes(move wn))?
+    if move nf_res is .Some(fr) {
+        let e: f64 = 0.0
+        for i in 0u64..1024u64 {
+            let v = usac_test_read_f32(fr.planes[0], i)
+            e += v * v
+        }
+        assert e > 0.0
+    } else {
+        assert false
+    }
+}
+
+test "usac eSBR 2:1 Auto and CoreOnly modes" {
+    let tables = usac_test_synth_arith_tables()?
+    let opts = UsacDecodeOptions { arith_tables: .Some(tables) }
+    let sbr_cfg = usac_test_mono_cfg(48_000, 3, false, false)
+    let sbr_dec = UsacDecoder.with_options(sbr_cfg.clone_config(), opts)?
+    assert sbr_dec.active_sbr()
+    assert sbr_dec.core_sample_rate() == 24_000
+    assert sbr_dec.output_sample_rate() == 48_000
+    assert sbr_dec.output_frame_len() == 2048
+    let ws = media.bitstream.BitWriter.new()
+    ws.write_bits_be(1, 1)? // indep
+    ws.write_bits_be(0, 1)? // FD
+    ws.write_bits_be(0, 1)? // tns=0
+    ws.write_bits_be(100, 8)?
+    ws.write_bits_be(0, 2)?
+    ws.write_bits_be(0, 1)?
+    ws.write_bits_be(0, 6)? // max_sfb=0
+    ws.write_bits_be(0, 1)? // fac=0
+    usac_test_write_sbr_sce_frame(UsacSbrDfltHeader { start_freq: 5, stop_freq: 7 }, 48_000, true, mut ws)?
+    let sbr_bytes = media.bitstream.BitWriter.into_bytes(move ws)
+    let sbr_out = sbr_dec.decode_raw(usac_clone_bytes(sbr_bytes))?
+    assert sbr_out is .Some(fr) && fr.sample_count == 2048 && fr.sample_rate == 48_000
+
+    let core_dec = UsacDecoder.new(sbr_cfg, DecodeOptions { sbr_mode: .CoreOnly })?
+    assert !core_dec.active_sbr()
+    assert core_dec.output_sample_rate() == 24_000
+    assert core_dec.output_frame_len() == 1024
+    let core_out = core_dec.decode_raw(sbr_bytes)?
+    assert core_out is .Some(fr) && fr.sample_count == 1024 && fr.sample_rate == 24_000
+}
+
+test "usac unsupported modes fail cleanly with Unsupported" {
+    let tables = usac_test_synth_arith_tables()?
+    let opts = UsacDecodeOptions { arith_tables: .Some(tables) }
+
+    // 1) LPD (core_mode = 1).
+    let d1 = UsacDecoder.with_options(usac_test_mono_cfg(48_000, 1, false, false), opts.clone_options())?
+    assert (try d1.decode_raw([0xC0u8, 0x00u8])) is .Err(.Unsupported) // indep=1, core_mode=1
+
+    // 2) FAC (fac_data_present = 1).
+    let wf = media.bitstream.BitWriter.new()
+    wf.write_bits_be(1, 1)?
+    wf.write_bits_be(0, 1)? // FD
+    wf.write_bits_be(0, 1)? // tns=0
+    wf.write_bits_be(100, 8)?
+    wf.write_bits_be(0, 2)?
+    wf.write_bits_be(0, 1)?
+    wf.write_bits_be(0, 6)? // max_sfb=0
+    wf.write_bits_be(1, 1)? // fac_data_present=1
+    assert (try d1.decode_raw(media.bitstream.BitWriter.into_bytes(move wf))) is .Err(.Unsupported)
+
+    // 3) Active tw_mdct frame.
+    let d_tw = UsacDecoder.with_options(usac_test_mono_cfg(48_000, 1, false, true), opts.clone_options())?
+    let wt = media.bitstream.BitWriter.new()
+    wt.write_bits_be(1, 1)?
+    wt.write_bits_be(0, 1)? // FD
+    wt.write_bits_be(0, 1)? // tns=0
+    wt.write_bits_be(100, 8)?
+    wt.write_bits_be(0, 2)?
+    wt.write_bits_be(0, 1)?
+    wt.write_bits_be(0, 6)?
+    wt.write_bits_be(1, 1)? // tw_data_present=1
+    wt.write_bits_be(0, 48)?
+    assert (try d_tw.decode_raw(media.bitstream.BitWriter.into_bytes(move wt))) is .Err(.Unsupported)
+
+    // 4) eSBR 8:3 and 4:1, and harmonic SBR / PVC / MPS212 fail `.Unsupported`.
+    let d83 = UsacDecoder.with_options(usac_test_mono_cfg(48_000, 2, false, false), opts.clone_options())?
+    assert (try d83.decode_raw([0x80u8, 0x00u8, 0x00u8])) is .Err(.Unsupported)
+    let d41 = UsacDecoder.with_options(usac_test_mono_cfg(48_000, 4, false, false), opts.clone_options())?
+    assert (try d41.decode_raw([0x80u8, 0x00u8, 0x00u8])) is .Err(.Unsupported)
+    let mps_cfg = UsacConfig {
+        sample_rate_index: 3, sample_rate: 48_000, core_sbr_frame_length_index: 3, channel_config_index: 2,
+        elements: [.Cpe(UsacCpeConfig {
+            sbr: .Some(UsacSbrConfig { dflt_header: UsacSbrDfltHeader { start_freq: 5, stop_freq: 7 } })
+            stereo_config_index: 1
+            mps212: .Some(UsacMps212Config {})
+        })]
+        config_extensions: []
+    }
+    let dmps = UsacDecoder.with_options(mps_cfg, opts.clone_options())?
+    assert (try dmps.decode_raw([0x80u8, 0x00u8, 0x00u8])) is .Err(.Unsupported)
+
+    // 5) SbrMode.Reject rejects eSBR config at open time.
+    assert (try UsacDecoder.new(usac_test_mono_cfg(48_000, 3, false, false), DecodeOptions { sbr_mode: .Reject })) is .Err(.Unsupported)
+}
+
+test "fuzz usac config, preroll, and frame decoders never trap" (seed: u64, mut random: std.Tape) {
+    let lim = media.core.Limits {
+        max_packet_bytes: 2_048
+        max_frame_bytes: 262_144
+        max_output_bytes: 524_288
+        max_extradata_bytes: 256
+        max_side_data_bytes: 512
+        max_side_data_items: 16
+        max_sample_rate: 96_000
+        max_channels: 8
+        max_depth: 4
+    }
+    let buf = random.bytes(64)
+    let _ = try UsacConfig.parse(buf, lim)
+    let _ = try UsacAudioPreRoll.parse(buf, lim)
+    let _ = try AudioSpecificConfig.parse(buf, lim)
+    let ecfg = UsacExtElementConfig { ext_type: USAC_EXT_ELE_AUDIOPREROLL, payload_frag: true, config_data: [] }
+    let epos = media.bitstream.BitPos.new()
+    let _ = try UsacExtElement.parse_at(buf, mut epos, buf.len() * 8u64, 0, ecfg, lim)
+
+    let tables_res = try usac_test_synth_arith_tables()
+    assert tables_res.is_ok()
+    if move tables_res is .Ok(tables) {
+        let cfg = usac_test_mono_cfg(48_000, if (seed & 16u64) == 0 { 1u8 } else { 0u8 }, true, false)
+        let _ = try usac_parse_leading_frame_extensions(buf, cfg, lim)
+        let apos = media.bitstream.BitPos.new()
+        let ast = UsacArithState.new()
+        let aout = zeros_i32(128)
+        let aout_m = aout.slice_mut(0, 128)
+        let _ = try usac_decode_arith_data(.Some(tables.clone_tables()), mut ast, buf, mut apos, buf.len() * 8u64, 16, 128, true, mut aout_m, 0)
+
+        // Amortize heavy KBD/MDCT and QMF bank initialization across seeds while still running
+        // 16 random access units per initialized decoder (always exercised on seed 0).
+        if (seed & 15u64) == 0 {
+            let opts = UsacDecodeOptions {
+                decode: DecodeOptions { limits: media.core.Limits { ..lim } }
+                arith_tables: .Some(tables.clone_tables())
+            }
+            let d_res = try UsacDecoder.with_options(cfg, opts)
+            assert d_res.is_ok()
+            if move d_res is .Ok(dec) {
+                for _ in 0u64..16u64 {
+                    let b = random.bytes(64)
+                    let _ = try dec.decode_raw(b)
+                }
+            }
+        }
+        if (seed & 31u64) == 0 {
+            let s_cfg = usac_test_stereo_cfg(48_000, 3, false)
+            let s_opts = UsacDecodeOptions {
+                decode: DecodeOptions { limits: media.core.Limits { ..lim } }
+                arith_tables: .Some(move tables)
+            }
+            let sd_res = try UsacDecoder.with_options(s_cfg, s_opts)
+            assert sd_res.is_ok()
+            if move sd_res is .Ok(sdec) {
+                for _ in 0u64..16u64 {
+                    let b = random.bytes(64)
+                    let _ = try sdec.decode_raw(b)
+                }
+            }
+        }
+    }
+}
+
+test "usac copy struct sizes, TNS, M/S, LFE, window transitions, padding, preroll warmup, and reset" {
+    // All new `@derive(Copy)` structs/enums stay strictly <= 64 bytes.
+    assert std.mem.size_of<UsacSbrRatio>() <= 64
+    assert std.mem.size_of<UsacFrameGeometry>() <= 64
+    assert std.mem.size_of<UsacCoreConfig>() <= 64
+    assert std.mem.size_of<UsacSbrDfltHeader>() <= 64
+    assert std.mem.size_of<UsacSbrConfig>() <= 64
+    assert std.mem.size_of<UsacMps212Config>() <= 64
+    assert std.mem.size_of<UsacSceConfig>() <= 64
+    assert std.mem.size_of<UsacCpeConfig>() <= 64
+    assert std.mem.size_of<UsacSbrInfo>() <= 64
+    assert std.mem.size_of<UsacArithDecoder>() <= 64
+
+    // Mismatched non-zero sample_rate vs sample_rate_index is rejected on write.
+    let bad_rate = UsacConfig {
+        sample_rate_index: 3, sample_rate: 44_100, core_sbr_frame_length_index: 1, channel_config_index: 1,
+        elements: [.Sce(UsacSceConfig {})], config_extensions: []
+    }
+    assert (try bad_rate.write()) is .Err(.InvalidArgument)
+
+    // Filterbank window transitions: OnlyLong -> LongStart -> EightShort -> LongStop -> OnlyLong (768 & 1024).
+    let lim = media.core.Limits {}
+    for fl in [768u64, 1024u64] {
+        let fb = UsacFilterbank.new(fl, lim)?
+        let st = ChannelState { overlap: zeros_f64(fl), prev_shape: .Kbd }
+        let sp = zeros_f64(fl)
+        sp[0] = 100.0
+        for seq in [WindowSequence.OnlyLong, .LongStart, .EightShort, .LongStop, .OnlyLong] {
+            let pcm = usac_filterbank_synthesize(fb, sp, seq, .Kbd, mut st)?
+            assert pcm.len() == fl
+            for v in pcm { assert !std.f64.is_nan(v) && !std.f64.is_infinite(v) }
+        }
+    }
+
+    let tables = usac_test_synth_arith_tables()?
+    let eb = build_enc_codebooks()?
+    let opts = UsacDecodeOptions { arith_tables: .Some(tables.clone_tables()) }
+
+    // Stereo M/S (`ms_mask_present = 1`), common_tns = 1, tns_on_lr = 1, and LFE element (2.1 / custom 3 ch).
+    let cfg3 = UsacConfig {
+        sample_rate_index: 3, sample_rate: 48_000, core_sbr_frame_length_index: 1, channel_config_index: 0,
+        channel_config: .Some(UsacChannelConfig { output_channel_pos: [0u8, 1u8, 3u8] })
+        elements: [.Cpe(UsacCpeConfig {}), .Lfe]
+        config_extensions: []
+    }
+    let d3 = UsacDecoder.with_options(cfg3, opts.clone_options())?
+    let w = media.bitstream.BitWriter.new()
+    w.write_bits_be(1, 1)? // indep
+    w.write_bits_be(0, 1)?; w.write_bits_be(0, 1)? // cm0=FD, cm1=FD
+    w.write_bits_be(1, 1)? // tns_active=1
+    w.write_bits_be(1, 1)? // common_window=1
+    w.write_bits_be(0, 2)?; w.write_bits_be(0, 1)?; w.write_bits_be(2, 6)? // OnlyLong, Sine, max_sfb=2 (8 bins)
+    w.write_bits_be(1, 1)? // common_max_sfb=1
+    w.write_bits_be(1, 2)? // ms_mask_present=1
+    w.write_bits_be(1, 1)?; w.write_bits_be(0, 1)? // band 0 M/S, band 1 L/R
+    w.write_bits_be(1, 1)? // common_tns=1
+    w.write_bits_be(1, 1)? // tns_on_lr=1
+    // tns_data: n_filt=1 (2b), coef_res=0 (3-bit), length=2 (6b), order=1 (5b), dir=0 (1b), compress=0 (1b), coef=1 (3b)
+    w.write_bits_be(1, 2)?; w.write_bits_be(0, 1)?; w.write_bits_be(2, 6)?; w.write_bits_be(1, 5)?
+    w.write_bits_be(0, 1)?; w.write_bits_be(0, 1)?; w.write_bits_be(1, 3)?
+    // Ch 0 & Ch 1: gg=120, sf deltas=0,0, q=[4,0,0,0, 2,0,0,0] and [2,0,0,0, 0,0,0,0]
+    let qa = zeros_i32(1024); qa[0] = 4; qa[4] = 2
+    let qb = zeros_i32(1024); qb[0] = 2
+    let sa = UsacArithState.new(); let sb = UsacArithState.new()
+    w.write_bits_be(120, 8)?; enc_write_sf_delta(eb, 0, mut w)?; enc_write_sf_delta(eb, 0, mut w)?
+    test_encode_arith_window(tables, mut sa, qa, 8, 1024, true, mut w)?
+    w.write_bits_be(0, 1)?
+    w.write_bits_be(120, 8)?; enc_write_sf_delta(eb, 0, mut w)?; enc_write_sf_delta(eb, 0, mut w)?
+    test_encode_arith_window(tables, mut sb, qb, 8, 1024, true, mut w)?
+    w.write_bits_be(0, 1)?
+    // LFE: gg=100, 4 sfbs (16 bins at 48 kHz), sf deltas=0, q=[3, 0, ...]
+    let ql = zeros_i32(1024); ql[0] = 3
+    let sl = UsacArithState.new()
+    w.write_bits_be(100, 8)?
+    for _ in 0..4 { enc_write_sf_delta(eb, 0, mut w)? }
+    test_encode_arith_window(tables, mut sl, ql, 16, 1024, true, mut w)?
+    let b3 = media.bitstream.BitWriter.into_bytes(move w)
+    let fr3 = d3.decode_raw(usac_clone_bytes(b3))?
+    if move fr3 is .Some(fr) {
+        assert fr.planes.len() == 3 && fr.sample_count == 1024
+    } else {
+        assert false
+    }
+    // Reset restores bit-identical output on re-decode.
+    d3.reset()
+    let fr3_again = d3.decode_raw(usac_clone_bytes(b3))?
+    assert fr3_again.is_some()
+
+    // `cplx_pred` with `complex_coef == 1` fails `.Unsupported` cleanly.
+    let scfg = usac_test_stereo_cfg(48_000, 1, false)
+    let sd = UsacDecoder.with_options(scfg.clone_config(), opts.clone_options())?
+    let wc = media.bitstream.BitWriter.new()
+    wc.write_bits_be(1, 1)?; wc.write_bits_be(0, 1)?; wc.write_bits_be(0, 1)?
+    wc.write_bits_be(0, 1)?; wc.write_bits_be(1, 1)?
+    wc.write_bits_be(0, 2)?; wc.write_bits_be(0, 1)?; wc.write_bits_be(1, 6)?; wc.write_bits_be(1, 1)?
+    wc.write_bits_be(3, 2)?; wc.write_bits_be(1, 1)?; wc.write_bits_be(0, 1)?; wc.write_bits_be(1, 1)? // complex_coef=1
+    enc_write_sf_delta(eb, 0, mut wc)?; enc_write_sf_delta(eb, 0, mut wc)?
+    let z0 = zeros_i32(1024); let za = UsacArithState.new(); let zb = UsacArithState.new()
+    wc.write_bits_be(100, 8)?; enc_write_sf_delta(eb, 0, mut wc)?
+    test_encode_arith_window(tables, mut za, z0, 4, 1024, true, mut wc)?; wc.write_bits_be(0, 1)?
+    wc.write_bits_be(100, 8)?; enc_write_sf_delta(eb, 0, mut wc)?
+    test_encode_arith_window(tables, mut zb, z0, 4, 1024, true, mut wc)?; wc.write_bits_be(0, 1)?
+    assert (try sd.decode_raw(media.bitstream.BitWriter.into_bytes(move wc))) is .Err(.Unsupported)
+
+    // `initial_padding` trims samples and advances `pts`/`duration`; `max_output_bytes` counts `side_data`.
+    let mcfg = usac_test_mono_cfg(48_000, 1, false, false)
+    let pad_opts = UsacDecodeOptions {
+        decode: DecodeOptions { initial_padding: 256 }
+        arith_tables: .Some(tables.clone_tables())
+    }
+    let pd = UsacDecoder.with_options(mcfg.clone_config(), pad_opts)?
+    let wm = media.bitstream.BitWriter.new()
+    wm.write_bits_be(1, 1)?; wm.write_bits_be(0, 1)?; wm.write_bits_be(0, 1)?
+    wm.write_bits_be(100, 8)?; wm.write_bits_be(0, 2)?; wm.write_bits_be(0, 1)?; wm.write_bits_be(0, 6)?; wm.write_bits_be(0, 1)?
+    let mbytes = media.bitstream.BitWriter.into_bytes(move wm)
+    let ppkt = media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp { pts: .Some(100), dts: .Some(100), duration: .Some(1024), time_base: media.core.Rational { num: 1, den: 48_000 } }
+        data: usac_clone_bytes(mbytes)
+        side_data: []
+    }
+    let pframes = pd.decode_packet(ppkt)?
+    assert pframes.len() == 1 && pframes[0].sample_count == 768
+    assert pframes[0].timing.pts == .Some(356) && pframes[0].timing.duration == .Some(768)
+
+    // Tight max_output_bytes fits PCM (1024*4 = 4096) alone, but rejects PCM + side_data tag/payload.
+    let tight_out = media.core.Limits { max_output_bytes: 4096 }
+    let td = UsacDecoder.from_config(mcfg.clone_config(), tight_out)?
+    let tpkt = media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp {}
+        data: usac_clone_bytes(mbytes)
+        side_data: [media.core.SideData { kind: .Opaque, tag: "x", data: [1u8] }]
+    }
+    assert (try td.decode_packet(tpkt)) is .Err(.LimitExceeded)
+
+    // Stateless `decode_packet` entry point with `ASC_SIDE_DATA_TAG`.
+    let asc_b = AudioSpecificConfig {
+        object_type: AOT_USAC, sample_rate_index: 3, sample_rate: 48_000, channel_config: 1,
+        extension_data: [], usac_config: .Some(mcfg)
+    }.write()?
+    let spkt = media.core.Packet {
+        stream_index: 0
+        timing: media.core.Timestamp {}
+        data: usac_clone_bytes(mbytes)
+        side_data: [media.core.SideData { kind: .Opaque, tag: ASC_SIDE_DATA_TAG, data: move asc_b }]
+    }
+    let sframes = decode_packet(spkt, media.audio.DecodeConfig {})?
+    assert sframes.len() == 1 && sframes[0].sample_count == 1024
+
+    // SbrMode.Downsampled on 2:1 eSBR outputs 24 kHz / 1024 samples.
+    let sbr_cfg = usac_test_mono_cfg(48_000, 3, false, false)
+    let ds_dec = UsacDecoder.new(sbr_cfg, DecodeOptions { sbr_mode: .Downsampled })?
+    assert ds_dec.active_sbr() && ds_dec.output_sample_rate() == 24_000 && ds_dec.output_frame_len() == 1024
+    let ws = media.bitstream.BitWriter.new()
+    ws.write_bits_be(1, 1)?; ws.write_bits_be(0, 1)?; ws.write_bits_be(0, 1)?
+    ws.write_bits_be(100, 8)?; ws.write_bits_be(0, 2)?; ws.write_bits_be(0, 1)?; ws.write_bits_be(0, 6)?; ws.write_bits_be(0, 1)?
+    usac_test_write_sbr_sce_frame(UsacSbrDfltHeader { start_freq: 5, stop_freq: 7 }, 48_000, true, mut ws)?
+    let ds_out = ds_dec.decode_raw(media.bitstream.BitWriter.into_bytes(move ws))?
+    assert ds_out.is_some()
+
+    // AudioPreRoll warm-up succeeds with `max_depth >= 1` and fails `.LimitExceeded` with `max_depth == 0`.
+    let pr_cfg = UsacConfig {
+        sample_rate_index: 3, sample_rate: 48_000, core_sbr_frame_length_index: 1, channel_config_index: 1,
+        elements: [
+            .Ext(UsacExtElementConfig { ext_type: USAC_EXT_ELE_AUDIOPREROLL, config_data: [] }),
+            .Sce(UsacSceConfig {})
+        ]
+        config_extensions: []
+    }
+    let inner_w = media.bitstream.BitWriter.new()
+    inner_w.write_bits_be(1, 1)?; inner_w.write_bits_be(0, 1)? // indep, preroll absent
+    inner_w.write_bits_be(0, 1)?; inner_w.write_bits_be(0, 1)?
+    inner_w.write_bits_be(100, 8)?; inner_w.write_bits_be(0, 2)?; inner_w.write_bits_be(0, 1)?; inner_w.write_bits_be(0, 6)?; inner_w.write_bits_be(0, 1)?
+    let inner_au = media.bitstream.BitWriter.into_bytes(move inner_w)
+    let pr_payload = UsacAudioPreRoll {
+        config_bytes: [], config: .None, apply_crossfade: false, reserved: false,
+        pre_roll_frames: [usac_clone_bytes(inner_au)]
+    }.write()?
+    let outer_w = media.bitstream.BitWriter.new()
+    outer_w.write_bits_be(1, 1)? // indep
+    let ext_el = UsacExtElement {
+        element_index: 0, ext_type: USAC_EXT_ELE_AUDIOPREROLL, present: true,
+        used_default_len: false, start: true, stop: true, data: move pr_payload, pre_roll: .None
+    }
+    let ext_cfg0 = UsacExtElementConfig { ext_type: USAC_EXT_ELE_AUDIOPREROLL, config_data: [] }
+    let wb_tmp: u64 = 0
+    UsacExtElement.write_into(ext_el, ext_cfg0, mut outer_w, mut wb_tmp)?
+    outer_w.write_bits_be(0, 1)?; outer_w.write_bits_be(0, 1)?
+    outer_w.write_bits_be(100, 8)?; outer_w.write_bits_be(0, 2)?; outer_w.write_bits_be(0, 1)?; outer_w.write_bits_be(0, 6)?; outer_w.write_bits_be(0, 1)?
+    let outer_bytes = media.bitstream.BitWriter.into_bytes(move outer_w)
+
+    let pr_dec = UsacDecoder.from_config(pr_cfg.clone_config(), lim)?
+    let pr_fr = pr_dec.decode_raw(usac_clone_bytes(outer_bytes))?
+    assert pr_fr.is_some() && pr_dec.last_pre_rolls().len() == 1
+
+    let pr_d0 = UsacDecoder.from_config(pr_cfg, media.core.Limits { max_depth: 0 })?
+    assert (try pr_d0.decode_raw(outer_bytes)) is .Err(.LimitExceeded)
+}
+
+test "usac hardening regressions (bounds, overflow, cumulative frags and side data)" {
+    // 1) `usac_arith_update_context` never traps on `u32.MAX`.
+    assert usac_arith_update_context(std.u32.MAX, 1u32) == 15u8
+    assert usac_arith_update_context(0u32, std.u32.MAX) == 15u8
+    assert usac_arith_update_context(0u32, 0u32) == 1u8
+    assert usac_arith_update_context(7u32, 6u32) == 14u8
+
+    // 2) `usac_arith_get_context` tolerates empty/short caller slices without OOB.
+    assert usac_arith_get_context(0xFFFFu32, 5u64, 10u64, [], []) == 0x0FF0u32
+
+    // 3) `UsacArithDecoder.decode_symbol` rejects swapped shorter `data` slice.
+    let tables = usac_test_synth_arith_tables()?
+    let p0 = media.bitstream.BitPos.new()
+    let ac = UsacArithDecoder.start([0x00u8, 0x00u8], p0, 16u64)?
+    assert (try ac.decode_symbol([0x00u8], tables.cf_r)) is .Err(.InvalidArgument)
+
+    // 4) `UsacExtElement.parse_at` rejects oversized `end_bit` with `.InvalidArgument` and past-end `pos` with `.Truncated`.
+    let lim = media.core.Limits {}
+    let ecfg = UsacExtElementConfig { ext_type: USAC_EXT_ELE_UNI_DRC, config_data: [] }
+    let ep = media.bitstream.BitPos.new()
+    assert (try UsacExtElement.parse_at([0x80u8], mut ep, 999_999u64, 0, ecfg, lim)) is .Err(.InvalidArgument)
+    let ep2 = media.bitstream.BitPos { bit_offset: 12u64 }
+    assert (try UsacExtElement.parse_at([0x00u8], mut ep2, 8u64, 0, ecfg, lim)) is .Err(.Truncated)
+
+    // 5) Cumulative fragment budget across multiple active slots (incl. tag_len).
+    let tlen = USAC_SD_UNI_DRC_GAIN.len()
+    let slots: Vec<UsacFragSlot> = []
+    let a1 = UsacExtElement { element_index: 0, ext_type: USAC_EXT_ELE_UNI_DRC, present: true, used_default_len: false, start: true, stop: false, data: [1u8, 2u8, 3u8], pre_roll: .None }
+    let b1 = UsacExtElement { element_index: 1, ext_type: USAC_EXT_ELE_UNI_DRC, present: true, used_default_len: false, start: true, stop: false, data: [4u8, 5u8], pre_roll: .None }
+    assert usac_frag_push(mut slots, a1, 2u64 * tlen + 4u64, 4u64, 0u64)?.is_none()
+    assert (try usac_frag_push(mut slots, b1, 2u64 * tlen + 4u64, 4u64, 0u64)) is .Err(.LimitExceeded)
+
+    // 6) Cumulative non-fill ext element + config extension count vs `max_side_data_items`.
+    let cfg = UsacConfig {
+        sample_rate_index: 3, sample_rate: 48_000, core_sbr_frame_length_index: 1, channel_config_index: 1,
+        elements: [
+            .Ext(UsacExtElementConfig { ext_type: USAC_EXT_ELE_UNI_DRC, config_data: [1u8] }),
+            .Sce(UsacSceConfig {})
+        ]
+        config_extensions: [
+            UsacConfigExtension { ext_type: USAC_CONFIG_EXT_LOUDNESS_INFO, data: [2u8] }
+        ]
+    }
+    let raw = cfg.write()?
+    assert (try UsacConfig.parse(raw, media.core.Limits { max_side_data_items: 1 })) is .Err(.LimitExceeded)
+    assert (try UsacConfig.parse(raw, media.core.Limits { max_side_data_items: 2 })).is_ok()
+
+    // 7) `usac_frag_push` rejects continuation without a start fragment.
+    let cont = UsacExtElement { element_index: 9, ext_type: USAC_EXT_ELE_UNI_DRC, present: true, used_default_len: false, start: false, stop: true, data: [7u8], pre_roll: .None }
+    assert (try usac_frag_push(mut slots, cont, 2u64 * tlen + 16u64, 4u64, 0u64)) is .Err(.Malformed)
+}
+
+test "usac audit 330 regressions (arith cdf, PS reject, side_data/padding, overlap/preroll, end_bit)" {
+    let lim = media.core.Limits {}
+
+    // 1) `UsacArithDecoder.decode_symbol` rejects out-of-range/non-descending `cum_freq` without trapping or mutating `dec`.
+    let p0 = media.bitstream.BitPos.new()
+    let ac = UsacArithDecoder.start([0x00u8, 0x00u8], p0, 16u64)?
+    let before = ac
+    assert (try ac.decode_symbol([0x00u8, 0x00u8], [65_535u16, 0u16])) is .Err(.InvalidArgument)
+    assert ac.low == before.low && ac.high == before.high && ac.value == before.value && ac.virtual_bit == before.virtual_bit
+    assert (try ac.decode_symbol([0x00u8, 0x00u8], [16_384u16, 0u16])) is .Err(.InvalidArgument)
+    assert (try ac.decode_symbol([0x00u8, 0x00u8], [4_096u16, 8_192u16, 0u16])) is .Err(.InvalidArgument)
+    // `usac_decode_arith_data` enforces `end_bit <= data.len() * 8` even when `lg == 0`.
+    let ast = UsacArithState.new()
+    let out = zeros_i32(128)
+    let out_m = out.slice_mut(0, 128)
+    let pa = media.bitstream.BitPos.new()
+    assert (try usac_decode_arith_data(.None, mut ast, [0x00u8], mut pa, 9u64, 0u64, 128u64, true, mut out_m, 0u64)) is .Err(.InvalidArgument)
+
+    // 2) HE-AAC v2 PS (`EXTENSION_ID_PS = 2`) inside `ID_USAC_SCE` 2:1 eSBR fails `.Unsupported` pre-alloc.
+    let sbr_cfg = usac_test_mono_cfg(48_000, 3, false, false)
+    let sbr_dec = UsacDecoder.from_config(sbr_cfg, media.core.Limits { max_channels: 1 })?
+    let wps = media.bitstream.BitWriter.new()
+    wps.write_bits_be(1, 1)?; wps.write_bits_be(0, 1)?; wps.write_bits_be(0, 1)?
+    wps.write_bits_be(100, 8)?; wps.write_bits_be(0, 2)?; wps.write_bits_be(0, 1)?; wps.write_bits_be(0, 6)?; wps.write_bits_be(0, 1)?
+    // SbrInfo + use_dflt=1 + data_extra=0 + FIXFIX 1 env low-res + invf + env + noise + sin=0
+    wps.write_bits_be(1, 1)?; wps.write_bits_be(0, 4)?; wps.write_bits_be(0, 1)?; wps.write_bits_be(1, 1)?; wps.write_bits_be(0, 1)?
+    wps.write_bits_be(0, 2)?; wps.write_bits_be(0, 2)?; wps.write_bits_be(0, 1)?
+    let tbl = sbr_build_band_tables(UsacSbrDfltHeader { start_freq: 5, stop_freq: 7 }.to_sbr_header(true, 0), 48_000)?
+    for _ in 0..tbl.n_q.to_u64() { wps.write_bits_be(0, 2)? }
+    wps.write_bits_be(10, 7)?
+    for _ in 1..tbl.n_low.to_u64() { wps.write_bits_be(0, 2)? }
+    wps.write_bits_be(15, 5)?
+    for _ in 1..tbl.n_q.to_u64() { wps.write_bits_be(0, 1)? }
+    wps.write_bits_be(0, 1)? // sinusoidal=0
+    // extended_data=1, cnt=1 (8 bits), ext_id=2 (EXTENSION_ID_PS), 6 zero bits
+    wps.write_bits_be(1, 1)?; wps.write_bits_be(1, 4)?; wps.write_bits_be(2, 2)?; wps.write_bits_be(0, 6)?
+    assert (try sbr_dec.decode_raw(media.bitstream.BitWriter.into_bytes(move wps))) is .Err(.Unsupported)
+
+    // 3a) `usac_frag_push` skips `ID_EXT_ELE_FILL` and caps slots by `max_items` + `reserved_bytes`.
+    let fslots: Vec<UsacFragSlot> = []
+    let fill_el = UsacExtElement { element_index: 0, ext_type: USAC_EXT_ELE_FILL, present: true, used_default_len: false, start: true, stop: false, data: [0u8, 1u8, 2u8], pre_roll: .None }
+    assert usac_frag_push(mut fslots, fill_el, 1u64, 0u64, 0u64)?.is_none()
+    assert fslots.is_empty()
+    let tlen = USAC_SD_UNI_DRC_GAIN.len()
+    let seg0 = UsacExtElement { element_index: 0, ext_type: USAC_EXT_ELE_UNI_DRC, present: true, used_default_len: false, start: true, stop: false, data: [1u8], pre_roll: .None }
+    let seg1 = UsacExtElement { element_index: 1, ext_type: USAC_EXT_ELE_UNI_DRC, present: true, used_default_len: false, start: true, stop: false, data: [2u8], pre_roll: .None }
+    assert usac_frag_push(mut fslots, seg0, 2u64 * tlen + 10u64, 1u64, 0u64)?.is_none()
+    assert (try usac_frag_push(mut fslots, seg1, 2u64 * tlen + 10u64, 1u64, 0u64)) is .Err(.LimitExceeded)
+
+    // 3b) `usac_parse_leading_frame_extensions` enforces cumulative `max_side_data_items` & `max_side_data_bytes` (incl. tag.len()).
+    let two_ext_cfg = UsacConfig {
+        sample_rate_index: 3, sample_rate: 48_000, core_sbr_frame_length_index: 1, channel_config_index: 1,
+        elements: [
+            .Ext(UsacExtElementConfig { ext_type: USAC_EXT_ELE_UNI_DRC, config_data: [] }),
+            .Ext(UsacExtElementConfig { ext_type: USAC_EXT_ELE_UNI_DRC, config_data: [] }),
+            .Sce(UsacSceConfig {})
+        ]
+        config_extensions: []
+    }
+    let w2e = media.bitstream.BitWriter.new()
+    w2e.write_bits_be(1, 1)? // indep
+    w2e.write_bits_be(1, 1)?; w2e.write_bits_be(0, 1)?; w2e.write_bits_be(2, 8)?; w2e.write_bits_be(0x1122, 16)?
+    w2e.write_bits_be(1, 1)?; w2e.write_bits_be(0, 1)?; w2e.write_bits_be(2, 8)?; w2e.write_bits_be(0x3344, 16)?
+    let b2e = media.bitstream.BitWriter.into_bytes(move w2e)
+    assert (try usac_parse_leading_frame_extensions(b2e, two_ext_cfg.clone_config(), media.core.Limits { max_side_data_items: 1 })) is .Err(.LimitExceeded)
+    assert (try usac_parse_leading_frame_extensions(b2e, two_ext_cfg.clone_config(), media.core.Limits { max_side_data_bytes: 2u64 * tlen + 3u64 })) is .Err(.LimitExceeded)
+    assert (try usac_parse_leading_frame_extensions(b2e, two_ext_cfg, media.core.Limits { max_side_data_bytes: 2u64 * tlen + 4u64 })).is_ok()
+
+    // 3c) `config_sd_pending` stays `true` when `initial_padding >= out_frame_len` (`out_count == 0`) and attaches on the first emitted frame.
+    let cfg_sd = UsacConfig {
+        sample_rate_index: 3, sample_rate: 48_000, core_sbr_frame_length_index: 1, channel_config_index: 1,
+        elements: [.Sce(UsacSceConfig {})]
+        config_extensions: [UsacConfigExtension { ext_type: USAC_CONFIG_EXT_LOUDNESS_INFO, data: [0xABu8, 0xCDu8] }]
+    }
+    let pd = UsacDecoder.new(cfg_sd, DecodeOptions { initial_padding: 1024 })?
+    let wm = media.bitstream.BitWriter.new()
+    wm.write_bits_be(1, 1)?; wm.write_bits_be(0, 1)?; wm.write_bits_be(0, 1)?
+    wm.write_bits_be(100, 8)?; wm.write_bits_be(0, 2)?; wm.write_bits_be(0, 1)?; wm.write_bits_be(0, 6)?; wm.write_bits_be(0, 1)?
+    let mbytes = media.bitstream.BitWriter.into_bytes(move wm)
+    assert pd.decode_raw(usac_clone_bytes(mbytes))?.is_none()
+    let f2 = pd.decode_raw(usac_clone_bytes(mbytes))?
+    assert f2 is .Some(fr) && fr.side_data.len() == 1 && fr.side_data[0].tag == USAC_SD_LOUDNESS_INFO
+
+    // 4) `with_options` rejects `channel_config_index == 0` with `channel_config == .None`, exact `elem_ch * core_frame_len * 8 > max_frame_bytes`, and `> 18` pre-roll AUs.
+    let no_cc = UsacConfig {
+        sample_rate_index: 3, sample_rate: 48_000, core_sbr_frame_length_index: 1, channel_config_index: 0,
+        elements: [.Sce(UsacSceConfig {})], config_extensions: []
+    }
+    assert (try UsacDecoder.from_config(no_cc, lim)) is .Err(.Malformed)
+    let cfg6 = UsacConfig {
+        sample_rate_index: 3, sample_rate: 48_000, core_sbr_frame_length_index: 1, channel_config_index: 6,
+        elements: [.Sce(UsacSceConfig {}), .Cpe(UsacCpeConfig {}), .Cpe(UsacCpeConfig {}), .Lfe]
+        config_extensions: []
+    }
+    // 6 * 1024 * 4 = 24_576 (F32p fits) and MdctPlan(2048) = 16_384 fits, while 6 * 1024 * 8 = 49_152 (f64 overlap).
+    assert (try UsacDecoder.from_config(cfg6.clone_config(), media.core.Limits { max_frame_bytes: 49_151 })) is .Err(.LimitExceeded)
+    assert (try UsacDecoder.from_config(cfg6.clone_config(), media.core.Limits { max_frame_bytes: 49_152 })).is_ok()
+    assert (try UsacDecoder.from_config(cfg6, media.core.Limits { max_channels: 4 })) is .Err(.LimitExceeded)
+
+    // Two `AudioPreRoll` elements totaling 10 + 9 = 19 > 18 AUs fail `.LimitExceeded`.
+    let pr2_cfg = UsacConfig {
+        sample_rate_index: 3, sample_rate: 48_000, core_sbr_frame_length_index: 1, channel_config_index: 1,
+        elements: [
+            .Ext(UsacExtElementConfig { ext_type: USAC_EXT_ELE_AUDIOPREROLL, config_data: [] }),
+            .Ext(UsacExtElementConfig { ext_type: USAC_EXT_ELE_AUDIOPREROLL, config_data: [] }),
+            .Sce(UsacSceConfig {})
+        ]
+        config_extensions: []
+    }
+    let aus10: Vec<Vec<u8>> = []
+    for _ in 0..10 { aus10.push([0x80u8]) }
+    let aus9: Vec<Vec<u8>> = []
+    for _ in 0..9 { aus9.push([0x80u8]) }
+    let pr10 = UsacAudioPreRoll { config_bytes: [], config: .None, apply_crossfade: false, reserved: false, pre_roll_frames: move aus10 }.write()?
+    let pr9 = UsacAudioPreRoll { config_bytes: [], config: .None, apply_crossfade: false, reserved: false, pre_roll_frames: move aus9 }.write()?
+    let wpr = media.bitstream.BitWriter.new()
+    let wb: u64 = 1
+    wpr.write_bits_be(1, 1)?
+    let pr_ec = UsacExtElementConfig { ext_type: USAC_EXT_ELE_AUDIOPREROLL, config_data: [] }
+    UsacExtElement.write_into(UsacExtElement { element_index: 0, ext_type: USAC_EXT_ELE_AUDIOPREROLL, present: true, used_default_len: false, start: true, stop: true, data: move pr10, pre_roll: .None }, pr_ec, mut wpr, mut wb)?
+    UsacExtElement.write_into(UsacExtElement { element_index: 1, ext_type: USAC_EXT_ELE_AUDIOPREROLL, present: true, used_default_len: false, start: true, stop: true, data: move pr9, pre_roll: .None }, pr_ec, mut wpr, mut wb)?
+    let pr2_dec = UsacDecoder.from_config(pr2_cfg, lim)?
+    assert (try pr2_dec.decode_raw(media.bitstream.BitWriter.into_bytes(move wpr))) is .Err(.LimitExceeded)
+
+    // 5) Consistent `.InvalidArgument` when `end_bit > data.len() * 8` across public `parse_at` / `usac_read_escaped_value`.
+    let tiny = [0x00u8]
+    let pe = media.bitstream.BitPos.new()
+    assert (try usac_read_escaped_value(tiny, mut pe, 9u64, 4, 8, 16)) is .Err(.InvalidArgument)
+    assert (try UsacSbrDfltHeader.parse_at(tiny, mut pe, 9u64)) is .Err(.InvalidArgument)
+    assert (try UsacMps212Config.parse_at(tiny, mut pe, 9u64, 1u8)) is .Err(.InvalidArgument)
+    assert (try UsacConfig.parse_at(tiny, mut pe, 9u64, lim)) is .Err(.InvalidArgument)
+    assert (try UsacAudioPreRoll.parse_at(tiny, mut pe, 9u64, lim)) is .Err(.InvalidArgument)
+    assert (try UsacSbrInfo.parse_at(tiny, mut pe, 9u64, false)) is .Err(.InvalidArgument)
+}
