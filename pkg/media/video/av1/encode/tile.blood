@@ -1,0 +1,1270 @@
+/// AV1 1.0.0 §5.11 tile group encoding: partition selection, intra mode search, integer-pel
+/// inter motion estimation, closed-loop transform/quant/reconstruction, and symbol emission.
+namespace media.video.av1
+
+priv const ENC_INTRA_CANDS: [u8; 5] = [DC_PRED, V_PRED, H_PRED, PAETH_PRED, SMOOTH_PRED]
+priv const ENC_ME_RANGE: i32 = 16
+priv const ENC_MAX_BLK_COEFFS: u64 = 3_072
+priv const ENC_MAX_BLK_TBS: u64 = 192
+
+/// Compact mode decision record for one coded block (`<= 16` bytes).
+@derive(Copy, Eq, Show)
+priv struct EncBlockChoice {
+    pub is_inter: bool = false
+    pub y_mode: u8 = DC_PRED
+    pub uv_mode: u8 = DC_PRED
+    pub ref_mv_idx: u8 = 0
+    pub mv: Mv = Mv {}
+}
+
+/// Reusable encoder frame scratch (source planes + forward-tx + per-block queued coeffs).
+priv struct EncWork {
+    pub src_planes: Vec<Vec<u16>> = []
+    pub txs: EncTxScratch
+    pub blk_coeffs: Vec<i32>
+    pub blk_eobs: Vec<u16>
+    pub blk_tx_types: Vec<u8>
+}
+
+priv fn enc_work_new() -> EncWork {
+    EncWork {
+        txs: enc_tx_scratch_new()
+        blk_coeffs: Vec.filled<i32>(ENC_MAX_BLK_COEFFS, 0)
+        blk_eobs: Vec.filled<u16>(ENC_MAX_BLK_TBS, 0)
+        blk_tx_types: Vec.filled<u8>(ENC_MAX_BLK_TBS, DCT_DCT)
+    }
+}
+
+priv fn enc_is_dir_mode(m: u8) -> bool {
+    m == V_PRED || m == H_PRED || (m >= D45_PRED && m <= D67_PRED)
+}
+
+priv fn enc_luma_sad_in_frame(
+    src: [u16],
+    pred: [u16],
+    stride: u64,
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+    fw: u64,
+    fh_px: u64,
+) -> u64 {
+    if x0 >= fw || y0 >= fh_px { return 0 }
+    let cw = min_u64(w, fw - x0)
+    let ch = min_u64(h, fh_px - y0)
+    let sad: u64 = 0
+    for i in 0..ch {
+        let ro = (y0 + i) * stride + x0
+        for j in 0..cw {
+            let a = src[ro + j].to_i32()
+            let b = pred[ro + j].to_i32()
+            sad += abs_i32(a - b).to_u64()
+        }
+    }
+    sad
+}
+
+/// Computes integer-pel SAD between `src` at `(x0, y0)` and compact reference `ref_buf` (`rw x rh`)
+/// shifted by integer pixel offset `(dy, dx)`.
+priv fn enc_inter_sad_int(
+    src: [u16],
+    src_stride: u64,
+    ref_buf: [u16],
+    rw: u64,
+    rh: u64,
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+    dy: i32,
+    dx: i32,
+) -> u64 {
+    if x0 >= rw || y0 >= rh { return 0 }
+    let cw = min_u64(w, rw - x0)
+    let ch = min_u64(h, rh - y0)
+    let max_x = rw.to_i32() - 1
+    let max_y = rh.to_i32() - 1
+    let sad: u64 = 0
+    for i in 0..ch {
+        let ry = clip3(0, max_y, (y0 + i).to_i32() + dy).to_u64()
+        let s_ro = (y0 + i) * src_stride + x0
+        let r_ro = ry * rw
+        for j in 0..cw {
+            let rx = clip3(0, max_x, (x0 + j).to_i32() + dx).to_u64()
+            sad += abs_i32(src[s_ro + j].to_i32() - ref_buf[r_ro + rx].to_i32()).to_u64()
+        }
+    }
+    sad
+}
+
+priv fn enc_region_stats(src: [u16], stride: u64, x0: u64, y0: u64, w: u64, h: u64, fw: u64, fh_px: u64) -> (u64, u64) {
+    if x0 >= fw || y0 >= fh_px { return (0, 0) }
+    let cw = min_u64(w, fw - x0)
+    let ch = min_u64(h, fh_px - y0)
+    let n = cw * ch
+    if n == 0 { return (0, 0) }
+    let sum: u64 = 0
+    for i in 0..ch {
+        let ro = (y0 + i) * stride + x0
+        for j in 0..cw {
+            sum += src[ro + j].to_u64()
+        }
+    }
+    let mean = sum / n
+    let mad: u64 = 0
+    for i in 0..ch {
+        let ro = (y0 + i) * stride + x0
+        for j in 0..cw {
+            let v = src[ro + j].to_u64()
+            mad += if v >= mean { v - mean } else { mean - v }
+        }
+    }
+    (mean, mad / n)
+}
+
+priv fn enc_u64_diff(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn enc_subsize_valid(seq: SequenceHeader, b_size: u8, part: u8) -> bool {
+    let sub_sz = PARTITION_SUBSIZE[part.to_u64() * BLOCK_SIZES + b_size.to_u64()]
+    sub_sz < BLOCK_INVALID
+        && (seq.color.num_planes == 1
+            || get_plane_residual_size(sub_sz, 1, seq.color.subsampling_x, seq.color.subsampling_y) != BLOCK_INVALID)
+}
+
+priv fn enc_choose_partition(
+    seq: SequenceHeader,
+    fh: FrameHeader,
+    st: FrameState,
+    work: EncWork,
+    r: u64,
+    c: u64,
+    b_size: u8,
+    has_rows: bool,
+    has_cols: bool,
+) -> u8 {
+    if b_size < BLOCK_8X8 {
+        return PARTITION_NONE
+    }
+    if !has_rows && !has_cols {
+        return PARTITION_SPLIT
+    }
+    // Keep coded blocks <= 32x32 so max transform size stays within 32x32 (matches our DCT1D).
+    if b_size == BLOCK_64X64 {
+        return PARTITION_SPLIT
+    }
+    let bd_shift = (seq.color.bit_depth - 8).to_u64()
+    let q_step = max_u64(get_ac_quant(fh, seq.color.bit_depth, st.current_q_index, 0, 0).to_u64() >> 3, 1u64 << bd_shift)
+    let thr = if fh.coded_lossless { 6u64 << bd_shift } else { max_u64(q_step * 2, 8u64 << bd_shift) }
+    let x0 = c * MI_SIZE
+    let y0 = r * MI_SIZE
+    let bw = block_width(b_size)
+    let bh = block_height(b_size)
+    let fw = fh.frame_width.to_u64()
+    let fh_px = fh.frame_height.to_u64()
+    let horz_ok = enc_subsize_valid(seq, b_size, PARTITION_HORZ)
+    let vert_ok = enc_subsize_valid(seq, b_size, PARTITION_VERT)
+    if !has_rows && has_cols {
+        let s = enc_region_stats(work.src_planes[0], st.strides[0], x0, y0, bw, bh >> 1, fw, fh_px)
+        return if horz_ok && s.1 <= thr { PARTITION_HORZ } else { PARTITION_SPLIT }
+    }
+    if has_rows && !has_cols {
+        let s = enc_region_stats(work.src_planes[0], st.strides[0], x0, y0, bw >> 1, bh, fw, fh_px)
+        return if vert_ok && s.1 <= thr { PARTITION_VERT } else { PARTITION_SPLIT }
+    }
+    let all = enc_region_stats(work.src_planes[0], st.strides[0], x0, y0, bw, bh, fw, fh_px)
+    if all.1 <= thr {
+        return PARTITION_NONE
+    }
+    if b_size == BLOCK_8X8 {
+        if fh.frame_type.is_intra() && all.1 > thr * 3 {
+            return PARTITION_SPLIT
+        }
+        return PARTITION_NONE
+    }
+    let hw = bw >> 1
+    let hh = bh >> 1
+    let q0 = enc_region_stats(work.src_planes[0], st.strides[0], x0, y0, hw, hh, fw, fh_px)
+    let q1 = enc_region_stats(work.src_planes[0], st.strides[0], x0 + hw, y0, hw, hh, fw, fh_px)
+    let q2 = enc_region_stats(work.src_planes[0], st.strides[0], x0, y0 + hh, hw, hh, fw, fh_px)
+    let q3 = enc_region_stats(work.src_planes[0], st.strides[0], x0 + hw, y0 + hh, hw, hh, fw, fh_px)
+    let h_pair = enc_u64_diff(q0.0, q1.0) + enc_u64_diff(q2.0, q3.0)
+    let v_pair = enc_u64_diff(q0.0, q2.0) + enc_u64_diff(q1.0, q3.0)
+    if horz_ok && h_pair <= thr && h_pair * 2 < v_pair && q0.1 <= thr * 2 && q1.1 <= thr * 2 && q2.1 <= thr * 2 && q3.1 <= thr * 2 {
+        return PARTITION_HORZ
+    }
+    if vert_ok && v_pair <= thr && v_pair * 2 < h_pair && q0.1 <= thr * 2 && q1.1 <= thr * 2 && q2.1 <= thr * 2 && q3.1 <= thr * 2 {
+        return PARTITION_VERT
+    }
+    PARTITION_SPLIT
+}
+
+priv fn enc_write_partition_sym(
+    mut ec: EncSymbol,
+    mut cdf: CdfState,
+    st: FrameState,
+    r: u64,
+    c: u64,
+    b_size: u8,
+    has_rows: bool,
+    has_cols: bool,
+    part: u8,
+) fails { media.core.Error } {
+    if b_size < BLOCK_8X8 || (!has_rows && !has_cols) {
+        return
+    }
+    let av_u = is_inside(st, r.to_i64() - 1, c.to_i64())
+    let av_l = is_inside(st, r.to_i64(), c.to_i64() - 1)
+    let bsl = MI_WIDTH_LOG2[b_size.to_u64()]
+    let ab = av_u && MI_WIDTH_LOG2[st.mi_sizes[mi_idx(st, r - 1, c)].to_u64()] < bsl
+    let lf = av_l && MI_HEIGHT_LOG2[st.mi_sizes[mi_idx(st, r, c - 1)].to_u64()] < bsl
+    let ctx = b_to_u64(lf) * 2 + b_to_u64(ab)
+    let (base, n_syms) = match bsl {
+        1 => (CDF_OFF_PARTITION_W8, 4u64)
+        2 => (CDF_OFF_PARTITION_W16, 10u64)
+        3 => (CDF_OFF_PARTITION_W32, 10u64)
+        4 => (CDF_OFF_PARTITION_W64, 10u64)
+        _ => (CDF_OFF_PARTITION_W128, 8u64)
+    }
+    let off = base + ctx * (n_syms + 1)
+    if has_rows && has_cols {
+        enc_cdf_write(mut ec, mut cdf, off, n_syms, part.to_u64())?
+    } else if has_cols {
+        let psum: u32 = (cdf.data[off + PARTITION_VERT.to_u64()] - cdf.data[off + PARTITION_VERT.to_u64() - 1]).to_u32()
+            + (cdf.data[off + PARTITION_SPLIT.to_u64()] - cdf.data[off + PARTITION_SPLIT.to_u64() - 1]).to_u32()
+            + (cdf.data[off + PARTITION_HORZ_A.to_u64()] - cdf.data[off + PARTITION_HORZ_A.to_u64() - 1]).to_u32()
+            + (cdf.data[off + PARTITION_VERT_A.to_u64()] - cdf.data[off + PARTITION_VERT_A.to_u64() - 1]).to_u32()
+            + (cdf.data[off + PARTITION_VERT_B.to_u64()] - cdf.data[off + PARTITION_VERT_B.to_u64() - 1]).to_u32()
+        if b_size != BLOCK_128X128 {
+            psum += (cdf.data[off + PARTITION_VERT_4.to_u64()] - cdf.data[off + PARTITION_VERT_4.to_u64() - 1]).to_u32()
+        }
+        let tmp_cdf: [u16; 3] = [(32_768 - psum).to_u16(), 32_768, 0]
+        enc_sym_write_symbol(mut ec, if part == PARTITION_SPLIT { 1u64 } else { 0u64 }, mut tmp_cdf)?
+    } else {
+        let psum: u32 = (cdf.data[off + PARTITION_HORZ.to_u64()] - cdf.data[off + PARTITION_HORZ.to_u64() - 1]).to_u32()
+            + (cdf.data[off + PARTITION_SPLIT.to_u64()] - cdf.data[off + PARTITION_SPLIT.to_u64() - 1]).to_u32()
+            + (cdf.data[off + PARTITION_HORZ_A.to_u64()] - cdf.data[off + PARTITION_HORZ_A.to_u64() - 1]).to_u32()
+            + (cdf.data[off + PARTITION_HORZ_B.to_u64()] - cdf.data[off + PARTITION_HORZ_B.to_u64() - 1]).to_u32()
+            + (cdf.data[off + PARTITION_VERT_A.to_u64()] - cdf.data[off + PARTITION_VERT_A.to_u64() - 1]).to_u32()
+        if b_size != BLOCK_128X128 {
+            psum += (cdf.data[off + PARTITION_HORZ_4.to_u64()] - cdf.data[off + PARTITION_HORZ_4.to_u64() - 1]).to_u32()
+        }
+        let tmp_cdf: [u16; 3] = [(32_768 - psum).to_u16(), 32_768, 0]
+        enc_sym_write_symbol(mut ec, if part == PARTITION_SPLIT { 1u64 } else { 0u64 }, mut tmp_cdf)?
+    }
+}
+
+priv fn enc_pick_intra_mode_plane(
+    seq: SequenceHeader,
+    fh: FrameHeader,
+    mut st: FrameState,
+    work: EncWork,
+    plane: u64,
+) -> (u8, u64) {
+    let sx: u64 = if plane > 0 { seq.color.subsampling_x.to_u64() } else { 0 }
+    let sy: u64 = if plane > 0 { seq.color.subsampling_y.to_u64() } else { 0 }
+    let p_sz = get_plane_residual_size(st.mi_size, plane, seq.color.subsampling_x, seq.color.subsampling_y).to_u64()
+    let log2_w = MI_SIZE_LOG2 + MI_WIDTH_LOG2[p_sz].to_u64()
+    let log2_h = MI_SIZE_LOG2 + MI_HEIGHT_LOG2[p_sz].to_u64()
+    let w = 1u64 << log2_w
+    let h = 1u64 << log2_h
+    let x0 = (st.mi_col >> sx) * MI_SIZE
+    let y0 = (st.mi_row >> sy) * MI_SIZE
+    let sb_mask = st.sb_size4 - 1
+    let sub_r = st.mi_row & sb_mask
+    let sub_c = st.mi_col & sb_mask
+    let n4w = w >> 2
+    let n4h = h >> 2
+    let hl = if plane == 0 { st.avail_l } else { st.avail_l_chroma }
+    let ha = if plane == 0 { st.avail_u } else { st.avail_u_chroma }
+    let har = st.block_decoded[bd_idx(plane, (sub_r >> sy).to_i64() - 1, ((sub_c >> sx) + n4w).to_i64())]
+    let hbl = st.block_decoded[bd_idx(plane, ((sub_r >> sy) + n4h).to_i64(), (sub_c >> sx).to_i64() - 1)]
+    let fw = (fh.frame_width.to_u64() + sx) >> sx
+    let fh_px = (fh.frame_height.to_u64() + sy) >> sy
+    let stride = st.strides[plane]
+    let best_mode = DC_PRED
+    let best_sad = std.u64.MAX
+    for i in 0..ENC_INTRA_CANDS.len() {
+        let mode = ENC_INTRA_CANDS[i]
+        let ft = if seq.enable_intra_edge_filter && is_directional_mode(mode) {
+            get_filter_type(seq, st, plane)
+        } else {
+            false
+        }
+        if plane == 0 {
+            predict_intra(
+                0, x0, y0, hl, ha, har, hbl, mode, log2_w, log2_h, 0,
+                false, 0, seq.enable_intra_edge_filter, ft,
+                seq.color.bit_depth, st.mi_cols, st.mi_rows, seq.color.subsampling_x, seq.color.subsampling_y,
+                mut st.intra_scratch, mut st.planes[0], stride,
+            )
+        } else if plane == 1 {
+            predict_intra(
+                1, x0, y0, hl, ha, har, hbl, mode, log2_w, log2_h, 0,
+                false, 0, seq.enable_intra_edge_filter, ft,
+                seq.color.bit_depth, st.mi_cols, st.mi_rows, seq.color.subsampling_x, seq.color.subsampling_y,
+                mut st.intra_scratch, mut st.planes[1], stride,
+            )
+        } else {
+            predict_intra(
+                2, x0, y0, hl, ha, har, hbl, mode, log2_w, log2_h, 0,
+                false, 0, seq.enable_intra_edge_filter, ft,
+                seq.color.bit_depth, st.mi_cols, st.mi_rows, seq.color.subsampling_x, seq.color.subsampling_y,
+                mut st.intra_scratch, mut st.planes[2], stride,
+            )
+        }
+        let sad = enc_luma_sad_in_frame(work.src_planes[plane], st.planes[plane], stride, x0, y0, w, h, fw, fh_px)
+        if sad < best_sad {
+            best_sad = sad
+            best_mode = mode
+        }
+    }
+    (best_mode, best_sad)
+}
+
+priv fn enc_clamp_int_mv(st: FrameState, mv: Mv) -> Mv {
+    let r = clip3(-16_376, 16_376, clamp_mv_row(st, mv.r, MV_BORDER))
+    let c = clip3(-16_376, 16_376, clamp_mv_col(st, mv.c, MV_BORDER))
+    Mv { r: (r / 8) * 8, c: (c / 8) * 8 }
+}
+
+priv fn enc_mv_penalty(mv: Mv, pmv: Mv, q_bias: u64) -> u64 {
+    let dr = abs_i32(mv.r - pmv.r).to_u64() >> 3
+    let dc = abs_i32(mv.c - pmv.c).to_u64() >> 3
+    if dr == 0 && dc == 0 {
+        0
+    } else {
+        q_bias * (2 + floor_log2_u64(dr + 1) + floor_log2_u64(dc + 1))
+    }
+}
+
+/// Runs integer-pel motion search (candidates + local 3-step / diamond search) against `LAST_FRAME`.
+priv fn enc_search_inter(
+    seq: SequenceHeader,
+    fh: FrameHeader,
+    pool: RefPool,
+    st: FrameState,
+    work: EncWork,
+) -> (EncBlockChoice, u64) {
+    let slot_idx = fh.ref_frame_idx[0].to_u64()
+    let slot = pool.slots[slot_idx]
+    let ref_y = slot.planes[0]
+    let rw = slot.upscaled_width.to_u64()
+    let rh = slot.frame_height.to_u64()
+    let x0 = st.mi_col * MI_SIZE
+    let y0 = st.mi_row * MI_SIZE
+    let bw = block_width(st.mi_size)
+    let bh = block_height(st.mi_size)
+    let bd_shift = (seq.color.bit_depth - 8).to_u64()
+    let q_bias = if fh.coded_lossless { 1u64 << bd_shift } else { max_u64(1u64 << bd_shift, get_ac_quant(fh, seq.color.bit_depth, st.current_q_index, 0, 0).to_u64() >> 3) }
+    let pmv = if st.num_mv_found > 0 { st.ref_stack_mv_0[0] } else { mv_zero() }
+
+    // Evaluate GLOBALMV (0, 0)
+    let best_mv = mv_zero()
+    let best_cost = enc_inter_sad_int(work.src_planes[0], st.strides[0], ref_y, rw, rh, x0, y0, bw, bh, 0, 0)
+    // Evaluate NEARESTMV and NEARMV
+    let cand_cnt = min_u64(st.num_mv_found, 2)
+    for k in 0..cand_cnt {
+        let cmv = enc_clamp_int_mv(st, st.ref_stack_mv_0[k])
+        if cmv != best_mv && abs_i32(cmv.r - pmv.r) <= 16_376 && abs_i32(cmv.c - pmv.c) <= 16_376 {
+            let cost = enc_inter_sad_int(work.src_planes[0], st.strides[0], ref_y, rw, rh, x0, y0, bw, bh, cmv.r >> 3, cmv.c >> 3)
+            if cost < best_cost {
+                best_cost = cost
+                best_mv = cmv
+            }
+        }
+    }
+
+    // Coarse-to-fine integer-pel diamond/square search within +/- ENC_ME_RANGE pixels around best seed.
+    let center = best_mv
+    let step: i32 = 8
+    while step >= 1 {
+        let next_mv = center
+        let next_cost = best_cost
+        let dy_i: i32 = -1
+        while dy_i <= 1 {
+            let dx_i: i32 = -1
+            while dx_i <= 1 {
+                if dy_i != 0 || dx_i != 0 {
+                    let cand = enc_clamp_int_mv(st, Mv { r: center.r + dy_i * step * 8, c: center.c + dx_i * step * 8 })
+                    if abs_i32(cand.r - pmv.r) <= ENC_ME_RANGE * 8 && abs_i32(cand.c - pmv.c) <= ENC_ME_RANGE * 8 {
+                        let sad = enc_inter_sad_int(work.src_planes[0], st.strides[0], ref_y, rw, rh, x0, y0, bw, bh, cand.r >> 3, cand.c >> 3)
+                        let pen = enc_mv_penalty(cand, pmv, q_bias)
+                        if sad + pen < next_cost {
+                            next_cost = sad + pen
+                            next_mv = cand
+                        }
+                    }
+                }
+                dx_i += 1
+            }
+            dy_i += 1
+        }
+        center = next_mv
+        if next_cost < best_cost {
+            best_cost = next_cost
+            best_mv = next_mv
+        }
+        step = step >> 1
+    }
+
+    let (y_mode, ref_mv_idx) = if best_mv == st.global_mv_0 {
+        (GLOBALMV, 0u8)
+    } else if st.num_mv_found >= 1 && best_mv == st.ref_stack_mv_0[0] {
+        (NEARESTMV, 0u8)
+    } else if st.num_mv_found >= 2 && best_mv == st.ref_stack_mv_0[1] {
+        (NEARMV, 1u8)
+    } else {
+        (NEWMV, 0u8)
+    }
+    (EncBlockChoice { is_inter: true, y_mode, uv_mode: DC_PRED, ref_mv_idx, mv: best_mv }, best_cost)
+}
+
+priv fn enc_write_ref_last(mut ec: EncSymbol, mut cdf: CdfState, st: FrameState) fails { media.core.Error } {
+    let ctx_fwd_bwd = ref_count_ctx(
+        count_refs(st, LAST_FRAME) + count_refs(st, LAST2_FRAME) + count_refs(st, LAST3_FRAME) + count_refs(st, GOLDEN_FRAME),
+        count_refs(st, BWDREF_FRAME) + count_refs(st, ALTREF2_FRAME) + count_refs(st, ALTREF_FRAME),
+    )
+    let ctx_comp_ref = ref_count_ctx(
+        count_refs(st, LAST_FRAME) + count_refs(st, LAST2_FRAME),
+        count_refs(st, LAST3_FRAME) + count_refs(st, GOLDEN_FRAME),
+    )
+    let ctx_p1 = ref_count_ctx(count_refs(st, LAST_FRAME), count_refs(st, LAST2_FRAME))
+    enc_cdf_write(mut ec, mut cdf, CDF_OFF_SINGLE_REF + (ctx_fwd_bwd * 6 + 0) * 3, 2, 0)?
+    enc_cdf_write(mut ec, mut cdf, CDF_OFF_SINGLE_REF + (ctx_comp_ref * 6 + 2) * 3, 2, 0)?
+    enc_cdf_write(mut ec, mut cdf, CDF_OFF_SINGLE_REF + (ctx_p1 * 6 + 3) * 3, 2, 0)?
+}
+
+priv fn enc_write_mv_component(
+    mut ec: EncSymbol,
+    mut cdf: CdfState,
+    fh: FrameHeader,
+    comp: u64,
+    delta: i32,
+) fails { media.core.Error } {
+    let sign: u64 = if delta < 0 { 1 } else { 0 }
+    let mag = abs_i32(delta).to_u64()
+    if mag < 2 || (!fh.allow_high_precision_mv && (mag & 1) != 0) {
+        fail .InvalidArgument
+    }
+    let m = mag - 1
+    let ip = m >> 3
+    let fr = (m >> 1) & 3u64
+    let hp = m & 1u64
+    if ip >= 2_048 {
+        fail .InvalidArgument
+    }
+    let mc = comp
+    enc_cdf_write(mut ec, mut cdf, CDF_OFF_MV_SIGN + mc * 3, 2, sign)?
+    if ip < 2 {
+        enc_cdf_write(mut ec, mut cdf, CDF_OFF_MV_CLASS + mc * 12, 11, 0)?
+        enc_cdf_write(mut ec, mut cdf, CDF_OFF_MV_CLASS0_BIT + mc * 3, 2, ip)?
+        if !fh.force_integer_mv {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_MV_CLASS0_FR + (mc * 2 + ip) * 5, 4, fr)?
+        }
+        if fh.allow_high_precision_mv {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_MV_CLASS0_HP + mc * 3, 2, hp)?
+        }
+    } else {
+        let cls = floor_log2_u64(ip)
+        let d = ip - (1u64 << cls)
+        enc_cdf_write(mut ec, mut cdf, CDF_OFF_MV_CLASS + mc * 12, 11, cls)?
+        for i in 0..cls {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_MV_BIT + (mc * 10 + i) * 3, 2, (d >> i) & 1u64)?
+        }
+        if !fh.force_integer_mv {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_MV_FR + mc * 5, 4, fr)?
+        }
+        if fh.allow_high_precision_mv {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_MV_HP + mc * 3, 2, hp)?
+        }
+    }
+}
+
+priv fn enc_write_tx_type(
+    mut ec: EncSymbol,
+    mut cdf: CdfState,
+    fh: FrameHeader,
+    st: FrameState,
+    tx_sz: u8,
+) fails { media.core.Error } {
+    let tx_set = get_tx_set(fh, st.is_inter, tx_sz)
+    let qi = fh.quant.base_q_idx.to_i32()
+    if tx_set == 0 || qi == 0 {
+        return
+    }
+    let sqr = TX_SIZE_SQR[tx_sz.to_u64()].to_u64()
+    if st.is_inter {
+        // `fh.reduced_tx_set` is always true, so `tx_set == TX_SET_INTER_3` (`[IDTX, DCT_DCT]`).
+        enc_cdf_write(mut ec, mut cdf, CDF_OFF_INTER_TX_TYPE_SET3 + sqr * 3, 2, 1)?
+    } else {
+        // `tx_set == TX_SET_INTRA_2` (`[IDTX, DCT_DCT, ADST_ADST, ADST_DCT, DCT_ADST]`).
+        let dir = st.y_mode.to_u64()
+        enc_cdf_write(mut ec, mut cdf, CDF_OFF_INTRA_TX_TYPE_SET2 + (sqr * 13 + dir) * 6, 5, 1)?
+    }
+}
+
+priv fn enc_write_coeffs(
+    mut ec: EncSymbol,
+    mut cdf: CdfState,
+    seq: SequenceHeader,
+    fh: FrameHeader,
+    mut st: FrameState,
+    plane: u64,
+    start_x: u64,
+    start_y: u64,
+    tx_sz: u8,
+    plane_tx_type: u8,
+    eob: u64,
+    coeffs: [i32],
+    coeff_off: u64,
+) fails { media.core.Error } {
+    let txi = tx_sz.to_u64()
+    let x4 = start_x >> 2
+    let y4 = start_y >> 2
+    let w = TX_WIDTH[txi].to_u64()
+    let h = TX_HEIGHT[txi].to_u64()
+    let w4 = w >> 2
+    let h4 = h >> 2
+    let tx_sz_ctx = (TX_SIZE_SQR[txi].to_u64() + TX_SIZE_SQR_UP[txi].to_u64() + 1) >> 1
+    let ptype: u64 = if plane > 0 { 1 } else { 0 }
+    let seg_eob = w * h
+    let sx: u64 = if plane > 0 { seq.color.subsampling_x.to_u64() } else { 0 }
+    let sy: u64 = if plane > 0 { seq.color.subsampling_y.to_u64() } else { 0 }
+    let max_x4 = st.mi_cols >> sx
+    let max_y4 = st.mi_rows >> sy
+    let a_base = plane * st.mi_cols_pad
+    let l_base = plane * st.mi_rows_pad
+
+    let bsz = get_plane_residual_size(st.mi_size, plane, seq.color.subsampling_x, seq.color.subsampling_y)
+    let bw = block_width(bsz)
+    let bh = block_height(bsz)
+    let skip_ctx: u64 = if plane == 0 {
+        if bw == w && bh == h {
+            0
+        } else {
+            let top: u64 = 0
+            let left: u64 = 0
+            for k in 0..w4 {
+                if x4 + k < max_x4 { top = max_u64(top, st.above_level_ctx[a_base + x4 + k].to_u64()) }
+            }
+            for k in 0..h4 {
+                if y4 + k < max_y4 { left = max_u64(left, st.left_level_ctx[l_base + y4 + k].to_u64()) }
+            }
+            let mx = max_u64(top, left)
+            let mn = min_u64(top, left)
+            if top == 0 && left == 0 { 1 }
+            else if top == 0 || left == 0 { if mx > 3 { 3 } else { 2 } }
+            else if mx <= 3 { 4 }
+            else if mn <= 3 { 5 }
+            else { 6 }
+        }
+    } else {
+        let ab: u8 = 0
+        let lf: u8 = 0
+        for k in 0..w4 {
+            if x4 + k < max_x4 { ab = ab | st.above_level_ctx[a_base + x4 + k] | st.above_dc_ctx[a_base + x4 + k] }
+        }
+        for k in 0..h4 {
+            if y4 + k < max_y4 { lf = lf | st.left_level_ctx[l_base + y4 + k] | st.left_dc_ctx[l_base + y4 + k] }
+        }
+        let c0: u64 = (if ab != 0 { 1 } else { 0 }) + (if lf != 0 { 1 } else { 0 }) + 7
+        if bw * bh > w * h { c0 + 3 } else { c0 }
+    }
+
+    let all_zero: u64 = if eob == 0 { 1 } else { 0 }
+    enc_cdf_write(mut ec, mut cdf, CDF_OFF_TXB_SKIP + (tx_sz_ctx * 13 + skip_ctx) * 3, 2, all_zero)?
+    let cul_level: u32 = 0
+    let dc_cat: u8 = 0
+    if eob > 0 {
+        if plane == 0 {
+            enc_write_tx_type(mut ec, mut cdf, fh, st, tx_sz)?
+        }
+        let tx_class = get_tx_class(plane_tx_type).to_u64()
+        let eob_ctx: u64 = if tx_class == TX_CLASS_2D.to_u64() { 0 } else { 1 }
+        let eob_multi = min_u64(TX_WIDTH_LOG2[txi].to_u64(), 5) + min_u64(TX_HEIGHT_LOG2[txi].to_u64(), 5) - 4
+        let eob_pt: u64 = if eob <= 2 { eob } else { floor_log2_u64(eob - 1) + 2 }
+        let sym = eob_pt - 1
+        if eob_multi == 0 {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_EOB_PT_16 + (ptype * 2 + eob_ctx) * 6, 5, sym)?
+        } else if eob_multi == 1 {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_EOB_PT_32 + (ptype * 2 + eob_ctx) * 7, 6, sym)?
+        } else if eob_multi == 2 {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_EOB_PT_64 + (ptype * 2 + eob_ctx) * 8, 7, sym)?
+        } else if eob_multi == 3 {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_EOB_PT_128 + (ptype * 2 + eob_ctx) * 9, 8, sym)?
+        } else if eob_multi == 4 {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_EOB_PT_256 + (ptype * 2 + eob_ctx) * 10, 9, sym)?
+        } else if eob_multi == 5 {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_EOB_PT_512 + ptype * 11, 10, sym)?
+        } else {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_EOB_PT_1024 + ptype * 12, 11, sym)?
+        }
+        if eob_pt >= 3 {
+            let eob_shift0 = eob_pt - 3
+            let rem = eob - ((1u64 << (eob_pt - 2)) + 1)
+            let extra = (rem >> eob_shift0) & 1u64
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_EOB_EXTRA + ((tx_sz_ctx * 2 + ptype) * 9 + eob_shift0) * 3, 2, extra)?
+            let n_rem = eob_pt - 2
+            for i in 1..n_rem {
+                let sh = n_rem - 1 - i
+                enc_sym_write_bool(mut ec, ((rem >> sh) & 1u64) != 0)?
+            }
+        }
+        for c in 0..seg_eob {
+            st.tx_scratch.quant[c] = 0
+        }
+        let adj_tx = ADJUSTED_TX_SIZE[txi].to_u64()
+        let bwl = TX_WIDTH_LOG2[adj_tx].to_u64()
+        let adj_w = 1u64 << bwl
+        let adj_h = TX_HEIGHT[adj_tx].to_u64()
+        let adj_area = adj_h << bwl
+        let br_tx_ctx = min_u64(tx_sz_ctx, TX_32X32.to_u64())
+
+        // Base + range levels in reverse scan order.
+        let ci = eob
+        while ci > 0 {
+            ci -= 1
+            let pos = scan_pos(tx_sz, plane_tx_type, ci)
+            let row = pos >> bwl
+            let col = pos - (row << bwl)
+            let mag = abs_i32(coeffs[coeff_off + pos])
+            let base = min_i32(mag, 3)
+            if ci == eob - 1 {
+                let ctx: u64 = if ci == 0 { 0 } else if ci <= adj_area / 8 { 1 } else if ci <= adj_area / 4 { 2 } else { 3 }
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_COEFF_BASE_EOB + ((tx_sz_ctx * 2 + ptype) * 4 + ctx) * 4, 3, (base - 1).to_u64())?
+            } else {
+                let ctx: u64 = if tx_class == 0 && row == 0 && col == 0 {
+                    0
+                } else {
+                    let nb_mag: i32 = 0
+                    for idx in 0u64..5 {
+                        let rr = row.to_i32() + SIG_REF_DIFF_OFFSET[(tx_class * 5 + idx) * 2]
+                        let cc = col.to_i32() + SIG_REF_DIFF_OFFSET[(tx_class * 5 + idx) * 2 + 1]
+                        if rr >= 0 && cc >= 0 && rr < adj_h.to_i32() && cc < adj_w.to_i32() {
+                            nb_mag += min_i32(abs_i32(st.tx_scratch.quant[(rr.to_u64() << bwl) + cc.to_u64()]), 3)
+                        }
+                    }
+                    let base_c = min_i32((nb_mag + 1) >> 1, 4).to_u64()
+                    if tx_class == 0 {
+                        base_c + COEFF_BASE_CTX_OFFSET[(txi * 5 + min_u64(row, 4)) * 5 + min_u64(col, 4)].to_u64()
+                    } else {
+                        let p_idx = if tx_class == TX_CLASS_VERT.to_u64() { row } else { col }
+                        base_c + COEFF_BASE_POS_CTX_OFFSET[min_u64(p_idx, 2)].to_u64()
+                    }
+                }
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_COEFF_BASE + ((tx_sz_ctx * 2 + ptype) * 42 + ctx) * 5, 4, base.to_u64())?
+            }
+            if base > NUM_BASE_LEVELS {
+                let nb_mag: i32 = 0
+                for idx in 0u64..3 {
+                    let rr = row.to_i32() + MAG_REF_OFFSET_WITH_TX_CLASS[(tx_class * 3 + idx) * 2]
+                    let cc = col.to_i32() + MAG_REF_OFFSET_WITH_TX_CLASS[(tx_class * 3 + idx) * 2 + 1]
+                    if rr >= 0 && cc >= 0 && rr < adj_h.to_i32() && cc < adj_w.to_i32() {
+                        nb_mag += min_i32(st.tx_scratch.quant[rr.to_u64() * adj_w + cc.to_u64()], COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1)
+                    }
+                }
+                let m = min_i32((nb_mag + 1) >> 1, 6).to_u64()
+                let br_ctx: u64 = if pos == 0 {
+                    m
+                } else if tx_class == 0 {
+                    if row < 2 && col < 2 { m + 7 } else { m + 14 }
+                } else if tx_class == 1 {
+                    if col == 0 { m + 7 } else { m + 14 }
+                } else if row == 0 {
+                    m + 7
+                } else {
+                    m + 14
+                }
+                let br_off = CDF_OFF_COEFF_BR + ((br_tx_ctx * 2 + ptype) * 21 + br_ctx) * 5
+                let rem = mag - 3
+                for _ in 0u64..4 {
+                    let br = min_i32(rem, 3)
+                    enc_cdf_write(mut ec, mut cdf, br_off, 4, br.to_u64())?
+                    rem -= br
+                    if br < 3 { break }
+                }
+            }
+            st.tx_scratch.quant[pos] = min_i32(mag, COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1)
+        }
+
+        // Signs and Golomb tails in forward scan order.
+        for c in 0..eob {
+            let pos = scan_pos(tx_sz, plane_tx_type, c)
+            let qv = coeffs[coeff_off + pos]
+            if qv != 0 {
+                let sign: u64 = if qv < 0 { 1 } else { 0 }
+                let mag = abs_i32(qv)
+                if c == 0 {
+                    let ds: i32 = 0
+                    for k in 0..w4 {
+                        if x4 + k < max_x4 {
+                            let s = st.above_dc_ctx[a_base + x4 + k]
+                            if s == 1 { ds -= 1 } else if s == 2 { ds += 1 }
+                        }
+                    }
+                    for k in 0..h4 {
+                        if y4 + k < max_y4 {
+                            let s = st.left_dc_ctx[l_base + y4 + k]
+                            if s == 1 { ds -= 1 } else if s == 2 { ds += 1 }
+                        }
+                    }
+                    let dctx: u64 = if ds < 0 { 1 } else if ds > 0 { 2 } else { 0 }
+                    enc_cdf_write(mut ec, mut cdf, CDF_OFF_DC_SIGN + (ptype * 3 + dctx) * 3, 2, sign)?
+                } else {
+                    enc_sym_write_bool(mut ec, sign != 0)?
+                }
+                if mag > NUM_BASE_LEVELS + COEFF_BASE_RANGE {
+                    enc_ec_write_golomb(mut ec, mag - (NUM_BASE_LEVELS + COEFF_BASE_RANGE))?
+                }
+                if pos == 0 {
+                    dc_cat = if sign != 0 { 1 } else { 2 }
+                }
+                cul_level += (mag & 0xF_FFFF).to_u32()
+            }
+        }
+        if cul_level > 63 { cul_level = 63 }
+    }
+    let cl_u8 = cul_level.to_u8()
+    for i in 0..w4 {
+        st.above_level_ctx[a_base + x4 + i] = cl_u8
+        st.above_dc_ctx[a_base + x4 + i] = dc_cat
+    }
+    for i in 0..h4 {
+        st.left_level_ctx[l_base + y4 + i] = cl_u8
+        st.left_dc_ctx[l_base + y4 + i] = dc_cat
+    }
+}
+
+priv fn enc_write_intra_angle(mut ec: EncSymbol, mut cdf: CdfState, st: FrameState, seq: SequenceHeader) fails { media.core.Error } {
+    if st.mi_size >= BLOCK_8X8 && enc_is_dir_mode(st.y_mode) {
+        enc_cdf_write(mut ec, mut cdf, CDF_OFF_ANGLE_DELTA + (st.y_mode - V_PRED).to_u64() * 8, 7, MAX_ANGLE_DELTA.to_u64())?
+    }
+    if st.has_chroma {
+        let cfl_ok = if st.lossless {
+            get_plane_residual_size(st.mi_size, 1, seq.color.subsampling_x, seq.color.subsampling_y) == BLOCK_4X4
+        } else {
+            max_u64(block_width(st.mi_size), block_height(st.mi_size)) <= 32
+        }
+        let ym = st.y_mode.to_u64()
+        if cfl_ok {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_UV_MODE_CFL_ALLOWED + ym * 15, UV_INTRA_MODES_CFL_ALLOWED, st.uv_mode.to_u64())?
+        } else {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_UV_MODE_CFL_NOT_ALLOWED + ym * 14, UV_INTRA_MODES_CFL_NOT_ALLOWED, st.uv_mode.to_u64())?
+        }
+        if st.mi_size >= BLOCK_8X8 && enc_is_dir_mode(st.uv_mode) {
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_ANGLE_DELTA + (st.uv_mode - V_PRED).to_u64() * 8, 7, MAX_ANGLE_DELTA.to_u64())?
+        }
+    }
+}
+
+priv fn enc_encode_block(
+    mut ec: EncSymbol,
+    mut cdf: CdfState,
+    seq: SequenceHeader,
+    fh: FrameHeader,
+    pool: RefPool,
+    mut st: FrameState,
+    mut work: EncWork,
+    r: u64,
+    c: u64,
+    sub_size: u8,
+) fails { media.core.Error } {
+    st.mi_row = r
+    st.mi_col = c
+    st.mi_size = sub_size
+    let bw4 = NUM_4X4_BLOCKS_WIDE[sub_size.to_u64()].to_u64()
+    let bh4 = NUM_4X4_BLOCKS_HIGH[sub_size.to_u64()].to_u64()
+    let sx = seq.color.subsampling_x != 0
+    let sy = seq.color.subsampling_y != 0
+    st.has_chroma = if (bh4 == 1 && sy && (r & 1) == 0) || (bw4 == 1 && sx && (c & 1) == 0) {
+        false
+    } else {
+        seq.color.num_planes > 1
+    }
+    let ri = r.to_i64()
+    let ci = c.to_i64()
+    st.avail_u = is_inside(st, ri - 1, ci)
+    st.avail_l = is_inside(st, ri, ci - 1)
+    if st.has_chroma {
+        st.avail_u_chroma = if sy && bh4 == 1 { is_inside(st, ri - 2, ci) } else { st.avail_u }
+        st.avail_l_chroma = if sx && bw4 == 1 { is_inside(st, ri, ci - 2) } else { st.avail_l }
+    } else {
+        st.avail_u_chroma = false
+        st.avail_l_chroma = false
+    }
+    st.segment_id = 0
+    st.lossless = fh.lossless_array[0]
+    st.skip_mode = false
+    st.use_intrabc = false
+    st.interintra = false
+    st.wedge_interintra = false
+    st.use_filter_intra = false
+    st.angle_delta_y = 0
+    st.angle_delta_uv = 0
+    st.palette_size_y = 0
+    st.palette_size_uv = 0
+    st.motion_mode = MOTION_SIMPLE
+    st.compound_type = COMPOUND_AVERAGE
+    st.comp_group_idx = 0
+    st.compound_idx = 1
+    st.interp_filter_0 = fh.interpolation_filter
+    st.interp_filter_1 = fh.interpolation_filter
+
+    if !fh.frame_type.is_intra() {
+        st.left_ref_0 = if st.avail_l { st.ref_frames_0[mi_idx(st, r, c - 1)] } else { INTRA_FRAME.to_i8() }
+        st.above_ref_0 = if st.avail_u { st.ref_frames_0[mi_idx(st, r - 1, c)] } else { INTRA_FRAME.to_i8() }
+        st.left_ref_1 = if st.avail_l { st.ref_frames_1[mi_idx(st, r, c - 1)] } else { NONE_FRAME }
+        st.above_ref_1 = if st.avail_u { st.ref_frames_1[mi_idx(st, r - 1, c)] } else { NONE_FRAME }
+        st.left_intra = st.left_ref_0 <= INTRA_FRAME.to_i8()
+        st.above_intra = st.above_ref_0 <= INTRA_FRAME.to_i8()
+        st.left_single = st.left_ref_1 <= INTRA_FRAME.to_i8()
+        st.above_single = st.above_ref_1 <= INTRA_FRAME.to_i8()
+    }
+
+    // 1. Mode decision (intra 5-mode SAD vs integer-pel inter ME on INTER_FRAME).
+    let intra_y = enc_pick_intra_mode_plane(seq, fh, mut st, work, 0)
+    let choice = EncBlockChoice { is_inter: false, y_mode: intra_y.0, uv_mode: DC_PRED }
+    if !fh.frame_type.is_intra() {
+        st.ref_frame_0 = LAST_FRAME.to_i8()
+        st.ref_frame_1 = NONE_FRAME
+        find_mv_stack(fh, mut st, false)
+        let inter_res = enc_search_inter(seq, fh, pool, st, work)
+        let bd_shift = (seq.color.bit_depth - 8).to_u64()
+        let intra_bias = if fh.coded_lossless { 2u64 << bd_shift } else { max_u64(4u64 << bd_shift, (bw4 * bh4) << bd_shift) }
+        if inter_res.1 <= intra_y.1 + intra_bias {
+            choice = inter_res.0
+        }
+    }
+    if !choice.is_inter && st.has_chroma {
+        choice.uv_mode = enc_pick_intra_mode_plane(seq, fh, mut st, work, 1).0
+    }
+
+    st.is_inter = choice.is_inter
+    st.y_mode = choice.y_mode
+    st.uv_mode = choice.uv_mode
+    st.ref_mv_idx = choice.ref_mv_idx.to_u64()
+    if st.is_inter {
+        st.ref_frame_0 = LAST_FRAME.to_i8()
+        st.ref_frame_1 = NONE_FRAME
+        st.mv_0 = choice.mv
+        st.pred_mv_0 = if st.y_mode == NEWMV && st.num_mv_found > 0 { st.ref_stack_mv_0[0] } else { choice.mv }
+    } else {
+        st.ref_frame_0 = INTRA_FRAME.to_i8()
+        st.ref_frame_1 = NONE_FRAME
+        st.mv_0 = mv_zero()
+    }
+    st.tx_size = if st.lossless { TX_4X4 } else { MAX_TX_SIZE_RECT[sub_size.to_u64()] }
+
+    for y in 0..bh4 {
+        for x in 0..bw4 {
+            let cell = mi_idx(st, r + y, c + x)
+            st.y_modes[cell] = st.y_mode
+            if !st.is_inter && st.has_chroma {
+                st.uv_modes[cell] = st.uv_mode
+            }
+            st.ref_frames_0[cell] = st.ref_frame_0
+            st.ref_frames_1[cell] = st.ref_frame_1
+            st.inter_tx_sizes[cell] = st.tx_size
+            st.tx_types[cell] = DCT_DCT
+            if st.is_inter {
+                st.comp_group_idxs[cell] = 0
+                st.compound_idxs[cell] = 1
+                st.interp_filters[cell * 2] = st.interp_filter_0
+                st.interp_filters[cell * 2 + 1] = st.interp_filter_1
+                set_mv(mut st, r + y, c + x, 0, st.mv_0)
+            }
+        }
+    }
+
+    // 2. Closed-loop prediction, forward transform, quantization, and reconstruction (decides `skip`).
+    if st.is_inter {
+        compute_prediction(seq, fh, pool, mut st)?
+    }
+    let n_planes: u64 = if st.has_chroma { 3 } else { 1 }
+    let tb_idx: u64 = 0
+    let coeff_cursor: u64 = 0
+    let any_nonzero = false
+    let sb_mask = st.sb_size4 - 1
+    for plane in 0..n_planes {
+        let tx_sz = if st.lossless { TX_4X4 } else { get_tx_size_for_plane(seq, st, plane, st.tx_size) }
+        let txi = tx_sz.to_u64()
+        let tw = TX_WIDTH[txi].to_u64()
+        let th = TX_HEIGHT[txi].to_u64()
+        let step_x = tw >> 2
+        let step_y = th >> 2
+        let area = tw * th
+        let p_sz = get_plane_residual_size(sub_size, plane, seq.color.subsampling_x, seq.color.subsampling_y).to_u64()
+        let n4w = NUM_4X4_BLOCKS_WIDE[p_sz].to_u64()
+        let n4h = NUM_4X4_BLOCKS_HIGH[p_sz].to_u64()
+        let psx: u64 = if plane > 0 { seq.color.subsampling_x.to_u64() } else { 0 }
+        let psy: u64 = if plane > 0 { seq.color.subsampling_y.to_u64() } else { 0 }
+        let bx_blk = (c >> psx) * MI_SIZE
+        let by_blk = (r >> psy) * MI_SIZE
+        let max_x = (st.mi_cols * MI_SIZE) >> psx
+        let max_y = (st.mi_rows * MI_SIZE) >> psy
+        let stride = st.strides[plane]
+        let lf_stride = if plane == 0 { st.mi_cols_pad } else { st.mi_cols_uv_pad }
+        let y: u64 = 0
+        while y < n4h {
+            let x: u64 = 0
+            while x < n4w {
+                let start_x = bx_blk + 4 * x
+                let start_y = by_blk + 4 * y
+                if start_x < max_x && start_y < max_y {
+                    let row = (start_y << psy) >> MI_SIZE_LOG2
+                    let col = (start_x << psx) >> MI_SIZE_LOG2
+                    let sub_r = row & sb_mask
+                    let sub_c = col & sb_mask
+                    if !st.is_inter {
+                        let mode = if plane == 0 { st.y_mode } else { st.uv_mode }
+                        let hl = (if plane == 0 { st.avail_l } else { st.avail_l_chroma }) || x > 0
+                        let ha = (if plane == 0 { st.avail_u } else { st.avail_u_chroma }) || y > 0
+                        let har = st.block_decoded[bd_idx(plane, (sub_r >> psy).to_i64() - 1, ((sub_c >> psx) + step_x).to_i64())]
+                        let hbl = st.block_decoded[bd_idx(plane, ((sub_r >> psy) + step_y).to_i64(), (sub_c >> psx).to_i64() - 1)]
+                        let ft = if seq.enable_intra_edge_filter && is_directional_mode(mode) {
+                            get_filter_type(seq, st, plane)
+                        } else {
+                            false
+                        }
+                        let l2w = TX_WIDTH_LOG2[txi].to_u64()
+                        let l2h = TX_HEIGHT_LOG2[txi].to_u64()
+                        if plane == 0 {
+                            predict_intra(
+                                0, start_x, start_y, hl, ha, har, hbl, mode, l2w, l2h, 0,
+                                false, 0, seq.enable_intra_edge_filter, ft,
+                                seq.color.bit_depth, st.mi_cols, st.mi_rows, seq.color.subsampling_x, seq.color.subsampling_y,
+                                mut st.intra_scratch, mut st.planes[0], stride,
+                            )
+                            st.max_luma_w = start_x + step_x * 4
+                            st.max_luma_h = start_y + step_y * 4
+                        } else if plane == 1 {
+                            predict_intra(
+                                1, start_x, start_y, hl, ha, har, hbl, mode, l2w, l2h, 0,
+                                false, 0, seq.enable_intra_edge_filter, ft,
+                                seq.color.bit_depth, st.mi_cols, st.mi_rows, seq.color.subsampling_x, seq.color.subsampling_y,
+                                mut st.intra_scratch, mut st.planes[1], stride,
+                            )
+                        } else {
+                            predict_intra(
+                                2, start_x, start_y, hl, ha, har, hbl, mode, l2w, l2h, 0,
+                                false, 0, seq.enable_intra_edge_filter, ft,
+                                seq.color.bit_depth, st.mi_cols, st.mi_rows, seq.color.subsampling_x, seq.color.subsampling_y,
+                                mut st.intra_scratch, mut st.planes[2], stride,
+                            )
+                        }
+                    }
+                    let tx_type = if plane == 0 {
+                        DCT_DCT
+                    } else {
+                        compute_tx_type(seq, fh, st, plane, tx_sz, start_x >> 2, start_y >> 2)
+                    }
+                    let eob = if plane == 0 {
+                        enc_fwd_tx_quant(fh, seq.color.bit_depth, st.current_q_index, 0, st.lossless, 0, start_x, start_y, tx_sz, tx_type, work.src_planes[0], st.planes[0], stride, mut work.txs, mut st.tx_scratch.quant)
+                    } else if plane == 1 {
+                        enc_fwd_tx_quant(fh, seq.color.bit_depth, st.current_q_index, 0, st.lossless, 1, start_x, start_y, tx_sz, tx_type, work.src_planes[1], st.planes[1], stride, mut work.txs, mut st.tx_scratch.quant)
+                    } else {
+                        enc_fwd_tx_quant(fh, seq.color.bit_depth, st.current_q_index, 0, st.lossless, 2, start_x, start_y, tx_sz, tx_type, work.src_planes[2], st.planes[2], stride, mut work.txs, mut st.tx_scratch.quant)
+                    }
+                    if eob > 0 {
+                        any_nonzero = true
+                        work.blk_coeffs.items.copy_from_slice(coeff_cursor, work.txs.coeffs, 0, area)
+                        if plane == 0 {
+                            reconstruct_txb(fh, seq.color.bit_depth, st.current_q_index, 0, st.lossless, 0, start_x, start_y, tx_sz, tx_type, eob, mut st.tx_scratch, mut st.planes[0], stride)
+                        } else if plane == 1 {
+                            reconstruct_txb(fh, seq.color.bit_depth, st.current_q_index, 0, st.lossless, 1, start_x, start_y, tx_sz, tx_type, eob, mut st.tx_scratch, mut st.planes[1], stride)
+                        } else {
+                            reconstruct_txb(fh, seq.color.bit_depth, st.current_q_index, 0, st.lossless, 2, start_x, start_y, tx_sz, tx_type, eob, mut st.tx_scratch, mut st.planes[2], stride)
+                        }
+                    }
+                    work.blk_eobs[tb_idx] = eob.to_u16()
+                    work.blk_tx_types[tb_idx] = tx_type
+                    tb_idx += 1
+                    coeff_cursor += area
+                    let r_p = row >> psy
+                    let c_p = col >> psx
+                    let sr_p = sub_r >> psy
+                    let sc_p = sub_c >> psx
+                    for i in 0..step_y {
+                        for j in 0..step_x {
+                            st.lf_tx_sizes[plane][(r_p + i) * lf_stride + (c_p + j)] = tx_sz
+                            st.block_decoded[bd_idx(plane, (sr_p + i).to_i64(), (sc_p + j).to_i64())] = true
+                        }
+                    }
+                }
+                x += step_x
+            }
+            y += step_y
+        }
+    }
+    st.skip = !any_nonzero
+
+    // 3. Emit block mode info & residual symbols in exact AV1 §5.11.5 order.
+    let skip_ctx: u64 = (if st.avail_u && st.skips[mi_idx(st, r - 1, c)] { 1u64 } else { 0u64 })
+        + (if st.avail_l && st.skips[mi_idx(st, r, c - 1)] { 1u64 } else { 0u64 })
+    enc_cdf_write(mut ec, mut cdf, CDF_OFF_SKIP + skip_ctx * 3, 2, b_to_u64(st.skip))?
+
+    // cdef_idx (on first non-skip block in each 64x64 SB)
+    if !st.skip && !fh.coded_lossless && seq.enable_cdef && !fh.allow_intrabc {
+        let r64 = r >> 4
+        let c64 = c >> 4
+        if st.cdef_idx[r64 * st.sb64_cols + c64] == -1 {
+            let cval: u32 = if fh.cdef.bits > 0 { 1 } else { 0 }
+            enc_sym_write_literal(mut ec, cval, fh.cdef.bits)?
+            st.cdef_idx[r64 * st.sb64_cols + c64] = cval.to_i8()
+        }
+    }
+
+    if fh.frame_type.is_intra() {
+        let am = INTRA_MODE_CONTEXT[if st.avail_u { st.y_modes[mi_idx(st, r - 1, c)].to_u64() } else { 0 }].to_u64()
+        let lm = INTRA_MODE_CONTEXT[if st.avail_l { st.y_modes[mi_idx(st, r, c - 1)].to_u64() } else { 0 }].to_u64()
+        enc_cdf_write(mut ec, mut cdf, CDF_OFF_INTRA_FRAME_Y_MODE + (am * 5 + lm) * 14, INTRA_MODES, st.y_mode.to_u64())?
+        enc_write_intra_angle(mut ec, mut cdf, st, seq)?
+    } else {
+        let ii_ctx: u64 = if st.avail_u && st.avail_l {
+            if st.left_intra && st.above_intra { 3 } else if st.left_intra || st.above_intra { 1 } else { 0 }
+        } else if st.avail_u {
+            2 * b_to_u64(st.above_intra)
+        } else if st.avail_l {
+            2 * b_to_u64(st.left_intra)
+        } else {
+            0
+        }
+        enc_cdf_write(mut ec, mut cdf, CDF_OFF_IS_INTER + ii_ctx * 3, 2, b_to_u64(st.is_inter))?
+        if st.is_inter {
+            enc_write_ref_last(mut ec, mut cdf, st)?
+            if st.y_mode == NEWMV {
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_NEW_MV + st.new_mv_ctx * 3, 2, 0)?
+                if st.num_mv_found > 1 {
+                    enc_cdf_write(mut ec, mut cdf, CDF_OFF_DRL_MODE + st.drl_ctx_stack[0] * 3, 2, 0)?
+                }
+                let pmv = if st.num_mv_found > 0 { st.ref_stack_mv_0[0] } else { mv_zero() }
+                let dr = st.mv_0.r - pmv.r
+                let dc = st.mv_0.c - pmv.c
+                let joint: u64 = if dr == 0 && dc == 0 {
+                    MV_JOINT_ZERO.to_u64()
+                } else if dr == 0 {
+                    MV_JOINT_HNZVZ.to_u64()
+                } else if dc == 0 {
+                    MV_JOINT_HZVNZ.to_u64()
+                } else {
+                    MV_JOINT_HNZVNZ.to_u64()
+                }
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_MV_JOINT, 4, joint)?
+                if dr != 0 {
+                    enc_write_mv_component(mut ec, mut cdf, fh, 0, dr)?
+                }
+                if dc != 0 {
+                    enc_write_mv_component(mut ec, mut cdf, fh, 1, dc)?
+                }
+            } else if st.y_mode == GLOBALMV {
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_NEW_MV + st.new_mv_ctx * 3, 2, 1)?
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_ZERO_MV + st.zero_mv_ctx * 3, 2, 0)?
+            } else if st.y_mode == NEARESTMV {
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_NEW_MV + st.new_mv_ctx * 3, 2, 1)?
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_ZERO_MV + st.zero_mv_ctx * 3, 2, 1)?
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_REF_MV + st.ref_mv_ctx * 3, 2, 0)?
+            } else {
+                // NEARMV with ref_mv_idx = 1
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_NEW_MV + st.new_mv_ctx * 3, 2, 1)?
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_ZERO_MV + st.zero_mv_ctx * 3, 2, 1)?
+                enc_cdf_write(mut ec, mut cdf, CDF_OFF_REF_MV + st.ref_mv_ctx * 3, 2, 1)?
+                if st.num_mv_found > 2 {
+                    enc_cdf_write(mut ec, mut cdf, CDF_OFF_DRL_MODE + st.drl_ctx_stack[1] * 3, 2, 0)?
+                }
+            }
+        } else {
+            let sg = SIZE_GROUP[sub_size.to_u64()].to_u64()
+            enc_cdf_write(mut ec, mut cdf, CDF_OFF_Y_MODE + sg * 14, INTRA_MODES, st.y_mode.to_u64())?
+            enc_write_intra_angle(mut ec, mut cdf, st, seq)?
+        }
+    }
+
+    if st.skip {
+        for plane in 0..n_planes {
+            let psx: u64 = if plane > 0 { seq.color.subsampling_x.to_u64() } else { 0 }
+            let psy: u64 = if plane > 0 { seq.color.subsampling_y.to_u64() } else { 0 }
+            let ab = plane * st.mi_cols_pad
+            let lb = plane * st.mi_rows_pad
+            for i in (c >> psx)..((c + bw4) >> psx) {
+                st.above_level_ctx[ab + i] = 0
+                st.above_dc_ctx[ab + i] = 0
+            }
+            for i in (r >> psy)..((r + bh4) >> psy) {
+                st.left_level_ctx[lb + i] = 0
+                st.left_dc_ctx[lb + i] = 0
+            }
+        }
+    } else {
+        let wi: u64 = 0
+        let wc: u64 = 0
+        for plane in 0..n_planes {
+            let tx_sz = if st.lossless { TX_4X4 } else { get_tx_size_for_plane(seq, st, plane, st.tx_size) }
+            let txi = tx_sz.to_u64()
+            let tw = TX_WIDTH[txi].to_u64()
+            let th = TX_HEIGHT[txi].to_u64()
+            let step_x = tw >> 2
+            let step_y = th >> 2
+            let area = tw * th
+            let p_sz = get_plane_residual_size(sub_size, plane, seq.color.subsampling_x, seq.color.subsampling_y).to_u64()
+            let n4w = NUM_4X4_BLOCKS_WIDE[p_sz].to_u64()
+            let n4h = NUM_4X4_BLOCKS_HIGH[p_sz].to_u64()
+            let psx: u64 = if plane > 0 { seq.color.subsampling_x.to_u64() } else { 0 }
+            let psy: u64 = if plane > 0 { seq.color.subsampling_y.to_u64() } else { 0 }
+            let bx_blk = (c >> psx) * MI_SIZE
+            let by_blk = (r >> psy) * MI_SIZE
+            let max_x = (st.mi_cols * MI_SIZE) >> psx
+            let max_y = (st.mi_rows * MI_SIZE) >> psy
+            let y: u64 = 0
+            while y < n4h {
+                let x: u64 = 0
+                while x < n4w {
+                    let start_x = bx_blk + 4 * x
+                    let start_y = by_blk + 4 * y
+                    if start_x < max_x && start_y < max_y {
+                        let eob = work.blk_eobs[wi].to_u64()
+                        let ptt = work.blk_tx_types[wi]
+                        enc_write_coeffs(mut ec, mut cdf, seq, fh, mut st, plane, start_x, start_y, tx_sz, ptt, eob, work.blk_coeffs, wc)?
+                        wi += 1
+                        wc += area
+                    }
+                    x += step_x
+                }
+                y += step_y
+            }
+        }
+    }
+
+    for y in 0..bh4 {
+        for x in 0..bw4 {
+            let cell = mi_idx(st, r + y, c + x)
+            st.is_inters[cell] = st.is_inter
+            st.skip_modes[cell] = false
+            st.skips[cell] = st.skip
+            st.tx_sizes[cell] = st.tx_size
+            st.mi_sizes[cell] = st.mi_size
+            st.segment_ids[cell] = 0
+        }
+    }
+}
+
+priv fn enc_encode_partition(
+    mut ec: EncSymbol,
+    mut cdf: CdfState,
+    seq: SequenceHeader,
+    fh: FrameHeader,
+    pool: RefPool,
+    mut st: FrameState,
+    mut work: EncWork,
+    r: u64,
+    c: u64,
+    b_size: u8,
+) fails { media.core.Error } {
+    if r >= st.mi_rows || c >= st.mi_cols {
+        return
+    }
+    let num4 = NUM_4X4_BLOCKS_WIDE[b_size.to_u64()].to_u64()
+    let half = num4 >> 1
+    let has_rows = r + half < st.mi_rows
+    let has_cols = c + half < st.mi_cols
+    let part = enc_choose_partition(seq, fh, st, work, r, c, b_size, has_rows, has_cols)
+    enc_write_partition_sym(mut ec, mut cdf, st, r, c, b_size, has_rows, has_cols, part)?
+    let sub_sz = PARTITION_SUBSIZE[part.to_u64() * BLOCK_SIZES + b_size.to_u64()]
+    if part == PARTITION_NONE {
+        enc_encode_block(mut ec, mut cdf, seq, fh, pool, mut st, mut work, r, c, sub_sz)?
+    } else if part == PARTITION_HORZ {
+        enc_encode_block(mut ec, mut cdf, seq, fh, pool, mut st, mut work, r, c, sub_sz)?
+        if has_rows {
+            enc_encode_block(mut ec, mut cdf, seq, fh, pool, mut st, mut work, r + half, c, sub_sz)?
+        }
+    } else if part == PARTITION_VERT {
+        enc_encode_block(mut ec, mut cdf, seq, fh, pool, mut st, mut work, r, c, sub_sz)?
+        if has_cols {
+            enc_encode_block(mut ec, mut cdf, seq, fh, pool, mut st, mut work, r, c + half, sub_sz)?
+        }
+    } else {
+        enc_encode_partition(mut ec, mut cdf, seq, fh, pool, mut st, mut work, r, c, sub_sz)?
+        enc_encode_partition(mut ec, mut cdf, seq, fh, pool, mut st, mut work, r, c + half, sub_sz)?
+        enc_encode_partition(mut ec, mut cdf, seq, fh, pool, mut st, mut work, r + half, c, sub_sz)?
+        enc_encode_partition(mut ec, mut cdf, seq, fh, pool, mut st, mut work, r + half, c + half, sub_sz)?
+    }
+}
+
+/// Encodes all tiles into a single `tile_group_obu` payload (appended directly to `frame_buf`),
+/// enforcing `max_frame_obu_payload` incrementally and returning the updated CDF snapshot if enabled.
+priv fn enc_encode_tile_group(
+    seq: SequenceHeader,
+    fh: FrameHeader,
+    pool: RefPool,
+    frame_cdfs: CdfState,
+    mut st: FrameState,
+    mut tile_cdf: CdfState,
+    mut work: EncWork,
+    mut frame_buf: std.bytes.Bytes,
+    max_frame_obu_payload: u64,
+) -> Vec<u16> fails { media.core.Error } {
+    let ti = fh.tile_info
+    let num_tiles = ti.tile_cols * ti.tile_rows
+    if num_tiles > 1 {
+        // `tile_start_and_end_present_flag = 0` + 7 zero alignment bits.
+        if frame_buf.len() >= max_frame_obu_payload {
+            fail .LimitExceeded
+        }
+        frame_buf.push_byte(0u8)
+    }
+    let tsb = ti.tile_size_bytes.to_u64()
+    let saved_update: Vec<u16> = []
+    for tile_num in 0..num_tiles {
+        let tile_row = tile_num / ti.tile_cols
+        let tile_col = tile_num % ti.tile_cols
+        let last_tile = tile_num == num_tiles - 1
+        let size_hdr: u64 = if last_tile { 0 } else { tsb }
+        if frame_buf.len() > max_frame_obu_payload || size_hdr > max_frame_obu_payload - frame_buf.len() {
+            fail .LimitExceeded
+        }
+        let tile_budget = max_frame_obu_payload - frame_buf.len() - size_hdr
+        st.mi_row_start = ti.mi_row_starts[tile_row]
+        st.mi_row_end = ti.mi_row_starts[tile_row + 1]
+        st.mi_col_start = ti.mi_col_starts[tile_col]
+        st.mi_col_end = ti.mi_col_starts[tile_col + 1]
+        st.current_q_index = fh.quant.base_q_idx.to_i32()
+        cdf_copy_saved(mut tile_cdf, frame_cdfs.data)
+        cdf_init_tile_intra_y(mut tile_cdf)
+        clear_above_context(mut st)
+        st.delta_lf = [0, 0, 0, 0]
+        let ec = enc_sym_new(!fh.disable_cdf_update, tile_budget)
+        let r = st.mi_row_start
+        while r < st.mi_row_end {
+            clear_left_context(mut st)
+            let c = st.mi_col_start
+            while c < st.mi_col_end {
+                st.read_deltas = false
+                clear_cdef(seq, mut st, r, c)
+                clear_block_decoded_flags(seq, mut st, r, c, st.sb_size4)
+                enc_encode_partition(mut ec, mut tile_cdf, seq, fh, pool, mut st, mut work, r, c, BLOCK_64X64)?
+                c += st.sb_size4
+            }
+            r += st.sb_size4
+        }
+        let tile_bytes = enc_sym_finish(move ec)?
+        if !last_tile {
+            if tile_bytes.is_empty() {
+                fail .Malformed
+            }
+            let sz_m1 = tile_bytes.len() - 1
+            if sz_m1 > 0xFFFF_FFFFu64 {
+                fail .LimitExceeded
+            }
+            for b in 0..tsb {
+                frame_buf.push_byte(((sz_m1 >> (b * 8)) & 0xFFu64).to_u8())
+            }
+        }
+        frame_buf.push_bytes(tile_bytes)
+        if !fh.disable_frame_end_update_cdf && tile_num == ti.context_update_tile_id {
+            saved_update = cdf_snapshot_saved(tile_cdf)
+        }
+    }
+    saved_update
+}
