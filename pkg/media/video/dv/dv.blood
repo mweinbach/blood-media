@@ -1,0 +1,1543 @@
+/// DV / DVCPRO25 / DVCPRO50 (IEC 61834-2, SMPTE 314M, ITU-R BT.1618-1) video decoder and encoder.
+///
+/// Implements DIF-sequence header, subcode (`SSYB` timecode pack `0x13`), and `VAUX` source
+/// (`0x60`) / source-control (`0x61`) parsing; fixed-size SD frame profiles (`Dv25Ntsc` 4:1:1
+/// 120 000 B, `Dv25Pal` 4:2:0 144 000 B, `DvcPro25Ntsc` 4:1:1 120 000 B, `DvcPro25Pal` 4:1:1
+/// 144 000 B, `DvcPro50Ntsc` 4:2:2 240 000 B, `DvcPro50Pal` 4:2:2 288 000 B); 3-pass video-
+/// segment AC VLC unpacking and packing (including 4:2:2 extra areas `E0`/`E1` and `0x8006`
+/// reserved fields `X0`/`X1`); BT.1618-1 Table 23 quantization and Table 25 VLC (with `(R, 0)`
+/// and `(0, A)` escapes); both 8-8 and 2-4-8 DCT modes via `media.dsp`; BT.1618-1 §2.2.2
+/// weighting; superblock/macroblock unshuffling and shuffling (including rightmost split 4:1:1
+/// macroblocks); zero-trust `Limits` enforcement; and full `SideData` preservation.
+///
+/// DVCPRO HD (SMPTE 370M, 100 Mbps, e.g. `stype = 0x14`/`0x18`) returns `Error.Unsupported`.
+namespace media.video
+
+priv const DV_BLOCK_BYTES: u64 = 80u64
+priv const DV_BLOCKS_PER_SEQ: u64 = 150u64
+priv const DV_HEADER_MIN_BYTES: u64 = 480u64
+priv const DV_WIDTH: u32 = 720u32
+priv const DV_INV_SQRT2: f64 = 0.7071067811865475244
+priv const DV_VLC_COUNT: u64 = 89u64
+priv const DV_EOB_CODE: u16 = 0x0006u16
+priv const DV_EOB_LEN: u8 = 4u8
+
+/// Supported standard-definition DV / DVCPRO profiles.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DvProfile {
+    /// IEC 61834 NTSC 525/60 4:1:1 (`720x480`, `Yuv411p`, 120 000 B/frame, `apt = 0`).
+    Dv25Ntsc
+    /// IEC 61834 PAL 625/50 4:2:0 (`720x576`, `Yuv420p`, 144 000 B/frame, `apt = 0`).
+    Dv25Pal
+    /// SMPTE 314M NTSC 525/60 4:1:1 (`720x480`, `Yuv411p`, 120 000 B/frame, `apt = 1`).
+    DvcPro25Ntsc
+    /// SMPTE 314M PAL 625/50 4:1:1 (`720x576`, `Yuv411p`, 144 000 B/frame, `apt = 1`).
+    DvcPro25Pal
+    /// SMPTE 314M NTSC 525/60 4:2:2 (`720x480`, `Yuv422p`, 240 000 B/frame, `stype = 4`).
+    DvcPro50Ntsc
+    /// SMPTE 314M PAL 625/50 4:2:2 (`720x576`, `Yuv422p`, 288 000 B/frame, `stype = 4`).
+    DvcPro50Pal
+}
+
+/// Returns the fixed frame height (`480` or `576`) for `profile`.
+pub fn DvProfile.height(profile: DvProfile) -> u32 {
+    match profile {
+        .Dv25Ntsc | .DvcPro25Ntsc | .DvcPro50Ntsc => 480u32
+        .Dv25Pal | .DvcPro25Pal | .DvcPro50Pal => 576u32
+    }
+}
+
+/// Returns the fixed compressed frame size in bytes for `profile`.
+pub fn DvProfile.frame_bytes(profile: DvProfile) -> u32 {
+    match profile {
+        .Dv25Ntsc | .DvcPro25Ntsc => 120_000u32
+        .Dv25Pal | .DvcPro25Pal => 144_000u32
+        .DvcPro50Ntsc => 240_000u32
+        .DvcPro50Pal => 288_000u32
+    }
+}
+
+/// Returns the planar 8-bit `media.core.PixelFormat` for `profile`.
+pub fn DvProfile.pixel_format(profile: DvProfile) -> media.core.PixelFormat {
+    match profile {
+        .Dv25Ntsc | .DvcPro25Ntsc | .DvcPro25Pal => .Yuv411p
+        .Dv25Pal => .Yuv420p
+        .DvcPro50Ntsc | .DvcPro50Pal => .Yuv422p
+    }
+}
+
+/// SMPTE 12M timecode parsed from a DV `SSYB` `TC` (`0x13`) pack.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DvTimecode {
+    pub hours: u8
+    pub minutes: u8
+    pub seconds: u8
+    pub frames: u8
+    pub drop_frame: bool
+}
+
+/// Parsed DV DIF-header, `VAUX`, and `SSYB` metadata.
+@derive(Copy, Eq, Show)
+pub struct DvHeader {
+    pub profile: DvProfile
+    pub width: u32
+    pub height: u32
+    pub frame_bytes: u32
+    pub dsf_pal: bool
+    pub apt: u8
+    pub stype: u8
+    pub aspect_16_9: bool
+    pub interlaced: bool
+    pub top_field_first: bool
+    pub vaux_vs_present: bool
+    pub vaux_vsc_present: bool
+    pub timecode: Option<DvTimecode>
+}
+
+/// Options for opening a [`DvDecoder`].
+@derive(Eq, Show)
+pub struct DvDecodeOptions {
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Options for opening a [`DvEncoder`].
+@derive(Eq, Show)
+pub struct DvEncodeOptions {
+    pub profile: DvProfile
+    /// Signals 16:9 widescreen (`DISP = 2`) in the `VAUX` `VSC` pack when `true`.
+    pub aspect_16_9: bool = false
+    /// Signals interlaced (`IL = 1`) in `VSC` (default `true` for standard DV).
+    pub interlaced: bool = true
+    /// Optional SMPTE 12M timecode written into `SSYB` `TC` (`0x13`) packs (`.None` writes valid
+    /// `00:00:00:00` packs matching `ffmpeg`'s raw DV muxer).
+    pub timecode: Option<DvTimecode> = .None
+    /// Enables per-block adaptive 2-4-8 DCT mode selection (default `false`, uses 8-8 DCT).
+    pub allow_248_dct: bool = false
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Stateful DV decoder (caches the 4096-entry Table 25 12-bit VLC lookup table).
+pub struct DvDecoder {
+    priv vlc_lut: Vec<u32>
+    priv limits: media.core.Limits
+}
+
+priv struct DvEncBook {
+    // Indexed by `run * 24 + amp` for `run in 0..=14`, `amp in 0..=23` (len 0 => split/escape).
+    priv code: Vec<u16>
+    priv len: Vec<u8>
+}
+
+/// Stateful DV encoder (caches Table 25 encode lookup table).
+pub struct DvEncoder {
+    priv profile: DvProfile
+    priv aspect_16_9: bool
+    priv interlaced: bool
+    priv timecode: Option<DvTimecode>
+    priv allow_248_dct: bool
+    priv book: DvEncBook
+    priv limits: media.core.Limits
+}
+
+/// Returns `true` when `data` begins with a plausible DV DIF sequence header/subcode/VAUX layout.
+pub fn dv_is_frame(data: [u8]) -> bool {
+    data.len() >= DV_HEADER_MIN_BYTES
+        && (data[0] & 0xE0u8) == 0x00u8
+        && (data[1] & 0x07u8) == 0x07u8
+        && data[2] == 0x00u8
+        && (data[80] & 0xE0u8) == 0x20u8
+        && (data[240] & 0xE0u8) == 0x40u8
+}
+
+/// Parses a DV frame header (first 480 bytes: `H0`, `SC0..1`, `VA0..2`) without allocating pixel planes.
+pub fn dv_parse_header(
+    data: [u8],
+    limits: media.core.Limits
+) -> DvHeader fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    if data.len() < DV_HEADER_MIN_BYTES {
+        fail .Truncated
+    }
+    if (data[0] & 0xE0u8) != 0x00u8 || (data[80] & 0xE0u8) != 0x20u8 || (data[240] & 0xE0u8) != 0x40u8 {
+        fail .Malformed
+    }
+    let dsf_pal = (data[3] & 0x80u8) != 0x00u8
+    let apt = data[4] & 0x07u8
+    let stype: u8 = 0u8
+    let vs_present = false
+    let vsc_present = false
+    let aspect_16_9 = false
+    let interlaced = true
+    let tff = false
+
+    // Scan VAUX DIF blocks 3, 4, 5 (15 five-byte packs each starting at byte 3).
+    for blk in 3u64..6u64 {
+        let base = blk * DV_BLOCK_BYTES + 3u64
+        for pk in 0u64..15u64 {
+            let po = base + pk * 5u64
+            let id = data[po]
+            if id == 0x60u8 && !vs_present {
+                stype = data[po + 3u64] & 0x1Fu8
+                vs_present = true
+            } else if id == 0x61u8 && !vsc_present {
+                let disp = data[po + 2u64] & 0x07u8
+                aspect_16_9 = disp == 2u8 || disp == 7u8
+                let pc3 = data[po + 3u64]
+                tff = (pc3 & 0x40u8) != 0u8
+                interlaced = (pc3 & 0x10u8) != 0u8
+                vsc_present = true
+            }
+        }
+    }
+
+    // Scan subcode DIF blocks 1, 2 (6 eight-byte SSYBs each; 5-byte pack starts at +3).
+    let timecode: Option<DvTimecode> = .None
+    for blk in 1u64..3u64 {
+        let base = blk * DV_BLOCK_BYTES + 3u64
+        for s in 0u64..6u64 {
+            let po = base + s * 8u64 + 3u64
+            if data[po] == 0x13u8 && timecode is .None {
+                let pc1 = data[po + 1u64]
+                let pc2 = data[po + 2u64]
+                let pc3 = data[po + 3u64]
+                let pc4 = data[po + 4u64]
+                let frames = ((pc1 >> 4u8) & 0x03u8) * 10u8 + (pc1 & 0x0Fu8)
+                let seconds = ((pc2 >> 4u8) & 0x07u8) * 10u8 + (pc2 & 0x0Fu8)
+                let minutes = ((pc3 >> 4u8) & 0x07u8) * 10u8 + (pc3 & 0x0Fu8)
+                let hours = ((pc4 >> 4u8) & 0x03u8) * 10u8 + (pc4 & 0x0Fu8)
+                let drop_frame = !dsf_pal && (pc1 & 0x40u8) != 0u8
+                timecode = .Some(DvTimecode { hours, minutes, seconds, frames, drop_frame })
+            }
+        }
+    }
+
+    let profile: DvProfile = match stype {
+        0u8 => {
+            if dsf_pal {
+                if apt == 0u8 { .Dv25Pal } else { .DvcPro25Pal }
+            } else {
+                if apt == 0u8 { .Dv25Ntsc } else { .DvcPro25Ntsc }
+            }
+        }
+        4u8 => if dsf_pal { .DvcPro50Pal } else { .DvcPro50Ntsc }
+        _ => fail .Unsupported
+    }
+    let height = profile.height()
+    let _ = limits.check_dimensions(DV_WIDTH, height)?
+    DvHeader {
+        profile
+        width: DV_WIDTH
+        height
+        frame_bytes: profile.frame_bytes()
+        dsf_pal
+        apt
+        stype
+        aspect_16_9
+        interlaced
+        top_field_first: tff
+        vaux_vs_present: vs_present
+        vaux_vsc_present: vsc_present
+        timecode
+    }
+}
+
+/// Opens a [`DvDecoder`] from shared [`DecodeConfig`].
+pub fn DvDecoder.new(config: DecodeConfig) -> DvDecoder {
+    DvDecoder.with_options(DvDecodeOptions { limits: dv_clone_limits(config.limits) })
+}
+
+/// Opens a [`DvDecoder`] with explicit options.
+pub fn DvDecoder.with_options(options: DvDecodeOptions) -> DvDecoder {
+    DvDecoder { vlc_lut: dv_build_vlc_lut(), limits: dv_clone_limits(options.limits) }
+}
+
+/// Opens a [`DvDecoder`] with default limits.
+pub fn DvDecoder.default() -> DvDecoder {
+    DvDecoder.with_options(DvDecodeOptions {})
+}
+
+/// Decodes a single raw DV frame slice into a `VideoFrame`.
+pub fn DvDecoder.decode_bytes(
+    decoder: DvDecoder,
+    data: [u8]
+) -> media.core.VideoFrame fails { media.core.Error } {
+    dv_decode_frame(decoder, data, media.core.Timestamp {}, [], 0u64)?
+}
+
+/// Decodes a single DV `Packet` into a `VideoFrame`, preserving `timing` and `SideData`.
+pub fn DvDecoder.decode(
+    decoder: DvDecoder,
+    packet: media.core.Packet
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let sd_bytes = dv_measure_side_data(packet.side_data, decoder.limits)?
+    dv_decode_frame(decoder, packet.data, packet.timing, packet.side_data, sd_bytes)?
+}
+
+/// Opens a [`DvEncoder`] for `options.profile`.
+pub fn DvEncoder.new(options: DvEncodeOptions) -> DvEncoder fails { media.core.Error } {
+    let h = options.profile.height()
+    let _ = options.limits.check_dimensions(DV_WIDTH, h)?
+    let frame_bytes = options.profile.frame_bytes().to_u64()
+    media.core.check_byte_limit(frame_bytes, options.limits.max_packet_bytes)?
+    let is_50 = options.profile is .DvcPro50Ntsc | .DvcPro50Pal
+    let is_420 = options.profile is .Dv25Pal
+    let cw: u64 = if is_50 || is_420 { 360u64 } else { 180u64 }
+    let ch_h: u64 = if is_420 { h.to_u64() / 2u64 } else { h.to_u64() }
+    let in_frame_bytes = 720u64 * h.to_u64() + cw * ch_h * 2u64
+    media.core.check_byte_limit(in_frame_bytes, options.limits.max_frame_bytes)?
+    media.core.check_byte_limit(dv_add_checked(frame_bytes, 16_000u64)?, options.limits.max_output_bytes)?
+    DvEncoder {
+        profile: options.profile
+        aspect_16_9: options.aspect_16_9
+        interlaced: options.interlaced
+        timecode: options.timecode
+        allow_248_dct: options.allow_248_dct
+        book: dv_build_enc_book()
+        limits: dv_clone_limits(options.limits)
+    }
+}
+
+/// Encodes a `VideoFrame` into a fixed-size raw DV frame.
+pub fn DvEncoder.encode_bytes(
+    encoder: DvEncoder,
+    frame: media.core.VideoFrame
+) -> Vec<u8> fails { media.core.Error } {
+    dv_encode_frame(encoder, frame, 0u64)?
+}
+
+/// Encodes a `VideoFrame` into a keyframe `Packet`, preserving `timing` and `SideData`.
+pub fn DvEncoder.encode(
+    encoder: DvEncoder,
+    frame: media.core.VideoFrame,
+    stream_index: u32
+) -> media.core.Packet fails { media.core.Error } {
+    let sd_bytes = dv_measure_side_data(frame.side_data, encoder.limits)?
+    let data = dv_encode_frame(encoder, frame, sd_bytes)?
+    let side_data = dv_copy_side_data(frame.side_data)
+    media.core.Packet {
+        stream_index
+        timing: frame.timing
+        keyframe: true
+        data: move data
+        side_data: move side_data
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core decoder
+// ---------------------------------------------------------------------------
+
+priv struct DvBitBuf {
+    priv bytes: Vec<u8>
+    priv bit_len: u64
+}
+
+priv fn DvBitBuf.new(cap_bytes: u64) -> DvBitBuf {
+    DvBitBuf { bytes: dv_zero_vec_u8(cap_bytes), bit_len: 0u64 }
+}
+
+priv fn DvBitBuf.clear(mut b: DvBitBuf) {
+    let used = (b.bit_len + 7u64) / 8u64
+    for i in 0u64..used { b.bytes[i] = 0u8 }
+    b.bit_len = 0u64
+}
+
+priv fn DvBitBuf.push_from_slice(mut dst: DvBitBuf, src: [u8], bit_off: u64, count: u64) {
+    let rem = count
+    let so = bit_off
+    while rem > 0u64 {
+        let take = if rem > 8u64 { 8u64 } else { rem }
+        let bi = so >> 3u64
+        let sh = so & 7u64
+        let raw: u64 = if sh + take <= 8u64 {
+            (src[bi].to_u64() >> (8u64 - sh - take)) & ((1u64 << take) - 1u64)
+        } else {
+            let hi = src[bi].to_u64()
+            let lo = src[bi + 1u64].to_u64()
+            (((hi << 8u64) | lo) >> (16u64 - sh - take)) & ((1u64 << take) - 1u64)
+        }
+        dv_bb_push_bits(mut dst, raw, take)
+        so += take
+        rem -= take
+    }
+}
+
+priv fn dv_bb_push_bits(mut dst: DvBitBuf, val: u64, count: u64) {
+    let need_bytes = (dst.bit_len + count + 7u64) / 8u64
+    if need_bytes > dst.bytes.len() {
+        dst.bytes.reserve(need_bytes - dst.bytes.len())
+        while dst.bytes.len() < need_bytes {
+            dst.bytes.push(0u8)
+        }
+    }
+    let rem = count
+    while rem > 0u64 {
+        let bi = dst.bit_len >> 3u64
+        let bo = dst.bit_len & 7u64
+        let space = 8u64 - bo
+        let take = if rem < space { rem } else { space }
+        let shift_src = rem - take
+        let chunk = ((val >> shift_src) & ((1u64 << take) - 1u64)).to_u8()
+        dst.bytes[bi] = dst.bytes[bi] | (chunk << (space - take).to_u8())
+        dst.bit_len += take
+        rem -= take
+    }
+}
+
+priv fn dv_bb_get_bit(buf: DvBitBuf, pos: u64) -> u64 {
+    (buf.bytes[pos >> 3u64].to_u64() >> (7u64 - (pos & 7u64))) & 1u64
+}
+
+priv fn dv_decode_frame(
+    decoder: DvDecoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    side_data_in: [media.core.SideData],
+    sd_bytes: u64
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let hdr = dv_parse_header(data, decoder.limits)?
+    let need = hdr.frame_bytes.to_u64()
+    if data.len() < need {
+        fail .Truncated
+    }
+    let prof = hdr.profile
+    let is_50 = prof is .DvcPro50Ntsc | .DvcPro50Pal
+    let is_420 = prof is .Dv25Pal
+    let w: u64 = 720u64
+    let h = hdr.height.to_u64()
+    let cw: u64 = if is_50 || is_420 { 360u64 } else { 180u64 }
+    let ch_h: u64 = if is_420 { h / 2u64 } else { h }
+    let out_bytes = w * h + cw * ch_h * 2u64
+    media.core.check_byte_limit(out_bytes, decoder.limits.max_frame_bytes)?
+    let total_out = dv_add_checked(dv_add_checked(out_bytes, 16_176u64)?, sd_bytes)?
+    media.core.check_byte_limit(total_out, decoder.limits.max_output_bytes)?
+    let side_data = dv_copy_side_data(side_data_in)
+
+    let y_plane = dv_zero_vec_u8(w * h)
+    let u_plane = dv_zero_vec_u8(cw * ch_h)
+    let v_plane = dv_zero_vec_u8(cw * ch_h)
+
+    let n_seq: u64 = if hdr.dsf_pal { 12u64 } else { 10u64 }
+    let n_ch: u64 = if is_50 { 2u64 } else { 1u64 }
+    let n_vsb = n_seq * n_ch
+    let nblk: u64 = if is_50 { 4u64 } else { 6u64 }
+
+    let q_ioff: [u64; 5] = [2u64, 6u64, 8u64, 0u64, 4u64]
+    let q_j: [u64; 5] = [2u64, 1u64, 3u64, 0u64, 4u64]
+
+    // Reusable per-segment scratch buffers (5 MBs * up to 6 blocks = 30 blocks).
+    let rem_mb: Vec<DvBitBuf> = Vec.with_capacity(5u64)
+    for _ in 0u64..5u64 { rem_mb.push(DvBitBuf.new(80u64)) }
+    let rem_seg = DvBitBuf.new(400u64)
+    let blk_tmp = DvBitBuf.new(16u64)
+
+    for ch in 0u64..n_ch {
+        for dseq in 0u64..n_seq {
+            let seg_i = if is_50 { dseq * 2u64 + ch } else { dseq }
+            let seq_base = (ch * n_seq + dseq) * DV_BLOCKS_PER_SEQ
+            for k in 0u64..27u64 {
+                let qnos: [u8; 5] = [0u8; 5]
+                let modes: [bool; 30] = [false; 30]
+                let clss: [u8; 30] = [0u8; 30]
+                let bpos: [u8; 30] = [0u8; 30]
+                let done: [bool; 30] = [false; 30]
+                let p_val: [u32; 30] = [0u32; 30]
+                let p_len: [u8; 30] = [0u8; 30]
+                let coeffs: Vec<[f64; 64]> = Vec.with_capacity(30u64)
+                for _ in 0u64..30u64 { coeffs.push([0.0; 64]) }
+                for q in 0u64..5u64 { rem_mb[q].clear() }
+                rem_seg.clear()
+
+                // Pass 1: decode each block's DC header and fixed AC area.
+                for q in 0u64..5u64 {
+                    let dbn = k * 5u64 + q
+                    let bidx = 6u64 + (dbn / 15u64) * 16u64 + 1u64 + (dbn % 15u64)
+                    let off = (seq_base + bidx) * DV_BLOCK_BYTES + 3u64
+                    qnos[q] = data[off] & 0x0Fu8
+                    for bi in 0u64..nblk {
+                        let slot = q * 6u64 + bi
+                        let bo = dv_blk_offset(is_50, bi)
+                        let blen = dv_blk_ac_bits(is_50, bi)
+                        let w12 = ((data[off + bo].to_u16() << 8u16) | data[off + bo + 1u64].to_u16()) >> 4u16
+                        let dc_raw = (w12 >> 3u16).to_i32()
+                        let dc = if dc_raw >= 256i32 { dc_raw - 512i32 } else { dc_raw }
+                        let m248 = ((w12 >> 2u16) & 1u16) != 0u16
+                        let cls = (w12 & 3u16).to_u8()
+                        modes[slot] = m248
+                        clss[slot] = cls
+                        bpos[slot] = 1u8
+                        coeffs[slot][0] = dc.to_f64() * 4.0
+                        blk_tmp.clear()
+                        blk_tmp.push_from_slice(data, (off + bo) * 8u64 + 12u64, blen)
+                        let cur: u64 = 0u64
+                        let fin = dv_decode_ac(
+                            decoder.vlc_lut, blk_tmp, mut cur, 0u32, 0u8
+                            mut p_val[slot], mut p_len[slot]
+                            mut coeffs[slot], mut bpos[slot]
+                            m248, cls, qnos[q]
+                        )
+                        done[slot] = fin
+                        if fin && cur < blen {
+                            rem_mb[q].push_from_slice(blk_tmp.bytes, cur, blen - cur)
+                        }
+                        if is_50 && (bi == 0u64 || bi == 1u64) {
+                            rem_mb[q].push_from_slice(data, (off + bo + 16u64) * 8u64, 96u64)
+                        }
+                    }
+                }
+
+                // Pass 2: each MB's unfinished blocks consume `rem_mb[q]`.
+                for q in 0u64..5u64 {
+                    let pc: u64 = 0u64
+                    for bi in 0u64..nblk {
+                        let slot = q * 6u64 + bi
+                        if done[slot] { continue }
+                        let iv = p_val[slot]
+                        let il = p_len[slot]
+                        p_val[slot] = 0u32
+                        p_len[slot] = 0u8
+                        done[slot] = dv_decode_ac(
+                            decoder.vlc_lut, rem_mb[q], mut pc, iv, il
+                            mut p_val[slot], mut p_len[slot]
+                            mut coeffs[slot], mut bpos[slot]
+                            modes[slot], clss[slot], qnos[q]
+                        )
+                    }
+                    if pc < rem_mb[q].bit_len {
+                        rem_seg.push_from_slice(rem_mb[q].bytes, pc, rem_mb[q].bit_len - pc)
+                    }
+                }
+
+                // Pass 3: segment's remaining unfinished blocks consume `rem_seg`.
+                let sc: u64 = 0u64
+                for q in 0u64..5u64 {
+                    for bi in 0u64..nblk {
+                        let slot = q * 6u64 + bi
+                        if done[slot] { continue }
+                        let iv = p_val[slot]
+                        let il = p_len[slot]
+                        p_val[slot] = 0u32
+                        p_len[slot] = 0u8
+                        done[slot] = dv_decode_ac(
+                            decoder.vlc_lut, rem_seg, mut sc, iv, il
+                            mut p_val[slot], mut p_len[slot]
+                            mut coeffs[slot], mut bpos[slot]
+                            modes[slot], clss[slot], qnos[q]
+                        )
+                    }
+                }
+
+                // Inverse DCT and place pixels into output planes.
+                for q in 0u64..5u64 {
+                    let sb_i = (seg_i + q_ioff[q] * n_ch) % n_vsb
+                    let j = q_j[q]
+                    let px_blks: [[f64; 64]; 6] = [[0.0; 64]; 6]
+                    for bi in 0u64..nblk {
+                        let slot = q * 6u64 + bi
+                        px_blks[bi] = dv_idct_block(coeffs[slot], modes[slot])
+                    }
+                    dv_place_mb(
+                        is_50, is_420, sb_i, j, k
+                        px_blks, mut y_plane, mut u_plane, mut v_plane, w, cw
+                    )
+                }
+            }
+        }
+    }
+
+    let color = media.core.ColorDescriptor {
+        primaries: if hdr.dsf_pal { .Bt470Bg } else { .Smpte170M }
+        transfer: .Smpte170M
+        space: if hdr.dsf_pal { .Bt470Bg } else { .Smpte170M }
+        range: .Limited
+        chroma_location: if is_420 { .TopLeft } else { .Left }
+    }
+    media.core.VideoFrame {
+        width: DV_WIDTH
+        height: hdr.height
+        format: prof.pixel_format()
+        planes: [move y_plane, move u_plane, move v_plane]
+        strides: [w, cw, cw]
+        timing
+        keyframe: true
+        picture_type: .Intra
+        color
+        side_data: move side_data
+    }
+}
+
+priv fn dv_decode_ac(
+    lut: [u32],
+    pool: DvBitBuf,
+    mut pool_cur: u64,
+    init_val: u32,
+    init_len: u8,
+    mut out_val: u32,
+    mut out_len: u8,
+    mut cf: [f64; 64],
+    mut idx_io: u8,
+    m248: bool,
+    cls: u8,
+    qno: u8
+) -> bool {
+    let buf: u64 = init_val.to_u64()
+    let bits: u32 = init_len.to_u32()
+    let qrow_off = ((15u64 - qno.to_u64()) + DV_CLASS_OFF[cls.to_u64()].to_u64()) * 4u64
+    let c_shift: i32 = if cls == 3u8 { 2i32 } else { 1i32 }
+    let idx = idx_io.to_u64()
+
+    while true {
+        // Refill up to 16 bits from `pool` only as needed so unused bits stay in `pool`.
+        while bits < 16u32 && pool_cur < pool.bit_len {
+            buf = (buf << 1u64) | dv_bb_get_bit(pool, pool_cur)
+            pool_cur += 1u64
+            bits += 1u32
+        }
+        if bits == 0u32 {
+            out_val = 0u32
+            out_len = 0u8
+            idx_io = idx.to_u8()
+            return false
+        }
+        let pk: u64 = if bits >= 12u32 {
+            (buf >> (bits - 12u32).to_u64()) & 0x0FFFu64
+        } else {
+            (buf << (12u32 - bits).to_u64()) & 0x0FFFu64
+        }
+        let entry = lut[pk]
+        let l = (entry & 0x1Fu32)
+        let tag = (entry >> 5u32) & 0x03u32
+        let r_raw = ((entry >> 8u32) & 0xFFu32).to_u64()
+        let a_raw = ((entry >> 16u32) & 0xFFu32).to_i32()
+        let need: u32 = match tag {
+            1u32 => l
+            2u32 => 13u32
+            3u32 => 16u32
+            _ => if a_raw == 0i32 { l } else { l + 1u32 }
+        }
+        if bits < need {
+            out_val = (buf & ((1u64 << bits.to_u64()) - 1u64)).to_u32()
+            out_len = bits.to_u8()
+            idx_io = idx.to_u8()
+            return false
+        }
+        let code_word = (buf >> (bits - need).to_u64()) & ((1u64 << need.to_u64()) - 1u64)
+        bits -= need
+        buf = if bits == 0u32 { 0u64 } else { buf & ((1u64 << bits.to_u64()) - 1u64) }
+        match tag {
+            1u32 => {
+                // EOB: rewind `pool_cur` by any prefetched excess bits not consumed.
+                let rewind = bits.to_u64()
+                if rewind <= pool_cur {
+                    pool_cur -= rewind
+                } else {
+                    pool_cur = 0u64
+                }
+                out_val = 0u32
+                out_len = 0u8
+                idx_io = 64u8
+                return true
+            }
+            2u32 => {
+                let rv = code_word & 0x3Fu64
+                idx += rv + 1u64
+                if idx > 64u64 { idx = 64u64 }
+            }
+            3u32 => {
+                let av = ((code_word >> 1u64) & 0xFFu64).to_i32()
+                let neg = (code_word & 1u64) != 0u64
+                if idx < 64u64 {
+                    let p = if m248 { DV_SCAN248[idx].to_u64() } else { DV_SCAN88[idx].to_u64() }
+                    let ar = if m248 { DV_AREA248[p].to_u64() } else { DV_AREA88[p].to_u64() }
+                    let step = DV_QROWS[qrow_off + ar].to_i32() * c_shift
+                    let sv = (if neg { -av } else { av }) * step
+                    let iw = if m248 { DV_IW248[p] } else { DV_IW88[p] }
+                    cf[p] = sv.to_f64() * iw
+                }
+                idx += 1u64
+                if idx > 64u64 { idx = 64u64 }
+            }
+            _ => {
+                if a_raw == 0i32 {
+                    idx += r_raw + 1u64
+                    if idx > 64u64 { idx = 64u64 }
+                } else {
+                    let neg = (code_word & 1u64) != 0u64
+                    idx += r_raw
+                    if idx < 64u64 {
+                        let p = if m248 { DV_SCAN248[idx].to_u64() } else { DV_SCAN88[idx].to_u64() }
+                        let ar = if m248 { DV_AREA248[p].to_u64() } else { DV_AREA88[p].to_u64() }
+                        let step = DV_QROWS[qrow_off + ar].to_i32() * c_shift
+                        let sv = (if neg { -a_raw } else { a_raw }) * step
+                        let iw = if m248 { DV_IW248[p] } else { DV_IW88[p] }
+                        cf[p] = sv.to_f64() * iw
+                    }
+                    idx += 1u64
+                    if idx > 64u64 { idx = 64u64 }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn dv_place_mb(
+    is_50: bool,
+    is_420: bool,
+    sb_i: u64,
+    j: u64,
+    k: u64,
+    blks: [[f64; 64]; 6],
+    mut y_plane: [u8],
+    mut u_plane: [u8],
+    mut v_plane: [u8],
+    w: u64,
+    cw: u64
+) {
+    if is_50 {
+        let cr = dv_mb_snake_9x3(k)
+        let y0 = (sb_i * 3u64 + cr.1) * 8u64
+        let x0 = (j * 9u64 + cr.0) * 16u64
+        let cx0 = x0 / 2u64
+        for yy in 0u64..8u64 {
+            for xx in 0u64..8u64 {
+                y_plane[(y0 + yy) * w + x0 + xx] = dv_clip_u8(blks[0][yy * 8u64 + xx])
+                y_plane[(y0 + yy) * w + x0 + 8u64 + xx] = dv_clip_u8(blks[1][yy * 8u64 + xx])
+                v_plane[(y0 + yy) * cw + cx0 + xx] = dv_clip_u8(blks[2][yy * 8u64 + xx])
+                u_plane[(y0 + yy) * cw + cx0 + xx] = dv_clip_u8(blks[3][yy * 8u64 + xx])
+            }
+        }
+    } else if is_420 {
+        let cr = dv_mb_snake_9x3(k)
+        let y0 = (sb_i * 3u64 + cr.1) * 16u64
+        let x0 = (j * 9u64 + cr.0) * 16u64
+        let cx0 = x0 / 2u64
+        let cy0 = y0 / 2u64
+        for yy in 0u64..8u64 {
+            for xx in 0u64..8u64 {
+                y_plane[(y0 + yy) * w + x0 + xx] = dv_clip_u8(blks[0][yy * 8u64 + xx])
+                y_plane[(y0 + yy) * w + x0 + 8u64 + xx] = dv_clip_u8(blks[1][yy * 8u64 + xx])
+                y_plane[(y0 + 8u64 + yy) * w + x0 + xx] = dv_clip_u8(blks[2][yy * 8u64 + xx])
+                y_plane[(y0 + 8u64 + yy) * w + x0 + 8u64 + xx] = dv_clip_u8(blks[3][yy * 8u64 + xx])
+                v_plane[(cy0 + yy) * cw + cx0 + xx] = dv_clip_u8(blks[4][yy * 8u64 + xx])
+                u_plane[(cy0 + yy) * cw + cx0 + xx] = dv_clip_u8(blks[5][yy * 8u64 + xx])
+            }
+        }
+    } else if j == 4u64 && k >= 24u64 {
+        let mr = (k - 24u64) * 2u64
+        let y0 = (sb_i * 6u64 + mr) * 8u64
+        let x0: u64 = 704u64
+        let cx0: u64 = 176u64
+        for yy in 0u64..8u64 {
+            for xx in 0u64..8u64 {
+                y_plane[(y0 + yy) * w + x0 + xx] = dv_clip_u8(blks[0][yy * 8u64 + xx])
+                y_plane[(y0 + yy) * w + x0 + 8u64 + xx] = dv_clip_u8(blks[1][yy * 8u64 + xx])
+                y_plane[(y0 + 8u64 + yy) * w + x0 + xx] = dv_clip_u8(blks[2][yy * 8u64 + xx])
+                y_plane[(y0 + 8u64 + yy) * w + x0 + 8u64 + xx] = dv_clip_u8(blks[3][yy * 8u64 + xx])
+            }
+            for xx in 0u64..4u64 {
+                v_plane[(y0 + yy) * cw + cx0 + xx] = dv_clip_u8(blks[4][yy * 8u64 + xx])
+                v_plane[(y0 + 8u64 + yy) * cw + cx0 + xx] = dv_clip_u8(blks[4][yy * 8u64 + 4u64 + xx])
+                u_plane[(y0 + yy) * cw + cx0 + xx] = dv_clip_u8(blks[5][yy * 8u64 + xx])
+                u_plane[(y0 + 8u64 + yy) * cw + cx0 + xx] = dv_clip_u8(blks[5][yy * 8u64 + 4u64 + xx])
+            }
+        }
+    } else {
+        let cr = dv_mb_411(j, k)
+        let base_c = if j == 4u64 { 18u64 } else { (j / 2u64) * 9u64 + (j & 1u64) * 4u64 }
+        let y0 = (sb_i * 6u64 + cr.1) * 8u64
+        let x0 = (base_c + cr.0) * 32u64
+        let cx0 = (base_c + cr.0) * 8u64
+        for yy in 0u64..8u64 {
+            for xx in 0u64..8u64 {
+                y_plane[(y0 + yy) * w + x0 + xx] = dv_clip_u8(blks[0][yy * 8u64 + xx])
+                y_plane[(y0 + yy) * w + x0 + 8u64 + xx] = dv_clip_u8(blks[1][yy * 8u64 + xx])
+                y_plane[(y0 + yy) * w + x0 + 16u64 + xx] = dv_clip_u8(blks[2][yy * 8u64 + xx])
+                y_plane[(y0 + yy) * w + x0 + 24u64 + xx] = dv_clip_u8(blks[3][yy * 8u64 + xx])
+                v_plane[(y0 + yy) * cw + cx0 + xx] = dv_clip_u8(blks[4][yy * 8u64 + xx])
+                u_plane[(y0 + yy) * cw + cx0 + xx] = dv_clip_u8(blks[5][yy * 8u64 + xx])
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core encoder
+// ---------------------------------------------------------------------------
+
+priv fn dv_encode_frame(
+    encoder: DvEncoder,
+    frame: media.core.VideoFrame,
+    sd_bytes: u64
+) -> Vec<u8> fails { media.core.Error } {
+    let prof = encoder.profile
+    if frame.width != DV_WIDTH || frame.height != prof.height() || frame.format != prof.pixel_format() {
+        fail .InvalidArgument
+    }
+    let is_50 = prof is .DvcPro50Ntsc | .DvcPro50Pal
+    let is_420 = prof is .Dv25Pal
+    let is_pal = prof is .Dv25Pal | .DvcPro25Pal | .DvcPro50Pal
+    let apt: u8 = if prof is .Dv25Ntsc | .Dv25Pal { 0u8 } else { 1u8 }
+    let stype: u8 = if is_50 { 4u8 } else { 0u8 }
+    let w: u64 = 720u64
+    let h = prof.height().to_u64()
+    let cw: u64 = if is_50 || is_420 { 360u64 } else { 180u64 }
+    let ch_h: u64 = if is_420 { h / 2u64 } else { h }
+    let in_frame_bytes = w * h + cw * ch_h * 2u64
+    media.core.check_byte_limit(in_frame_bytes, encoder.limits.max_frame_bytes)?
+    let frame_bytes = prof.frame_bytes().to_u64()
+    media.core.check_byte_limit(frame_bytes, encoder.limits.max_packet_bytes)?
+    let total_out = dv_add_checked(dv_add_checked(frame_bytes, 16_000u64)?, sd_bytes)?
+    media.core.check_byte_limit(total_out, encoder.limits.max_output_bytes)?
+    dv_check_plane(frame.planes, frame.strides, 0u64, w, h)?
+    dv_check_plane(frame.planes, frame.strides, 1u64, cw, ch_h)?
+    dv_check_plane(frame.planes, frame.strides, 2u64, cw, ch_h)?
+
+    let out = dv_zero_vec_u8(frame_bytes)
+    let n_seq: u64 = if is_pal { 12u64 } else { 10u64 }
+    let n_ch: u64 = if is_50 { 2u64 } else { 1u64 }
+    let n_vsb = n_seq * n_ch
+    let nblk: u64 = if is_50 { 4u64 } else { 6u64 }
+    let seg_cap: u64 = if is_50 { 5u64 * (100u64 + 96u64 + 100u64 + 96u64 + 68u64 + 68u64) } else { 5u64 * (400u64 + 136u64) }
+
+    // Write DIF headers, subcodes, VAUX, and empty audio blocks.
+    let vs_pack: [u8; 5] = [
+        0x60u8, 0xFFu8, 0xFFu8
+        0xC0u8 | (if is_pal { 0x20u8 } else { 0x00u8 }) | stype
+        0xFFu8
+    ]
+    let vsc_pack: [u8; 5] = [
+        0x61u8, 0x3Fu8
+        0xC8u8 | (if encoder.aspect_16_9 { 0x02u8 } else { 0x00u8 })
+        0xECu8 | (if encoder.interlaced { 0x10u8 } else { 0x00u8 })
+        0xFFu8
+    ]
+    for ch in 0u64..n_ch {
+        for dseq in 0u64..n_seq {
+            let seq_base = (ch * n_seq + dseq) * DV_BLOCKS_PER_SEQ
+            let id1 = (dseq.to_u8() << 4u8) | (ch.to_u8() << 3u8) | 0x07u8
+            // Header block (0).
+            let hb = seq_base * DV_BLOCK_BYTES
+            out[hb] = 0x1Fu8
+            out[hb + 1u64] = id1
+            out[hb + 2u64] = 0x00u8
+            out[hb + 3u64] = if is_pal { 0xBFu8 } else { 0x3Fu8 }
+            out[hb + 4u64] = 0xF8u8 | apt
+            out[hb + 5u64] = 0x78u8 | apt
+            out[hb + 6u64] = 0x78u8 | apt
+            out[hb + 7u64] = 0x78u8 | apt
+            for i in 8u64..80u64 { out[hb + i] = 0xFFu8 }
+            // Subcode blocks (1..2).
+            let fr_bit: u8 = if dseq < n_seq / 2u64 { 0x80u8 } else { 0x00u8 }
+            for sb in 0u64..2u64 {
+                let b = (seq_base + 1u64 + sb) * DV_BLOCK_BYTES
+                out[b] = 0x3Fu8
+                out[b + 1u64] = id1
+                out[b + 2u64] = sb.to_u8()
+                for i in 3u64..80u64 { out[b + i] = 0xFFu8 }
+                for s in 0u64..6u64 {
+                    let syb = (sb * 6u64 + s).to_u8()
+                    let so = b + 3u64 + s * 8u64
+                    out[so] = fr_bit | 0x0Fu8
+                    out[so + 1u64] = 0xF0u8 | syb
+                    out[so + 2u64] = 0xFFu8
+                    match encoder.timecode {
+                        .Some(tc) => {
+                            out[so + 3u64] = 0x13u8
+                            out[so + 4u64] = (if tc.drop_frame && !is_pal { 0x40u8 } else { 0x00u8 })
+                                | (((tc.frames / 10u8) & 3u8) << 4u8) | (tc.frames % 10u8)
+                            out[so + 5u64] = (((tc.seconds / 10u8) & 7u8) << 4u8) | (tc.seconds % 10u8)
+                            out[so + 6u64] = (((tc.minutes / 10u8) & 7u8) << 4u8) | (tc.minutes % 10u8)
+                            out[so + 7u64] = (((tc.hours / 10u8) & 3u8) << 4u8) | (tc.hours % 10u8)
+                        }
+                        .None => {
+                            // Emit valid `00:00:00:00` TC pack (with reserved bits matching `ffmpeg`)
+                            // so raw DV demuxers do not warn on missing timecode.
+                            out[so + 3u64] = 0x13u8
+                            out[so + 4u64] = 0x00u8
+                            out[so + 5u64] = 0x80u8
+                            out[so + 6u64] = 0x80u8
+                            out[so + 7u64] = 0xC0u8
+                        }
+                    }
+                }
+            }
+            // VAUX blocks (3..5).
+            for vb in 0u64..3u64 {
+                let b = (seq_base + 3u64 + vb) * DV_BLOCK_BYTES
+                out[b] = 0x56u8
+                out[b + 1u64] = id1
+                out[b + 2u64] = vb.to_u8()
+                for i in 3u64..80u64 { out[b + i] = 0xFFu8 }
+                // Place VS/VSC at packs 0/1 (in VA0) and 39/40 (in VA2 at pack 9/10) for full compliance.
+                for i in 0u64..5u64 {
+                    out[b + 3u64 + i] = vs_pack[i]
+                    out[b + 8u64 + i] = vsc_pack[i]
+                    if vb == 2u64 {
+                        out[b + 3u64 + 45u64 + i] = vs_pack[i]
+                        out[b + 3u64 + 50u64 + i] = vsc_pack[i]
+                    }
+                }
+            }
+            // Audio blocks (9 per seq, interleaved every 16 blocks starting at block 6).
+            for ab in 0u64..9u64 {
+                let b = (seq_base + 6u64 + ab * 16u64) * DV_BLOCK_BYTES
+                out[b] = 0x76u8
+                out[b + 1u64] = id1
+                out[b + 2u64] = ab.to_u8()
+                for i in 3u64..80u64 { out[b + i] = 0xFFu8 }
+            }
+        }
+    }
+
+    let q_ioff: [u64; 5] = [2u64, 6u64, 8u64, 0u64, 4u64]
+    let q_j: [u64; 5] = [2u64, 1u64, 3u64, 0u64, 4u64]
+    for ch in 0u64..n_ch {
+        for dseq in 0u64..n_seq {
+            let seg_i = if is_50 { dseq * 2u64 + ch } else { dseq }
+            let seq_base = (ch * n_seq + dseq) * DV_BLOCKS_PER_SEQ
+            let id1 = (dseq.to_u8() << 4u8) | (ch.to_u8() << 3u8) | 0x07u8
+            for k in 0u64..27u64 {
+                let weighted: Vec<[i32; 64]> = Vec.with_capacity(30u64)
+                let modes: [bool; 30] = [false; 30]
+                let clss: [u8; 30] = [0u8; 30]
+                let dcs: [i32; 30] = [0i32; 30]
+                for _ in 0u64..30u64 { weighted.push([0i32; 64]) }
+
+                for q in 0u64..5u64 {
+                    let sb_i = (seg_i + q_ioff[q] * n_ch) % n_vsb
+                    let j = q_j[q]
+                    let px_blks = dv_gather_mb(
+                        is_50, is_420, sb_i, j, k
+                        frame.planes[0], frame.strides[0]
+                        frame.planes[1], frame.strides[1]
+                        frame.planes[2], frame.strides[2]
+                    )
+                    for bi in 0u64..nblk {
+                        let slot = q * 6u64 + bi
+                        let m248 = encoder.allow_248_dct && dv_prefer_248(px_blks[bi])
+                        modes[slot] = m248
+                        let fd = dv_fdct_block(px_blks[bi], m248)
+                        let dc_f = std.f64.floor(fd[0] * 0.25 + 0.5).to_i32()
+                        dcs[slot] = if dc_f < -255i32 { -255i32 } else if dc_f > 255i32 { 255i32 } else { dc_f }
+                        let max_ac: i32 = 0i32
+                        for p in 1u64..64u64 {
+                            let wt = if m248 { DV_W248[p] } else { DV_W88[p] }
+                            let v = fd[p] * wt
+                            let vi = if v >= 0.0 { std.f64.floor(v + 0.5).to_i32() } else { -std.f64.floor(-v + 0.5).to_i32() }
+                            let clamped = if vi < -511i32 { -511i32 } else if vi > 511i32 { 511i32 } else { vi }
+                            weighted[slot][p] = clamped
+                            let av = if clamped < 0i32 { -clamped } else { clamped }
+                            if av > max_ac { max_ac = av }
+                        }
+                        clss[slot] = if max_ac > 255i32 {
+                            3u8
+                        } else if max_ac > 35i32 {
+                            2u8
+                        } else if max_ac > 11i32 {
+                            1u8
+                        } else {
+                            0u8
+                        }
+                    }
+                }
+
+                // Binary search highest `qno in 0..=15` whose total AC bits fit in `seg_cap`.
+                let best_qno: u8 = 0u8
+                let lo: i32 = 0i32
+                let hi: i32 = 15i32
+                while lo <= hi {
+                    let mid_q = ((lo + hi) / 2i32).to_u8()
+                    let tot: u64 = 0u64
+                    for q in 0u64..5u64 {
+                        for bi in 0u64..nblk {
+                            let slot = q * 6u64 + bi
+                            tot += dv_measure_block_ac(encoder.book, weighted[slot], modes[slot], clss[slot], mid_q)
+                        }
+                    }
+                    if tot <= seg_cap {
+                        best_qno = mid_q
+                        lo = mid_q.to_i32() + 1i32
+                    } else {
+                        hi = mid_q.to_i32() - 1i32
+                    }
+                }
+
+                // Encode all 30 blocks at `best_qno` and distribute via 3-pass BT.1618-1 §2.6 packing.
+                let streams: Vec<DvBitBuf> = Vec.with_capacity(30u64)
+                for q in 0u64..5u64 {
+                    for bi in 0u64..nblk {
+                        let slot = q * 6u64 + bi
+                        streams.push(dv_encode_block_ac(encoder.book, weighted[slot], modes[slot], clss[slot], best_qno))
+                    }
+                    for _ in nblk..6u64 { streams.push(DvBitBuf.new(1u64)) }
+                }
+
+                // Track free bit spans `(bit_off, free_bits)` for each MB (max 6 slots in 4:2:2: Y0,E0,Y1,E1,Cr,Cb; 6 in 4:1:1).
+                let free_off: [[u64; 6]; 5] = [[0u64; 6]; 5]
+                let free_len: [[u64; 6]; 5] = [[0u64; 6]; 5]
+                let free_cnt: [u64; 5] = [0u64; 5]
+                let mr_buf: Vec<DvBitBuf> = Vec.with_capacity(5u64)
+                for _ in 0u64..5u64 { mr_buf.push(DvBitBuf.new(200u64)) }
+
+                // Pass 1: write DIF ID, STA/QNO, DC headers, and fill fixed AC areas.
+                for q in 0u64..5u64 {
+                    let dbn = k * 5u64 + q
+                    let bidx = 6u64 + (dbn / 15u64) * 16u64 + 1u64 + (dbn % 15u64)
+                    let blk_base = (seq_base + bidx) * DV_BLOCK_BYTES
+                    out[blk_base] = 0x96u8
+                    out[blk_base + 1u64] = id1
+                    out[blk_base + 2u64] = dbn.to_u8()
+                    let off = blk_base + 3u64
+                    out[off] = best_qno & 0x0Fu8
+                    for bi in 0u64..nblk {
+                        let slot = q * 6u64 + bi
+                        let bo = dv_blk_offset(is_50, bi)
+                        let cap = dv_blk_ac_bits(is_50, bi)
+                        let dc_u = (dcs[slot] & 0x01FFi32).to_u16()
+                        let w12 = (dc_u << 3u16) | (if modes[slot] { 4u16 } else { 0u16 }) | clss[slot].to_u16()
+                        out[off + bo] = (w12 >> 4u16).to_u8()
+                        out[off + bo + 1u64] = ((w12 & 0x0Fu16) << 4u16).to_u8()
+                        let dst_bit = (off + bo) * 8u64 + 12u64
+                        let slen = streams[slot].bit_len
+                        let take = if slen < cap { slen } else { cap }
+                        dv_write_bits_to_frame(mut out, dst_bit, streams[slot], 0u64, take)
+                        if take < cap {
+                            let fi = free_cnt[q]
+                            free_off[q][fi] = dst_bit + take
+                            free_len[q][fi] = cap - take
+                            free_cnt[q] = fi + 1u64
+                        }
+                        if slen > cap {
+                            mr_buf[q].push_from_slice(streams[slot].bytes, cap, slen - cap)
+                        }
+                        if is_50 && (bi == 0u64 || bi == 1u64) {
+                            out[off + bo + 14u64] = 0x80u8
+                            out[off + bo + 15u64] = 0x06u8
+                            let fi = free_cnt[q]
+                            free_off[q][fi] = (off + bo + 16u64) * 8u64
+                            free_len[q][fi] = 96u64
+                            free_cnt[q] = fi + 1u64
+                        }
+                    }
+                }
+
+                // Pass 2: distribute each MB's overflow into its own free spans; remainder -> `vr_buf`.
+                let vr_buf = DvBitBuf.new(400u64)
+                for q in 0u64..5u64 {
+                    let cur: u64 = 0u64
+                    let rem = mr_buf[q].bit_len
+                    for fi in 0u64..free_cnt[q] {
+                        if cur >= rem { break }
+                        let fl = free_len[q][fi]
+                        if fl == 0u64 { continue }
+                        let take = if rem - cur < fl { rem - cur } else { fl }
+                        dv_write_bits_to_frame(mut out, free_off[q][fi], mr_buf[q], cur, take)
+                        free_off[q][fi] += take
+                        free_len[q][fi] -= take
+                        cur += take
+                    }
+                    if cur < rem {
+                        vr_buf.push_from_slice(mr_buf[q].bytes, cur, rem - cur)
+                    }
+                }
+
+                // Pass 3: distribute segment overflow `vr_buf` into remaining free spans across all 5 MBs.
+                let vcur: u64 = 0u64
+                let vrem = vr_buf.bit_len
+                for q in 0u64..5u64 {
+                    for fi in 0u64..free_cnt[q] {
+                        if vcur >= vrem { break }
+                        let fl = free_len[q][fi]
+                        if fl == 0u64 { continue }
+                        let take = if vrem - vcur < fl { vrem - vcur } else { fl }
+                        dv_write_bits_to_frame(mut out, free_off[q][fi], vr_buf, vcur, take)
+                        free_off[q][fi] += take
+                        free_len[q][fi] -= take
+                        vcur += take
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn dv_write_bits_to_frame(mut frame: [u8], dst_bit: u64, src: DvBitBuf, src_bit: u64, count: u64) {
+    for i in 0u64..count {
+        if dv_bb_get_bit(src, src_bit + i) != 0u64 {
+            let db = dst_bit + i
+            frame[db >> 3u64] = frame[db >> 3u64] | (1u8 << (7u64 - (db & 7u64)).to_u8())
+        }
+    }
+}
+
+priv fn dv_prefer_248(px: [f64; 64]) -> bool {
+    let diff_adj: f64 = 0.0
+    let diff_fld: f64 = 0.0
+    for r in 0u64..7u64 {
+        for c in 0u64..8u64 {
+            let d = px[r * 8u64 + c] - px[(r + 1u64) * 8u64 + c]
+            diff_adj += if d < 0.0 { -d } else { d }
+        }
+    }
+    for r in 0u64..6u64 {
+        for c in 0u64..8u64 {
+            let d = px[r * 8u64 + c] - px[(r + 2u64) * 8u64 + c]
+            diff_fld += if d < 0.0 { -d } else { d }
+        }
+    }
+    diff_fld * 1.2 < diff_adj
+}
+
+priv fn dv_measure_block_ac(book: DvEncBook, w: [i32; 64], m248: bool, cls: u8, qno: u8) -> u64 {
+    let qrow_off = ((15u64 - qno.to_u64()) + DV_CLASS_OFF[cls.to_u64()].to_u64()) * 4u64
+    let c_shift: i32 = if cls == 3u8 { 2i32 } else { 1i32 }
+    let bits: u64 = 0u64
+    let run: u64 = 0u64
+    for idx in 1u64..64u64 {
+        let p = if m248 { DV_SCAN248[idx].to_u64() } else { DV_SCAN88[idx].to_u64() }
+        let ar = if m248 { DV_AREA248[p].to_u64() } else { DV_AREA88[p].to_u64() }
+        let step = DV_QROWS[qrow_off + ar].to_i32() * c_shift
+        let v = w[p]
+        let av = if v < 0i32 { -v } else { v }
+        let q = (av + step / 2i32) / step
+        if q == 0i32 {
+            run += 1u64
+        } else {
+            let amp = if q > 255i32 { 255i32 } else { q }
+            bits += dv_pair_bits(book, run, amp)
+            run = 0u64
+        }
+    }
+    bits + DV_EOB_LEN.to_u64()
+}
+
+priv fn dv_encode_block_ac(book: DvEncBook, w: [i32; 64], m248: bool, cls: u8, qno: u8) -> DvBitBuf {
+    let out = DvBitBuf.new(128u64)
+    let qrow_off = ((15u64 - qno.to_u64()) + DV_CLASS_OFF[cls.to_u64()].to_u64()) * 4u64
+    let c_shift: i32 = if cls == 3u8 { 2i32 } else { 1i32 }
+    let run: u64 = 0u64
+    for idx in 1u64..64u64 {
+        let p = if m248 { DV_SCAN248[idx].to_u64() } else { DV_SCAN88[idx].to_u64() }
+        let ar = if m248 { DV_AREA248[p].to_u64() } else { DV_AREA88[p].to_u64() }
+        let step = DV_QROWS[qrow_off + ar].to_i32() * c_shift
+        let v = w[p]
+        let neg = v < 0i32
+        let av = if neg { -v } else { v }
+        let q = (av + step / 2i32) / step
+        if q == 0i32 {
+            run += 1u64
+        } else {
+            let amp = if q > 255i32 { 255i32 } else { q }
+            dv_emit_pair(book, mut out, run, amp, neg)
+            run = 0u64
+        }
+    }
+    dv_bb_push_bits(mut out, DV_EOB_CODE.to_u64(), DV_EOB_LEN.to_u64())
+    out
+}
+
+priv fn dv_pair_bits(book: DvEncBook, run: u64, amp: i32) -> u64 {
+    if run <= 14u64 && amp <= 22i32 {
+        let l = book.len[run * 24u64 + amp.to_u64()]
+        if l > 0u8 { return l.to_u64() + 1u64 }
+    }
+    let rb: u64 = if run == 0u64 {
+        0u64
+    } else {
+        let r0 = run - 1u64
+        if r0 <= 1u64 { 11u64 } else if r0 <= 5u64 { 12u64 } else { 13u64 }
+    }
+    let ab: u64 = if amp <= 22i32 {
+        book.len[amp.to_u64()].to_u64() + 1u64
+    } else {
+        16u64
+    }
+    rb + ab
+}
+
+priv fn dv_emit_pair(book: DvEncBook, mut out: DvBitBuf, run: u64, amp: i32, neg: bool) {
+    if run <= 14u64 && amp <= 22i32 {
+        let idx = run * 24u64 + amp.to_u64()
+        let l = book.len[idx]
+        if l > 0u8 {
+            dv_bb_push_bits(mut out, book.code[idx].to_u64(), l.to_u64())
+            dv_bb_push_bits(mut out, if neg { 1u64 } else { 0u64 }, 1u64)
+            return
+        }
+    }
+    if run > 0u64 {
+        let r0 = run - 1u64
+        if r0 <= 5u64 {
+            let idx = r0 * 24u64
+            dv_bb_push_bits(mut out, book.code[idx].to_u64(), book.len[idx].to_u64())
+        } else {
+            dv_bb_push_bits(mut out, (0x7Eu64 << 6u64) | (r0 & 0x3Fu64), 13u64)
+        }
+    }
+    if amp <= 22i32 {
+        let idx = amp.to_u64()
+        dv_bb_push_bits(mut out, book.code[idx].to_u64(), book.len[idx].to_u64())
+        dv_bb_push_bits(mut out, if neg { 1u64 } else { 0u64 }, 1u64)
+    } else {
+        dv_bb_push_bits(mut out, (0x7Fu64 << 8u64) | (amp.to_u64() & 0xFFu64), 15u64)
+        dv_bb_push_bits(mut out, if neg { 1u64 } else { 0u64 }, 1u64)
+    }
+}
+
+priv fn dv_gather_mb(
+    is_50: bool,
+    is_420: bool,
+    sb_i: u64,
+    j: u64,
+    k: u64,
+    y_p: [u8],
+    y_st: u64,
+    u_p: [u8],
+    u_st: u64,
+    v_p: [u8],
+    v_st: u64
+) -> [[f64; 64]; 6] {
+    let blks: [[f64; 64]; 6] = [[0.0; 64]; 6]
+    if is_50 {
+        let cr = dv_mb_snake_9x3(k)
+        let y0 = (sb_i * 3u64 + cr.1) * 8u64
+        let x0 = (j * 9u64 + cr.0) * 16u64
+        let cx0 = x0 / 2u64
+        for yy in 0u64..8u64 {
+            for xx in 0u64..8u64 {
+                blks[0][yy * 8u64 + xx] = y_p[(y0 + yy) * y_st + x0 + xx].to_f64() - 128.0
+                blks[1][yy * 8u64 + xx] = y_p[(y0 + yy) * y_st + x0 + 8u64 + xx].to_f64() - 128.0
+                blks[2][yy * 8u64 + xx] = v_p[(y0 + yy) * v_st + cx0 + xx].to_f64() - 128.0
+                blks[3][yy * 8u64 + xx] = u_p[(y0 + yy) * u_st + cx0 + xx].to_f64() - 128.0
+            }
+        }
+    } else if is_420 {
+        let cr = dv_mb_snake_9x3(k)
+        let y0 = (sb_i * 3u64 + cr.1) * 16u64
+        let x0 = (j * 9u64 + cr.0) * 16u64
+        let cx0 = x0 / 2u64
+        let cy0 = y0 / 2u64
+        for yy in 0u64..8u64 {
+            for xx in 0u64..8u64 {
+                blks[0][yy * 8u64 + xx] = y_p[(y0 + yy) * y_st + x0 + xx].to_f64() - 128.0
+                blks[1][yy * 8u64 + xx] = y_p[(y0 + yy) * y_st + x0 + 8u64 + xx].to_f64() - 128.0
+                blks[2][yy * 8u64 + xx] = y_p[(y0 + 8u64 + yy) * y_st + x0 + xx].to_f64() - 128.0
+                blks[3][yy * 8u64 + xx] = y_p[(y0 + 8u64 + yy) * y_st + x0 + 8u64 + xx].to_f64() - 128.0
+                blks[4][yy * 8u64 + xx] = v_p[(cy0 + yy) * v_st + cx0 + xx].to_f64() - 128.0
+                blks[5][yy * 8u64 + xx] = u_p[(cy0 + yy) * u_st + cx0 + xx].to_f64() - 128.0
+            }
+        }
+    } else if j == 4u64 && k >= 24u64 {
+        let mr = (k - 24u64) * 2u64
+        let y0 = (sb_i * 6u64 + mr) * 8u64
+        let x0: u64 = 704u64
+        let cx0: u64 = 176u64
+        for yy in 0u64..8u64 {
+            for xx in 0u64..8u64 {
+                blks[0][yy * 8u64 + xx] = y_p[(y0 + yy) * y_st + x0 + xx].to_f64() - 128.0
+                blks[1][yy * 8u64 + xx] = y_p[(y0 + yy) * y_st + x0 + 8u64 + xx].to_f64() - 128.0
+                blks[2][yy * 8u64 + xx] = y_p[(y0 + 8u64 + yy) * y_st + x0 + xx].to_f64() - 128.0
+                blks[3][yy * 8u64 + xx] = y_p[(y0 + 8u64 + yy) * y_st + x0 + 8u64 + xx].to_f64() - 128.0
+            }
+            for xx in 0u64..4u64 {
+                blks[4][yy * 8u64 + xx] = v_p[(y0 + yy) * v_st + cx0 + xx].to_f64() - 128.0
+                blks[4][yy * 8u64 + 4u64 + xx] = v_p[(y0 + 8u64 + yy) * v_st + cx0 + xx].to_f64() - 128.0
+                blks[5][yy * 8u64 + xx] = u_p[(y0 + yy) * u_st + cx0 + xx].to_f64() - 128.0
+                blks[5][yy * 8u64 + 4u64 + xx] = u_p[(y0 + 8u64 + yy) * u_st + cx0 + xx].to_f64() - 128.0
+            }
+        }
+    } else {
+        let cr = dv_mb_411(j, k)
+        let base_c = if j == 4u64 { 18u64 } else { (j / 2u64) * 9u64 + (j & 1u64) * 4u64 }
+        let y0 = (sb_i * 6u64 + cr.1) * 8u64
+        let x0 = (base_c + cr.0) * 32u64
+        let cx0 = (base_c + cr.0) * 8u64
+        for yy in 0u64..8u64 {
+            for xx in 0u64..8u64 {
+                blks[0][yy * 8u64 + xx] = y_p[(y0 + yy) * y_st + x0 + xx].to_f64() - 128.0
+                blks[1][yy * 8u64 + xx] = y_p[(y0 + yy) * y_st + x0 + 8u64 + xx].to_f64() - 128.0
+                blks[2][yy * 8u64 + xx] = y_p[(y0 + yy) * y_st + x0 + 16u64 + xx].to_f64() - 128.0
+                blks[3][yy * 8u64 + xx] = y_p[(y0 + yy) * y_st + x0 + 24u64 + xx].to_f64() - 128.0
+                blks[4][yy * 8u64 + xx] = v_p[(y0 + yy) * v_st + cx0 + xx].to_f64() - 128.0
+                blks[5][yy * 8u64 + xx] = u_p[(y0 + yy) * u_st + cx0 + xx].to_f64() - 128.0
+            }
+        }
+    }
+    blks
+}
+
+// ---------------------------------------------------------------------------
+// 8-8 and 2-4-8 DCT-II / IDCT-II via `media.dsp`
+// ---------------------------------------------------------------------------
+
+priv fn dv_idct_block(blk: [f64; 64], m248: bool) -> [f64; 64] {
+    let tmp: [f64; 64] = [0.0; 64]
+    for r in 0u64..8u64 {
+        let b = r * 8u64
+        let row = media.dsp.idct2_8([
+            blk[b], blk[b + 1u64], blk[b + 2u64], blk[b + 3u64]
+            blk[b + 4u64], blk[b + 5u64], blk[b + 6u64], blk[b + 7u64]
+        ])
+        for c in 0u64..8u64 { tmp[b + c] = row[c] }
+    }
+    let out: [f64; 64] = [0.0; 64]
+    if !m248 {
+        for c in 0u64..8u64 {
+            let col = media.dsp.idct2_8([
+                tmp[c], tmp[8u64 + c], tmp[16u64 + c], tmp[24u64 + c]
+                tmp[32u64 + c], tmp[40u64 + c], tmp[48u64 + c], tmp[56u64 + c]
+            ])
+            for r in 0u64..8u64 { out[r * 8u64 + c] = col[r] }
+        }
+    } else {
+        for c in 0u64..8u64 {
+            let ev = media.dsp.idct2_4([
+                tmp[c] + tmp[32u64 + c], tmp[8u64 + c] + tmp[40u64 + c]
+                tmp[16u64 + c] + tmp[48u64 + c], tmp[24u64 + c] + tmp[56u64 + c]
+            ])
+            let od = media.dsp.idct2_4([
+                tmp[c] - tmp[32u64 + c], tmp[8u64 + c] - tmp[40u64 + c]
+                tmp[16u64 + c] - tmp[48u64 + c], tmp[24u64 + c] - tmp[56u64 + c]
+            ])
+            for z in 0u64..4u64 {
+                out[(z * 2u64) * 8u64 + c] = ev[z] * DV_INV_SQRT2
+                out[(z * 2u64 + 1u64) * 8u64 + c] = od[z] * DV_INV_SQRT2
+            }
+        }
+    }
+    out
+}
+
+priv fn dv_fdct_block(px: [f64; 64], m248: bool) -> [f64; 64] {
+    let tmp: [f64; 64] = [0.0; 64]
+    for r in 0u64..8u64 {
+        let b = r * 8u64
+        let row = media.dsp.dct2_8([
+            px[b], px[b + 1u64], px[b + 2u64], px[b + 3u64]
+            px[b + 4u64], px[b + 5u64], px[b + 6u64], px[b + 7u64]
+        ])
+        for c in 0u64..8u64 { tmp[b + c] = row[c] }
+    }
+    let out: [f64; 64] = [0.0; 64]
+    if !m248 {
+        for c in 0u64..8u64 {
+            let col = media.dsp.dct2_8([
+                tmp[c], tmp[8u64 + c], tmp[16u64 + c], tmp[24u64 + c]
+                tmp[32u64 + c], tmp[40u64 + c], tmp[48u64 + c], tmp[56u64 + c]
+            ])
+            for r in 0u64..8u64 { out[r * 8u64 + c] = col[r] }
+        }
+    } else {
+        for c in 0u64..8u64 {
+            let sum_c = media.dsp.dct2_4([
+                tmp[c] + tmp[8u64 + c], tmp[16u64 + c] + tmp[24u64 + c]
+                tmp[32u64 + c] + tmp[40u64 + c], tmp[48u64 + c] + tmp[56u64 + c]
+            ])
+            let dif_c = media.dsp.dct2_4([
+                tmp[c] - tmp[8u64 + c], tmp[16u64 + c] - tmp[24u64 + c]
+                tmp[32u64 + c] - tmp[40u64 + c], tmp[48u64 + c] - tmp[56u64 + c]
+            ])
+            for u in 0u64..4u64 {
+                out[u * 8u64 + c] = sum_c[u] * DV_INV_SQRT2
+                out[(u + 4u64) * 8u64 + c] = dif_c[u] * DV_INV_SQRT2
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Superblock geometry, VLC LUTs, and helpers
+// ---------------------------------------------------------------------------
+
+priv fn dv_blk_offset(is_50: bool, bi: u64) -> u64 {
+    if is_50 {
+        match bi {
+            0u64 => 1u64
+            1u64 => 29u64
+            2u64 => 57u64
+            _ => 67u64
+        }
+    } else {
+        match bi {
+            0u64 => 1u64
+            1u64 => 15u64
+            2u64 => 29u64
+            3u64 => 43u64
+            4u64 => 57u64
+            _ => 67u64
+        }
+    }
+}
+
+priv fn dv_blk_ac_bits(is_50: bool, bi: u64) -> u64 {
+    if is_50 {
+        if bi < 2u64 { 100u64 } else { 68u64 }
+    } else {
+        if bi < 4u64 { 100u64 } else { 68u64 }
+    }
+}
+
+priv fn dv_mb_snake_9x3(k: u64) -> (u64, u64) {
+    let col = k / 3u64
+    let rem = k - col * 3u64
+    let row = if (col & 1u64) == 0u64 { rem } else { 2u64 - rem }
+    (col, row)
+}
+
+priv fn dv_mb_411(j: u64, k: u64) -> (u64, u64) {
+    if j == 1u64 || j == 3u64 {
+        if k < 3u64 {
+            (0u64, 3u64 + k)
+        } else {
+            let kk = k - 3u64
+            let col = 1u64 + kk / 6u64
+            let rem = kk % 6u64
+            let row = if (col & 1u64) == 1u64 { 5u64 - rem } else { rem }
+            (col, row)
+        }
+    } else if k < 24u64 {
+        let col = k / 6u64
+        let rem = k % 6u64
+        let row = if (col & 1u64) == 0u64 { rem } else { 5u64 - rem }
+        (col, row)
+    } else {
+        (4u64, k - 24u64)
+    }
+}
+
+priv fn dv_build_vlc_lut() -> Vec<u32> {
+    // Entry encoding: bits 0..4 = len, bits 5..6 = tag (0=normal, 1=EOB, 2=run esc, 3=amp esc),
+    // bits 8..15 = run, bits 16..23 = amp.
+    let lut: Vec<u32> = Vec.with_capacity(4096u64)
+    for _ in 0u64..4096u64 { lut.push(0u32) }
+    for i in 0u64..DV_VLC_COUNT {
+        let c = DV_VLC_CODE[i].to_u64()
+        let l = DV_VLC_LEN[i].to_u64()
+        let r = DV_VLC_RUN[i]
+        let a = DV_VLC_AMP[i]
+        let packed: u32 = if r < 0i8 {
+            l.to_u32() | (1u32 << 5u32)
+        } else {
+            l.to_u32() | ((r.to_u8().to_u32()) << 8u32) | ((a.to_u8().to_u32()) << 16u32)
+        }
+        let sh = 12u64 - l
+        let base = c << sh
+        let fill = 1u64 << sh
+        for k in 0u64..fill { lut[base + k] = packed }
+    }
+    // 1111110 -> (R, 0) escape (7 + 6 bits).
+    let base_r: u64 = 0x7Eu64 << 5u64
+    for k in 0u64..32u64 { lut[base_r + k] = 7u32 | (2u32 << 5u32) }
+    // 1111111 -> (0, A) s escape (7 + 8 + 1 bits).
+    let base_a: u64 = 0x7Fu64 << 5u64
+    for k in 0u64..32u64 { lut[base_a + k] = 7u32 | (3u32 << 5u32) }
+    lut
+}
+
+priv fn dv_build_enc_book() -> DvEncBook {
+    let sz: u64 = 15u64 * 24u64
+    let code: Vec<u16> = Vec.with_capacity(sz)
+    let len: Vec<u8> = Vec.with_capacity(sz)
+    for _ in 0u64..sz {
+        code.push(0u16)
+        len.push(0u8)
+    }
+    for i in 0u64..DV_VLC_COUNT {
+        let r = DV_VLC_RUN[i]
+        let a = DV_VLC_AMP[i]
+        if r >= 0i8 && a >= 0i8 && r <= 14i8 && a <= 22i8 {
+            let idx = r.to_u64() * 24u64 + a.to_u64()
+            code[idx] = DV_VLC_CODE[i]
+            len[idx] = DV_VLC_LEN[i]
+        }
+    }
+    DvEncBook { code: move code, len: move len }
+}
+
+priv fn dv_clip_u8(x: f64) -> u8 {
+    let v = std.f64.floor(x + 128.5)
+    if v < 0.0 { 0u8 } else if v > 255.0 { 255u8 } else { v.to_u8() }
+}
+
+priv fn dv_check_plane(
+    planes: [Vec<u8>],
+    strides: [u64],
+    idx: u64,
+    row_bytes: u64,
+    rows: u64
+) fails { media.core.Error } {
+    if idx >= planes.len() || idx >= strides.len() { fail .InvalidArgument }
+    let st = strides[idx]
+    if st < row_bytes { fail .InvalidArgument }
+    if rows > 1u64 && st > std.u64.MAX / (rows - 1u64) { fail .InvalidArgument }
+    let last_off = (rows - 1u64) * st
+    if last_off > std.u64.MAX - row_bytes || last_off + row_bytes > planes[idx].len() {
+        fail .InvalidArgument
+    }
+}
+
+priv fn dv_add_checked(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b { fail .LimitExceeded }
+    a + b
+}
+
+priv fn dv_zero_vec_u8(len: u64) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(len)
+    w.resize(len, 0u8)
+    std.bytes.Writer.into_vec(move w)
+}
+
+priv fn dv_clone_limits(limits: media.core.Limits) -> media.core.Limits {
+    media.core.Limits {
+        max_width: limits.max_width
+        max_height: limits.max_height
+        max_pixels: limits.max_pixels
+        max_channels: limits.max_channels
+        max_sample_rate: limits.max_sample_rate
+        max_streams: limits.max_streams
+        max_chapters: limits.max_chapters
+        max_attachments: limits.max_attachments
+        max_packet_bytes: limits.max_packet_bytes
+        max_frame_bytes: limits.max_frame_bytes
+        max_extradata_bytes: limits.max_extradata_bytes
+        max_side_data_bytes: limits.max_side_data_bytes
+        max_probe_bytes: limits.max_probe_bytes
+        max_depth: limits.max_depth
+        max_output_bytes: limits.max_output_bytes
+        max_index_entries: limits.max_index_entries
+        max_attachment_bytes: limits.max_attachment_bytes
+        max_interleave_bytes: limits.max_interleave_bytes
+        max_interleave_packets: limits.max_interleave_packets
+        max_side_data_items: limits.max_side_data_items
+        max_tags: limits.max_tags
+    }
+}
+
+priv fn dv_measure_side_data(
+    items: [media.core.SideData],
+    limits: media.core.Limits
+) -> u64 fails { media.core.Error } {
+    if items.len() > limits.max_side_data_items { fail .LimitExceeded }
+    let total: u64 = 0u64
+    for i in 0u64..items.len() {
+        let item_len = dv_add_checked(items[i].data.len(), items[i].tag.len())?
+        total = dv_add_checked(total, item_len)?
+    }
+    media.core.check_byte_limit(total, limits.max_side_data_bytes)?
+    total
+}
+
+priv fn dv_copy_side_data(items: [media.core.SideData]) -> Vec<media.core.SideData> {
+    let out: Vec<media.core.SideData> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        out.push(media.core.SideData {
+            kind: items[i].kind
+            tag: items[i].tag.clone()
+            data: items[i].data.clone()
+        })
+    }
+    out
+}

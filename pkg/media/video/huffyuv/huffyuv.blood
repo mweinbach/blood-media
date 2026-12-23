@@ -1,0 +1,1520 @@
+/// HuffYUV (v2.x) and basic FFVHuff bit-exact lossless video decoder and encoder.
+///
+/// Implements Ben Rudiak-Gould's HuffYUV v2.x bitstream (`HFYU`) and static-table FFVHuff
+/// (`FFVH`): 8-bit `Yuv422p`, `Yuv420p` (FFVHuff `bpp = 12`), and bottom-up `Rgb24`/`Bgr24`
+/// (24-bit) and `Bgra`/`Rgba` (32-bit); `Left`, `Plane` (gradient), and `Median` (YUV) spatial
+/// predictors; optional green-channel RGB decorrelation (`B - G`, `G`, `R - G`); RLE-coded
+/// 256-entry Huffman length tables with longest-codeword-first canonical assignment packed
+/// MSB-first in 32-bit little-endian words; zero-trust `Limits` and Kraft validation prior to
+/// allocation; and full `SideData` preservation.
+///
+/// Classic v1.x streams without extradata (non-canonical hardcoded tables), adaptive per-frame
+/// FFVHuff tables (`context = 1`), extended FFVHuff planar/high-bit-depth formats (`bpp = 112`),
+/// and interlaced heights (`height > 288`) with multi-row predictors return `Error.Unsupported`.
+namespace media.video
+
+priv const HYUV_MAX_HUFF_BITS: u8 = 31u8
+priv const HYUV_ENC_MAX_HUFF_BITS: u8 = 24u8
+priv const HYUV_FAST_BITS: u8 = 10u8
+priv const HYUV_FLAG_DECORRELATE: u8 = 0x40u8
+priv const HYUV_FLAG_ADAPTIVE_CTX: u8 = 0x40u8
+priv const HYUV_INTERLACE_HEIGHT: u32 = 288u32
+
+// Default RLE-coded 256-entry symmetric Huffman code-length table compatible with standard
+// HuffYUV v2.x / FFmpeg `HFYU` decoders (every symbol 0..=255 has a positive length in 2..=15
+// with exact Kraft sum 2^32).
+priv const HYUV_DEFAULT_RLE_TABLE: [u8; 34] = [
+    0x42u8, 0x24u8, 0x25u8, 0x46u8, 0x47u8, 0x88u8, 0xA9u8, 0xEAu8
+    0x0Bu8, 0x09u8, 0x0Cu8, 0x0Du8, 0x0Du8, 0x13u8, 0x0Eu8, 0x1Cu8
+    0x0Fu8, 0x48u8, 0x0Eu8, 0x1Au8, 0x0Du8, 0x14u8, 0x0Cu8, 0x0Du8
+    0x0Bu8, 0x09u8, 0xEAu8, 0xA9u8, 0x68u8, 0x67u8, 0x46u8, 0x25u8
+    0x24u8, 0x23u8
+]
+
+/// HuffYUV spatial prediction mode.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HuffYuvPrediction {
+    /// `0`: predict each sample from the previous sample (wrapping across rows).
+    Left
+    /// `1`: gradient / plane predictor `(L + T - TL) mod 256` (first row uses `Left`).
+    Plane
+    /// `2`: median predictor `median(L, T, (L + T - TL) mod 256)` (YUV only; first row and
+    /// leading pixels of the second row use `Left`).
+    Median
+}
+
+/// Converts a raw HuffYUV predictor code (`0..=2`, with decorrelation bit stripped) to
+/// [`HuffYuvPrediction`].
+pub fn HuffYuvPrediction.from_code(code: u8) -> HuffYuvPrediction fails { media.core.Error } {
+    match code {
+        0u8 => .Left
+        1u8 => .Plane
+        2u8 => .Median
+        _ => fail .Unsupported
+    }
+}
+
+/// Converts `pred` to its base wire code (`0..=2`).
+pub fn HuffYuvPrediction.to_code(pred: HuffYuvPrediction) -> u8 {
+    match pred {
+        .Left => 0u8
+        .Plane => 1u8
+        .Median => 2u8
+    }
+}
+
+/// Coded color space signaled in the HuffYUV v2.x / basic FFVHuff header.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HuffYuvColorSpace {
+    /// 8-bit YUV 4:2:2 (`bpp = 16`, standard HuffYUV & FFVHuff).
+    Yuv422
+    /// 8-bit YUV 4:2:0 (`bpp = 12`, FFVHuff static-table basic mode).
+    Yuv420
+    /// 8-bit RGB (`bpp = 24`, stored bottom-up in BGR order).
+    Rgb
+    /// 8-bit RGBA (`bpp = 32`, stored bottom-up in BGRA order).
+    Rgba
+}
+
+/// Preferred output channel layout when decoding 24-bit `Rgb` or 32-bit `Rgba` streams.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HuffYuvRgbLayout {
+    /// Default layout matching FFmpeg: `Rgb24` for 24-bit and `Bgra` for 32-bit.
+    Canonical
+    /// Native RGB order: `Rgb24` for 24-bit and `Rgba` for 32-bit.
+    Rgb
+    /// Native BGR order: `Bgr24` for 24-bit and `Bgra` for 32-bit.
+    Bgr
+}
+
+/// Parsed 4-byte HuffYUV v2.x / FFVHuff extradata header.
+@derive(Copy, Eq, Show)
+pub struct HuffYuvHeader {
+    /// Spatial prediction method (`Left`, `Plane`, or `Median`).
+    pub prediction: HuffYuvPrediction
+    /// `true` when RGB channels are stored as decorrelated `(G, B - G, R - G)`.
+    pub decorrelate: bool
+    /// Effective coded bits per pixel (`12`, `16`, `24`, or `32`).
+    pub bits_per_pixel: u8
+    /// Decoded coded color space (`Yuv422`, `Yuv420`, `Rgb`, or `Rgba`).
+    pub color_space: HuffYuvColorSpace
+    /// Raw method byte (`extradata[0]`).
+    pub raw_method: u8
+    /// Raw flags byte (`extradata[2]`).
+    pub flags: u8
+}
+
+/// Options for opening a [`HuffYuvDecoder`].
+@derive(Eq, Show)
+pub struct HuffYuvDecodeOptions {
+    /// Frame width in pixels.
+    pub width: u32
+    /// Frame height in pixels.
+    pub height: u32
+    /// Container `bits_per_coded_sample` (`0`, `12`, `16`, `24`, or `32`; overridden by
+    /// non-zero `extradata[1]`).
+    pub bits_per_coded_sample: u8 = 0u8
+    /// Container extradata (`4`-byte header + 3 RLE-coded 256-entry Huffman length tables).
+    pub extradata: Vec<u8>
+    /// Output RGB/RGBA pixel layout (`Canonical` gives `Rgb24` / `Bgra`).
+    pub rgb_layout: HuffYuvRgbLayout = .Canonical
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Options for opening a [`HuffYuvEncoder`].
+@derive(Eq, Show)
+pub struct HuffYuvEncodeOptions {
+    /// Frame width in pixels.
+    pub width: u32
+    /// Frame height in pixels.
+    pub height: u32
+    /// Input `PixelFormat` (`Yuv422p`, `Yuv420p`, `Rgb24`, `Bgr24`, `Rgba`, or `Bgra`).
+    pub format: media.core.PixelFormat
+    /// Spatial prediction method (`Left`, `Plane`, or `Median` for YUV; `Left` or `Plane` for RGB).
+    pub prediction: HuffYuvPrediction = .Left
+    /// Enables green-channel decorrelation for RGB/RGBA formats (default `true`).
+    pub decorrelate: bool = true
+    /// Optional custom 256-entry Huffman code-length tables (if `use_custom_tables` is `true`,
+    /// each table must contain lengths in `1..=24` with exact Kraft sum `2^32`).
+    pub use_custom_tables: bool = false
+    pub custom_lengths_0: [u8; 256] = [8u8; 256]
+    pub custom_lengths_1: [u8; 256] = [8u8; 256]
+    pub custom_lengths_2: [u8; 256] = [8u8; 256]
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+priv struct HyuvHuffDec {
+    priv fast_sym: Vec<u8>
+    priv fast_len: Vec<u8>
+    priv first_code: [u64; 32]
+    priv first_idx: [u16; 32]
+    priv counts: [u16; 32]
+    priv sorted_syms: Vec<u8>
+    priv min_len: u8
+    priv max_len: u8
+}
+
+priv struct HyuvHuffEnc {
+    priv codes: [u32; 256]
+    priv lens: [u8; 256]
+}
+
+/// Stateless HuffYUV v2.x / basic FFVHuff decoder.
+pub struct HuffYuvDecoder {
+    priv width: u32
+    priv height: u32
+    priv header: HuffYuvHeader
+    priv rgb_layout: HuffYuvRgbLayout
+    priv table_0: HyuvHuffDec
+    priv table_1: HyuvHuffDec
+    priv table_2: HyuvHuffDec
+    priv limits: media.core.Limits
+}
+
+/// Stateless HuffYUV v2.x / basic FFVHuff encoder.
+pub struct HuffYuvEncoder {
+    priv width: u32
+    priv height: u32
+    priv format: media.core.PixelFormat
+    priv color_space: HuffYuvColorSpace
+    priv prediction: HuffYuvPrediction
+    priv decorrelate: bool
+    priv enc_0: HyuvHuffEnc
+    priv enc_1: HyuvHuffEnc
+    priv enc_2: HyuvHuffEnc
+    priv extradata_bytes: Vec<u8>
+    priv limits: media.core.Limits
+}
+
+/// Returns the default 256-entry HuffYUV v2.x Huffman code-length table.
+pub fn huffyuv_default_lengths() -> [u8; 256] {
+    let out: [u8; 256] = [8u8; 256]
+    let pos: u64 = 0u64
+    let dst: u64 = 0u64
+    while dst < 256u64 && pos < 34u64 {
+        let b = HYUV_DEFAULT_RLE_TABLE[pos]
+        pos += 1u64
+        let val = b & 31u8
+        let run = (b >> 5u8).to_u64()
+        if run == 0u64 {
+            run = HYUV_DEFAULT_RLE_TABLE[pos].to_u64()
+            pos += 1u64
+        }
+        for _ in 0u64..run {
+            if dst < 256u64 {
+                out[dst] = val
+                dst += 1u64
+            }
+        }
+    }
+    out
+}
+
+/// Builds a canonical length-limited (1..=24 bits) 256-entry HuffYUV Huffman length table from
+/// symbol frequencies, assigning every symbol `0..=255` at least weight `1` so any byte value
+/// can be encoded.
+pub fn huffyuv_build_lengths(counts: [u64; 256]) -> [u8; 256] {
+    let freqs: Vec<u64> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 {
+        let c = counts[i]
+        freqs.push(if c == 0u64 { 1u64 } else { c })
+    }
+    hyuv_compute_lengths(freqs, HYUV_ENC_MAX_HUFF_BITS)
+}
+
+/// Parses and validates a HuffYUV v2.x / basic FFVHuff extradata header without building tables.
+pub fn huffyuv_parse_header(
+    extradata: [u8],
+    bits_per_coded_sample: u8,
+    limits: media.core.Limits
+) -> HuffYuvHeader fails { media.core.Error } {
+    media.core.check_byte_limit(extradata.len(), limits.max_extradata_bytes)?
+    if extradata.is_empty() {
+        fail .Unsupported
+    }
+    if extradata.len() < 4u64 {
+        fail .Truncated
+    }
+    if (bits_per_coded_sample & 0x07u8) != 0u8 {
+        fail .Unsupported
+    }
+    let raw_method = extradata[0]
+    let bpp_override = extradata[1]
+    let flags = extradata[2]
+    let reserved = extradata[3]
+    if (flags & HYUV_FLAG_ADAPTIVE_CTX) != 0u8 || reserved != 0u8 {
+        fail .Unsupported
+    }
+    if (flags & 0x9Fu8) != 0u8 {
+        fail .Unsupported
+    }
+    let decorrelate = (raw_method & HYUV_FLAG_DECORRELATE) != 0u8
+    let base_method = raw_method & 0x3Fu8
+    if (raw_method & 0x80u8) != 0u8 {
+        fail .Unsupported
+    }
+    let prediction = HuffYuvPrediction.from_code(base_method)?
+    let bpp = if bpp_override != 0u8 { bpp_override } else { bits_per_coded_sample }
+    let color_space: HuffYuvColorSpace = match bpp {
+        12u8 => .Yuv420
+        16u8 => .Yuv422
+        24u8 => .Rgb
+        32u8 => .Rgba
+        _ => fail .Unsupported
+    }
+    match color_space {
+        .Yuv422 | .Yuv420 => {
+            if decorrelate {
+                fail .Malformed
+            }
+        }
+        .Rgb | .Rgba => {
+            if prediction is .Median {
+                fail .Unsupported
+            }
+        }
+    }
+    HuffYuvHeader {
+        prediction
+        decorrelate
+        bits_per_pixel: bpp
+        color_space
+        raw_method
+        flags
+    }
+}
+
+/// Returns the `PixelFormat` produced for `color_space` and `layout`.
+pub fn HuffYuvColorSpace.pixel_format(
+    color_space: HuffYuvColorSpace,
+    layout: HuffYuvRgbLayout
+) -> media.core.PixelFormat {
+    match color_space {
+        .Yuv422 => .Yuv422p
+        .Yuv420 => .Yuv420p
+        .Rgb => match layout {
+            .Canonical | .Rgb => .Rgb24
+            .Bgr => .Bgr24
+        }
+        .Rgba => match layout {
+            .Canonical | .Bgr => .Bgra
+            .Rgb => .Rgba
+        }
+    }
+}
+
+/// Opens a [`HuffYuvDecoder`], validating dimensions, extradata header, and all three Huffman
+/// code-length tables (including exact Kraft equality) before returning.
+pub fn HuffYuvDecoder.new(options: HuffYuvDecodeOptions) -> HuffYuvDecoder fails { media.core.Error } {
+    let _ = options.limits.check_dimensions(options.width, options.height)?
+    let header = huffyuv_parse_header(options.extradata, options.bits_per_coded_sample, options.limits)?
+    hyuv_check_alignment(header.color_space, options.width, options.height)?
+    if options.height > HYUV_INTERLACE_HEIGHT && !(header.prediction is .Left) {
+        fail .Unsupported
+    }
+    let off: u64 = 4u64
+    let l0 = hyuv_decode_rle_table(options.extradata, mut off)?
+    let l1 = hyuv_decode_rle_table(options.extradata, mut off)?
+    let l2 = hyuv_decode_rle_table(options.extradata, mut off)?
+    let t0 = hyuv_build_dec_table(l0)?
+    let t1 = hyuv_build_dec_table(l1)?
+    let t2 = hyuv_build_dec_table(l2)?
+    HuffYuvDecoder {
+        width: options.width
+        height: options.height
+        header
+        rgb_layout: options.rgb_layout
+        table_0: move t0
+        table_1: move t1
+        table_2: move t2
+        limits: hyuv_clone_limits(options.limits)
+    }
+}
+
+/// Returns the parsed [`HuffYuvHeader`] for `decoder`.
+pub fn HuffYuvDecoder.header(decoder: HuffYuvDecoder) -> HuffYuvHeader {
+    decoder.header
+}
+
+/// Decodes a single raw HuffYUV/FFVHuff frame byte slice into a `VideoFrame`.
+pub fn HuffYuvDecoder.decode_bytes(
+    decoder: HuffYuvDecoder,
+    data: [u8]
+) -> media.core.VideoFrame fails { media.core.Error } {
+    hyuv_decode_frame(decoder, data, media.core.Timestamp {}, [], 0u64)?
+}
+
+/// Decodes a single HuffYUV/FFVHuff `Packet` into a `VideoFrame`, preserving `timing` and
+/// `SideData` (bounded cumulatively by `max_side_data_items` and `max_side_data_bytes` including
+/// `tag.len()`).
+pub fn HuffYuvDecoder.decode(
+    decoder: HuffYuvDecoder,
+    packet: media.core.Packet
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let sd_bytes = hyuv_measure_side_data(packet.side_data, decoder.limits)?
+    hyuv_decode_frame(decoder, packet.data, packet.timing, packet.side_data, sd_bytes)?
+}
+
+/// Opens a [`HuffYuvEncoder`] and builds its container extradata.
+pub fn HuffYuvEncoder.new(options: HuffYuvEncodeOptions) -> HuffYuvEncoder fails { media.core.Error } {
+    let _ = options.limits.check_dimensions(options.width, options.height)?
+    let color_space: HuffYuvColorSpace = match options.format {
+        .Yuv422p => .Yuv422
+        .Yuv420p => .Yuv420
+        .Rgb24 | .Bgr24 => .Rgb
+        .Rgba | .Bgra => .Rgba
+        _ => fail .Unsupported
+    }
+    hyuv_check_alignment(color_space, options.width, options.height)?
+    if options.height > HYUV_INTERLACE_HEIGHT && !(options.prediction is .Left) {
+        fail .Unsupported
+    }
+    let frame_bytes = hyuv_frame_bytes_checked(color_space, options.width.to_u64(), options.height.to_u64())?
+    media.core.check_byte_limit(frame_bytes, options.limits.max_frame_bytes)?
+    let enc_min_out = hyuv_add_checked(hyuv_mul_checked(frame_bytes, 2u64)?, 4u64)?
+    media.core.check_byte_limit(enc_min_out, options.limits.max_output_bytes)?
+    let is_rgb = color_space is .Rgb | .Rgba
+    if is_rgb && options.prediction is .Median {
+        fail .Unsupported
+    }
+    let decorrelate = if is_rgb { options.decorrelate } else { false }
+    let l0 = if options.use_custom_tables { options.custom_lengths_0 } else { huffyuv_default_lengths() }
+    let l1 = if options.use_custom_tables { options.custom_lengths_1 } else { huffyuv_default_lengths() }
+    let l2 = if options.use_custom_tables { options.custom_lengths_2 } else { huffyuv_default_lengths() }
+    let e0 = hyuv_build_enc_table(l0)?
+    let e1 = hyuv_build_enc_table(l1)?
+    let e2 = hyuv_build_enc_table(l2)?
+
+    let method = options.prediction.to_code() | (if decorrelate { HYUV_FLAG_DECORRELATE } else { 0u8 })
+    let bpp: u8 = match color_space {
+        .Yuv420 => 12u8
+        .Yuv422 => 16u8
+        .Rgb => 24u8
+        .Rgba => 32u8
+    }
+    let ed = std.bytes.Writer.with_capacity(112u64)
+    ed.push_u8(method)
+    ed.push_u8(bpp)
+    ed.push_u8(0x20u8)
+    ed.push_u8(0u8)
+    hyuv_encode_rle_table(l0, mut ed)
+    hyuv_encode_rle_table(l1, mut ed)
+    hyuv_encode_rle_table(l2, mut ed)
+    let extradata_bytes = std.bytes.Writer.into_vec(move ed)
+    media.core.check_byte_limit(extradata_bytes.len(), options.limits.max_extradata_bytes)?
+
+    HuffYuvEncoder {
+        width: options.width
+        height: options.height
+        format: options.format
+        color_space
+        prediction: options.prediction
+        decorrelate
+        enc_0: move e0
+        enc_1: move e1
+        enc_2: move e2
+        extradata_bytes: move extradata_bytes
+        limits: hyuv_clone_limits(options.limits)
+    }
+}
+
+/// Returns the container extradata (`4`-byte header + 3 RLE Huffman tables) for `encoder`.
+pub fn HuffYuvEncoder.extradata(encoder: HuffYuvEncoder) -> Vec<u8> {
+    encoder.extradata_bytes.clone()
+}
+
+/// Encodes a `VideoFrame` into raw HuffYUV/FFVHuff bytes.
+pub fn HuffYuvEncoder.encode_bytes(
+    encoder: HuffYuvEncoder,
+    frame: media.core.VideoFrame
+) -> Vec<u8> fails { media.core.Error } {
+    hyuv_encode_frame(encoder, frame, 0u64)?
+}
+
+/// Encodes a `VideoFrame` into a keyframe `Packet`, preserving `timing` and `SideData`.
+pub fn HuffYuvEncoder.encode(
+    encoder: HuffYuvEncoder,
+    frame: media.core.VideoFrame,
+    stream_index: u32
+) -> media.core.Packet fails { media.core.Error } {
+    let sd_bytes = hyuv_measure_side_data(frame.side_data, encoder.limits)?
+    let data = hyuv_encode_frame(encoder, frame, sd_bytes)?
+    let side_data = hyuv_copy_side_data(frame.side_data)
+    media.core.Packet {
+        stream_index
+        timing: frame.timing
+        keyframe: true
+        data: move data
+        side_data: move side_data
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core decoder
+// ---------------------------------------------------------------------------
+
+priv fn hyuv_decode_frame(
+    decoder: HuffYuvDecoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    side_data_in: [media.core.SideData],
+    sd_bytes: u64
+) -> media.core.VideoFrame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), decoder.limits.max_packet_bytes)?
+    let w = decoder.width.to_u64()
+    let h = decoder.height.to_u64()
+    let out_bytes = hyuv_frame_bytes_checked(decoder.header.color_space, w, h)?
+    media.core.check_byte_limit(out_bytes, decoder.limits.max_frame_bytes)?
+    let scratch_bytes: u64 = if decoder.header.color_space is .Rgb | .Rgba { out_bytes } else { 0u64 }
+    let peak_out = hyuv_add_checked(hyuv_add_checked(out_bytes, scratch_bytes)?, sd_bytes)?
+    media.core.check_byte_limit(peak_out, decoder.limits.max_output_bytes)?
+
+    if data.len() < 4u64 {
+        fail .Truncated
+    }
+    let min_bits = hyuv_min_coded_bits(decoder, w, h)?
+    let full_words_bytes = ((data.len() - 4u64) / 4u64) * 4u64
+    let avail_bits = hyuv_mul_checked(full_words_bytes, 8u64)?
+    if avail_bits < min_bits {
+        fail .Truncated
+    }
+    let side_data = hyuv_copy_side_data(side_data_in)
+
+    let reader = HyuvWordReader { data_off: 4u64, buf: 0u64, bits: 0u32 }
+    let out_fmt = decoder.header.color_space.pixel_format(decoder.rgb_layout)
+    let color: media.core.ColorDescriptor = match decoder.header.color_space {
+        .Rgb | .Rgba => media.core.ColorDescriptor.srgb()
+        .Yuv422 | .Yuv420 => media.core.ColorDescriptor {
+            primaries: .Unspecified
+            transfer: .Unspecified
+            space: .Smpte170M
+            range: .Limited
+            chroma_location: .Left
+        }
+    }
+
+    let planes: Vec<Vec<u8>> = []
+    let strides: Vec<u64> = []
+    match decoder.header.color_space {
+        .Yuv422 => {
+            let cw = w / 2u64
+            let y_plane = hyuv_zero_vec_u8(w * h)
+            let u_plane = hyuv_zero_vec_u8(cw * h)
+            let v_plane = hyuv_zero_vec_u8(cw * h)
+            y_plane[0] = data[0]
+            u_plane[0] = data[1]
+            y_plane[1] = data[2]
+            v_plane[0] = data[3]
+            let pairs = cw * h
+            for i in 1u64..pairs {
+                y_plane[i * 2u64] = hyuv_read_sym(data, mut reader, decoder.table_0)?
+                u_plane[i] = hyuv_read_sym(data, mut reader, decoder.table_1)?
+                y_plane[i * 2u64 + 1u64] = hyuv_read_sym(data, mut reader, decoder.table_0)?
+                v_plane[i] = hyuv_read_sym(data, mut reader, decoder.table_2)?
+            }
+            hyuv_unpredict_plane(mut y_plane, w, h, 2u64, decoder.header.prediction, true)
+            hyuv_unpredict_plane(mut u_plane, cw, h, 1u64, decoder.header.prediction, false)
+            hyuv_unpredict_plane(mut v_plane, cw, h, 1u64, decoder.header.prediction, false)
+            planes.push(move y_plane)
+            planes.push(move u_plane)
+            planes.push(move v_plane)
+            strides.push(w)
+            strides.push(cw)
+            strides.push(cw)
+        }
+        .Yuv420 => {
+            let cw = w / 2u64
+            let ch = h / 2u64
+            let y_plane = hyuv_zero_vec_u8(w * h)
+            let u_plane = hyuv_zero_vec_u8(cw * ch)
+            let v_plane = hyuv_zero_vec_u8(cw * ch)
+            y_plane[0] = data[0]
+            u_plane[0] = data[1]
+            y_plane[1] = data[2]
+            v_plane[0] = data[3]
+            for row in 0u64..h {
+                let y_off = row * w
+                if (row & 1u64) == 0u64 {
+                    let c_off = (row / 2u64) * cw
+                    let start_p: u64 = if row == 0u64 { 1u64 } else { 0u64 }
+                    for px in start_p..cw {
+                        y_plane[y_off + px * 2u64] = hyuv_read_sym(data, mut reader, decoder.table_0)?
+                        u_plane[c_off + px] = hyuv_read_sym(data, mut reader, decoder.table_1)?
+                        y_plane[y_off + px * 2u64 + 1u64] = hyuv_read_sym(data, mut reader, decoder.table_0)?
+                        v_plane[c_off + px] = hyuv_read_sym(data, mut reader, decoder.table_2)?
+                    }
+                } else {
+                    for x in 0u64..w {
+                        y_plane[y_off + x] = hyuv_read_sym(data, mut reader, decoder.table_0)?
+                    }
+                }
+            }
+            hyuv_unpredict_plane(mut y_plane, w, h, 2u64, decoder.header.prediction, true)
+            hyuv_unpredict_plane(mut u_plane, cw, ch, 1u64, decoder.header.prediction, false)
+            hyuv_unpredict_plane(mut v_plane, cw, ch, 1u64, decoder.header.prediction, false)
+            planes.push(move y_plane)
+            planes.push(move u_plane)
+            planes.push(move v_plane)
+            strides.push(w)
+            strides.push(cw)
+            strides.push(cw)
+        }
+        .Rgb | .Rgba => {
+            let has_alpha = decoder.header.color_space is .Rgba
+            let n = w * h
+            let b_buf = hyuv_zero_vec_u8(n)
+            let g_buf = hyuv_zero_vec_u8(n)
+            let r_buf = hyuv_zero_vec_u8(n)
+            let a_buf: Vec<u8> = if has_alpha { hyuv_zero_vec_u8(n) } else { [] }
+            if has_alpha {
+                b_buf[0] = data[0]
+                g_buf[0] = data[1]
+                r_buf[0] = data[2]
+                a_buf[0] = data[3]
+            } else {
+                b_buf[0] = data[1]
+                g_buf[0] = data[2]
+                r_buf[0] = data[3]
+            }
+            let decorr = decoder.header.decorrelate
+            for i in 1u64..n {
+                if decorr {
+                    let gd = hyuv_read_sym(data, mut reader, decoder.table_1)?
+                    let bd = hyuv_read_sym(data, mut reader, decoder.table_0)?
+                    let rd = hyuv_read_sym(data, mut reader, decoder.table_2)?
+                    g_buf[i] = gd
+                    b_buf[i] = hyuv_add_u8(bd, gd)
+                    r_buf[i] = hyuv_add_u8(rd, gd)
+                } else {
+                    b_buf[i] = hyuv_read_sym(data, mut reader, decoder.table_0)?
+                    g_buf[i] = hyuv_read_sym(data, mut reader, decoder.table_1)?
+                    r_buf[i] = hyuv_read_sym(data, mut reader, decoder.table_2)?
+                }
+                if has_alpha {
+                    a_buf[i] = hyuv_read_sym(data, mut reader, decoder.table_2)?
+                }
+            }
+            hyuv_unpredict_plane(mut b_buf, w, h, 1u64, decoder.header.prediction, false)
+            hyuv_unpredict_plane(mut g_buf, w, h, 1u64, decoder.header.prediction, false)
+            hyuv_unpredict_plane(mut r_buf, w, h, 1u64, decoder.header.prediction, false)
+            if has_alpha {
+                hyuv_unpredict_plane(mut a_buf, w, h, 1u64, decoder.header.prediction, false)
+            }
+            let bpp: u64 = if has_alpha { 4u64 } else { 3u64 }
+            let stride = w * bpp
+            let packed = hyuv_zero_vec_u8(stride * h)
+            let is_rgb_order = out_fmt is .Rgb24 | .Rgba
+            for out_row in 0u64..h {
+                // HuffYUV RGB/RGBA frames are stored bottom-up.
+                let src_row = h - 1u64 - out_row
+                let src_base = src_row * w
+                let dst_base = out_row * stride
+                for x in 0u64..w {
+                    let si = src_base + x
+                    let di = dst_base + x * bpp
+                    if is_rgb_order {
+                        packed[di] = r_buf[si]
+                        packed[di + 1u64] = g_buf[si]
+                        packed[di + 2u64] = b_buf[si]
+                    } else {
+                        packed[di] = b_buf[si]
+                        packed[di + 1u64] = g_buf[si]
+                        packed[di + 2u64] = r_buf[si]
+                    }
+                    if has_alpha {
+                        packed[di + 3u64] = a_buf[si]
+                    }
+                }
+            }
+            planes.push(move packed)
+            strides.push(stride)
+        }
+    }
+
+    media.core.VideoFrame {
+        width: decoder.width
+        height: decoder.height
+        format: out_fmt
+        planes: move planes
+        strides: move strides
+        timing
+        keyframe: true
+        picture_type: .Intra
+        color
+        side_data: move side_data
+    }
+}
+
+priv fn hyuv_unpredict_plane(
+    mut plane: [u8],
+    rw: u64,
+    rh: u64,
+    start_x: u64,
+    pred: HuffYuvPrediction,
+    is_luma: bool
+) {
+    let n = rw * rh
+    match pred {
+        .Left => {
+            for i in start_x..n {
+                plane[i] = hyuv_add_u8(plane[i], plane[i - 1u64])
+            }
+        }
+        .Plane => {
+            for x in start_x..rw {
+                plane[x] = hyuv_add_u8(plane[x], plane[x - 1u64])
+            }
+            if rh < 2u64 {
+                return
+            }
+            let left = plane[rw - 1u64]
+            let left_top: u8 = 0u8
+            for row in 1u64..rh {
+                let base = row * rw
+                let prev = base - rw
+                for x in 0u64..rw {
+                    let top = plane[prev + x]
+                    let p = hyuv_sub_u8(hyuv_add_u8(left, top), left_top)
+                    let val = hyuv_add_u8(plane[base + x], p)
+                    plane[base + x] = val
+                    left_top = top
+                    left = val
+                }
+            }
+        }
+        .Median => {
+            for x in start_x..rw {
+                plane[x] = hyuv_add_u8(plane[x], plane[x - 1u64])
+            }
+            if rh < 2u64 {
+                return
+            }
+            // HuffYUV predicts the leading 4 luma / 2 chroma samples of row 1 with `Left`.
+            let lead_want: u64 = if is_luma { 4u64 } else { 2u64 }
+            let lead = if lead_want < rw { lead_want } else { rw }
+            let left = plane[rw - 1u64]
+            let left_top: u8 = 0u8
+            for x in 0u64..lead {
+                let top = plane[x]
+                let val = hyuv_add_u8(plane[rw + x], left)
+                plane[rw + x] = val
+                left_top = top
+                left = val
+            }
+            for x in lead..rw {
+                let top = plane[x]
+                let val = hyuv_add_u8(plane[rw + x], hyuv_median_u8(left, top, left_top))
+                plane[rw + x] = val
+                left_top = top
+                left = val
+            }
+            for row in 2u64..rh {
+                let base = row * rw
+                let prev = base - rw
+                for x in 0u64..rw {
+                    let top = plane[prev + x]
+                    let val = hyuv_add_u8(plane[base + x], hyuv_median_u8(left, top, left_top))
+                    plane[base + x] = val
+                    left_top = top
+                    left = val
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core encoder
+// ---------------------------------------------------------------------------
+
+priv fn hyuv_encode_frame(
+    encoder: HuffYuvEncoder,
+    frame: media.core.VideoFrame,
+    sd_bytes: u64
+) -> Vec<u8> fails { media.core.Error } {
+    if frame.width != encoder.width || frame.height != encoder.height || frame.format != encoder.format {
+        fail .InvalidArgument
+    }
+    let w = encoder.width.to_u64()
+    let h = encoder.height.to_u64()
+    let frame_bytes = hyuv_frame_bytes_checked(encoder.color_space, w, h)?
+    media.core.check_byte_limit(frame_bytes, encoder.limits.max_frame_bytes)?
+    let scratch_bytes = hyuv_mul_checked(frame_bytes, 2u64)?
+    let fixed_out = hyuv_add_checked(scratch_bytes, sd_bytes)?
+    if fixed_out > encoder.limits.max_output_bytes {
+        fail .LimitExceeded
+    }
+    let rem_out = encoder.limits.max_output_bytes - fixed_out
+    let pkt_budget = if encoder.limits.max_packet_bytes < rem_out { encoder.limits.max_packet_bytes } else { rem_out }
+    if pkt_budget < 4u64 {
+        fail .LimitExceeded
+    }
+    let out = std.bytes.Writer.new()
+    let bw = HyuvWordWriter { out: std.bytes.Writer.new(), buf: 0u64, bits: 0u32 }
+
+    match encoder.color_space {
+        .Yuv422 => {
+            let cw = w / 2u64
+            let y_src = hyuv_copy_plane(frame.planes, frame.strides, 0u64, w, h)?
+            let u_src = hyuv_copy_plane(frame.planes, frame.strides, 1u64, cw, h)?
+            let v_src = hyuv_copy_plane(frame.planes, frame.strides, 2u64, cw, h)?
+            out.push_u8(y_src[0])
+            out.push_u8(u_src[0])
+            out.push_u8(y_src[1])
+            out.push_u8(v_src[0])
+            let y_res = hyuv_predict_plane(y_src, w, h, 2u64, encoder.prediction, true)
+            let u_res = hyuv_predict_plane(u_src, cw, h, 1u64, encoder.prediction, false)
+            let v_res = hyuv_predict_plane(v_src, cw, h, 1u64, encoder.prediction, false)
+            let pairs = cw * h
+            for i in 1u64..pairs {
+                hyuv_write_sym(mut bw, encoder.enc_0, y_res[i * 2u64])
+                hyuv_write_sym(mut bw, encoder.enc_1, u_res[i])
+                hyuv_write_sym(mut bw, encoder.enc_0, y_res[i * 2u64 + 1u64])
+                hyuv_write_sym(mut bw, encoder.enc_2, v_res[i])
+                if 4u64 + bw.flushed_bytes() > pkt_budget {
+                    fail .LimitExceeded
+                }
+            }
+        }
+        .Yuv420 => {
+            let cw = w / 2u64
+            let ch = h / 2u64
+            let y_src = hyuv_copy_plane(frame.planes, frame.strides, 0u64, w, h)?
+            let u_src = hyuv_copy_plane(frame.planes, frame.strides, 1u64, cw, ch)?
+            let v_src = hyuv_copy_plane(frame.planes, frame.strides, 2u64, cw, ch)?
+            out.push_u8(y_src[0])
+            out.push_u8(u_src[0])
+            out.push_u8(y_src[1])
+            out.push_u8(v_src[0])
+            let y_res = hyuv_predict_plane(y_src, w, h, 2u64, encoder.prediction, true)
+            let u_res = hyuv_predict_plane(u_src, cw, ch, 1u64, encoder.prediction, false)
+            let v_res = hyuv_predict_plane(v_src, cw, ch, 1u64, encoder.prediction, false)
+            for row in 0u64..h {
+                let y_off = row * w
+                if (row & 1u64) == 0u64 {
+                    let c_off = (row / 2u64) * cw
+                    let start_p: u64 = if row == 0u64 { 1u64 } else { 0u64 }
+                    for px in start_p..cw {
+                        hyuv_write_sym(mut bw, encoder.enc_0, y_res[y_off + px * 2u64])
+                        hyuv_write_sym(mut bw, encoder.enc_1, u_res[c_off + px])
+                        hyuv_write_sym(mut bw, encoder.enc_0, y_res[y_off + px * 2u64 + 1u64])
+                        hyuv_write_sym(mut bw, encoder.enc_2, v_res[c_off + px])
+                    }
+                } else {
+                    for x in 0u64..w {
+                        hyuv_write_sym(mut bw, encoder.enc_0, y_res[y_off + x])
+                    }
+                }
+                if 4u64 + bw.flushed_bytes() > pkt_budget {
+                    fail .LimitExceeded
+                }
+            }
+        }
+        .Rgb | .Rgba => {
+            let has_alpha = encoder.color_space is .Rgba
+            let bpp: u64 = if has_alpha { 4u64 } else { 3u64 }
+            let row_bytes = hyuv_mul_checked(w, bpp)?
+            hyuv_check_plane(frame.planes, frame.strides, 0u64, row_bytes, h)?
+            let src = frame.planes[0]
+            let stride = frame.strides[0]
+            let is_rgb_order = encoder.format is .Rgb24 | .Rgba
+            let n = w * h
+            let b_src = hyuv_zero_vec_u8(n)
+            let g_src = hyuv_zero_vec_u8(n)
+            let r_src = hyuv_zero_vec_u8(n)
+            let a_src: Vec<u8> = if has_alpha { hyuv_zero_vec_u8(n) } else { [] }
+            for bu_row in 0u64..h {
+                let in_row = h - 1u64 - bu_row
+                let sbase = in_row * stride
+                let dbase = bu_row * w
+                for x in 0u64..w {
+                    let si = sbase + x * bpp
+                    let di = dbase + x
+                    if is_rgb_order {
+                        r_src[di] = src[si]
+                        g_src[di] = src[si + 1u64]
+                        b_src[di] = src[si + 2u64]
+                    } else {
+                        b_src[di] = src[si]
+                        g_src[di] = src[si + 1u64]
+                        r_src[di] = src[si + 2u64]
+                    }
+                    if has_alpha {
+                        a_src[di] = src[si + 3u64]
+                    }
+                }
+            }
+            if has_alpha {
+                out.push_u8(b_src[0])
+                out.push_u8(g_src[0])
+                out.push_u8(r_src[0])
+                out.push_u8(a_src[0])
+            } else {
+                out.push_u8(0u8)
+                out.push_u8(b_src[0])
+                out.push_u8(g_src[0])
+                out.push_u8(r_src[0])
+            }
+            let b_res = hyuv_predict_plane(b_src, w, h, 1u64, encoder.prediction, false)
+            let g_res = hyuv_predict_plane(g_src, w, h, 1u64, encoder.prediction, false)
+            let r_res = hyuv_predict_plane(r_src, w, h, 1u64, encoder.prediction, false)
+            let a_res: Vec<u8> = if has_alpha {
+                hyuv_predict_plane(a_src, w, h, 1u64, encoder.prediction, false)
+            } else {
+                []
+            }
+            for i in 1u64..n {
+                if encoder.decorrelate {
+                    let gd = g_res[i]
+                    hyuv_write_sym(mut bw, encoder.enc_1, gd)
+                    hyuv_write_sym(mut bw, encoder.enc_0, hyuv_sub_u8(b_res[i], gd))
+                    hyuv_write_sym(mut bw, encoder.enc_2, hyuv_sub_u8(r_res[i], gd))
+                } else {
+                    hyuv_write_sym(mut bw, encoder.enc_0, b_res[i])
+                    hyuv_write_sym(mut bw, encoder.enc_1, g_res[i])
+                    hyuv_write_sym(mut bw, encoder.enc_2, r_res[i])
+                }
+                if has_alpha {
+                    hyuv_write_sym(mut bw, encoder.enc_2, a_res[i])
+                }
+                if 4u64 + bw.flushed_bytes() > pkt_budget {
+                    fail .LimitExceeded
+                }
+            }
+        }
+    }
+
+    let payload = HyuvWordWriter.finish(move bw)
+    out.push_bytes(payload)
+    let bytes = std.bytes.Writer.into_vec(move out)
+    media.core.check_byte_limit(bytes.len(), pkt_budget)?
+    bytes
+}
+
+priv fn hyuv_predict_plane(
+    src: [u8],
+    rw: u64,
+    rh: u64,
+    start_x: u64,
+    pred: HuffYuvPrediction,
+    is_luma: bool
+) -> Vec<u8> {
+    let n = rw * rh
+    let out = hyuv_zero_vec_u8(n)
+    match pred {
+        .Left => {
+            for i in start_x..n {
+                out[i] = hyuv_sub_u8(src[i], src[i - 1u64])
+            }
+        }
+        .Plane => {
+            for x in start_x..rw {
+                out[x] = hyuv_sub_u8(src[x], src[x - 1u64])
+            }
+            if rh < 2u64 {
+                return out
+            }
+            let left = src[rw - 1u64]
+            let left_top: u8 = 0u8
+            for row in 1u64..rh {
+                let base = row * rw
+                let prev = base - rw
+                for x in 0u64..rw {
+                    let top = src[prev + x]
+                    let cur = src[base + x]
+                    let p = hyuv_sub_u8(hyuv_add_u8(left, top), left_top)
+                    out[base + x] = hyuv_sub_u8(cur, p)
+                    left_top = top
+                    left = cur
+                }
+            }
+        }
+        .Median => {
+            for x in start_x..rw {
+                out[x] = hyuv_sub_u8(src[x], src[x - 1u64])
+            }
+            if rh < 2u64 {
+                return out
+            }
+            let lead_want: u64 = if is_luma { 4u64 } else { 2u64 }
+            let lead = if lead_want < rw { lead_want } else { rw }
+            let left = src[rw - 1u64]
+            let left_top: u8 = 0u8
+            for x in 0u64..lead {
+                let top = src[x]
+                let cur = src[rw + x]
+                out[rw + x] = hyuv_sub_u8(cur, left)
+                left_top = top
+                left = cur
+            }
+            for x in lead..rw {
+                let top = src[x]
+                let cur = src[rw + x]
+                out[rw + x] = hyuv_sub_u8(cur, hyuv_median_u8(left, top, left_top))
+                left_top = top
+                left = cur
+            }
+            for row in 2u64..rh {
+                let base = row * rw
+                let prev = base - rw
+                for x in 0u64..rw {
+                    let top = src[prev + x]
+                    let cur = src[base + x]
+                    out[base + x] = hyuv_sub_u8(cur, hyuv_median_u8(left, top, left_top))
+                    left_top = top
+                    left = cur
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Huffman tables & 32-bit LE MSB-first bitstream
+// ---------------------------------------------------------------------------
+
+priv fn hyuv_decode_rle_table(data: [u8], mut off: u64) -> [u8; 256] fails { media.core.Error } {
+    let lens: [u8; 256] = [0u8; 256]
+    let dst: u64 = 0u64
+    while dst < 256u64 {
+        if off >= data.len() {
+            fail .Truncated
+        }
+        let b = data[off]
+        off += 1u64
+        let val = b & 31u8
+        let run = (b >> 5u8).to_u64()
+        if run == 0u64 {
+            if off >= data.len() {
+                fail .Truncated
+            }
+            run = data[off].to_u64()
+            off += 1u64
+        }
+        if run == 0u64 || run > 256u64 - dst {
+            fail .Malformed
+        }
+        for _ in 0u64..run {
+            lens[dst] = val
+            dst += 1u64
+        }
+    }
+    lens
+}
+
+priv fn hyuv_encode_rle_table(lens: [u8; 256], mut out: std.bytes.Writer) {
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let val = lens[i] & 31u8
+        let run: u64 = 1u64
+        while i + run < 256u64 && lens[i + run] == val && run < 255u64 {
+            run += 1u64
+        }
+        if run <= 7u64 {
+            out.push_u8((run.to_u8() << 5u8) | val)
+        } else {
+            out.push_u8(val)
+            out.push_u8(run.to_u8())
+        }
+        i += run
+    }
+}
+
+priv fn hyuv_build_dec_table(lens: [u8; 256]) -> HyuvHuffDec fails { media.core.Error } {
+    let counts: [u16; 32] = [0u16; 32]
+    let min_len: u8 = 32u8
+    let max_len: u8 = 0u8
+    let kraft: u64 = 0u64
+    for s in 0u64..256u64 {
+        let l = lens[s]
+        if l == 0u8 || l > HYUV_MAX_HUFF_BITS {
+            fail .Malformed
+        }
+        counts[l.to_u64()] += 1u16
+        if l < min_len { min_len = l }
+        if l > max_len { max_len = l }
+        kraft += 1u64 << (32u64 - l.to_u64())
+        if kraft > 0x1_0000_0000u64 {
+            fail .Malformed
+        }
+    }
+    if kraft != 0x1_0000_0000u64 {
+        fail .Malformed
+    }
+    let first_code: [u64; 32] = [0u64; 32]
+    let first_idx: [u16; 32] = [0u16; 32]
+    let sorted_syms = hyuv_zero_vec_u8(256u64)
+    let fast_size: u64 = 1u64 << HYUV_FAST_BITS.to_u64()
+    let fast_sym = hyuv_zero_vec_u8(fast_size)
+    let fast_len = hyuv_zero_vec_u8(fast_size)
+
+    // Longest-codeword-first canonical assignment (starting at 0, stepping by 2^(32 - l)).
+    let cur: u64 = 0u64
+    let idx: u64 = 0u64
+    let l: u64 = HYUV_MAX_HUFF_BITS.to_u64()
+    while l >= 1u64 {
+        let shift = 32u64 - l
+        first_code[l] = cur >> shift
+        first_idx[l] = idx.to_u16()
+        for s in 0u64..256u64 {
+            if lens[s].to_u64() == l {
+                let code = cur >> shift
+                sorted_syms[idx] = s.to_u8()
+                idx += 1u64
+                if l <= HYUV_FAST_BITS.to_u64() {
+                    let fshift = HYUV_FAST_BITS.to_u64() - l
+                    let base = code << fshift
+                    let fill = 1u64 << fshift
+                    for k in 0u64..fill {
+                        fast_sym[base + k] = s.to_u8()
+                        fast_len[base + k] = l.to_u8()
+                    }
+                }
+                cur += 1u64 << shift
+            }
+        }
+        l -= 1u64
+    }
+    HyuvHuffDec {
+        fast_sym: move fast_sym
+        fast_len: move fast_len
+        first_code
+        first_idx
+        counts
+        sorted_syms: move sorted_syms
+        min_len
+        max_len
+    }
+}
+
+priv fn hyuv_build_enc_table(lens: [u8; 256]) -> HyuvHuffEnc fails { media.core.Error } {
+    let kraft: u64 = 0u64
+    for s in 0u64..256u64 {
+        let l = lens[s]
+        if l == 0u8 || l > HYUV_ENC_MAX_HUFF_BITS {
+            fail .InvalidArgument
+        }
+        kraft += 1u64 << (32u64 - l.to_u64())
+        if kraft > 0x1_0000_0000u64 {
+            fail .InvalidArgument
+        }
+    }
+    if kraft != 0x1_0000_0000u64 {
+        fail .InvalidArgument
+    }
+    let codes: [u32; 256] = [0u32; 256]
+    let cur: u64 = 0u64
+    let l: u64 = HYUV_ENC_MAX_HUFF_BITS.to_u64()
+    while l >= 1u64 {
+        let shift = 32u64 - l
+        for s in 0u64..256u64 {
+            if lens[s].to_u64() == l {
+                codes[s] = (cur >> shift).to_u32()
+                cur += 1u64 << shift
+            }
+        }
+        l -= 1u64
+    }
+    HyuvHuffEnc { codes, lens }
+}
+
+@derive(Copy, Eq, Show)
+priv struct HyuvWordReader {
+    priv data_off: u64
+    priv buf: u64
+    priv bits: u32
+}
+
+priv fn hyuv_refill(data: [u8], mut r: HyuvWordReader) {
+    while r.bits <= 32u32 && data.len() - r.data_off >= 4u64 {
+        let word = std.bytes.load_u32_le(data, r.data_off)
+        r.data_off += 4u64
+        r.buf = (r.buf << 32u64) | word.to_u64()
+        r.bits += 32u32
+    }
+}
+
+priv fn hyuv_read_sym(
+    data: [u8],
+    mut r: HyuvWordReader,
+    table: HyuvHuffDec
+) -> u8 fails { media.core.Error } {
+    hyuv_refill(data, mut r)
+    if r.bits >= HYUV_FAST_BITS.to_u32() {
+        let peek = ((r.buf >> (r.bits - HYUV_FAST_BITS.to_u32()).to_u64())
+            & ((1u64 << HYUV_FAST_BITS.to_u64()) - 1u64))
+        let fl = table.fast_len[peek]
+        if fl > 0u8 {
+            r.bits -= fl.to_u32()
+            r.buf = if r.bits == 0u32 { 0u64 } else { r.buf & ((1u64 << r.bits.to_u64()) - 1u64) }
+            return table.fast_sym[peek]
+        }
+    }
+    let code: u64 = 0u64
+    let l: u64 = 1u64
+    let max_l = table.max_len.to_u64()
+    while l <= max_l {
+        if r.bits == 0u32 {
+            hyuv_refill(data, mut r)
+            if r.bits == 0u32 {
+                fail .Truncated
+            }
+        }
+        r.bits -= 1u32
+        let bit = (r.buf >> r.bits.to_u64()) & 1u64
+        r.buf = if r.bits == 0u32 { 0u64 } else { r.buf & ((1u64 << r.bits.to_u64()) - 1u64) }
+        code = (code << 1u64) | bit
+        let cnt = table.counts[l].to_u64()
+        if cnt > 0u64 {
+            let fc = table.first_code[l]
+            if code >= fc && code - fc < cnt {
+                return table.sorted_syms[table.first_idx[l].to_u64() + (code - fc)]
+            }
+        }
+        l += 1u64
+    }
+    fail .Malformed
+}
+
+priv struct HyuvWordWriter {
+    priv out: std.bytes.Writer
+    priv buf: u64
+    priv bits: u32
+}
+
+priv fn HyuvWordWriter.flushed_bytes(w: HyuvWordWriter) -> u64 {
+    w.out.len() + (if w.bits > 0u32 { 4u64 } else { 0u64 })
+}
+
+priv fn hyuv_write_sym(mut w: HyuvWordWriter, table: HyuvHuffEnc, sym: u8) {
+    let idx = sym.to_u64()
+    let len = table.lens[idx].to_u32()
+    let code = table.codes[idx].to_u64()
+    w.buf = (w.buf << len.to_u64()) | code
+    w.bits += len
+    while w.bits >= 32u32 {
+        w.bits -= 32u32
+        let word = ((w.buf >> w.bits.to_u64()) & 0xFFFF_FFFFu64).to_u32()
+        w.out.push_u32_le(word)
+        w.buf = if w.bits == 0u32 { 0u64 } else { w.buf & ((1u64 << w.bits.to_u64()) - 1u64) }
+    }
+}
+
+priv fn HyuvWordWriter.finish(move w: HyuvWordWriter) -> Vec<u8> {
+    let ww = move w
+    if ww.bits > 0u32 {
+        let mask = (1u64 << ww.bits.to_u64()) - 1u64
+        let raw = (ww.buf & mask).to_u32()
+        ww.out.push_u32_le(raw << (32u32 - ww.bits))
+    }
+    std.bytes.Writer.into_vec(move ww.out)
+}
+
+priv fn hyuv_pick_min(weight: [u64], alive: [bool], count: u64) -> u64 {
+    let best_i: u64 = 0u64
+    let best_w: u64 = std.u64.MAX
+    for i in 0u64..count {
+        if alive[i] && weight[i] < best_w {
+            best_w = weight[i]
+            best_i = i
+        }
+    }
+    best_i
+}
+
+priv fn hyuv_compute_lengths(freqs: [u64], max_bits: u8) -> [u8; 256] {
+    let n: u64 = 256u64
+    let total = n * 2u64 - 1u64
+    let weight: Vec<u64> = Vec.with_capacity(total)
+    let left_ch: Vec<u16> = Vec.with_capacity(total)
+    let right_ch: Vec<u16> = Vec.with_capacity(total)
+    let alive: Vec<bool> = Vec.with_capacity(total)
+    for i in 0u64..n {
+        let f = freqs[i]
+        // Clamp individual weights so sums across 256 leaves cannot overflow `u64`.
+        let capped = if f > 0x00FF_FFFF_FFFF_FFFFu64 { 0x00FF_FFFF_FFFF_FFFFu64 } else { f }
+        weight.push(capped)
+        left_ch.push(0xFFFFu16)
+        right_ch.push(0xFFFFu16)
+        alive.push(true)
+    }
+    let cur = n
+    while cur < total {
+        let m1 = hyuv_pick_min(weight, alive, cur)
+        alive[m1] = false
+        let m2 = hyuv_pick_min(weight, alive, cur)
+        alive[m2] = false
+        weight.push(weight[m1] + weight[m2])
+        left_ch.push(m1.to_u16())
+        right_ch.push(m2.to_u16())
+        alive.push(true)
+        cur += 1u64
+    }
+    let depth: Vec<u32> = Vec.with_capacity(total)
+    for _ in 0u64..total { depth.push(0u32) }
+    let i = total - 1u64
+    while i >= n {
+        let d = depth[i] + 1u32
+        depth[left_ch[i].to_u64()] = d
+        depth[right_ch[i].to_u64()] = d
+        i -= 1u64
+    }
+    let max_b = max_bits.to_u32()
+    let overflowed = false
+    for k in 0u64..n {
+        if depth[k] > max_b {
+            depth[k] = max_b
+            overflowed = true
+        }
+    }
+    if overflowed {
+        let target: u64 = 1u64 << max_b.to_u64()
+        let sum: u64 = 0u64
+        for k in 0u64..n {
+            sum += 1u64 << (max_b - depth[k]).to_u64()
+        }
+        let order: Vec<u64> = Vec.with_capacity(n)
+        for k in 0u64..n { order.push(k) }
+        for a in 1u64..n {
+            let key = order[a]
+            let b = a
+            while b > 0u64 && weight[order[b - 1u64]] > weight[key] {
+                order[b] = order[b - 1u64]
+                b -= 1u64
+            }
+            order[b] = key
+        }
+        while sum > target {
+            let changed = false
+            for oi in 0u64..n {
+                let k = order[oi]
+                if depth[k] < max_b {
+                    let old_w = 1u64 << (max_b - depth[k]).to_u64()
+                    depth[k] += 1u32
+                    sum -= old_w >> 1u64
+                    changed = true
+                    if sum <= target { break }
+                }
+            }
+            if !changed { break }
+        }
+        while sum < target {
+            let changed = false
+            let oi = n
+            while oi > 0u64 {
+                oi -= 1u64
+                let k = order[oi]
+                if depth[k] > 1u32 {
+                    let add_w = 1u64 << (max_b - depth[k]).to_u64()
+                    if sum + add_w <= target {
+                        depth[k] -= 1u32
+                        sum += add_w
+                        changed = true
+                        if sum == target { break }
+                    }
+                }
+            }
+            if !changed { break }
+        }
+    }
+    let out: [u8; 256] = [8u8; 256]
+    for k in 0u64..n {
+        out[k] = depth[k].to_u8()
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn hyuv_add_u8(a: u8, b: u8) -> u8 {
+    ((a.to_u16() + b.to_u16()) & 0xFFu16).to_u8()
+}
+
+priv fn hyuv_sub_u8(a: u8, b: u8) -> u8 {
+    ((a.to_u16() + 256u16 - b.to_u16()) & 0xFFu16).to_u8()
+}
+
+priv fn hyuv_median_u8(left: u8, top: u8, left_top: u8) -> u8 {
+    let grad = hyuv_sub_u8(hyuv_add_u8(left, top), left_top)
+    let lo = if left < top { left } else { top }
+    let hi = if left > top { left } else { top }
+    if grad < lo { lo } else if grad > hi { hi } else { grad }
+}
+
+priv fn hyuv_check_alignment(cs: HuffYuvColorSpace, w: u32, h: u32) fails { media.core.Error } {
+    match cs {
+        .Yuv422 => {
+            if (w & 1u32) != 0u32 { fail .InvalidArgument }
+        }
+        .Yuv420 => {
+            if (w & 1u32) != 0u32 || (h & 1u32) != 0u32 { fail .InvalidArgument }
+        }
+        .Rgb | .Rgba => {}
+    }
+}
+
+priv fn hyuv_mul_checked(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { fail .LimitExceeded }
+    a * b
+}
+
+priv fn hyuv_add_checked(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b { fail .LimitExceeded }
+    a + b
+}
+
+priv fn hyuv_frame_bytes_checked(cs: HuffYuvColorSpace, w: u64, h: u64) -> u64 fails { media.core.Error } {
+    let pixels = hyuv_mul_checked(w, h)?
+    match cs {
+        .Yuv420 => {
+            let c = hyuv_mul_checked(w / 2u64, h / 2u64)?
+            hyuv_add_checked(pixels, hyuv_mul_checked(c, 2u64)?)?
+        }
+        .Yuv422 => hyuv_mul_checked(pixels, 2u64)?
+        .Rgb => hyuv_mul_checked(pixels, 3u64)?
+        .Rgba => hyuv_mul_checked(pixels, 4u64)?
+    }
+}
+
+priv fn hyuv_min_coded_bits(dec: HuffYuvDecoder, w: u64, h: u64) -> u64 fails { media.core.Error } {
+    let m0 = dec.table_0.min_len.to_u64()
+    let m1 = dec.table_1.min_len.to_u64()
+    let m2 = dec.table_2.min_len.to_u64()
+    match dec.header.color_space {
+        .Yuv422 => {
+            let pairs = (w / 2u64) * h
+            if pairs <= 1u64 { return 0u64 }
+            let coded = pairs - 1u64
+            let per_pair = m0 * 2u64 + m1 + m2
+            hyuv_mul_checked(coded, per_pair)?
+        }
+        .Yuv420 => {
+            let cp = (w / 2u64) * (h / 2u64)
+            let odd_y = w * (h / 2u64)
+            let coded_cp = if cp > 0u64 { cp - 1u64 } else { 0u64 }
+            let b_even = hyuv_mul_checked(coded_cp, m0 * 2u64 + m1 + m2)?
+            let b_odd = hyuv_mul_checked(odd_y, m0)?
+            hyuv_add_checked(b_even, b_odd)?
+        }
+        .Rgb => {
+            let n = w * h
+            if n <= 1u64 { return 0u64 }
+            hyuv_mul_checked(n - 1u64, m0 + m1 + m2)?
+        }
+        .Rgba => {
+            let n = w * h
+            if n <= 1u64 { return 0u64 }
+            hyuv_mul_checked(n - 1u64, m0 + m1 + m2 * 2u64)?
+        }
+    }
+}
+
+priv fn hyuv_check_plane(
+    planes: [Vec<u8>],
+    strides: [u64],
+    idx: u64,
+    row_bytes: u64,
+    rows: u64
+) fails { media.core.Error } {
+    if idx >= planes.len() || idx >= strides.len() {
+        fail .InvalidArgument
+    }
+    let stride = strides[idx]
+    if stride < row_bytes {
+        fail .InvalidArgument
+    }
+    if rows > 1u64 && stride > std.u64.MAX / (rows - 1u64) {
+        fail .InvalidArgument
+    }
+    if rows > 0u64 {
+        let last_off = (rows - 1u64) * stride
+        if last_off > std.u64.MAX - row_bytes || last_off + row_bytes > planes[idx].len() {
+            fail .InvalidArgument
+        }
+    }
+}
+
+priv fn hyuv_copy_plane(
+    planes: [Vec<u8>],
+    strides: [u64],
+    idx: u64,
+    w: u64,
+    h: u64
+) -> Vec<u8> fails { media.core.Error } {
+    hyuv_check_plane(planes, strides, idx, w, h)?
+    let out = hyuv_zero_vec_u8(w * h)
+    let src = planes[idx]
+    let st = strides[idx]
+    for y in 0u64..h {
+        let sbase = y * st
+        let dbase = y * w
+        for x in 0u64..w {
+            out[dbase + x] = src[sbase + x]
+        }
+    }
+    out
+}
+
+priv fn hyuv_zero_vec_u8(len: u64) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(len)
+    w.resize(len, 0u8)
+    std.bytes.Writer.into_vec(move w)
+}
+
+priv fn hyuv_clone_limits(limits: media.core.Limits) -> media.core.Limits {
+    media.core.Limits {
+        max_width: limits.max_width
+        max_height: limits.max_height
+        max_pixels: limits.max_pixels
+        max_channels: limits.max_channels
+        max_sample_rate: limits.max_sample_rate
+        max_streams: limits.max_streams
+        max_chapters: limits.max_chapters
+        max_attachments: limits.max_attachments
+        max_packet_bytes: limits.max_packet_bytes
+        max_frame_bytes: limits.max_frame_bytes
+        max_extradata_bytes: limits.max_extradata_bytes
+        max_side_data_bytes: limits.max_side_data_bytes
+        max_probe_bytes: limits.max_probe_bytes
+        max_depth: limits.max_depth
+        max_output_bytes: limits.max_output_bytes
+        max_index_entries: limits.max_index_entries
+        max_attachment_bytes: limits.max_attachment_bytes
+        max_interleave_bytes: limits.max_interleave_bytes
+        max_interleave_packets: limits.max_interleave_packets
+        max_side_data_items: limits.max_side_data_items
+        max_tags: limits.max_tags
+    }
+}
+
+priv fn hyuv_measure_side_data(
+    items: [media.core.SideData],
+    limits: media.core.Limits
+) -> u64 fails { media.core.Error } {
+    if items.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let total: u64 = 0u64
+    for i in 0u64..items.len() {
+        let item_len = hyuv_add_checked(items[i].data.len(), items[i].tag.len())?
+        total = hyuv_add_checked(total, item_len)?
+    }
+    media.core.check_byte_limit(total, limits.max_side_data_bytes)?
+    total
+}
+
+priv fn hyuv_copy_side_data(items: [media.core.SideData]) -> Vec<media.core.SideData> {
+    let out: Vec<media.core.SideData> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        out.push(media.core.SideData {
+            kind: items[i].kind
+            tag: items[i].tag.clone()
+            data: items[i].data.clone()
+        })
+    }
+    out
+}
