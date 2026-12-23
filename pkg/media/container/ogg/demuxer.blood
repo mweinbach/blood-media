@@ -1,0 +1,2348 @@
+/// Ogg demuxer (`Demuxer` + `MemoryDemuxer`) supporting multiplexed streams, chained logical
+/// bitstreams, multi-page packet reassembly, CRC verification / non-strict capture resync,
+/// codec header parsing, and O(log N) bisection granulepos seeking (RFC 3533).
+namespace media.container
+
+priv const OGG_TAIL_SCAN_BYTES: u64 = 262_144
+priv const OGG_MAX_FLAC_HEADERS: u32 = 1_024
+priv const OGG_MAX_BISECT_ITERS: u32 = 128
+
+/// Ogg-specific demuxer configuration paired with `DemuxOptions`.
+@derive(Copy, Eq, Show)
+pub struct OggDemuxOptions {
+    /// When `true`, reject unexpected garbage between pages, reserved header flags, and
+    /// broken continuation flags. When `false`, resync forward to the next valid `OggS` page.
+    pub strict: bool = true
+    /// When `true`, verify the RFC 3533 §6 CRC-32/Ogg checksum on every page.
+    pub verify_crc: bool = true
+}
+
+/// Default Ogg demuxer options (`strict = true`, `verify_crc = true`).
+pub fn OggDemuxOptions.default() -> OggDemuxOptions {
+    OggDemuxOptions {}
+}
+
+/// Tolerant Ogg demuxer options that verify CRCs and resync past garbage or corrupt pages.
+pub fn OggDemuxOptions.resync() -> OggDemuxOptions {
+    OggDemuxOptions { strict: false, verify_crc: true }
+}
+
+/// Byte span and stream range of one chained link in a physical Ogg bitstream (40 bytes).
+@derive(Copy, Eq, Show)
+pub struct OggLink {
+    /// Zero-based link ordinal within the physical bitstream.
+    pub index: u32
+    /// First index in `Info.streams` belonging to this link.
+    pub first_stream: u32
+    /// Number of media streams in `Info.streams` belonging to this link.
+    pub stream_count: u32
+    /// Byte offset of the first BOS page of this link.
+    pub start_offset: u64
+    /// Byte offset of the first page containing media data in this link.
+    pub data_offset: u64
+    /// Exclusive end byte offset of this link (either the next link's BOS or EOF).
+    pub end_offset: u64
+}
+
+priv struct OggDemuxSlot {
+    pub link_index: u32
+    pub serial: u32
+    pub codec: OggCodecKind
+    pub stream_index: Option<u32>
+    pub vendor: str
+    pub headers_done: bool
+    pub headers_seen: u32
+    pub total_header_packets: u32
+    pub headers_to_skip: u32
+    pub expected_headers: u32
+    pub header_end_offset: u64
+    pub skip_before_offset: u64
+    pub flac_wait_is_last: bool
+    pub vp8_check_comment: bool
+    pub hdr0: Vec<u8>
+    pub hdr1: Vec<u8>
+    pub pre_skip: u16
+    pub output_gain: i16
+    pub kfgshift: u8
+    pub theora_vrev: u8
+    pub theora_coded_width: u32
+    pub theora_coded_height: u32
+    pub theora_pic_x: u8
+    pub theora_pic_y: u8
+    pub speex_packet_samples: i64
+    pub seen_eos: bool
+    pub partial: std.bytes.Bytes
+    pub partial_active: bool
+    pub partial_pos: u64
+    pub skip_continued: bool
+    pub last_granule: Option<i64>
+    pub end_granule: Option<i64>
+    pub vorbis_channels: u8 = 0
+    pub vorbis_mode_count: u8 = 0
+    pub vorbis_mode_mask: u64 = 0
+    pub vorbis_bs0: i64 = 0
+    pub vorbis_bs1: i64 = 0
+    pub vorbis_prev_bs: i64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv struct OggBisectResult {
+    pub best_after_lo: u64
+    pub best_prev_page_off: Option<u64>
+    pub best_prev_gp: Option<i64>
+    pub found_ge: bool
+    pub ge_page_off: u64
+    pub ge_page_gp: i64
+}
+
+priv struct OggCompletedPacket {
+    pub pos: u64
+    pub data: Vec<u8>
+}
+
+/// Pure, in-memory Ogg container demuxer implementing `Demuxer` and `MemoryDemuxer`.
+pub struct OggDemuxer {
+    priv options: DemuxOptions
+    priv ogg_options: OggDemuxOptions
+    priv cursor: media.io.MemoryCursor
+    priv meta: Info
+    priv links: Vec<OggLink>
+    priv slots: Vec<OggDemuxSlot>
+    priv pending: std.VecDeque<media.core.Packet>
+    priv current_link: u32 = 0
+    priv has_skeleton: bool = false
+    priv last_seek_probes: u64 = 0
+}
+
+impl MemoryDemuxer for OggDemuxer {
+    fn from_bytes(data: [u8], options: DemuxOptions) -> OggDemuxer fails { media.core.Error } {
+        OggDemuxer.from_bytes_with(data, options, OggDemuxOptions.default())?
+    }
+}
+
+/// Opens an `OggDemuxer` from `data` using both `options` and Ogg-specific `ogg_options`.
+pub fn OggDemuxer.from_bytes_with(
+    data: [u8],
+    options: DemuxOptions,
+    ogg_options: OggDemuxOptions,
+) -> OggDemuxer fails { media.core.Error } {
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let cursor = cursor_from_slice(data, options.limits.max_frame_bytes)?
+    let meta = Info.new(.Ogg, "ogg", "application/ogg")
+    meta.seekable = true
+    let d = OggDemuxer {
+        options: options.clone()
+        ogg_options
+        cursor: move cursor
+        meta: move meta
+        links: []
+        slots: []
+        pending: std.VecDeque.new()
+    }
+    let first_off = ogg_locate_first_page(d.cursor.data, 0, d.ogg_options)?
+    let first_hdr = ogg_parse_page_header_checked(
+        d.cursor.data,
+        first_off,
+        d.ogg_options.verify_crc,
+        d.ogg_options.strict,
+    )?
+    if !first_hdr.is_bos() {
+        fail .Malformed
+    }
+    let _ = ogg_parse_new_link(mut d, first_off, false)?
+    let after_link0 = d.cursor.pos
+    if d.options.build_index {
+        ogg_discover_chained_links(mut d)?
+        d.cursor.pos = after_link0
+        d.current_link = 0
+    } else {
+        ogg_probe_link_durations(mut d, 0)
+        ogg_refresh_container_duration(mut d)
+    }
+    d
+}
+
+impl Demuxer for OggDemuxer {
+    fn info(d: OggDemuxer) -> view Info { d.meta }
+
+    fn read_packet(mut d: OggDemuxer) -> Option<media.core.Packet> fails { media.core.Error } {
+        loop {
+            if d.pending.pop_front() is .Some(pkt) {
+                return .Some(move pkt)
+            }
+            if d.cursor.pos >= d.cursor.data.len() {
+                if ogg_link_has_partial(d, d.current_link) {
+                    fail .Truncated
+                }
+                return .None
+            }
+            let next_opt = ogg_next_page_for_read(d.cursor.data, d.cursor.pos, d.ogg_options)?
+            let .Some(found) = next_opt else {
+                if d.ogg_options.strict && ogg_link_has_partial(d, d.current_link) {
+                    fail .Truncated
+                }
+                d.cursor.pos = d.cursor.data.len()
+                return .None
+            }
+            let page_off = found.0
+            let hdr = found.1
+            if page_off != d.cursor.pos {
+                // Non-strict resync skipped corrupt bytes; drop partial packets in current link.
+                ogg_reset_link_partials(mut d, d.current_link, true)
+            }
+            if hdr.is_bos() {
+                let is_reentry = match ogg_find_slot_by_serial(d, d.current_link, hdr.serial) {
+                    .Some(sidx) => page_off < d.slots[sidx].skip_before_offset
+                        || (d.slots[sidx].headers_to_skip > 0 && d.slots[sidx].headers_to_skip == d.slots[sidx].total_header_packets)
+                    .None => false
+                }
+                if !is_reentry {
+                    if d.ogg_options.strict && !ogg_link_all_eos(d, d.current_link) {
+                        fail .Malformed
+                    }
+                    if ogg_link_has_partial(d, d.current_link) {
+                        if d.ogg_options.strict {
+                            fail .Malformed
+                        }
+                        ogg_reset_link_partials(mut d, d.current_link, true)
+                    }
+                    ogg_enter_chained_link(mut d, page_off)?
+                    continue
+                }
+            }
+            d.cursor.pos = page_off + hdr.page_len.to_u64()
+            let slot_opt = ogg_find_slot_by_serial(d, d.current_link, hdr.serial)
+            let .Some(slot_idx) = slot_opt else {
+                if d.ogg_options.strict {
+                    fail .Malformed
+                }
+                continue
+            }
+            if page_off < d.slots[slot_idx].skip_before_offset {
+                continue
+            }
+            ogg_ingest_page(mut d, slot_idx, page_off, hdr)?
+        }
+    }
+
+    fn seek(mut d: OggDemuxer, stream_index: Option<u32>, timestamp: i64, flags: SeekFlags) fails { media.core.Error } {
+        d.last_seek_probes = 0
+        if flags.byte_offset {
+            if timestamp < 0 {
+                fail .InvalidArgument
+            }
+            ogg_seek_byte_offset(mut d, stream_index, timestamp.to_u64(), flags)?
+            return
+        }
+        let resolved = ogg_resolve_seek_target(d, stream_index, timestamp, flags)?
+        let si = resolved.0
+        let target_ts = resolved.1
+        let .Some(slot_idx) = ogg_find_slot_by_stream(d, si) else {
+            fail .InvalidArgument
+        }
+        let link_idx = d.slots[slot_idx].link_index
+        let link = d.links[link_idx.to_u64()]
+        let serial = d.slots[slot_idx].serial
+        let codec = d.slots[slot_idx].codec
+        let kfgshift = d.slots[slot_idx].kfgshift
+        let vrev = d.slots[slot_idx].theora_vrev
+        let pre_skip = d.slots[slot_idx].pre_skip.to_i64()
+        let search_start = d.slots[slot_idx].header_end_offset
+        if search_start >= link.end_offset {
+            fail .NotFound
+        }
+        let verify = d.ogg_options.verify_crc
+
+        if codec is .Theora {
+            ogg_seek_frame_codec(mut d, slot_idx, si, link_idx, search_start, link.end_offset, serial, codec, kfgshift, vrev, target_ts, flags, verify)?
+            return
+        }
+        if codec is .Vp8 {
+            ogg_seek_frame_codec(mut d, slot_idx, si, link_idx, search_start, link.end_offset, serial, codec, 0, 0, target_ts, flags, verify)?
+            return
+        }
+        ogg_seek_sample_codec(mut d, slot_idx, si, link_idx, search_start, link.end_offset, serial, codec, pre_skip, target_ts, flags, verify)?
+    }
+}
+
+/// Returns the discovered chained link descriptors.
+pub fn OggDemuxer.links(d: OggDemuxer) -> [OggLink] { d.links }
+
+/// Returns the zero-based index of the currently active link.
+pub fn OggDemuxer.current_link(d: OggDemuxer) -> u32 { d.current_link }
+
+/// Returns `true` when more than one chained link has been observed.
+pub fn OggDemuxer.is_chained(d: OggDemuxer) -> bool { d.links.len() > 1 }
+
+/// Returns `true` when an Ogg Skeleton (`fishead`) logical bitstream was seen.
+pub fn OggDemuxer.has_skeleton(d: OggDemuxer) -> bool { d.has_skeleton }
+
+/// Returns the link index owning `stream_index`, if valid.
+pub fn OggDemuxer.stream_link(d: OggDemuxer, stream_index: u32) -> Option<u32> {
+    let .Some(slot_idx) = ogg_find_slot_by_stream(d, stream_index) else {
+        return .None
+    }
+    .Some(d.slots[slot_idx].link_index)
+}
+
+/// Returns the Vorbis comment vendor string parsed for `stream_index`, if present.
+pub fn OggDemuxer.stream_vendor(d: OggDemuxer, stream_index: u32) -> Option<view str> {
+    let .Some(slot_idx) = ogg_find_slot_by_stream(d, stream_index) else {
+        return .None
+    }
+    .Some(d.slots[slot_idx].vendor)
+}
+
+/// Returns the Theora `keyframe_granule_shift` for `stream_index` when it is a Theora stream.
+pub fn OggDemuxer.theora_kfgshift(d: OggDemuxer, stream_index: u32) -> Option<u8> {
+    let .Some(slot_idx) = ogg_find_slot_by_stream(d, stream_index) else {
+        return .None
+    }
+    if d.slots[slot_idx].codec is .Theora {
+        .Some(d.slots[slot_idx].kfgshift)
+    } else {
+        .None
+    }
+}
+
+/// Returns the Theora crop tuple `(coded_width, coded_height, pic_x, pic_y)` for `stream_index`.
+pub fn OggDemuxer.theora_crop(d: OggDemuxer, stream_index: u32) -> Option<(u32, u32, u8, u8)> {
+    let .Some(slot_idx) = ogg_find_slot_by_stream(d, stream_index) else {
+        return .None
+    }
+    let s = d.slots[slot_idx]
+    if s.codec is .Theora {
+        .Some((s.theora_coded_width, s.theora_coded_height, s.theora_pic_x, s.theora_pic_y))
+    } else {
+        .None
+    }
+}
+
+/// Returns the Opus `output_gain` (Q7.8 dB) for `stream_index` when it is an Opus stream.
+pub fn OggDemuxer.opus_output_gain(d: OggDemuxer, stream_index: u32) -> Option<i16> {
+    let .Some(slot_idx) = ogg_find_slot_by_stream(d, stream_index) else {
+        return .None
+    }
+    if d.slots[slot_idx].codec is .Opus {
+        .Some(d.slots[slot_idx].output_gain)
+    } else {
+        .None
+    }
+}
+
+/// Returns the number of candidate Ogg pages inspected by the most recent `seek` call.
+pub fn OggDemuxer.last_seek_probes(d: OggDemuxer) -> u64 { d.last_seek_probes }
+
+// --- Link parsing & chaining ---
+
+priv fn ogg_locate_first_page(data: [u8], from: u64, opts: OggDemuxOptions) -> u64 fails { media.core.Error } {
+    if opts.strict {
+        let _ = ogg_parse_page_header_checked(data, from, opts.verify_crc, true)?
+        return from
+    }
+    if ogg_find_next_page(data, from, data.len(), data.len(), opts.verify_crc) is .Some(found) {
+        found.0
+    } else if data.len() - from < OGG_PAGE_HEADER_MIN_LEN {
+        fail .Truncated
+    } else {
+        fail .Malformed
+    }
+}
+
+priv fn ogg_next_page_for_read(
+    data: [u8],
+    from: u64,
+    opts: OggDemuxOptions,
+) -> Option<(u64, OggPageHeader)> fails { media.core.Error } {
+    if from >= data.len() {
+        return .None
+    }
+    if opts.strict {
+        let hdr = ogg_parse_page_header_checked(data, from, opts.verify_crc, true)?
+        return .Some((from, hdr))
+    }
+    ogg_find_next_page(data, from, data.len(), data.len(), opts.verify_crc)
+}
+
+priv fn ogg_parse_new_link(
+    mut d: OggDemuxer,
+    start_off: u64,
+    discard_early_packets: bool,
+) -> u32 fails { media.core.Error } {
+    if d.links.len() >= d.options.limits.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    let link_idx = d.links.len().to_u32()
+    let first_stream = d.meta.streams.len().to_u32()
+    d.cursor.pos = start_off
+    d.current_link = link_idx
+
+    let reading_bos = true
+    let first_data_off: Option<u64> = .None
+    let link_slot_start = d.slots.len()
+    let pending_before = d.pending.len()
+
+    loop {
+        if d.cursor.pos >= d.cursor.data.len() {
+            if ogg_link_has_partial(d, link_idx) {
+                fail .Truncated
+            }
+            if !ogg_link_all_headers_done(d, link_idx) {
+                // Allow VP8 streams with zero packets after BOS.
+                if ogg_finalize_optional_vp8_headers(mut d, link_idx) {
+                    break
+                }
+                fail .Truncated
+            }
+            break
+        }
+        let next_opt = ogg_next_page_for_read(d.cursor.data, d.cursor.pos, d.ogg_options)?
+        let .Some(found) = next_opt else {
+            if ogg_link_all_headers_done(d, link_idx) || ogg_finalize_optional_vp8_headers(mut d, link_idx) {
+                break
+            }
+            fail .Truncated
+        }
+        let page_off = found.0
+        let hdr = found.1
+        if hdr.is_bos() {
+            if !reading_bos {
+                // Next chained link starts right here.
+                if !ogg_link_all_headers_done(d, link_idx) && !ogg_finalize_optional_vp8_headers(mut d, link_idx) {
+                    fail .Malformed
+                }
+                break
+            }
+            if hdr.is_continued() {
+                fail .Malformed
+            }
+            if ogg_find_slot_by_serial(d, link_idx, hdr.serial).is_some() {
+                fail .Malformed
+            }
+            if d.slots.len() - link_slot_start >= d.options.limits.max_streams.to_u64() {
+                fail .LimitExceeded
+            }
+            d.cursor.pos = page_off + hdr.page_len.to_u64()
+            ogg_open_bos_slot(mut d, link_idx, page_off, hdr)?
+            continue
+        }
+        reading_bos = false
+        if ogg_link_all_headers_done(d, link_idx) {
+            break
+        }
+        d.cursor.pos = page_off + hdr.page_len.to_u64()
+        let .Some(slot_idx) = ogg_find_slot_by_serial(d, link_idx, hdr.serial) else {
+            if d.ogg_options.strict {
+                fail .Malformed
+            }
+            continue
+        }
+        let pend_len_before = d.pending.len()
+        ogg_ingest_page(mut d, slot_idx, page_off, hdr)?
+        if first_data_off.is_none() && d.pending.len() > pend_len_before {
+            first_data_off = .Some(page_off)
+        }
+        if ogg_link_all_headers_done(d, link_idx) {
+            break
+        }
+    }
+
+    if d.slots.len() == link_slot_start {
+        fail .Malformed
+    }
+    if discard_early_packets {
+        while d.pending.len() > pending_before {
+            let _ = d.pending.pop_back()
+        }
+    }
+    let data_offset = match first_data_off {
+        .Some(off) => off
+        .None => d.cursor.pos
+    }
+    let stream_count = d.meta.streams.len().to_u32() - first_stream
+    d.links.push(OggLink {
+        index: link_idx
+        first_stream
+        stream_count
+        start_offset: start_off
+        data_offset
+        end_offset: d.cursor.data.len()
+    })
+    link_idx
+}
+
+priv fn ogg_open_bos_slot(
+    mut d: OggDemuxer,
+    link_idx: u32,
+    page_off: u64,
+    hdr: OggPageHeader,
+) fails { media.core.Error } {
+    if hdr.trailing_continued {
+        // RFC 3533 / codec mappings require BOS identification packet to fit on page 0.
+        fail .Malformed
+    }
+    let pkts = ogg_extract_single_page_packets(d.cursor.data, page_off, hdr, d.options.limits.max_extradata_bytes)?
+    if pkts.is_empty() {
+        fail .Malformed
+    }
+    let bos = pkts[0].data
+    let kind = ogg_identify_bos(bos)
+    let lim = d.options.limits
+    let next_off = page_off + hdr.page_len.to_u64()
+
+    if kind is .Skeleton {
+        ogg_validate_skeleton_head(bos)?
+        d.has_skeleton = true
+        d.slots.push(OggDemuxSlot {
+            link_index: link_idx
+            serial: hdr.serial
+            codec: .Skeleton
+            stream_index: .None
+            vendor: ""
+            headers_done: true
+            headers_seen: 1
+            total_header_packets: 1
+            headers_to_skip: 0
+            expected_headers: 1
+            header_end_offset: next_off
+            skip_before_offset: 0
+            flac_wait_is_last: false
+            vp8_check_comment: false
+            hdr0: []
+            hdr1: []
+            pre_skip: 0
+            output_gain: 0
+            kfgshift: 0
+            theora_vrev: 0
+            theora_coded_width: 0
+            theora_coded_height: 0
+            theora_pic_x: 0
+            theora_pic_y: 0
+            speex_packet_samples: 0
+            seen_eos: hdr.is_eos()
+            partial: std.bytes.Bytes.new()
+            partial_active: false
+            partial_pos: 0
+            skip_continued: false
+            last_granule: .Some(0)
+            end_granule: .None
+        })
+        return
+    }
+
+    if d.meta.streams.len() >= lim.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    let si = d.meta.streams.len().to_u32()
+    let slot = match kind {
+        .Opus => {
+            let oh = ogg_parse_opus_head(bos, lim)?
+            if 48_000 > lim.max_sample_rate {
+                fail .LimitExceeded
+            }
+            let ap = media.core.AudioParams {
+                sample_rate: 48_000
+                format: .F32p
+                layout: oh.layout
+                initial_padding: oh.pre_skip.to_u32()
+            }
+            let st = StreamBuilder.new(si, .Audio, .Opus)
+                .with_id(hdr.serial.to_i64())
+                .with_time_base(media.core.Rational { num: 1, den: 48_000 })
+                .with_audio(ap)
+                .with_extradata(ogg_copy_bytes(bos))
+                .finish_checked(lim)?
+            d.meta.streams.push(move st)
+            OggDemuxSlot {
+                link_index: link_idx
+                serial: hdr.serial
+                codec: .Opus
+                stream_index: .Some(si)
+                vendor: ""
+                headers_done: false
+                headers_seen: 1
+                total_header_packets: 1
+                headers_to_skip: 0
+                expected_headers: 2
+                header_end_offset: next_off
+                skip_before_offset: 0
+                flac_wait_is_last: false
+                vp8_check_comment: false
+                hdr0: []
+                hdr1: []
+                pre_skip: oh.pre_skip
+                output_gain: oh.output_gain
+                kfgshift: 0
+                theora_vrev: 0
+                theora_coded_width: 0
+                theora_coded_height: 0
+                theora_pic_x: 0
+                theora_pic_y: 0
+                speex_packet_samples: 0
+                seen_eos: hdr.is_eos()
+                partial: std.bytes.Bytes.new()
+                partial_active: false
+                partial_pos: 0
+                skip_continued: false
+                last_granule: .Some(0)
+                end_granule: .None
+            }
+        }
+        .Vorbis => {
+            let vh = ogg_parse_vorbis_head(bos, lim)?
+            let ap = media.core.AudioParams {
+                sample_rate: vh.sample_rate
+                format: .F32p
+                layout: ogg_vorbis_channel_layout(vh.channels.to_u16())
+            }
+            let b = StreamBuilder.new(si, .Audio, .Vorbis)
+                .with_id(hdr.serial.to_i64())
+                .with_time_base(media.core.Rational { num: 1, den: vh.sample_rate.to_i64() })
+                .with_audio(ap)
+            let st = if vh.bitrate_nominal > 0 {
+                b.with_bit_rate(vh.bitrate_nominal.to_u64()).finish_checked(lim)?
+            } else {
+                b.finish_checked(lim)?
+            }
+            d.meta.streams.push(move st)
+            OggDemuxSlot {
+                link_index: link_idx
+                serial: hdr.serial
+                codec: .Vorbis
+                stream_index: .Some(si)
+                vendor: ""
+                headers_done: false
+                headers_seen: 1
+                total_header_packets: 1
+                headers_to_skip: 0
+                expected_headers: 3
+                header_end_offset: next_off
+                skip_before_offset: 0
+                flac_wait_is_last: false
+                vp8_check_comment: false
+                hdr0: ogg_copy_bytes(bos)
+                hdr1: []
+                pre_skip: 0
+                output_gain: 0
+                kfgshift: 0
+                theora_vrev: 0
+                theora_coded_width: 0
+                theora_coded_height: 0
+                theora_pic_x: 0
+                theora_pic_y: 0
+                speex_packet_samples: 0
+                seen_eos: hdr.is_eos()
+                partial: std.bytes.Bytes.new()
+                partial_active: false
+                partial_pos: 0
+                skip_continued: false
+                last_granule: .Some(0)
+                end_granule: .None
+                vorbis_channels: vh.channels
+                vorbis_bs0: vh.blocksize_0.to_i64()
+                vorbis_bs1: vh.blocksize_1.to_i64()
+            }
+        }
+        .Flac => {
+            let fh = ogg_parse_flac_head(bos, lim)?
+            let ap = media.core.AudioParams {
+                sample_rate: fh.sample_rate
+                format: ogg_flac_sample_format(fh.bits_per_sample)
+                layout: ogg_vorbis_channel_layout(fh.channels.to_u16())
+                bits_per_coded_sample: fh.bits_per_sample.to_u16()
+                frame_size: fh.max_block_size.to_u32()
+            }
+            let b = StreamBuilder.new(si, .Audio, .Flac)
+                .with_id(hdr.serial.to_i64())
+                .with_time_base(media.core.Rational { num: 1, den: fh.sample_rate.to_i64() })
+                .with_audio(ap)
+                .with_extradata(move fh.streaminfo)
+            let st = if fh.total_samples > 0 && fh.total_samples <= std.i64.MAX.to_u64() {
+                b.with_duration(fh.total_samples.to_i64()).finish_checked(lim)?
+            } else {
+                b.finish_checked(lim)?
+            }
+            d.meta.streams.push(move st)
+            let wait_last = fh.header_packet_count == 0 && !fh.streaminfo_is_last
+            let done_now = fh.header_packet_count == 0 && fh.streaminfo_is_last
+            let exp: u32 = if fh.header_packet_count > 0 { 1 + fh.header_packet_count.to_u32() } else { 1 }
+            OggDemuxSlot {
+                link_index: link_idx
+                serial: hdr.serial
+                codec: .Flac
+                stream_index: .Some(si)
+                vendor: ""
+                headers_done: done_now
+                headers_seen: 1
+                total_header_packets: 1
+                headers_to_skip: 0
+                expected_headers: exp
+                header_end_offset: next_off
+                skip_before_offset: 0
+                flac_wait_is_last: wait_last
+                vp8_check_comment: false
+                hdr0: []
+                hdr1: []
+                pre_skip: 0
+                output_gain: 0
+                kfgshift: 0
+                theora_vrev: 0
+                theora_coded_width: 0
+                theora_coded_height: 0
+                theora_pic_x: 0
+                theora_pic_y: 0
+                speex_packet_samples: 0
+                seen_eos: hdr.is_eos()
+                partial: std.bytes.Bytes.new()
+                partial_active: false
+                partial_pos: 0
+                skip_continued: false
+                last_granule: .Some(0)
+                end_granule: .None
+            }
+        }
+        .Theora => {
+            let th = ogg_parse_theora_head(bos, lim)?
+            let sar = if th.par_num > 0 && th.par_den > 0 {
+                media.core.Rational { num: th.par_num.to_i64(), den: th.par_den.to_i64() }
+            } else {
+                media.core.Rational.one()
+            }
+            let vp = media.core.VideoParams {
+                width: th.pic_width
+                height: th.pic_height
+                format: th.pixel_format
+                color: ogg_theora_color(th.colorspace)
+                sample_aspect_ratio: sar
+                frame_rate: media.core.Rational { num: th.fps_num.to_i64(), den: th.fps_den.to_i64() }
+            }
+            let b = StreamBuilder.new(si, .Video, .Theora)
+                .with_id(hdr.serial.to_i64())
+                .with_time_base(media.core.Rational { num: th.fps_den.to_i64(), den: th.fps_num.to_i64() })
+                .with_video(vp)
+            let st = if th.bitrate_nominal > 0 {
+                b.with_bit_rate(th.bitrate_nominal.to_u64()).finish_checked(lim)?
+            } else {
+                b.finish_checked(lim)?
+            }
+            d.meta.streams.push(move st)
+            OggDemuxSlot {
+                link_index: link_idx
+                serial: hdr.serial
+                codec: .Theora
+                stream_index: .Some(si)
+                vendor: ""
+                headers_done: false
+                headers_seen: 1
+                total_header_packets: 1
+                headers_to_skip: 0
+                expected_headers: 3
+                header_end_offset: next_off
+                skip_before_offset: 0
+                flac_wait_is_last: false
+                vp8_check_comment: false
+                hdr0: ogg_copy_bytes(bos)
+                hdr1: []
+                pre_skip: 0
+                output_gain: 0
+                kfgshift: th.keyframe_granule_shift
+                theora_vrev: th.version_rev
+                theora_coded_width: th.coded_width
+                theora_coded_height: th.coded_height
+                theora_pic_x: th.pic_x
+                theora_pic_y: th.pic_y
+                speex_packet_samples: 0
+                seen_eos: hdr.is_eos()
+                partial: std.bytes.Bytes.new()
+                partial_active: false
+                partial_pos: 0
+                skip_continued: false
+                last_granule: .Some(0)
+                end_granule: .None
+            }
+        }
+        .Speex => {
+            let sh = ogg_parse_speex_head(bos, lim)?
+            let fpp: u64 = if sh.frames_per_packet == 0 { 1 } else { sh.frames_per_packet.to_u64() }
+            let pkt_samples_u64 = sh.frame_size.to_u64() * fpp
+            let pkt_samples: i64 = if pkt_samples_u64 <= std.i64.MAX.to_u64() { pkt_samples_u64.to_i64() } else { 0 }
+            let ap = media.core.AudioParams {
+                sample_rate: sh.sample_rate
+                format: .S16
+                layout: ogg_vorbis_channel_layout(sh.channels.to_u16())
+                frame_size: if pkt_samples_u64 <= std.u32.MAX.to_u64() { pkt_samples_u64.to_u32() } else { sh.frame_size }
+            }
+            let b = StreamBuilder.new(si, .Audio, .Speex)
+                .with_id(hdr.serial.to_i64())
+                .with_time_base(media.core.Rational { num: 1, den: sh.sample_rate.to_i64() })
+                .with_audio(ap)
+                .with_extradata(ogg_copy_bytes(bos[0..sh.header_size.to_u64()]))
+            let st = if sh.bitrate > 0 {
+                b.with_bit_rate(sh.bitrate.to_u64()).finish_checked(lim)?
+            } else {
+                b.finish_checked(lim)?
+            }
+            d.meta.streams.push(move st)
+            OggDemuxSlot {
+                link_index: link_idx
+                serial: hdr.serial
+                codec: .Speex
+                stream_index: .Some(si)
+                vendor: ""
+                headers_done: false
+                headers_seen: 1
+                total_header_packets: 1
+                headers_to_skip: 0
+                expected_headers: 2 + sh.extra_headers
+                header_end_offset: next_off
+                skip_before_offset: 0
+                flac_wait_is_last: false
+                vp8_check_comment: false
+                hdr0: []
+                hdr1: []
+                pre_skip: 0
+                output_gain: 0
+                kfgshift: 0
+                theora_vrev: 0
+                theora_coded_width: 0
+                theora_coded_height: 0
+                theora_pic_x: 0
+                theora_pic_y: 0
+                speex_packet_samples: pkt_samples
+                seen_eos: hdr.is_eos()
+                partial: std.bytes.Bytes.new()
+                partial_active: false
+                partial_pos: 0
+                skip_continued: false
+                last_granule: .Some(0)
+                end_granule: .None
+            }
+        }
+        .Vp8 => {
+            let vh = ogg_parse_vp8_head(bos, lim)?
+            let sar = if vh.par_num > 0 && vh.par_den > 0 {
+                media.core.Rational { num: vh.par_num.to_i64(), den: vh.par_den.to_i64() }
+            } else {
+                media.core.Rational.one()
+            }
+            let vp = media.core.VideoParams {
+                width: vh.width.to_u32()
+                height: vh.height.to_u32()
+                format: .Yuv420p
+                sample_aspect_ratio: sar
+                frame_rate: media.core.Rational { num: vh.fps_num.to_i64(), den: vh.fps_den.to_i64() }
+            }
+            let st = StreamBuilder.new(si, .Video, .Vp8)
+                .with_id(hdr.serial.to_i64())
+                .with_time_base(media.core.Rational { num: vh.fps_den.to_i64(), den: vh.fps_num.to_i64() })
+                .with_video(vp)
+                .with_extradata(ogg_copy_bytes(bos))
+                .finish_checked(lim)?
+            d.meta.streams.push(move st)
+            OggDemuxSlot {
+                link_index: link_idx
+                serial: hdr.serial
+                codec: .Vp8
+                stream_index: .Some(si)
+                vendor: ""
+                headers_done: hdr.is_eos()
+                headers_seen: 1
+                total_header_packets: 1
+                headers_to_skip: 0
+                expected_headers: 1
+                header_end_offset: next_off
+                skip_before_offset: 0
+                flac_wait_is_last: false
+                vp8_check_comment: !hdr.is_eos()
+                hdr0: []
+                hdr1: []
+                pre_skip: 0
+                output_gain: 0
+                kfgshift: 0
+                theora_vrev: 0
+                theora_coded_width: 0
+                theora_coded_height: 0
+                theora_pic_x: 0
+                theora_pic_y: 0
+                speex_packet_samples: 0
+                seen_eos: hdr.is_eos()
+                partial: std.bytes.Bytes.new()
+                partial_active: false
+                partial_pos: 0
+                skip_continued: false
+                last_granule: .Some(0)
+                end_granule: .None
+            }
+        }
+        .Skeleton => {
+            fail .Malformed
+        }
+        .Unknown => {
+            let st = StreamBuilder.new(si, .Data, .Unknown)
+                .with_id(hdr.serial.to_i64())
+                .with_time_base(media.core.Rational.one())
+                .with_extradata(ogg_copy_bytes(bos))
+                .finish_checked(lim)?
+            d.meta.streams.push(move st)
+            OggDemuxSlot {
+                link_index: link_idx
+                serial: hdr.serial
+                codec: .Unknown
+                stream_index: .Some(si)
+                vendor: ""
+                headers_done: true
+                headers_seen: 1
+                total_header_packets: 1
+                headers_to_skip: 0
+                expected_headers: 1
+                header_end_offset: next_off
+                skip_before_offset: 0
+                flac_wait_is_last: false
+                vp8_check_comment: false
+                hdr0: []
+                hdr1: []
+                pre_skip: 0
+                output_gain: 0
+                kfgshift: 0
+                theora_vrev: 0
+                theora_coded_width: 0
+                theora_coded_height: 0
+                theora_pic_x: 0
+                theora_pic_y: 0
+                speex_packet_samples: 0
+                seen_eos: hdr.is_eos()
+                partial: std.bytes.Bytes.new()
+                partial_active: false
+                partial_pos: 0
+                skip_continued: false
+                last_granule: .Some(0)
+                end_granule: .None
+            }
+        }
+    }
+    let slot_idx = d.slots.len()
+    d.slots.push(move slot)
+    // Process any additional packets that happened to share the BOS page (rare/non-standard).
+    if pkts.len() > 1 {
+        let rest: Vec<OggCompletedPacket> = []
+        for i in 1..pkts.len() {
+            rest.push(OggCompletedPacket { pos: pkts[i].pos, data: ogg_copy_bytes(pkts[i].data) })
+        }
+        ogg_dispatch_completed(mut d, slot_idx, page_off, hdr, move rest)?
+    }
+}
+
+priv fn ogg_discover_chained_links(mut d: OggDemuxer) fails { media.core.Error } {
+    let total_len = d.cursor.data.len()
+    let verify = d.ogg_options.verify_crc
+    let min_tail = if total_len > OGG_MAX_PAGE_LEN { total_len - OGG_MAX_PAGE_LEN } else { 0 }
+    let tail_opt = ogg_find_last_page(d.cursor.data, min_tail, total_len, verify)
+    let .Some(tail) = tail_opt else {
+        ogg_probe_link_durations(mut d, 0)
+        ogg_refresh_container_duration(mut d)
+        return
+    }
+    let last_serial = tail.1.serial
+    if ogg_find_slot_by_serial(d, 0, last_serial).is_some() {
+        ogg_probe_link_durations(mut d, 0)
+        ogg_refresh_container_duration(mut d)
+        return
+    }
+    // File is chained: bisect each link boundary in O(log N) up to `max_streams`.
+    let link_idx: u32 = 0
+    while d.links.len() < d.options.limits.max_streams.to_u64() {
+        let cur_data = d.links[link_idx.to_u64()].data_offset
+        if cur_data >= total_len {
+            break
+        }
+        if ogg_find_slot_by_serial(d, link_idx, last_serial).is_some() {
+            d.links[link_idx.to_u64()].end_offset = total_len
+            break
+        }
+        let next_bos_opt = ogg_find_link_boundary(d, link_idx, cur_data, total_len, verify)
+        let .Some(next_bos) = next_bos_opt else {
+            d.links[link_idx.to_u64()].end_offset = total_len
+            break
+        }
+        d.links[link_idx.to_u64()].end_offset = next_bos
+        ogg_probe_link_durations(mut d, link_idx)
+        let parsed_next = ogg_parse_new_link(mut d, next_bos, true)?
+        link_idx = parsed_next
+    }
+    ogg_probe_link_durations(mut d, link_idx)
+    ogg_refresh_container_duration(mut d)
+}
+
+priv fn ogg_find_link_boundary(
+    d: OggDemuxer,
+    link_idx: u32,
+    start: u64,
+    end: u64,
+    verify_crc: bool,
+) -> Option<u64> {
+    let lo = start
+    let hi = end
+    let first_foreign: Option<u64> = .None
+    let iters: u32 = 0
+    while hi > lo && iters < OGG_MAX_BISECT_ITERS {
+        iters += 1
+        let mid = lo + (hi - lo) / 2
+        if ogg_find_next_page(d.cursor.data, mid, hi, end, verify_crc) is .Some(found) {
+            let poff = found.0
+            let hdr = found.1
+            let belongs = ogg_find_slot_by_serial(d, link_idx, hdr.serial).is_some() && !hdr.is_bos()
+            if belongs {
+                lo = poff + hdr.page_len.to_u64()
+            } else {
+                first_foreign = .Some(poff)
+                hi = mid
+            }
+        } else {
+            hi = mid
+        }
+    }
+    let scan = match first_foreign {
+        .Some(off) => if lo < off { lo } else { off }
+        .None => return .None
+    }
+    // Walk forward from `scan` for the actual BOS page starting the next link.
+    let pos = scan
+    while pos < end {
+        let .Some(found) = ogg_find_next_page(d.cursor.data, pos, end, end, verify_crc) else {
+            return .None
+        }
+        if found.1.is_bos() {
+            return .Some(found.0)
+        }
+        pos = found.0 + found.1.page_len.to_u64()
+    }
+    .None
+}
+
+priv fn ogg_enter_chained_link(mut d: OggDemuxer, bos_off: u64) fails { media.core.Error } {
+    let next_idx = d.current_link + 1
+    if next_idx.to_u64() < d.links.len() && d.links[next_idx.to_u64()].start_offset == bos_off {
+        d.current_link = next_idx
+        for i in 0..d.slots.len() {
+            if d.slots[i].link_index == next_idx {
+                d.slots[i].headers_to_skip = d.slots[i].total_header_packets
+                d.slots[i].headers_done = d.slots[i].total_header_packets == 0
+                d.slots[i].skip_before_offset = 0
+                d.slots[i].seen_eos = false
+                d.slots[i].partial.clear()
+                d.slots[i].partial_active = false
+                d.slots[i].skip_continued = false
+                d.slots[i].last_granule = .Some(0)
+                d.slots[i].vorbis_prev_bs = 0
+            }
+        }
+        d.cursor.pos = bos_off
+        return
+    }
+    d.links[d.current_link.to_u64()].end_offset = bos_off
+    let new_idx = ogg_parse_new_link(mut d, bos_off, false)?
+    ogg_probe_link_durations(mut d, new_idx)
+    ogg_refresh_container_duration(mut d)
+}
+
+priv fn ogg_probe_link_durations(mut d: OggDemuxer, link_idx: u32) {
+    let link = d.links[link_idx.to_u64()]
+    if link.end_offset <= link.data_offset {
+        return
+    }
+    let window_start = if link.end_offset - link.data_offset > OGG_TAIL_SCAN_BYTES {
+        link.end_offset - OGG_TAIL_SCAN_BYTES
+    } else {
+        link.data_offset
+    }
+    let verify = d.ogg_options.verify_crc
+    let pos = link.end_offset
+    while pos > window_start {
+        let .Some(found) = ogg_find_last_page(d.cursor.data, window_start, pos, verify) else {
+            break
+        }
+        let poff = found.0
+        let hdr = found.1
+        if hdr.granule_pos >= 0 {
+            if ogg_find_slot_by_serial(d, link_idx, hdr.serial) is .Some(slot_idx) {
+                if d.slots[slot_idx].end_granule.is_none() {
+                    d.slots[slot_idx].end_granule = .Some(hdr.granule_pos)
+                    if d.slots[slot_idx].stream_index is .Some(si) {
+                        let dur = ogg_granule_to_duration(
+                            d.slots[slot_idx].codec,
+                            hdr.granule_pos,
+                            d.slots[slot_idx].kfgshift,
+                            d.slots[slot_idx].theora_vrev,
+                        )
+                        if dur >= 0 {
+                            d.meta.streams[si.to_u64()].duration = .Some(dur)
+                        }
+                    }
+                }
+            }
+        }
+        if poff == 0 {
+            break
+        }
+        pos = poff
+    }
+}
+
+priv fn ogg_granule_to_duration(codec: OggCodecKind, gp: i64, kfgshift: u8, vrev: u8) -> i64 {
+    if gp < 0 {
+        return -1
+    }
+    match codec {
+        .Theora => {
+            let f = ogg_theora_decode_granule(gp, kfgshift, vrev).0
+            ogg_saturating_inc_i64(f)
+        }
+        .Vp8 => ogg_saturating_inc_i64((gp.to_u64() >> 32).to_i64())
+        .Opus | .Vorbis | .Flac | .Speex | .Skeleton | .Unknown => gp
+    }
+}
+
+priv fn ogg_refresh_container_duration(mut d: OggDemuxer) {
+    let total_us: i64 = 0
+    let have_any = false
+    for li in 0..d.links.len() {
+        let link = d.links[li]
+        let link_max: i64 = 0
+        let have_link = false
+        for s_off in 0..link.stream_count.to_u64() {
+            let st = d.meta.streams[link.first_stream.to_u64() + s_off]
+            if st.duration is .Some(dur) && st.time_base.is_positive() {
+                let rescaled: Option<i64> = try {
+                    .Some(media.core.rescale_ts(dur, st.time_base, TIME_BASE_US, .NearHalfUp)?)
+                } catch {
+                    media.core.Error.InvalidArgument
+                    | media.core.Error.LimitExceeded
+                    | media.core.Error.Eof
+                    | media.core.Error.Again
+                    | media.core.Error.Truncated
+                    | media.core.Error.Malformed
+                    | media.core.Error.Unsupported
+                    | media.core.Error.ChecksumMismatch
+                    | media.core.Error.BufferTooSmall
+                    | media.core.Error.NotFound
+                    | media.core.Error.Io
+                    | media.core.Error.Canceled => .None
+                }
+                if rescaled is .Some(us) {
+                    if !have_link || us > link_max {
+                        link_max = us
+                        have_link = true
+                    }
+                }
+            }
+        }
+        if have_link {
+            have_any = true
+            if link_max <= std.i64.MAX - total_us {
+                total_us += link_max
+            } else {
+                total_us = std.i64.MAX
+            }
+        }
+    }
+    if have_any {
+        d.meta.duration_us = .Some(total_us)
+    }
+}
+
+// --- Packet reassembly & dispatch ---
+
+priv fn ogg_extract_single_page_packets(
+    data: [u8],
+    page_off: u64,
+    hdr: OggPageHeader,
+    max_packet_bytes: u64,
+) -> Vec<OggCompletedPacket> fails { media.core.Error } {
+    let seg_start = page_off + OGG_PAGE_HEADER_MIN_LEN
+    let body_pos = seg_start + hdr.segment_count.to_u64()
+    let out: Vec<OggCompletedPacket> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..hdr.segment_count.to_u64() {
+        let lace = data[seg_start + i]
+        let n = lace.to_u64()
+        let _ = ogg_checked_add_limit(cur.len(), n, max_packet_bytes)?
+        if n > 0 {
+            cur.push_bytes(data[body_pos..(body_pos + n)])
+            body_pos += n
+        }
+        if lace < 255 {
+            let pkt_bytes = ogg_copy_bytes(cur.view_of())
+            cur.clear()
+            out.push(OggCompletedPacket { pos: page_off, data: move pkt_bytes })
+        }
+    }
+    out
+}
+
+priv fn ogg_ingest_page(
+    mut d: OggDemuxer,
+    slot_idx: u64,
+    page_off: u64,
+    hdr: OggPageHeader,
+) fails { media.core.Error } {
+    let strict = d.ogg_options.strict
+    let max_pkt = d.options.limits.max_packet_bytes
+    if hdr.is_eos() {
+        d.slots[slot_idx].seen_eos = true
+    }
+    let seg_start = page_off + OGG_PAGE_HEADER_MIN_LEN
+    let body_pos = seg_start + hdr.segment_count.to_u64()
+    let seg_count = hdr.segment_count.to_u64()
+
+    let skipping_lead = false
+    if hdr.is_continued() {
+        if d.slots[slot_idx].skip_continued {
+            skipping_lead = true
+        } else if !d.slots[slot_idx].partial_active {
+            if strict {
+                fail .Malformed
+            }
+            skipping_lead = true
+        }
+    } else {
+        d.slots[slot_idx].skip_continued = false
+        if d.slots[slot_idx].partial_active {
+            if strict {
+                fail .Malformed
+            }
+            d.slots[slot_idx].partial.clear()
+            d.slots[slot_idx].partial_active = false
+        }
+    }
+
+    let completed: Vec<OggCompletedPacket> = []
+    for i in 0..seg_count {
+        let lace = d.cursor.data[seg_start + i]
+        let n = lace.to_u64()
+        if skipping_lead {
+            body_pos += n
+            if lace < 255 {
+                skipping_lead = false
+                d.slots[slot_idx].skip_continued = false
+            }
+            continue
+        }
+        if !d.slots[slot_idx].partial_active {
+            d.slots[slot_idx].partial_pos = page_off
+            d.slots[slot_idx].partial_active = true
+        }
+        let _ = ogg_checked_add_limit(d.slots[slot_idx].partial.len(), n, max_pkt)?
+        if n > 0 {
+            d.slots[slot_idx].partial.push_bytes(d.cursor.data[body_pos..(body_pos + n)])
+            body_pos += n
+        }
+        if lace < 255 {
+            let pkt_bytes = ogg_copy_bytes(d.slots[slot_idx].partial.view_of())
+            let pkt_pos = d.slots[slot_idx].partial_pos
+            d.slots[slot_idx].partial.clear()
+            d.slots[slot_idx].partial_active = false
+            completed.push(OggCompletedPacket { pos: pkt_pos, data: move pkt_bytes })
+        }
+    }
+    if hdr.is_eos() && d.slots[slot_idx].partial_active {
+        if strict {
+            fail .Truncated
+        }
+        d.slots[slot_idx].partial.clear()
+        d.slots[slot_idx].partial_active = false
+    }
+    if completed.is_empty() {
+        return
+    }
+    ogg_dispatch_completed(mut d, slot_idx, page_off, hdr, move completed)?
+}
+
+priv fn ogg_dispatch_completed(
+    mut d: OggDemuxer,
+    slot_idx: u64,
+    page_off: u64,
+    hdr: OggPageHeader,
+    move completed: Vec<OggCompletedPacket>,
+) fails { media.core.Error } {
+    if d.slots[slot_idx].codec is .Skeleton {
+        return
+    }
+    let data_pkts: Vec<OggCompletedPacket> = []
+    for i in 0..completed.len() {
+        let pkt_pos = completed[i].pos
+        let pkt_data = ogg_copy_bytes(completed[i].data)
+        if d.slots[slot_idx].headers_to_skip > 0 {
+            d.slots[slot_idx].headers_to_skip -= 1
+            if d.slots[slot_idx].headers_to_skip == 0 {
+                d.slots[slot_idx].headers_done = true
+            }
+            continue
+        }
+        if !d.slots[slot_idx].headers_done {
+            let consumed = ogg_consume_secondary_header(mut d, slot_idx, page_off, hdr, pkt_data)?
+            if consumed {
+                continue
+            }
+        }
+        data_pkts.push(OggCompletedPacket { pos: pkt_pos, data: move pkt_data })
+    }
+    if data_pkts.is_empty() {
+        return
+    }
+    ogg_emit_data_packets(mut d, slot_idx, hdr, move data_pkts)
+}
+
+priv fn ogg_consume_secondary_header(
+    mut d: OggDemuxer,
+    slot_idx: u64,
+    page_off: u64,
+    hdr: OggPageHeader,
+    pkt: [u8],
+) -> bool fails { media.core.Error } {
+    let lim = d.options.limits
+    let .Some(si) = d.slots[slot_idx].stream_index else {
+        return true
+    }
+    let si_u64 = si.to_u64()
+    let codec = d.slots[slot_idx].codec
+    let next_off = page_off + hdr.page_len.to_u64()
+    let seen = d.slots[slot_idx].headers_seen
+
+    match codec {
+        .Opus => {
+            if !ogg_starts_with_at(pkt, 0, b"OpusTags") {
+                fail .Malformed
+            }
+            let parsed = ogg_parse_vorbis_comment_at(pkt, 8, false, lim)?
+            d.slots[slot_idx].vendor = parsed.0.vendor.clone()
+            ogg_apply_vorbis_comment(parsed.0, mut d.meta.streams[si_u64], mut d.meta.attachments, d.options)?
+            d.slots[slot_idx].headers_seen = 2
+            d.slots[slot_idx].total_header_packets = 2
+            d.slots[slot_idx].headers_done = true
+            d.slots[slot_idx].header_end_offset = next_off
+            true
+        }
+        .Vorbis => {
+            if seen == 1 {
+                if !ogg_starts_with_at(pkt, 0, [0x03, 'v', 'o', 'r', 'b', 'i', 's']) {
+                    fail .Malformed
+                }
+                let parsed = ogg_parse_vorbis_comment_at(pkt, 7, true, lim)?
+                d.slots[slot_idx].vendor = parsed.0.vendor.clone()
+                ogg_apply_vorbis_comment(parsed.0, mut d.meta.streams[si_u64], mut d.meta.attachments, d.options)?
+                media.core.check_byte_limit(pkt.len(), lim.max_extradata_bytes)?
+                d.slots[slot_idx].hdr1 = ogg_copy_bytes(pkt)
+                d.slots[slot_idx].headers_seen = 2
+                d.slots[slot_idx].total_header_packets = 2
+                d.slots[slot_idx].header_end_offset = next_off
+                true
+            } else {
+                if !ogg_starts_with_at(pkt, 0, [0x05, 'v', 'o', 'r', 'b', 'i', 's']) {
+                    fail .Malformed
+                }
+                let packed = ogg_pack_xiph_headers(d.slots[slot_idx].hdr0, d.slots[slot_idx].hdr1, pkt, lim)?
+                d.meta.streams[si_u64].extradata = move packed
+                if ogg_parse_vorbis_mode_flags(pkt, d.slots[slot_idx].vorbis_channels) is .Some(flags) {
+                    let mk = ogg_pack_vorbis_mode_mask(flags)
+                    d.slots[slot_idx].vorbis_mode_mask = mk.0
+                    d.slots[slot_idx].vorbis_mode_count = mk.1
+                }
+                d.slots[slot_idx].hdr0.clear()
+                d.slots[slot_idx].hdr1.clear()
+                d.slots[slot_idx].headers_seen = 3
+                d.slots[slot_idx].total_header_packets = 3
+                d.slots[slot_idx].headers_done = true
+                d.slots[slot_idx].header_end_offset = next_off
+                true
+            }
+        }
+        .Theora => {
+            if seen == 1 {
+                if !ogg_starts_with_at(pkt, 0, [0x81, 't', 'h', 'e', 'o', 'r', 'a']) {
+                    fail .Malformed
+                }
+                let parsed = ogg_parse_vorbis_comment_at(pkt, 7, false, lim)?
+                d.slots[slot_idx].vendor = parsed.0.vendor.clone()
+                ogg_apply_vorbis_comment(parsed.0, mut d.meta.streams[si_u64], mut d.meta.attachments, d.options)?
+                media.core.check_byte_limit(pkt.len(), lim.max_extradata_bytes)?
+                d.slots[slot_idx].hdr1 = ogg_copy_bytes(pkt)
+                d.slots[slot_idx].headers_seen = 2
+                d.slots[slot_idx].total_header_packets = 2
+                d.slots[slot_idx].header_end_offset = next_off
+                true
+            } else {
+                if !ogg_starts_with_at(pkt, 0, [0x82, 't', 'h', 'e', 'o', 'r', 'a']) {
+                    fail .Malformed
+                }
+                let packed = ogg_pack_xiph_headers(d.slots[slot_idx].hdr0, d.slots[slot_idx].hdr1, pkt, lim)?
+                d.meta.streams[si_u64].extradata = move packed
+                d.slots[slot_idx].hdr0.clear()
+                d.slots[slot_idx].hdr1.clear()
+                d.slots[slot_idx].headers_seen = 3
+                d.slots[slot_idx].total_header_packets = 3
+                d.slots[slot_idx].headers_done = true
+                d.slots[slot_idx].header_end_offset = next_off
+                true
+            }
+        }
+        .Flac => {
+            if pkt.len() < 4 {
+                fail .Truncated
+            }
+            if seen >= OGG_MAX_FLAC_HEADERS || seen.to_u64() > lim.max_tags + 1 {
+                fail .LimitExceeded
+            }
+            let bh = pkt[0]
+            let is_last = (bh & 0x80) != 0
+            let btype = bh & 0x7F
+            if btype == 127 {
+                fail .Malformed
+            }
+            let blen = std.bytes.load_u24_be(pkt, 1).to_u64()
+            if pkt.len() - 4 != blen {
+                fail .Malformed
+            }
+            if btype == 4 {
+                let parsed = ogg_parse_vorbis_comment_at(pkt[4..pkt.len()], 0, false, lim)?
+                d.slots[slot_idx].vendor = parsed.0.vendor.clone()
+                ogg_apply_vorbis_comment(parsed.0, mut d.meta.streams[si_u64], mut d.meta.attachments, d.options)?
+            } else if btype == 6 && d.options.read_attachments {
+                let pic = ogg_parse_picture_block(pkt[4..pkt.len()], lim)?
+                let att = ogg_picture_to_attachment(move pic)
+                add_attachment(mut d.meta.attachments, move att, lim)?
+            }
+            let new_seen = seen + 1
+            d.slots[slot_idx].headers_seen = new_seen
+            d.slots[slot_idx].total_header_packets = new_seen
+            d.slots[slot_idx].header_end_offset = next_off
+            if is_last || (!d.slots[slot_idx].flac_wait_is_last && new_seen >= d.slots[slot_idx].expected_headers) {
+                d.slots[slot_idx].headers_done = true
+            }
+            true
+        }
+        .Speex => {
+            if seen == 1 {
+                let parsed = ogg_parse_vorbis_comment_at(pkt, 0, false, lim)?
+                d.slots[slot_idx].vendor = parsed.0.vendor.clone()
+                ogg_apply_vorbis_comment(parsed.0, mut d.meta.streams[si_u64], mut d.meta.attachments, d.options)?
+            }
+            let new_seen = seen + 1
+            d.slots[slot_idx].headers_seen = new_seen
+            d.slots[slot_idx].total_header_packets = new_seen
+            d.slots[slot_idx].header_end_offset = next_off
+            if new_seen >= d.slots[slot_idx].expected_headers {
+                d.slots[slot_idx].headers_done = true
+            }
+            true
+        }
+        .Vp8 => {
+            d.slots[slot_idx].vp8_check_comment = false
+            d.slots[slot_idx].headers_done = true
+            if ogg_starts_with_at(pkt, 0, ['O', 'V', 'P', '8', '0', 0x02, ' ']) {
+                let parsed = ogg_parse_vorbis_comment_at(pkt, 7, false, lim)?
+                d.slots[slot_idx].vendor = parsed.0.vendor.clone()
+                ogg_apply_vorbis_comment(parsed.0, mut d.meta.streams[si_u64], mut d.meta.attachments, d.options)?
+                d.slots[slot_idx].headers_seen = 2
+                d.slots[slot_idx].total_header_packets = 2
+                d.slots[slot_idx].header_end_offset = next_off
+                true
+            } else {
+                // First non-BOS packet is already video data.
+                false
+            }
+        }
+        .Skeleton | .Unknown => {
+            d.slots[slot_idx].headers_done = true
+            false
+        }
+    }
+}
+
+priv fn ogg_emit_data_packets(
+    mut d: OggDemuxer,
+    slot_idx: u64,
+    hdr: OggPageHeader,
+    move pkts: Vec<OggCompletedPacket>,
+) {
+    let .Some(si) = d.slots[slot_idx].stream_index else {
+        return
+    }
+    let tb = d.meta.streams[si.to_u64()].time_base
+    let codec = d.slots[slot_idx].codec
+    let pre_skip = d.slots[slot_idx].pre_skip.to_i64()
+    let kfgshift = d.slots[slot_idx].kfgshift
+    let vrev = d.slots[slot_idx].theora_vrev
+    let speex_dur = d.slots[slot_idx].speex_packet_samples
+    let prev_gp = d.slots[slot_idx].last_granule
+    let page_gp = hdr.granule_pos
+    let has_gp = page_gp >= 0
+    let count = pkts.len()
+
+    let pts_list: Vec<Option<i64>> = Vec.with_capacity(count)
+    let dur_list: Vec<Option<i64>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        pts_list.push(.None)
+        dur_list.push(.None)
+    }
+
+    match codec {
+        .Opus => {
+            let total_dur: i64 = 0
+            let all_known = true
+            for i in 0..count {
+                match ogg_opus_packet_samples(pkts[i].data) {
+                    .Some(s) => {
+                        dur_list[i] = .Some(s)
+                        if ogg_checked_add_i64(total_dur, s) is .Some(next_total) {
+                            total_dur = next_total
+                        } else {
+                            all_known = false
+                        }
+                    }
+                    .None => {
+                        all_known = false
+                    }
+                }
+            }
+            if has_gp && all_known {
+                if hdr.is_eos() {
+                    if prev_gp is .Some(pg) && pg >= 0 {
+                        ogg_fill_forward_pts(count, .Some(pg), pre_skip, .Some(page_gp), mut pts_list, mut dur_list)
+                    } else {
+                        let start_opt = ogg_checked_sub_i64(page_gp, total_dur)
+                        ogg_fill_forward_pts(count, start_opt, pre_skip, .None, mut pts_list, mut dur_list)
+                    }
+                } else {
+                    let start_opt = ogg_checked_sub_i64(page_gp, total_dur)
+                    ogg_fill_forward_pts(count, start_opt, pre_skip, .None, mut pts_list, mut dur_list)
+                }
+            } else if has_gp && count == 1 {
+                if prev_gp is .Some(pg) && pg >= 0 && page_gp >= pg {
+                    pts_list[0] = ogg_checked_sub_i64(pg, pre_skip)
+                    dur_list[0] = ogg_checked_sub_i64(page_gp, pg)
+                }
+            }
+        }
+        .Flac | .Speex => {
+            let total_dur: i64 = 0
+            let all_known = true
+            for i in 0..count {
+                let s_opt: Option<i64> = if codec is .Flac {
+                    ogg_flac_packet_samples(pkts[i].data)
+                } else if speex_dur > 0 {
+                    .Some(speex_dur)
+                } else {
+                    .None
+                }
+                match s_opt {
+                    .Some(s) => {
+                        dur_list[i] = .Some(s)
+                        if ogg_checked_add_i64(total_dur, s) is .Some(next_total) {
+                            total_dur = next_total
+                        } else {
+                            all_known = false
+                        }
+                    }
+                    .None => {
+                        all_known = false
+                    }
+                }
+            }
+            if has_gp && all_known {
+                if hdr.is_eos() {
+                    if prev_gp is .Some(pg) && pg >= 0 {
+                        ogg_fill_forward_pts(count, .Some(pg), 0, .Some(page_gp), mut pts_list, mut dur_list)
+                    } else {
+                        let start_opt: Option<i64> = if page_gp >= total_dur {
+                            ogg_checked_sub_i64(page_gp, total_dur)
+                        } else {
+                            .Some(0)
+                        }
+                        ogg_fill_forward_pts(count, start_opt, 0, .None, mut pts_list, mut dur_list)
+                    }
+                } else {
+                    let start_opt: Option<i64> = if page_gp >= total_dur {
+                        ogg_checked_sub_i64(page_gp, total_dur)
+                    } else {
+                        .Some(0)
+                    }
+                    ogg_fill_forward_pts(count, start_opt, 0, .None, mut pts_list, mut dur_list)
+                }
+            } else if has_gp && count == 1 {
+                if prev_gp is .Some(pg) && pg >= 0 && page_gp >= pg {
+                    pts_list[0] = .Some(pg)
+                    dur_list[0] = ogg_checked_sub_i64(page_gp, pg)
+                }
+            } else if prev_gp is .Some(pg) && pg >= 0 {
+                pts_list[0] = .Some(pg)
+            }
+        }
+        .Theora => {
+            if has_gp {
+                let end_frame = ogg_theora_decode_granule(page_gp, kfgshift, vrev).0
+                let k_i64 = count.to_i64()
+                for i in 0..count {
+                    let offset_back = (k_i64 - 1) - i.to_i64()
+                    if ogg_checked_sub_i64(end_frame, offset_back) is .Some(f) && f >= 0 {
+                        pts_list[i] = .Some(f)
+                    }
+                    dur_list[i] = .Some(1)
+                }
+            }
+        }
+        .Vp8 => {
+            if has_gp {
+                let end_pts = (page_gp.to_u64() >> 32).to_i64()
+                pts_list[count - 1] = .Some(end_pts)
+                dur_list[count - 1] = .Some(1)
+            }
+        }
+        .Vorbis => {
+            let v_mask = d.slots[slot_idx].vorbis_mode_mask
+            let v_cnt = d.slots[slot_idx].vorbis_mode_count
+            let v_bs0 = d.slots[slot_idx].vorbis_bs0
+            let v_bs1 = d.slots[slot_idx].vorbis_bs1
+            let v_prev = d.slots[slot_idx].vorbis_prev_bs
+            let all_known = v_cnt > 0
+            let total_dur: i64 = 0
+            if all_known {
+                for i in 0..count {
+                    match ogg_vorbis_packet_blocksize(pkts[i].data, v_mask, v_cnt, v_bs0, v_bs1) {
+                        .Some(cur_bs) => {
+                            let d_i: i64 = if v_prev == 0 {
+                                (cur_bs + cur_bs) / 4
+                            } else {
+                                (v_prev + cur_bs) / 4
+                            }
+                            v_prev = cur_bs
+                            dur_list[i] = .Some(d_i)
+                            if ogg_checked_add_i64(total_dur, d_i) is .Some(next_total) {
+                                total_dur = next_total
+                            } else {
+                                all_known = false
+                                break
+                            }
+                        }
+                        .None => {
+                            all_known = false
+                            break
+                        }
+                    }
+                }
+            }
+            if all_known {
+                d.slots[slot_idx].vorbis_prev_bs = v_prev
+                if has_gp {
+                    if hdr.is_eos() {
+                        if prev_gp is .Some(pg) && pg >= 0 {
+                            ogg_fill_forward_pts(count, .Some(pg), 0, .Some(page_gp), mut pts_list, mut dur_list)
+                        } else {
+                            let start_opt: Option<i64> = if page_gp >= total_dur {
+                                ogg_checked_sub_i64(page_gp, total_dur)
+                            } else {
+                                .Some(0)
+                            }
+                            ogg_fill_forward_pts(count, start_opt, 0, .None, mut pts_list, mut dur_list)
+                        }
+                    } else {
+                        let start_opt: Option<i64> = if prev_gp is .Some(pg)
+                            && pg >= 0
+                            && ogg_checked_add_i64(pg, total_dur) is .Some(sum)
+                            && sum == page_gp
+                        {
+                            .Some(pg)
+                        } else {
+                            ogg_checked_sub_i64(page_gp, total_dur)
+                        }
+                        ogg_fill_forward_pts(count, start_opt, 0, .None, mut pts_list, mut dur_list)
+                    }
+                }
+            } else {
+                for i in 0..count { dur_list[i] = .None }
+                if has_gp && count == 1 {
+                    if prev_gp is .Some(pg) && pg >= 0 && page_gp >= pg {
+                        pts_list[0] = .Some(pg)
+                        dur_list[0] = ogg_checked_sub_i64(page_gp, pg)
+                    }
+                } else if prev_gp is .Some(pg) && pg >= 0 {
+                    pts_list[0] = .Some(pg)
+                }
+            }
+        }
+        .Unknown | .Skeleton => {
+            if has_gp && count == 1 {
+                if prev_gp is .Some(pg) && pg >= 0 && page_gp >= pg {
+                    pts_list[0] = .Some(pg)
+                    dur_list[0] = ogg_checked_sub_i64(page_gp, pg)
+                }
+            } else if prev_gp is .Some(pg) && pg >= 0 {
+                pts_list[0] = .Some(pg)
+            }
+        }
+    }
+
+    if has_gp {
+        d.slots[slot_idx].last_granule = .Some(page_gp)
+    }
+
+    for i in 0..count {
+        let p = pts_list[i]
+        let is_kf = match codec {
+            .Opus | .Vorbis | .Flac | .Speex => true
+            .Theora => !pkts[i].data.is_empty() && (pkts[i].data[0] & 0xC0) == 0
+            .Vp8 => !pkts[i].data.is_empty() && (pkts[i].data[0] & 0x01) == 0
+            .Skeleton | .Unknown => false
+        }
+        let pkt = media.core.Packet {
+            stream_index: si
+            timing: media.core.Timestamp {
+                pts: p
+                dts: p
+                duration: dur_list[i]
+                time_base: tb
+            }
+            pos: .Some(pkts[i].pos)
+            keyframe: is_kf
+            data: ogg_copy_bytes(pkts[i].data)
+            side_data: []
+        }
+        d.pending.push_back(move pkt)
+    }
+}
+
+// --- Seeking ---
+
+priv fn ogg_resolve_seek_target(
+    d: OggDemuxer,
+    stream_index: Option<u32>,
+    timestamp: i64,
+    flags: SeekFlags,
+) -> (u32, i64) fails { media.core.Error } {
+    if stream_index is .Some(si) {
+        if si.to_u64() >= d.meta.streams.len() {
+            fail .InvalidArgument
+        }
+        return (si, timestamp)
+    }
+    if d.meta.streams.is_empty() {
+        fail .NotFound
+    }
+    let chosen: u32 = match d.meta.first_stream_of_kind(.Video) {
+        .Some(st) => st.index
+        .None => match d.meta.first_stream_of_kind(.Audio) {
+            .Some(st) => st.index
+            .None => d.meta.streams[0].index
+        }
+    }
+    let tb = d.meta.streams[chosen.to_u64()].time_base
+    if !tb.is_positive() {
+        fail .InvalidArgument
+    }
+    let rounding: media.core.Rounding = if flags.backward { .Down } else if flags.exact { .Zero } else { .Up }
+    let rescaled = media.core.rescale_ts(timestamp, TIME_BASE_US, tb, rounding)?
+    (chosen, rescaled)
+}
+
+priv fn ogg_fill_forward_pts(
+    count: u64,
+    start_opt: Option<i64>,
+    pre_skip: i64,
+    trim_end_gp: Option<i64>,
+    mut pts_list: Vec<Option<i64>>,
+    mut dur_list: Vec<Option<i64>>,
+) {
+    let cur_opt = start_opt
+    for i in 0..count {
+        let .Some(cur) = cur_opt else {
+            break
+        }
+        pts_list[i] = ogg_checked_sub_i64(cur, pre_skip)
+        let d_i = dur_list[i] ?? 0
+        let end_opt = ogg_checked_add_i64(cur, d_i)
+        if trim_end_gp is .Some(end_gp) {
+            let trimmed = match end_opt {
+                .Some(end_i) => end_i > end_gp
+                .None => d_i > 0
+            }
+            if trimmed {
+                dur_list[i] = if end_gp > cur { ogg_checked_sub_i64(end_gp, cur) } else { .Some(0) }
+            }
+        }
+        cur_opt = end_opt
+    }
+}
+
+priv fn ogg_seek_byte_offset(
+    mut d: OggDemuxer,
+    stream_index: Option<u32>,
+    target_pos: u64,
+    flags: SeekFlags,
+) fails { media.core.Error } {
+    let total = d.cursor.data.len()
+    if total < OGG_PAGE_HEADER_MIN_LEN {
+        fail .NotFound
+    }
+    let want_serial: Option<u32> = match stream_index {
+        .Some(si) => {
+            let .Some(sidx) = ogg_find_slot_by_stream(d, si) else {
+                fail .InvalidArgument
+            }
+            .Some(d.slots[sidx].serial)
+        }
+        .None => .None
+    }
+    let verify = d.ogg_options.verify_crc
+    if flags.backward && !flags.exact {
+        let limit_start = if target_pos >= total { total - 1 } else { target_pos }
+        loop {
+            let .Some(found) = ogg_find_last_page_starting_at(d.cursor.data, 0, limit_start, total, verify) else {
+                fail .NotFound
+            }
+            d.last_seek_probes += 1
+            let ok_serial = match want_serial {
+                .Some(ws) => found.1.serial == ws
+                .None => true
+            }
+            if ok_serial {
+                let link_idx = ogg_link_containing_offset(d, found.0)
+                ogg_position_after_seek(mut d, link_idx, .None, found.0, .None, .None, true)?
+                return
+            }
+            if found.0 == 0 {
+                fail .NotFound
+            }
+            limit_start = found.0 - 1
+        }
+    }
+    if target_pos >= total {
+        fail .NotFound
+    }
+    let pos = target_pos
+    while pos < total {
+        let .Some(found) = ogg_find_next_page(d.cursor.data, pos, total, total, verify) else {
+            fail .NotFound
+        }
+        d.last_seek_probes += 1
+        if flags.exact && found.0 != target_pos {
+            fail .NotFound
+        }
+        let ok_serial = match want_serial {
+            .Some(ws) => found.1.serial == ws
+            .None => true
+        }
+        if ok_serial {
+            let link_idx = ogg_link_containing_offset(d, found.0)
+            ogg_position_after_seek(mut d, link_idx, .None, found.0, .None, .None, true)?
+            return
+        }
+        if flags.exact {
+            fail .NotFound
+        }
+        pos = found.0 + found.1.page_len.to_u64()
+    }
+    fail .NotFound
+}
+
+priv fn ogg_seek_sample_codec(
+    mut d: OggDemuxer,
+    slot_idx: u64,
+    si: u32,
+    link_idx: u32,
+    start: u64,
+    end: u64,
+    serial: u32,
+    codec: OggCodecKind,
+    pre_skip: i64,
+    target_ts: i64,
+    flags: SeekFlags,
+    verify: bool,
+) fails { media.core.Error } {
+    if target_ts < -pre_skip {
+        if flags.backward || flags.exact {
+            fail .NotFound
+        }
+    }
+    let raw_target: i64 = if target_ts > std.i64.MAX - pre_skip {
+        std.i64.MAX
+    } else if target_ts < -pre_skip {
+        0
+    } else {
+        target_ts + pre_skip
+    }
+
+    if flags.backward && !flags.exact {
+        let desired_gp: i64 = if codec is .Opus {
+            if raw_target > OGG_OPUS_PREROLL_SAMPLES {
+                raw_target - OGG_OPUS_PREROLL_SAMPLES
+            } else {
+                0
+            }
+        } else {
+            raw_target
+        }
+        let want_val = ogg_saturating_inc_i64(desired_gp)
+        let r0 = ogg_bisect_stream(d.cursor.data, start, end, serial, codec, 0, 0, want_val, verify)
+        d.last_seek_probes += r0.1
+        let res = r0.0
+        if !res.found_ge {
+            let .Some(last_gp) = res.best_prev_gp else {
+                fail .NotFound
+            }
+            let r1 = ogg_bisect_stream(d.cursor.data, start, end, serial, codec, 0, 0, last_gp, verify)
+            d.last_seek_probes += r1.1
+            res = r1.0
+        }
+        let prev_gp = res.best_prev_gp ?? 0
+        ogg_position_after_seek(mut d, link_idx, .Some(slot_idx), res.best_after_lo, res.best_prev_page_off, .Some(prev_gp), false)?
+        if codec is .Opus | .Flac | .Speex {
+            let cutoff_pts = desired_gp - pre_skip
+            ogg_refine_backward_page(mut d, si, cutoff_pts, true)?
+        }
+        return
+    }
+
+    let want_val = ogg_saturating_inc_i64(raw_target)
+    let r0 = ogg_bisect_stream(d.cursor.data, start, end, serial, codec, 0, 0, want_val, verify)
+    d.last_seek_probes += r0.1
+    let res = r0.0
+    if !res.found_ge {
+        fail .NotFound
+    }
+    let prev_gp = res.best_prev_gp ?? 0
+    ogg_position_after_seek(mut d, link_idx, .Some(slot_idx), res.best_after_lo, res.best_prev_page_off, .Some(prev_gp), false)?
+    let goal_pts = if flags.exact { target_ts } else if target_ts < -pre_skip { -pre_skip } else { target_ts }
+    ogg_refine_forward_or_exact(mut d, si, goal_pts, flags.exact, true)?
+}
+
+priv fn ogg_seek_frame_codec(
+    mut d: OggDemuxer,
+    slot_idx: u64,
+    si: u32,
+    link_idx: u32,
+    start: u64,
+    end: u64,
+    serial: u32,
+    codec: OggCodecKind,
+    kfgshift: u8,
+    vrev: u8,
+    target_ts: i64,
+    flags: SeekFlags,
+    verify: bool,
+) fails { media.core.Error } {
+    if (flags.backward || flags.exact) && target_ts < 0 {
+        fail .NotFound
+    }
+    let want = if target_ts < 0 { 0 } else { target_ts }
+    let r0 = ogg_bisect_stream(d.cursor.data, start, end, serial, codec, kfgshift, vrev, want, verify)
+    d.last_seek_probes += r0.1
+    let res = r0.0
+
+    if flags.backward && !flags.exact {
+        let cand_gp_opt: Option<i64> = if res.found_ge {
+            .Some(res.ge_page_gp)
+        } else {
+            res.best_prev_gp
+        }
+        let .Some(cand_gp) = cand_gp_opt else {
+            fail .NotFound
+        }
+        let cand_frame = ogg_granule_to_order_key(codec, cand_gp, kfgshift, vrev)
+        if !flags.any_frame {
+            let kf_frame = match codec {
+                .Theora => ogg_theora_decode_granule(cand_gp, kfgshift, vrev).1
+                .Vp8 => {
+                    let dist = ((cand_gp.to_u64() >> 3) & 0x07FF_FFFF).to_i64()
+                    if cand_frame >= dist { cand_frame - dist } else { 0 }
+                }
+                _ => cand_frame
+            }
+            if kf_frame > want {
+                if res.found_ge {
+                    let prev_gp = res.best_prev_gp ?? 0
+                    ogg_position_after_seek(mut d, link_idx, .Some(slot_idx), res.best_after_lo, res.best_prev_page_off, .Some(prev_gp), false)?
+                    let found_on_page = try {
+                        ogg_refine_backward_page(mut d, si, want, false)?
+                        true
+                    } catch {
+                        media.core.Error.NotFound => false
+                        err => fail err
+                    }
+                    if found_on_page {
+                        return
+                    }
+                }
+                let .Some(pgp) = res.best_prev_gp else {
+                    fail .NotFound
+                }
+                let pf = ogg_granule_to_order_key(codec, pgp, kfgshift, vrev)
+                kf_frame = match codec {
+                    .Theora => ogg_theora_decode_granule(pgp, kfgshift, vrev).1
+                    .Vp8 => {
+                        let dist = ((pgp.to_u64() >> 3) & 0x07FF_FFFF).to_i64()
+                        if pf >= dist { pf - dist } else { 0 }
+                    }
+                    _ => pf
+                }
+            }
+            let r_kf = ogg_bisect_stream(d.cursor.data, start, end, serial, codec, kfgshift, vrev, kf_frame, verify)
+            d.last_seek_probes += r_kf.1
+            let rk = r_kf.0
+            let prev_gp = rk.best_prev_gp ?? 0
+            ogg_position_after_seek(mut d, link_idx, .Some(slot_idx), rk.best_after_lo, rk.best_prev_page_off, .Some(prev_gp), false)?
+            ogg_refine_backward_page(mut d, si, want, false)?
+            return
+        }
+        let target_frame = if cand_frame < want { cand_frame } else { want }
+        let r_f = ogg_bisect_stream(d.cursor.data, start, end, serial, codec, kfgshift, vrev, target_frame, verify)
+        d.last_seek_probes += r_f.1
+        let rf = r_f.0
+        let prev_gp = rf.best_prev_gp ?? 0
+        ogg_position_after_seek(mut d, link_idx, .Some(slot_idx), rf.best_after_lo, rf.best_prev_page_off, .Some(prev_gp), false)?
+        ogg_refine_backward_page(mut d, si, want, true)?
+        return
+    }
+
+    if !res.found_ge {
+        fail .NotFound
+    }
+    let prev_gp = res.best_prev_gp ?? 0
+    ogg_position_after_seek(mut d, link_idx, .Some(slot_idx), res.best_after_lo, res.best_prev_page_off, .Some(prev_gp), false)?
+    ogg_refine_forward_or_exact(mut d, si, want, flags.exact, flags.any_frame)?
+}
+
+priv fn ogg_bisect_stream(
+    data: [u8],
+    start: u64,
+    end: u64,
+    serial: u32,
+    codec: OggCodecKind,
+    kfgshift: u8,
+    vrev: u8,
+    want_val: i64,
+    verify_crc: bool,
+) -> (OggBisectResult, u64) {
+    let lo = start
+    let hi = end
+    let best_after_lo = start
+    let best_prev_page_off: Option<u64> = .None
+    let best_prev_gp: Option<i64> = .None
+    let found_ge = false
+    let ge_page_off = end
+    let ge_page_gp: i64 = 0
+    let probes: u64 = 0
+    let iters: u32 = 0
+
+    while hi > lo && iters < OGG_MAX_BISECT_ITERS {
+        iters += 1
+        let mid = lo + (hi - lo) / 2
+        let scan = mid
+        let matched: Option<(u64, OggPageHeader)> = .None
+        while scan < hi {
+            let .Some(found) = ogg_find_next_page(data, scan, hi, end, verify_crc) else {
+                break
+            }
+            probes += 1
+            let poff = found.0
+            let hdr = found.1
+            if hdr.serial == serial && hdr.granule_pos >= 0 {
+                matched = .Some((poff, hdr))
+                break
+            }
+            let step = hdr.page_len.to_u64()
+            scan = if step > 0 { poff + step } else { poff + 1 }
+        }
+        match matched {
+            .Some(found) => {
+                let poff = found.0
+                let hdr = found.1
+                let key = ogg_granule_to_order_key(codec, hdr.granule_pos, kfgshift, vrev)
+                if key < want_val {
+                    let after = poff + hdr.page_len.to_u64()
+                    best_after_lo = after
+                    best_prev_page_off = .Some(poff)
+                    best_prev_gp = .Some(hdr.granule_pos)
+                    lo = after
+                } else {
+                    found_ge = true
+                    ge_page_off = poff
+                    ge_page_gp = hdr.granule_pos
+                    hi = mid
+                }
+            }
+            .None => {
+                hi = mid
+            }
+        }
+    }
+    let res = OggBisectResult {
+        best_after_lo
+        best_prev_page_off
+        best_prev_gp
+        found_ge
+        ge_page_off
+        ge_page_gp
+    }
+    (res, probes)
+}
+
+priv fn ogg_position_after_seek(
+    mut d: OggDemuxer,
+    link_idx: u32,
+    target_slot: Option<u64>,
+    pos: u64,
+    prev_page_off: Option<u64>,
+    prev_gp: Option<i64>,
+    skip_target_continued: bool,
+) fails { media.core.Error } {
+    d.pending.clear()
+    d.current_link = link_idx
+    d.cursor.pos = pos
+    for i in 0..d.slots.len() {
+        if d.slots[i].link_index == link_idx {
+            d.slots[i].headers_done = true
+            d.slots[i].headers_to_skip = 0
+            d.slots[i].skip_before_offset = d.slots[i].header_end_offset
+            d.slots[i].seen_eos = false
+            d.slots[i].partial.clear()
+            d.slots[i].partial_active = false
+            d.slots[i].skip_continued = true
+            d.slots[i].last_granule = .None
+            d.slots[i].vorbis_prev_bs = 0
+        }
+    }
+    if target_slot is .Some(tidx) {
+        d.slots[tidx].skip_continued = skip_target_continued
+        d.slots[tidx].last_granule = prev_gp
+        if !skip_target_continued {
+            if prev_page_off is .Some(poff) {
+                ogg_seed_trailing_partial(mut d, tidx, poff)?
+            }
+        }
+    }
+}
+
+priv fn ogg_seed_trailing_partial(mut d: OggDemuxer, slot_idx: u64, page_off: u64) fails { media.core.Error } {
+    let hdr = ogg_parse_page_header(d.cursor.data, page_off, false)?
+    if !hdr.trailing_continued {
+        return
+    }
+    let seg_start = page_off + OGG_PAGE_HEADER_MIN_LEN
+    let seg_count = hdr.segment_count.to_u64()
+    let body_start = seg_start + seg_count
+    let body_end = body_start + hdr.body_len.to_u64()
+    let skip_bytes: u64 = 0
+    let running: u64 = 0
+    for i in 0..seg_count {
+        let lace = d.cursor.data[seg_start + i]
+        running += lace.to_u64()
+        if lace < 255 {
+            skip_bytes = running
+        }
+    }
+    let trail_start = body_start + skip_bytes
+    if trail_start < body_end {
+        let trail_len = body_end - trail_start
+        media.core.check_byte_limit(trail_len, d.options.limits.max_packet_bytes)?
+        d.slots[slot_idx].partial.push_bytes(d.cursor.data[trail_start..body_end])
+        d.slots[slot_idx].partial_active = true
+        d.slots[slot_idx].partial_pos = page_off
+    }
+}
+
+priv fn ogg_refine_backward_page(
+    mut d: OggDemuxer,
+    si: u32,
+    cutoff_pts: i64,
+    any_frame: bool,
+) fails { media.core.Error } {
+    let end_off = d.links[d.current_link.to_u64()].end_offset
+    // Read at most until the first page producing packets of `si` finishes.
+    let kept: Option<media.core.Packet> = .None
+    let after_kept: Vec<media.core.Packet> = []
+    let saw_target = false
+    while d.cursor.pos < end_off || !d.pending.is_empty() {
+        if d.pending.is_empty() {
+            if saw_target {
+                break
+            }
+            let .Some(pkt) = d.read_packet()? else {
+                break
+            }
+            d.pending.push_front(move pkt)
+        }
+        let .Some(pkt) = d.pending.pop_front() else {
+            break
+        }
+        if pkt.stream_index != si {
+            if kept.is_some() {
+                after_kept.push(move pkt)
+            }
+            continue
+        }
+        saw_target = true
+        let ok_kf = any_frame || pkt.keyframe
+        match pkt.timing.pts {
+            .Some(p) => {
+                if p <= cutoff_pts {
+                    if ok_kf {
+                        kept = .Some(move pkt)
+                        after_kept.clear()
+                    } else if kept.is_some() {
+                        after_kept.push(move pkt)
+                    }
+                } else {
+                    d.pending.push_front(move pkt)
+                    break
+                }
+            }
+            .None => {
+                if kept.is_none() && ok_kf {
+                    kept = .Some(move pkt)
+                    after_kept.clear()
+                } else {
+                    d.pending.push_front(move pkt)
+                    break
+                }
+            }
+        }
+    }
+    if kept is .Some(pkt) {
+        while after_kept.try_pop() is .Some(tail_pkt) {
+            d.pending.push_front(move tail_pkt)
+        }
+        d.pending.push_front(move pkt)
+    } else {
+        fail .NotFound
+    }
+}
+
+priv fn ogg_refine_forward_or_exact(
+    mut d: OggDemuxer,
+    si: u32,
+    goal_pts: i64,
+    exact: bool,
+    any_frame: bool,
+) fails { media.core.Error } {
+    let link_idx = d.current_link
+    while d.read_packet()? is .Some(pkt) {
+        if d.current_link != link_idx {
+            fail .NotFound
+        }
+        if pkt.stream_index != si {
+            continue
+        }
+        let ok_kf = any_frame || pkt.keyframe
+        match pkt.timing.pts {
+            .Some(p) => {
+                if exact {
+                    if p == goal_pts && ok_kf {
+                        d.pending.push_front(move pkt)
+                        return
+                    }
+                    if p > goal_pts {
+                        fail .NotFound
+                    }
+                } else if p >= goal_pts && ok_kf {
+                    d.pending.push_front(move pkt)
+                    return
+                }
+            }
+            .None => {}
+        }
+    }
+    fail .NotFound
+}
+
+priv fn ogg_link_containing_offset(d: OggDemuxer, off: u64) -> u32 {
+    for i in 0..d.links.len() {
+        let l = d.links[i]
+        if off >= l.start_offset && off < l.end_offset {
+            return l.index
+        }
+    }
+    0
+}
+
+// --- Slot query helpers ---
+
+priv fn ogg_find_slot_by_serial(d: OggDemuxer, link_idx: u32, serial: u32) -> Option<u64> {
+    for i in 0..d.slots.len() {
+        if d.slots[i].link_index == link_idx && d.slots[i].serial == serial {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ogg_find_slot_by_stream(d: OggDemuxer, stream_index: u32) -> Option<u64> {
+    for i in 0..d.slots.len() {
+        if d.slots[i].stream_index is .Some(si) && si == stream_index {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ogg_link_all_headers_done(d: OggDemuxer, link_idx: u32) -> bool {
+    let any = false
+    for i in 0..d.slots.len() {
+        if d.slots[i].link_index == link_idx {
+            any = true
+            if !d.slots[i].headers_done {
+                return false
+            }
+        }
+    }
+    any
+}
+
+priv fn ogg_finalize_optional_vp8_headers(mut d: OggDemuxer, link_idx: u32) -> bool {
+    let all_ok = true
+    for i in 0..d.slots.len() {
+        if d.slots[i].link_index == link_idx && !d.slots[i].headers_done {
+            if d.slots[i].vp8_check_comment {
+                d.slots[i].vp8_check_comment = false
+                d.slots[i].headers_done = true
+            } else {
+                all_ok = false
+            }
+        }
+    }
+    all_ok
+}
+
+priv fn ogg_link_all_eos(d: OggDemuxer, link_idx: u32) -> bool {
+    for i in 0..d.slots.len() {
+        if d.slots[i].link_index == link_idx && !d.slots[i].seen_eos {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ogg_link_has_partial(d: OggDemuxer, link_idx: u32) -> bool {
+    for i in 0..d.slots.len() {
+        if d.slots[i].link_index == link_idx && d.slots[i].partial_active {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ogg_reset_link_partials(mut d: OggDemuxer, link_idx: u32, skip_continued: bool) {
+    for i in 0..d.slots.len() {
+        if d.slots[i].link_index == link_idx {
+            d.slots[i].partial.clear()
+            d.slots[i].partial_active = false
+            d.slots[i].skip_continued = skip_continued
+            d.slots[i].last_granule = .None
+            d.slots[i].vorbis_prev_bs = 0
+        }
+    }
+}
+
+priv fn ogg_saturating_inc_i64(x: i64) -> i64 {
+    if x == std.i64.MAX { x } else { x + 1 }
+}

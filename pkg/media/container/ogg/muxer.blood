@@ -1,0 +1,773 @@
+/// Ogg muxer (`Muxer` + `MemoryMuxer`) with RFC 3533 §4 header-ordering guarantees (all BOS pages
+/// before any secondary header page, all header pages before any data page), 255-byte multi-page
+/// packet segmentation including zero-length terminating laces, exact CRC-32/Ogg computation, and
+/// EOS finalization in `write_trailer`.
+namespace media.container
+
+/// Default target page payload size (bytes) before flushing a completed data page.
+pub const OGG_DEFAULT_MAX_PAGE_BYTES: u32 = 4_096
+
+/// Maximum audio span on a single Ogg Opus page (1 second at 48 kHz; RFC 7845 §4).
+priv const OGG_OPUS_MAX_PAGE_SAMPLES: i64 = 48_000
+
+/// Ogg-specific muxer configuration paired with `MuxOptions`.
+pub struct OggMuxOptions {
+    /// Vendor string written into generated Vorbis comment headers (`"blood-media"` by default).
+    pub vendor: str = OGG_DEFAULT_VENDOR
+    /// Target page payload size in bytes before flushing (`0` flushes every packet on its own page).
+    pub max_page_bytes: u32 = OGG_DEFAULT_MAX_PAGE_BYTES
+    /// Starting serial number assigned to streams whose `StreamInfo.id` is `0`.
+    pub base_serial: u32 = 1
+}
+
+/// Default Ogg muxer options.
+pub fn OggMuxOptions.default() -> OggMuxOptions {
+    OggMuxOptions {}
+}
+
+priv struct OggMuxStream {
+    pub codec: OggCodecKind
+    pub serial: u32
+    pub next_seq: u32
+    pub pre_skip: i64
+    pub kfgshift: u8
+    pub theora_vrev: u8
+    pub speex_packet_samples: i64
+    pub last_granule: i64
+    pub frame_count: i64
+    pub keyframe_index: i64
+    pub page_samples: i64
+    pub page_continued: bool
+    pub page_has_completed: bool
+    pub page_granule: i64
+    pub seg_buf: Vec<u8>
+    pub body_buf: std.bytes.Bytes
+    pub last_page_offset: Option<u64>
+    pub last_page_len: u64
+}
+
+priv struct OggPreparedStream {
+    pub bos: Vec<u8>
+    pub secondary: Vec<Vec<u8>>
+    pub flush_each_secondary: bool
+    pub state: OggMuxStream
+}
+
+/// Pure, in-memory Ogg container muxer implementing `Muxer` and `MemoryMuxer`.
+pub struct OggMuxer {
+    priv options: MuxOptions
+    priv ogg_options: OggMuxOptions
+    priv out: std.bytes.Bytes
+    priv streams: Vec<OggMuxStream>
+    priv header_written: bool = false
+    priv finalized: bool = false
+}
+
+impl MemoryMuxer for OggMuxer {
+    fn from_options(options: MuxOptions) -> OggMuxer fails { media.core.Error } {
+        OggMuxer.from_options_with(options, OggMuxOptions.default())
+    }
+
+    fn as_bytes(m: OggMuxer) -> [u8] { m.out }
+
+    fn into_bytes(move m: OggMuxer) -> Vec<u8> { std.bytes.Bytes.into_vec(move m.out) }
+}
+
+/// Creates an empty `OggMuxer` with both `options` and Ogg-specific `ogg_options`.
+pub fn OggMuxer.from_options_with(
+    options: MuxOptions,
+    ogg_options: OggMuxOptions,
+) -> OggMuxer {
+    OggMuxer {
+        options: options.clone()
+        ogg_options: ogg_options.clone()
+        out: std.bytes.Bytes.new()
+        streams: []
+    }
+}
+
+impl Muxer for OggMuxer {
+    fn write_header(mut m: OggMuxer, info: Info) fails { media.core.Error } {
+        if m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_info(info, m.options.limits)?
+        if info.streams.is_empty() {
+            fail .InvalidArgument
+        }
+        if m.options.strict_side_data && !info.side_data.is_empty() {
+            fail .Unsupported
+        }
+        if !info.chapters.is_empty() && m.options.write_chapters && m.options.strict_spec {
+            fail .Unsupported
+        }
+        let prepared: Vec<OggPreparedStream> = Vec.with_capacity(info.streams.len())
+        let used_serials: Vec<u32> = Vec.with_capacity(info.streams.len())
+        let next_serial = m.ogg_options.base_serial
+        let primary_meta_attached = false
+
+        for i in 0..info.streams.len() {
+            let st = info.streams[i]
+            if m.options.strict_side_data {
+                for j in 0..st.side_data.len() {
+                    if !ogg_is_supported_stream_side_data(st.side_data[j]) || !m.options.write_tags {
+                        fail .Unsupported
+                    }
+                }
+            }
+            let serial = ogg_alloc_serial(st.id, mut used_serials, mut next_serial)?
+            let is_primary = !primary_meta_attached
+            let c_tags: [media.core.Tag] = if is_primary { info.tags } else { [] }
+            let c_atts: [media.core.Attachment] = if is_primary { info.attachments } else { [] }
+            let prep = ogg_prepare_mux_stream(st, serial, c_tags, c_atts, m.options, m.ogg_options)?
+            if is_primary {
+                primary_meta_attached = true
+            }
+            prepared.push(move prep)
+        }
+
+        // Roll back partial output and stream state if emitting any header page fails.
+        errdefer {
+            m.out.clear()
+            m.streams.clear()
+        }
+
+        // Move stream states into `m.streams` while staging BOS and secondary header packets.
+        let bos_packets: Vec<Vec<u8>> = Vec.with_capacity(prepared.len())
+        let sec_lists: Vec<Vec<Vec<u8>>> = Vec.with_capacity(prepared.len())
+        let flush_flags: Vec<bool> = Vec.with_capacity(prepared.len())
+        for i in 0..prepared.len() {
+            bos_packets.push(ogg_copy_bytes(prepared[i].bos))
+            let sl: Vec<Vec<u8>> = []
+            for j in 0..prepared[i].secondary.len() {
+                sl.push(ogg_copy_bytes(prepared[i].secondary[j]))
+            }
+            sec_lists.push(move sl)
+            flush_flags.push(prepared[i].flush_each_secondary)
+            m.streams.push(OggMuxStream {
+                codec: prepared[i].state.codec
+                serial: prepared[i].state.serial
+                next_seq: 0
+                pre_skip: prepared[i].state.pre_skip
+                kfgshift: prepared[i].state.kfgshift
+                theora_vrev: prepared[i].state.theora_vrev
+                speex_packet_samples: prepared[i].state.speex_packet_samples
+                last_granule: 0
+                frame_count: 0
+                keyframe_index: 0
+                page_samples: 0
+                page_continued: false
+                page_has_completed: false
+                page_granule: OGG_GRANULE_NONE
+                seg_buf: []
+                body_buf: std.bytes.Bytes.new()
+                last_page_offset: .None
+                last_page_len: 0
+            })
+        }
+
+        // Phase 1 (RFC 3533 §4): emit every stream's BOS page before any secondary header page.
+        for i in 0..m.streams.len() {
+            ogg_mux_stage_packet(mut m, i, bos_packets[i], 0, OGG_FLAG_BOS)?
+            ogg_mux_flush_stream(mut m, i, 0)?
+        }
+
+        // Phase 2 (RFC 3533 §4): emit every stream's secondary header pages before any data page.
+        for i in 0..m.streams.len() {
+            let flush_each = flush_flags[i]
+            for j in 0..sec_lists[i].len() {
+                ogg_mux_stage_packet(mut m, i, sec_lists[i][j], 0, 0)?
+                if flush_each {
+                    ogg_mux_flush_stream(mut m, i, 0)?
+                }
+            }
+            ogg_mux_flush_stream(mut m, i, 0)?
+            m.streams[i].page_samples = 0
+        }
+
+        m.header_written = true
+    }
+
+    fn write_packet(mut m: OggMuxer, packet: media.core.Packet) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        validate_packet(packet, m.streams.len().to_u32(), m.options.limits)?
+        if m.options.strict_side_data && !packet.side_data.is_empty() {
+            fail .Unsupported
+        }
+        let si = packet.stream_index.to_u64()
+        let gp_and_dur = ogg_mux_compute_granule(mut m.streams[si], packet)?
+        let gp = gp_and_dur.0
+        let dur = gp_and_dur.1
+
+        let target_bytes = m.ogg_options.max_page_bytes.to_u64()
+        if target_bytes > 0
+            && m.streams[si].page_has_completed
+            && m.streams[si].body_buf.len() >= target_bytes
+        {
+            ogg_mux_flush_stream(mut m, si, 0)?
+            m.streams[si].page_samples = 0
+        }
+
+        ogg_mux_stage_packet(mut m, si, packet.data, gp, 0)?
+        m.streams[si].page_samples = ogg_checked_add_i64(m.streams[si].page_samples, dur) ?? std.i64.MAX
+
+        let should_flush = target_bytes == 0
+            || m.streams[si].body_buf.len() >= target_bytes
+            || m.streams[si].seg_buf.len() >= OGG_MAX_PAGE_SEGMENTS
+            || (m.streams[si].codec is .Opus && m.streams[si].page_samples >= OGG_OPUS_MAX_PAGE_SAMPLES)
+        if should_flush {
+            ogg_mux_flush_stream(mut m, si, 0)?
+            m.streams[si].page_samples = 0
+        }
+    }
+
+    fn flush(mut m: OggMuxer) fails { media.core.Error } {
+        if m.finalized {
+            fail .InvalidArgument
+        }
+        if !m.header_written {
+            return
+        }
+        for i in 0..m.streams.len() {
+            ogg_mux_flush_stream(mut m, i, 0)?
+            m.streams[i].page_samples = 0
+        }
+    }
+
+    fn write_trailer(mut m: OggMuxer) fails { media.core.Error } {
+        if !m.header_written || m.finalized {
+            fail .InvalidArgument
+        }
+        for i in 0..m.streams.len() {
+            if !m.streams[i].seg_buf.is_empty() {
+                ogg_mux_flush_stream(mut m, i, OGG_FLAG_EOS)?
+            } else if m.streams[i].last_page_offset is .Some(off) {
+                ogg_mux_patch_eos(mut m.out, off, m.streams[i].last_page_len)?
+            } else {
+                ogg_mux_emit_empty_eos(mut m, i)?
+            }
+            m.streams[i].page_samples = 0
+        }
+        m.finalized = true
+    }
+}
+
+// --- Stream preparation & header construction ---
+
+priv fn ogg_alloc_serial(
+    requested_id: i64,
+    mut used: Vec<u32>,
+    mut next_serial: u32,
+) -> u32 fails { media.core.Error } {
+    if requested_id > 0 && requested_id <= std.u32.MAX.to_i64() {
+        let cand = requested_id.to_u32()
+        if !ogg_vec_contains_u32(used, cand) {
+            used.push(cand)
+            return cand
+        }
+        fail .InvalidArgument
+    }
+    let tries: u64 = 0
+    while ogg_vec_contains_u32(used, next_serial) {
+        if tries > used.len() + 2 {
+            fail .LimitExceeded
+        }
+        next_serial = ogg_wrapping_inc_u32(next_serial)
+        tries += 1
+    }
+    let chosen = next_serial
+    next_serial = ogg_wrapping_inc_u32(next_serial)
+    used.push(chosen)
+    chosen
+}
+
+priv fn ogg_prepare_mux_stream(
+    st: media.core.StreamInfo,
+    serial: u32,
+    container_tags: [media.core.Tag],
+    attachments: [media.core.Attachment],
+    options: MuxOptions,
+    ogg_options: OggMuxOptions,
+) -> OggPreparedStream fails { media.core.Error } {
+    let lim = options.limits
+    match st.codec {
+        .Opus => {
+            let bos = if st.extradata.is_empty() {
+                match st.params {
+                    .Audio(ap) => ogg_build_opus_head(ap, lim)?
+                    _ => fail .InvalidArgument
+                }
+            } else {
+                ogg_copy_bytes(st.extradata)
+            }
+            let oh = ogg_parse_opus_head(bos, lim)?
+            let vc = ogg_build_comment_block(ogg_options.vendor, st, container_tags, attachments, true, options)?
+            let tags_buf = std.bytes.Bytes.new()
+            tags_buf.push_bytes(b"OpusTags")
+            vc.encode_into(false, mut tags_buf)?
+            let secondary: Vec<Vec<u8>> = [std.bytes.Bytes.into_vec(move tags_buf)]
+            OggPreparedStream {
+                bos: move bos
+                secondary: move secondary
+                flush_each_secondary: true
+                state: ogg_new_mux_stream(.Opus, serial, oh.pre_skip.to_i64(), 0, 0, 0)
+            }
+        }
+        .Vorbis => {
+            if st.extradata.is_empty() {
+                fail .InvalidArgument
+            }
+            let unpacked = ogg_unpack_xiph_headers(st.extradata, lim)?
+            let h0 = unpacked.0
+            let orig_h1 = unpacked.1
+            let h2 = unpacked.2
+            let _ = ogg_parse_vorbis_head(h0, lim)?
+            if !ogg_starts_with_at(h2, 0, [0x05, 'v', 'o', 'r', 'b', 'i', 's']) {
+                fail .InvalidArgument
+            }
+            let h1 = ogg_build_vorbis_or_theora_comment(
+                orig_h1,
+                [0x03, 'v', 'o', 'r', 'b', 'i', 's'],
+                true,
+                ogg_options.vendor,
+                st,
+                container_tags,
+                attachments,
+                options,
+            )?
+            let secondary: Vec<Vec<u8>> = [move h1, move h2]
+            OggPreparedStream {
+                bos: move h0
+                secondary: move secondary
+                flush_each_secondary: false
+                state: ogg_new_mux_stream(.Vorbis, serial, 0, 0, 0, 0)
+            }
+        }
+        .Flac => {
+            if st.extradata.is_empty() {
+                fail .InvalidArgument
+            }
+            let si_slice = ogg_extract_flac_streaminfo(st.extradata)?
+            let pic_blocks: Vec<Vec<u8>> = []
+            if options.write_attachments {
+                for i in 0..attachments.len() {
+                    let pic = ogg_attachment_to_picture(attachments[i])
+                    let raw = ogg_encode_picture_block(pic, lim)?
+                    if raw.len() > 0xFF_FFFF {
+                        fail .LimitExceeded
+                    }
+                    pic_blocks.push(move raw)
+                }
+            }
+            let vc = ogg_build_comment_block(ogg_options.vendor, st, container_tags, [], false, options)?
+            let vc_raw = vc.to_bytes(false)?
+            if vc_raw.len() > 0xFF_FFFF {
+                fail .LimitExceeded
+            }
+            let sec_count = 1 + pic_blocks.len()
+            if sec_count > std.u16.MAX.to_u64() {
+                fail .LimitExceeded
+            }
+            let bos_buf = std.bytes.Bytes.with_capacity(51)
+            bos_buf.push_bytes([0x7F, 'F', 'L', 'A', 'C', 0x01, 0x00])
+            bos_buf.push_u16_be(sec_count.to_u16())
+            bos_buf.push_bytes(b"fLaC")
+            bos_buf.push_byte(0x00)
+            bos_buf.push_u24_be(34)
+            bos_buf.push_bytes(si_slice)
+            let bos = std.bytes.Bytes.into_vec(move bos_buf)
+            let _ = ogg_parse_flac_head(bos, lim)?
+
+            let secondary: Vec<Vec<u8>> = Vec.with_capacity(sec_count)
+            let vc_is_last: u8 = if pic_blocks.is_empty() { 0x80 } else { 0x00 }
+            let vc_pkt = std.bytes.Bytes.with_capacity(4 + vc_raw.len())
+            vc_pkt.push_byte(vc_is_last | 4)
+            vc_pkt.push_u24_be(vc_raw.len().to_u32())
+            vc_pkt.push_bytes(vc_raw)
+            secondary.push(std.bytes.Bytes.into_vec(move vc_pkt))
+            for i in 0..pic_blocks.len() {
+                let is_last: u8 = if i + 1 == pic_blocks.len() { 0x80 } else { 0x00 }
+                let pp = std.bytes.Bytes.with_capacity(4 + pic_blocks[i].len())
+                pp.push_byte(is_last | 6)
+                pp.push_u24_be(pic_blocks[i].len().to_u32())
+                pp.push_bytes(pic_blocks[i])
+                secondary.push(std.bytes.Bytes.into_vec(move pp))
+            }
+            OggPreparedStream {
+                bos: move bos
+                secondary: move secondary
+                flush_each_secondary: true
+                state: ogg_new_mux_stream(.Flac, serial, 0, 0, 0, 0)
+            }
+        }
+        .Theora => {
+            if st.extradata.is_empty() {
+                fail .InvalidArgument
+            }
+            let unpacked = ogg_unpack_xiph_headers(st.extradata, lim)?
+            let h0 = unpacked.0
+            let orig_h1 = unpacked.1
+            let h2 = unpacked.2
+            let th = ogg_parse_theora_head(h0, lim)?
+            if !ogg_starts_with_at(h2, 0, [0x82, 't', 'h', 'e', 'o', 'r', 'a']) {
+                fail .InvalidArgument
+            }
+            let h1 = ogg_build_vorbis_or_theora_comment(
+                orig_h1,
+                [0x81, 't', 'h', 'e', 'o', 'r', 'a'],
+                false,
+                ogg_options.vendor,
+                st,
+                container_tags,
+                attachments,
+                options,
+            )?
+            let secondary: Vec<Vec<u8>> = [move h1, move h2]
+            OggPreparedStream {
+                bos: move h0
+                secondary: move secondary
+                flush_each_secondary: false
+                state: ogg_new_mux_stream(.Theora, serial, 0, th.keyframe_granule_shift, th.version_rev, 0)
+            }
+        }
+        .Speex => {
+            let bos = if st.extradata.is_empty() {
+                match st.params {
+                    .Audio(ap) => ogg_build_speex_head(ap, lim)?
+                    _ => fail .InvalidArgument
+                }
+            } else {
+                ogg_copy_bytes(st.extradata)
+            }
+            let sh = ogg_parse_speex_head(bos, lim)?
+            let fpp: u64 = if sh.frames_per_packet == 0 { 1 } else { sh.frames_per_packet.to_u64() }
+            let pkt_samples = (sh.frame_size.to_u64() * fpp).to_i64()
+            let vc = ogg_build_comment_block(ogg_options.vendor, st, container_tags, attachments, true, options)?
+            let secondary: Vec<Vec<u8>> = [vc.to_bytes(false)?]
+            if sh.extra_headers > 0 {
+                if options.strict_spec {
+                    fail .InvalidArgument
+                }
+                // Clear extra_headers field since we do not synthesize unprovided extra headers.
+                bos[68] = 0
+                bos[69] = 0
+                bos[70] = 0
+                bos[71] = 0
+            }
+            OggPreparedStream {
+                bos: move bos
+                secondary: move secondary
+                flush_each_secondary: true
+                state: ogg_new_mux_stream(.Speex, serial, 0, 0, 0, pkt_samples)
+            }
+        }
+        .Vp8 => {
+            let bos = if st.extradata.is_empty() {
+                match st.params {
+                    .Video(vp) => ogg_build_vp8_head(vp, st.time_base, lim)?
+                    _ => fail .InvalidArgument
+                }
+            } else {
+                ogg_copy_bytes(st.extradata)
+            }
+            let _ = ogg_parse_vp8_head(bos, lim)?
+            let vc = ogg_build_comment_block(ogg_options.vendor, st, container_tags, attachments, true, options)?
+            let secondary: Vec<Vec<u8>> = []
+            if !vc.comments.is_empty() {
+                let cbuf = std.bytes.Bytes.new()
+                cbuf.push_bytes(['O', 'V', 'P', '8', '0', 0x02, ' '])
+                vc.encode_into(false, mut cbuf)?
+                secondary.push(std.bytes.Bytes.into_vec(move cbuf))
+            }
+            OggPreparedStream {
+                bos: move bos
+                secondary: move secondary
+                flush_each_secondary: true
+                state: ogg_new_mux_stream(.Vp8, serial, 0, 0, 0, 0)
+            }
+        }
+        _ => fail .Unsupported
+    }
+}
+
+priv fn ogg_build_vorbis_or_theora_comment(
+    orig_h1: [u8],
+    magic: [u8],
+    include_framing_bit: bool,
+    default_vendor: str,
+    st: media.core.StreamInfo,
+    container_tags: [media.core.Tag],
+    attachments: [media.core.Attachment],
+    options: MuxOptions,
+) -> Vec<u8> fails { media.core.Error } {
+    let orig_valid = ogg_starts_with_at(orig_h1, 0, magic)
+    let vendor = default_vendor.clone()
+    if orig_valid {
+        let parsed: Option<str> = try {
+            .Some(ogg_parse_vorbis_comment_at(orig_h1, magic.len(), include_framing_bit, options.limits)?.0.vendor)
+        } catch {
+            media.core.Error.Truncated
+            | media.core.Error.Malformed
+            | media.core.Error.Unsupported
+            | media.core.Error.LimitExceeded
+            | media.core.Error.InvalidArgument
+            | media.core.Error.ChecksumMismatch
+            | media.core.Error.Eof
+            | media.core.Error.Again
+            | media.core.Error.BufferTooSmall
+            | media.core.Error.NotFound
+            | media.core.Error.Io
+            | media.core.Error.Canceled => .None
+        }
+        if parsed is .Some(v) && !v.is_empty() {
+            vendor = move v
+        }
+    }
+    let vc = ogg_build_comment_block(vendor, st, container_tags, attachments, true, options)?
+    if vc.comments.is_empty() && orig_valid && !options.write_tags {
+        let empty_vc = OggVorbisComment { vendor: default_vendor.clone(), comments: [] }
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(magic)
+        empty_vc.encode_into(include_framing_bit, mut out)?
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    if vc.comments.is_empty() && orig_valid {
+        return ogg_copy_bytes(orig_h1)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(magic)
+    vc.encode_into(include_framing_bit, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ogg_new_mux_stream(
+    codec: OggCodecKind,
+    serial: u32,
+    pre_skip: i64,
+    kfgshift: u8,
+    theora_vrev: u8,
+    speex_packet_samples: i64,
+) -> OggMuxStream {
+    OggMuxStream {
+        codec
+        serial
+        next_seq: 0
+        pre_skip
+        kfgshift
+        theora_vrev
+        speex_packet_samples
+        last_granule: 0
+        frame_count: 0
+        keyframe_index: 0
+        page_samples: 0
+        page_continued: false
+        page_has_completed: false
+        page_granule: OGG_GRANULE_NONE
+        seg_buf: []
+        body_buf: std.bytes.Bytes.new()
+        last_page_offset: .None
+        last_page_len: 0
+    }
+}
+
+// --- Granule computation & page emission ---
+
+priv fn ogg_req_add_i64(a: i64, b: i64) -> i64 fails { media.core.Error } {
+    match ogg_checked_add_i64(a, b) {
+        .Some(v) => v
+        .None => fail .InvalidArgument
+    }
+}
+
+priv fn ogg_mux_compute_granule(mut s: OggMuxStream, pkt: media.core.Packet) -> (i64, i64) fails { media.core.Error } {
+    match s.codec {
+        .Opus => {
+            let dur = match pkt.timing.duration {
+                .Some(d) => d
+                .None => ogg_opus_packet_samples(pkt.data) ?? 960
+            }
+            let gp = match pkt.timing.pts {
+                .Some(p) => {
+                    let t = ogg_req_add_i64(p, dur)?
+                    ogg_req_add_i64(t, s.pre_skip)?
+                }
+                .None => ogg_req_add_i64(s.last_granule, dur)?
+            }
+            s.last_granule = gp
+            (gp, dur)
+        }
+        .Theora => {
+            let is_kf = pkt.keyframe || (!pkt.data.is_empty() && (pkt.data[0] & 0xC0) == 0)
+            let base: i64 = if s.theora_vrev >= 1 { 1 } else { 0 }
+            let frame_num = match pkt.timing.pts {
+                .Some(p) => {
+                    if p < 0 { fail .InvalidArgument }
+                    ogg_req_add_i64(p, base)?
+                }
+                .None => ogg_req_add_i64(s.frame_count, base)?
+            }
+            let shift = if s.kfgshift > 31 { 31u64 } else { s.kfgshift.to_u64() }
+            let next_kf = s.keyframe_index
+            let pframe: i64 = 0
+            if is_kf || s.frame_count == 0 || shift == 0 {
+                next_kf = frame_num
+            } else {
+                let diff = if frame_num >= s.keyframe_index { frame_num - s.keyframe_index } else { 0 }
+                let max_p = (1u64 << shift).to_i64()
+                if diff >= max_p {
+                    next_kf = frame_num
+                } else {
+                    pframe = diff
+                }
+            }
+            let next_count = ogg_req_add_i64(s.frame_count, 1)?
+            let gp = ((next_kf.to_u64() << shift) | pframe.to_u64()).to_i64()
+            s.keyframe_index = next_kf
+            s.frame_count = next_count
+            s.last_granule = gp
+            (gp, 1)
+        }
+        .Vp8 => {
+            let is_kf = pkt.keyframe || (!pkt.data.is_empty() && (pkt.data[0] & 0x01) == 0)
+            let pts = pkt.timing.pts ?? s.frame_count
+            if pts < 0 {
+                fail .InvalidArgument
+            }
+            let next_kf = if is_kf || s.frame_count == 0 { pts } else { s.keyframe_index }
+            let next_count = ogg_req_add_i64(s.frame_count, 1)?
+            let dist = if pts >= next_kf { pts - next_kf } else { 0 }
+            let gp = ((pts.to_u64() << 32) | ((dist.to_u64() & 0x07FF_FFFF) << 3)).to_i64()
+            s.keyframe_index = next_kf
+            s.frame_count = next_count
+            s.last_granule = gp
+            (gp, 1)
+        }
+        .Vorbis | .Flac | .Speex | .Skeleton | .Unknown => {
+            let dur = match pkt.timing.duration {
+                .Some(d) => d
+                .None => {
+                    if s.codec is .Flac {
+                        ogg_flac_packet_samples(pkt.data) ?? 0
+                    } else if s.codec is .Speex {
+                        s.speex_packet_samples
+                    } else {
+                        0
+                    }
+                }
+            }
+            let gp = match pkt.timing.pts {
+                .Some(p) => if dur > 0 { ogg_req_add_i64(p, dur)? } else { p }
+                .None => ogg_req_add_i64(s.last_granule, dur)?
+            }
+            s.last_granule = gp
+            (gp, dur)
+        }
+    }
+}
+
+priv fn ogg_mux_stage_packet(
+    mut m: OggMuxer,
+    si: u64,
+    data: [u8],
+    granule_pos: i64,
+    first_page_flags: u8,
+) fails { media.core.Error } {
+    if m.streams[si].seg_buf.len() >= OGG_MAX_PAGE_SEGMENTS {
+        ogg_mux_flush_stream(mut m, si, 0)?
+    }
+    let offset: u64 = 0
+    let rem = data.len()
+    let pending_flags = first_page_flags
+    loop {
+        if m.streams[si].seg_buf.len() >= OGG_MAX_PAGE_SEGMENTS {
+            ogg_mux_flush_stream(mut m, si, pending_flags)?
+            pending_flags = 0
+            m.streams[si].page_continued = true
+        }
+        let take = if rem >= 255 { 255 } else { rem }
+        m.streams[si].seg_buf.push(take.to_u8())
+        if take > 0 {
+            m.streams[si].body_buf.push_bytes(data[offset..(offset + take)])
+            offset += take
+            rem -= take
+        }
+        if take < 255 {
+            m.streams[si].page_has_completed = true
+            m.streams[si].page_granule = granule_pos
+            if pending_flags != 0 {
+                ogg_mux_flush_stream(mut m, si, pending_flags)?
+            }
+            break
+        }
+    }
+}
+
+priv fn ogg_mux_flush_stream(mut m: OggMuxer, si: u64, extra_flags: u8) fails { media.core.Error } {
+    if m.streams[si].seg_buf.is_empty() {
+        return
+    }
+    let page_len = OGG_PAGE_HEADER_MIN_LEN + m.streams[si].seg_buf.len() + m.streams[si].body_buf.len()
+    let _ = ogg_checked_add_limit(m.out.len(), page_len, m.options.limits.max_output_bytes)?
+    let flags = extra_flags | (if m.streams[si].page_continued { OGG_FLAG_CONTINUED } else { 0 })
+    let gp = if m.streams[si].page_has_completed { m.streams[si].page_granule } else { OGG_GRANULE_NONE }
+    let start = m.out.len()
+    let _ = ogg_write_raw_page(
+        mut m.out,
+        flags,
+        gp,
+        m.streams[si].serial,
+        m.streams[si].next_seq,
+        m.streams[si].seg_buf,
+        m.streams[si].body_buf.view_of(),
+    )
+    m.streams[si].last_page_offset = .Some(start)
+    m.streams[si].last_page_len = page_len
+    m.streams[si].next_seq = ogg_wrapping_inc_u32(m.streams[si].next_seq)
+    m.streams[si].seg_buf.clear()
+    m.streams[si].body_buf.clear()
+    m.streams[si].page_continued = false
+    m.streams[si].page_has_completed = false
+    m.streams[si].page_granule = OGG_GRANULE_NONE
+}
+
+priv fn ogg_mux_emit_empty_eos(mut m: OggMuxer, si: u64) fails { media.core.Error } {
+    let _ = ogg_checked_add_limit(m.out.len(), OGG_PAGE_HEADER_MIN_LEN, m.options.limits.max_output_bytes)?
+    let start = m.out.len()
+    let _ = ogg_write_raw_page(
+        mut m.out,
+        OGG_FLAG_EOS,
+        m.streams[si].last_granule,
+        m.streams[si].serial,
+        m.streams[si].next_seq,
+        [],
+        [],
+    )
+    m.streams[si].last_page_offset = .Some(start)
+    m.streams[si].last_page_len = OGG_PAGE_HEADER_MIN_LEN
+    m.streams[si].next_seq = ogg_wrapping_inc_u32(m.streams[si].next_seq)
+}
+
+priv fn ogg_mux_patch_eos(mut out: std.bytes.Bytes, page_off: u64, page_len: u64) fails { media.core.Error } {
+    if page_len < OGG_PAGE_HEADER_MIN_LEN || page_off > out.len() || out.len() - page_off < page_len {
+        fail .Malformed
+    }
+    let old_flags = out.view_of()[page_off + 5]
+    out.set(page_off + 5, old_flags | OGG_FLAG_EOS)
+    out.put_u32_le(page_off + 22, 0)
+    let crc = media.bitstream.crc32_ogg(out.view_range(page_off, page_off + page_len))
+    out.put_u32_le(page_off + 22, crc)
+}
+
+priv fn ogg_vec_contains_u32(xs: [u32], needle: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn ogg_wrapping_inc_u32(x: u32) -> u32 { x + 1 }
