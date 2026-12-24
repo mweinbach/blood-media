@@ -1,0 +1,663 @@
+/// Fixed-point integer DTS core QMF synthesis (32-band NPR/PR and 64-band X96), dequantization,
+/// ADPCM, joint-intensity scaling, and 2-band XLL lossless synthesis (176.4 / 192 kHz).
+///
+/// Used when decoding DTS-HD Master Audio (`XLL`) streams so the lossy-core reference added to
+/// residual-encoded XLL channels (`residual_encode_mask` bit == 0) matches the fixed-point
+/// 24-bit reference reconstruction to 0 LSB, and so 2-band (`num_freq_bands == 2`) XLL streams
+/// reconstruct exact lossless integer PCM.
+///
+/// Provenance (clean-room, zero GPL/LGPL source code):
+/// - Filterbank topology (32-band & 64-band cosine-modulated QMF, Annex C.2.5), step sizes, RMS
+///   scale factors, joint scale factors, and QMF prototype FIR halves come directly from
+///   ETSI TS 102 114 V1.6.1 (Annex C.2, D.2, D.3, D.8) via `tables.blood` and `fir_tables.blood`.
+/// - Two `QMF32_PR_HALF` boundary taps whose 9-digit printed ETSI D.8 decimals fall right beside
+///   a Q29 `1/sqrt(2)` half-integer (`239 -> -5_820_300`, `248 -> -6_885_168`) and the exact
+///   Q23 half-up rounding / Lee-DCT-III butterfly schedule were verified strictly as black-box
+///   wire-format outputs against `ffmpeg 6.1.1` `dca`.
+/// - The 2-band XLL lossless synthesis filterbank (`num_freq_bands == 2`, omitted from ETSI
+///   TS 102 114 V1.6.1) is a standard 4-step Daubechies-Sweldens `diag(sqrt(2), -1/sqrt(2))`
+///   scaling followed by an 8-stage Vaidyanathan-Hoang orthogonal lattice of 3-shear Q23 Givens
+///   rotations with 7 unit delays (loaded from `deci_history[0][ch][0..7]`). Its 8 Q23 `(a, b)`
+///   rotation pairs were factored purely mathematically from black-box unit-impulse outputs of
+///   `ffmpeg 6.1.1` `dca` (zero source code read or copied).
+namespace media.audio.dts
+
+/// IEEE-754 single-precision `1.0 / sqrt(2.0)` used to scale the 32-band QMF prototype to Q29.
+priv const FIXED_INV_SQRT2_F32: f64 = 0.7071067690849304
+
+/// Minimum signed 24-bit integer (`-2^23`).
+priv const FIXED_CLIP23_MIN: i64 = -8_388_608i64
+
+/// Maximum signed 24-bit integer (`2^23 - 1`).
+priv const FIXED_CLIP23_MAX: i64 = 8_388_607i64
+
+/// Minimum signed 32-bit integer (`-2^31`).
+priv const FIXED_I32_MIN: i64 = -2_147_483_648i64
+
+/// Maximum signed 32-bit integer (`2^31 - 1`).
+priv const FIXED_I32_MAX: i64 = 2_147_483_647i64
+
+/// Q23 Givens 3-shear lifting coefficients `(a = tan(theta/2), b = sin(theta))` for the 8-stage
+/// 2-band XLL lossless synthesis lattice, ordered innermost (stage 0) to outermost (stage 7).
+priv const XLL_2BAND_LIFT_A: [i32; 8] = [
+    20_577, -122_631, 393_647, -904_476, 1_696_305, -2_825_313, 4_430_736, -6_791_313,
+]
+
+priv const XLL_2BAND_LIFT_B: [i32; 8] = [
+    41_153, -245_210, 785_564, -1_788_164, 3_259_333, -5_074_941, 6_928_550, -8_204_883,
+]
+
+/// Rounding right shift (round half toward +infinity): `(v + (1 << (s - 1))) >> s`.
+priv fn fixed_rs(v: i64, s: u32) -> i64 {
+    if s == 0 {
+        v
+    } else if s >= 63 {
+        if v < 0 { -1i64 } else { 0i64 }
+    } else {
+        let si = s.to_i64()
+        (v + (1i64 << (si - 1i64))) >> si
+    }
+}
+
+/// Saturates `v` to the signed 24-bit range `[-2^23, 2^23 - 1]`.
+priv fn fixed_clip23(v: i64) -> i32 {
+    if v < FIXED_CLIP23_MIN {
+        FIXED_CLIP23_MIN.to_i32()
+    } else if v > FIXED_CLIP23_MAX {
+        FIXED_CLIP23_MAX.to_i32()
+    } else {
+        v.to_i32()
+    }
+}
+
+/// Saturates `v` to the signed 32-bit range `[-2^31, 2^31 - 1]`.
+priv fn fixed_clamp_i32(v: i64) -> i32 {
+    if v < FIXED_I32_MIN {
+        FIXED_I32_MIN.to_i32()
+    } else if v > FIXED_I32_MAX {
+        FIXED_I32_MAX.to_i32()
+    } else {
+        v.to_i32()
+    }
+}
+
+/// Converts a finite `f64` table entry to the nearest integer (half away from zero).
+priv fn fixed_rint(v: f64) -> i64 {
+    if v != v {
+        return 0i64
+    }
+    if v >= 0.0 {
+        (v + 0.5).to_i64()
+    } else {
+        -((-v + 0.5).to_i64())
+    }
+}
+
+/// Converts a finite `f64` storing an exact integer to `i32` with saturation.
+priv fn fixed_f64_to_i32(v: f64) -> i32 {
+    if v != v {
+        return 0
+    }
+    if v >= FIXED_I32_MAX.to_f64() {
+        FIXED_I32_MAX.to_i32()
+    } else if v <= FIXED_I32_MIN.to_f64() {
+        FIXED_I32_MIN.to_i32()
+    } else {
+        v.to_i64().to_i32()
+    }
+}
+
+/// Normalizes a real cosine/secant constant `c` into `(coeff, shift)` such that `|c| * 2^-s < 1`,
+/// `shift = 23 - s`, and `coeff = round(c * 2^shift)`.
+priv fn fixed_pack_q23n(c: f64) -> (i32, u8) {
+    let ac = if c < 0.0 { -c } else { c }
+    let s: u32 = 0
+    let scale = 1.0
+    while ac * scale >= 1.0 && s < 22 {
+        scale = scale * 0.5
+        s += 1
+    }
+    let sh = 23u32 - s
+    let mult = (1u64 << sh.to_u64()).to_f64()
+    (fixed_rint(c * mult).to_i32(), sh.to_u8())
+}
+
+/// Multiplies `v` by a normalized Q23 constant `(coeff, shift)` with half-up rounding.
+priv fn fixed_mul_q23n(v: i64, coeff: i32, shift: u8) -> i64 {
+    fixed_rs(v * coeff.to_i64(), shift.to_u32())
+}
+
+/// Fixed-point subband dequantization matching the DTS-HD MA reference core decoder:
+/// normalizes `step_q22 * scale` (and optional Huffman `SCALE_ADJ` numerator `18/20/23` over `16`)
+/// down to 23 unsigned bits before multiplying `q` and rounding half-up.
+priv fn fixed_dequant(q: i32, step_q22: u32, scale: u32, adj_idx: u8) -> i32 {
+    if q == 0 || step_q22 == 0 || scale == 0 {
+        return 0
+    }
+    let p = step_q22.to_u64() * scale.to_u64()
+    let sh: i32 = 22
+    if adj_idx >= 1 && adj_idx <= 3 {
+        let am: u64 = match adj_idx {
+            1 => 18u64
+            2 => 20u64
+            _ => 23u64
+        }
+        while p > (std.u64.MAX / am) {
+            p = p >> 1
+            sh -= 1
+        }
+        p = p * am
+        sh += 4
+    }
+    while p >= (1u64 << 23) {
+        p = p >> 1
+        sh -= 1
+    }
+    let prod = q.to_i64() * p.to_i64()
+    if sh >= 0 {
+        fixed_clamp_i32(fixed_rs(prod, sh.to_u32()))
+    } else {
+        let ls = (-sh).to_i64()
+        if ls >= 32i64 {
+            if prod < 0i64 { FIXED_I32_MIN.to_i32() } else { FIXED_I32_MAX.to_i32() }
+        } else if prod > (FIXED_I32_MAX >> ls) {
+            FIXED_I32_MAX.to_i32()
+        } else if prod < (FIXED_I32_MIN >> ls) {
+            FIXED_I32_MIN.to_i32()
+        } else {
+            (prod << ls).to_i32()
+        }
+    }
+}
+
+/// Applies one fixed-point Q13 4-tap ADPCM prediction step (Annex C.2.2).
+priv fn fixed_adpcm_step(
+    res: i32,
+    c0: i16,
+    c1: i16,
+    c2: i16,
+    c3: i16,
+    h3: i32,
+    h2: i32,
+    h1: i32,
+    h0: i32,
+) -> i32 {
+    let acc = c0.to_i64() * h3.to_i64()
+        + c1.to_i64() * h2.to_i64()
+        + c2.to_i64() * h1.to_i64()
+        + c3.to_i64() * h0.to_i64()
+    fixed_clamp_i32(res.to_i64() + fixed_rs(acc, 13))
+}
+
+/// Applies one fixed-point Q17 joint-intensity scale factor (ETSI Table D.3).
+priv fn fixed_joint_scale(val: i32, jsc: f64) -> i32 {
+    let jv = fixed_rint(jsc * 131_072.0)
+    fixed_clamp_i32(fixed_rs(val.to_i64() * jv, 17))
+}
+
+/// Applies fixed-point Q16 inverse downmix scaling (`INV_DMIX_TABLE_Q16`).
+priv fn fixed_scale_q16(val: i32, inv_q16: u32) -> i32 {
+    fixed_clamp_i32(fixed_rs(val.to_i64() * inv_q16.to_i64(), 16))
+}
+
+/// Applies fixed-point Q15 signed downmix contribution scaling (`DMIX_TABLE_Q15`).
+priv fn fixed_dmix_q15(val: i32, coeff_q15: i64) -> i32 {
+    fixed_clamp_i32(fixed_rs(val.to_i64() * coeff_q15, 15))
+}
+
+/// Applies fixed-point `-3 dB` DTS-ES `Cs` downmix cancellation (`round(2^23 / sqrt(2)) = 5_931_642`).
+priv fn fixed_undo_xch_es_downmix(amode: u8, mut primary: Vec<Vec<f64>>, cs: [f64], nsamp: u64) {
+    if surround_lr_indices(amode, primary.len()) is .Some(p) {
+        let lim = if nsamp < cs.len() { nsamp } else { cs.len() }
+        for i in 0..lim {
+            let sub = fixed_rs(fixed_f64_to_i32(cs[i]).to_i64() * 5_931_642i64, 23)
+            primary[p.0][i] = fixed_clip23(fixed_f64_to_i32(primary[p.0][i]).to_i64() - sub).to_f64()
+            primary[p.1][i] = fixed_clip23(fixed_f64_to_i32(primary[p.1][i]).to_i64() - sub).to_f64()
+        }
+    }
+}
+
+/// Precomputed fixed-point Q23 cosine/secant and Q29 prototype FIR tables for 32/64-band QMF.
+priv struct CosModFixed {
+    priv m3_8: [i32; 64]
+    priv m4_8: [i32; 64]
+    priv c16_v: [i32; 8]
+    priv c16_s: [u8; 8]
+    priv c32_v: [i32; 16]
+    priv c32_s: [u8; 16]
+    priv c64_v: [i32; 32]
+    priv c64_s: [u8; 32]
+    priv sw32_v: [i32; 16]
+    priv sw32_s: [u8; 16]
+    priv dw32_v: [i32; 16]
+    priv dw32_s: [u8; 16]
+    priv sw64_v: [i32; 32]
+    priv sw64_s: [u8; 32]
+    priv dw64_v: [i32; 32]
+    priv dw64_s: [u8; 32]
+    priv fir32_npr: Vec<i32>
+    priv fir32_pr: Vec<i32>
+    priv fir64_x96: Vec<i32>
+}
+
+/// Builds the fixed-point QMF modulation and prototype FIR tables.
+priv fn cos_mod_fixed_new() -> CosModFixed {
+    let pi = std.f64.PI
+    let m3_8: [i32; 64] = [0; 64]
+    let m4_8: [i32; 64] = [0; 64]
+    for k in 0..8u64 {
+        let kf = (2 * k + 1).to_f64()
+        for i in 0..8u64 {
+            m3_8[k * 8 + i] = fixed_rint(std.f64.cos(i.to_f64() * kf * pi / 16.0) * 8_388_608.0).to_i32()
+            m4_8[k * 8 + i] = fixed_rint(std.f64.cos((2 * i + 1).to_f64() * kf * pi / 32.0) * 8_388_608.0).to_i32()
+        }
+    }
+    let c16_v: [i32; 8] = [0; 8]
+    let c16_s: [u8; 8] = [0; 8]
+    for k in 0..8u64 {
+        let p = fixed_pack_q23n(0.5 / std.f64.cos((2 * k + 1).to_f64() * pi / 32.0))
+        c16_v[k] = p.0
+        c16_s[k] = p.1
+    }
+    let c32_v: [i32; 16] = [0; 16]
+    let c32_s: [u8; 16] = [0; 16]
+    let sw32_v: [i32; 16] = [0; 16]
+    let sw32_s: [u8; 16] = [0; 16]
+    let dw32_v: [i32; 16] = [0; 16]
+    let dw32_s: [u8; 16] = [0; 16]
+    for k in 0..16u64 {
+        let kf = (2 * k + 1).to_f64()
+        let pc = fixed_pack_q23n(0.5 / std.f64.cos(kf * pi / 64.0))
+        c32_v[k] = pc.0
+        c32_s[k] = pc.1
+        let ps = fixed_pack_q23n(0.125 / std.f64.cos(kf * pi / 128.0))
+        sw32_v[k] = ps.0
+        sw32_s[k] = ps.1
+        let pd = fixed_pack_q23n(0.125 / std.f64.sin(kf * pi / 128.0))
+        dw32_v[k] = pd.0
+        dw32_s[k] = pd.1
+    }
+    let c64_v: [i32; 32] = [0; 32]
+    let c64_s: [u8; 32] = [0; 32]
+    let sw64_v: [i32; 32] = [0; 32]
+    let sw64_s: [u8; 32] = [0; 32]
+    let dw64_v: [i32; 32] = [0; 32]
+    let dw64_s: [u8; 32] = [0; 32]
+    let inv_s2_8 = 0.125 * INV_SQRT2
+    for k in 0..32u64 {
+        let kf = (2 * k + 1).to_f64()
+        let pc = fixed_pack_q23n(0.5 / std.f64.cos(kf * pi / 128.0))
+        c64_v[k] = pc.0
+        c64_s[k] = pc.1
+        let ps = fixed_pack_q23n(inv_s2_8 / std.f64.cos(kf * pi / 256.0))
+        sw64_v[k] = ps.0
+        sw64_s[k] = ps.1
+        let pd = fixed_pack_q23n(inv_s2_8 / std.f64.sin(kf * pi / 256.0))
+        dw64_v[k] = pd.0
+        dw64_s[k] = pd.1
+    }
+    let fir32_npr = Vec.with_capacity<i32>(256)
+    let fir32_pr = Vec.with_capacity<i32>(256)
+    let q29_s2 = FIXED_INV_SQRT2_F32 * 536_870_912.0
+    for i in 0..256u64 {
+        fir32_npr.push(fixed_rint(QMF32_NPR_HALF[i] * q29_s2).to_i32())
+        let pr_t = fixed_rint(QMF32_PR_HALF[i] * q29_s2).to_i32()
+        fir32_pr.push(if i == 239 {
+            -5_820_300
+        } else if i == 248 {
+            -6_885_168
+        } else {
+            pr_t
+        })
+    }
+    let fir64_x96 = Vec.with_capacity<i32>(512)
+    for i in 0..512u64 {
+        fir64_x96.push(fixed_rint(QMF64_X96_HALF[i] * 536_870_912.0).to_i32())
+    }
+    CosModFixed {
+        m3_8, m4_8,
+        c16_v, c16_s, c32_v, c32_s, c64_v, c64_s,
+        sw32_v, sw32_s, dw32_v, dw32_s,
+        sw64_v, sw64_s, dw64_v, dw64_s,
+        fir32_npr: move fir32_npr,
+        fir32_pr: move fir32_pr,
+        fir64_x96: move fir64_x96,
+    }
+}
+
+priv fn fixed_dct3_8(cos: CosModFixed, x: [i64; 8]) -> [i64; 8] {
+    let out: [i64; 8] = [0; 8]
+    for k in 0..8u64 {
+        let base = k * 8
+        let acc = 0i64
+        for i in 0..8u64 {
+            acc += x[i] * cos.m3_8[base + i].to_i64()
+        }
+        out[k] = fixed_rs(acc, 23)
+    }
+    out
+}
+
+priv fn fixed_dct3_16_lee(cos: CosModFixed, x: [i64; 16]) -> [i64; 16] {
+    let ev: [i64; 8] = [0; 8]
+    let od: [i64; 8] = [0; 8]
+    for i in 0..8u64 {
+        ev[i] = x[2 * i]
+    }
+    od[0] = x[1]
+    for i in 1..8u64 {
+        od[i] = x[2 * i + 1] + x[2 * i - 1]
+    }
+    let e = fixed_dct3_8(cos, ev)
+    let o = fixed_dct3_8(cos, od)
+    let out: [i64; 16] = [0; 16]
+    for k in 0..8u64 {
+        let t = fixed_mul_q23n(o[k], cos.c16_v[k], cos.c16_s[k])
+        out[k] = e[k] + t
+        out[15 - k] = e[k] - t
+    }
+    out
+}
+
+priv fn fixed_dct3_16_eo(cos: CosModFixed, x: [i64; 16]) -> [i64; 16] {
+    let ev: [i64; 8] = [0; 8]
+    for i in 0..8u64 {
+        ev[i] = x[2 * i]
+    }
+    let e = fixed_dct3_8(cos, ev)
+    let out: [i64; 16] = [0; 16]
+    for k in 0..8u64 {
+        let base = k * 8
+        let acc = 0i64
+        for i in 0..8u64 {
+            acc += x[2 * i + 1] * cos.m4_8[base + i].to_i64()
+        }
+        let ok = fixed_rs(acc, 23)
+        out[k] = e[k] + ok
+        out[15 - k] = e[k] - ok
+    }
+    out
+}
+
+priv fn fixed_dct3_32(cos: CosModFixed, x: [i64; 32], odd: bool) -> [i64; 32] {
+    let ev: [i64; 16] = [0; 16]
+    let od: [i64; 16] = [0; 16]
+    for i in 0..16u64 {
+        ev[i] = x[2 * i]
+    }
+    od[0] = x[1]
+    for i in 1..16u64 {
+        od[i] = x[2 * i + 1] + x[2 * i - 1]
+    }
+    let e = fixed_dct3_16_lee(cos, ev)
+    let o = if odd {
+        fixed_dct3_16_eo(cos, od)
+    } else {
+        fixed_dct3_16_lee(cos, od)
+    }
+    let out: [i64; 32] = [0; 32]
+    for k in 0..16u64 {
+        let t = fixed_mul_q23n(o[k], cos.c32_v[k], cos.c32_s[k])
+        out[k] = e[k] + t
+        out[31 - k] = e[k] - t
+    }
+    out
+}
+
+/// Persistent single-channel fixed-point delay line for 32-band QMF synthesis.
+priv struct Qmf32FixedState {
+    priv x: Vec<i32>
+    priv z: Vec<i32>
+}
+
+priv fn qmf32_fixed_new() -> Qmf32FixedState {
+    let x = Vec.with_capacity<i32>(512)
+    for _ in 0..512u64 { x.push(0) }
+    let z = Vec.with_capacity<i32>(32)
+    for _ in 0..32u64 { z.push(0) }
+    Qmf32FixedState { x: move x, z: move z }
+}
+
+priv fn qmf32_fixed_reset(mut state: Qmf32FixedState) {
+    for i in 0..512u64 { state.x[i] = 0 }
+    for i in 0..32u64 { state.z[i] = 0 }
+}
+
+/// Synthesizes 32 signed 24-bit PCM samples (`[-2^23, 2^23 - 1]`) into `out[out_off..out_off+32]`.
+priv fn qmf32_fixed_step(
+    mut state: Qmf32FixedState,
+    cos: CosModFixed,
+    sb: [i32; 32],
+    perfect: bool,
+    mut out: Vec<i32>,
+    out_off: u64,
+) {
+    let abs_sum = 0u64
+    for i in 0..32u64 {
+        let v = sb[i].to_i64()
+        abs_sum += (if v < 0 { -v } else { v }).to_u64()
+    }
+    let sh: u32 = if abs_sum >= (1u64 << 22) { 2 } else { 0 }
+    let xs: [i64; 32] = [0; 32]
+    for i in 0..32u64 {
+        xs[i] = fixed_rs(sb[i].to_i64(), sh)
+    }
+    let ev: [i64; 16] = [0; 16]
+    let od: [i64; 16] = [0; 16]
+    ev[0] = xs[0]
+    for i in 1..16u64 {
+        ev[i] = xs[2 * i] + xs[2 * i - 1]
+    }
+    let c_odd_prev = xs[1] + xs[0]
+    od[0] = c_odd_prev
+    for i in 1..16u64 {
+        let c_odd = xs[2 * i + 1] + xs[2 * i]
+        od[i] = c_odd + c_odd_prev
+        c_odd_prev = c_odd
+    }
+    let e = fixed_dct3_16_lee(cos, ev)
+    let o = fixed_dct3_16_eo(cos, od)
+    for k in 0..16u64 {
+        let t = fixed_mul_q23n(o[k], cos.c32_v[k], cos.c32_s[k])
+        state.x[k] = fixed_clip23(fixed_mul_q23n(e[k] + t, cos.sw32_v[k], cos.sw32_s[k]) << sh.to_i64())
+        state.x[31 - k] = fixed_clip23(fixed_mul_q23n(e[k] - t, cos.dw32_v[k], cos.dw32_s[k]) << sh.to_i64())
+    }
+    let hi = if perfect { cos.fir32_pr } else { cos.fir32_npr }
+    for i in 0..32u64 {
+        let k = 31 - i
+        let sa = 0i64
+        let sb_acc = 0i64
+        let j: u64 = 0
+        while j < 512 {
+            let idx1 = i + j
+            let idx2 = 32 + idx1
+            let t1 = if idx1 < 256 { hi[idx1].to_i64() } else { -hi[511 - idx1].to_i64() }
+            let t2 = if idx2 < 256 { hi[idx2].to_i64() } else { -hi[511 - idx2].to_i64() }
+            let xi = state.x[idx1].to_i64()
+            let xk = state.x[k + j].to_i64()
+            sa += t1 * fixed_clip23(xi - xk).to_i64()
+            sb_acc += t2 * fixed_clip23(-xi - xk).to_i64()
+            j += 64
+        }
+        out[out_off + i] = fixed_clip23(state.z[i].to_i64() + fixed_rs(sa, 21))
+        state.z[i] = fixed_clamp_i32(fixed_rs(sb_acc, 21))
+    }
+    let i: u64 = 511
+    while i >= 32 {
+        state.x[i] = state.x[i - 32]
+        i -= 1
+    }
+    for m in 0..32u64 {
+        state.x[m] = 0
+    }
+}
+
+/// Persistent single-channel fixed-point delay line for 64-band X96 / 2x XLL QMF synthesis.
+priv struct Qmf64FixedState {
+    priv x: Vec<i32>
+    priv z: Vec<i32>
+}
+
+priv fn qmf64_fixed_new() -> Qmf64FixedState {
+    let x = Vec.with_capacity<i32>(1024)
+    for _ in 0..1024u64 { x.push(0) }
+    let z = Vec.with_capacity<i32>(64)
+    for _ in 0..64u64 { z.push(0) }
+    Qmf64FixedState { x: move x, z: move z }
+}
+
+priv fn qmf64_fixed_reset(mut state: Qmf64FixedState) {
+    for i in 0..1024u64 { state.x[i] = 0 }
+    for i in 0..64u64 { state.z[i] = 0 }
+}
+
+/// Synthesizes 64 signed 24-bit PCM samples (`[-2^23, 2^23 - 1]`) into `out[out_off..out_off+64]`.
+priv fn qmf64_fixed_step(
+    mut state: Qmf64FixedState,
+    cos: CosModFixed,
+    sb: [i32; 64],
+    mut out: Vec<i32>,
+    out_off: u64,
+) {
+    let abs_sum = 0u64
+    for i in 0..64u64 {
+        let v = sb[i].to_i64()
+        abs_sum += (if v < 0 { -v } else { v }).to_u64()
+    }
+    let sh: u32 = if abs_sum >= (1u64 << 22) { 2 } else { 0 }
+    let xs: [i64; 64] = [0; 64]
+    for i in 0..64u64 {
+        xs[i] = fixed_rs(sb[i].to_i64(), sh)
+    }
+    let ev: [i64; 32] = [0; 32]
+    let od: [i64; 32] = [0; 32]
+    ev[0] = xs[0]
+    for i in 1..32u64 {
+        ev[i] = xs[2 * i] + xs[2 * i - 1]
+    }
+    let c_odd_prev = xs[1] + xs[0]
+    od[0] = c_odd_prev
+    for i in 1..32u64 {
+        let c_odd = xs[2 * i + 1] + xs[2 * i]
+        od[i] = c_odd + c_odd_prev
+        c_odd_prev = c_odd
+    }
+    let e = fixed_dct3_32(cos, ev, false)
+    let o = fixed_dct3_32(cos, od, true)
+    for k in 0..32u64 {
+        let t = fixed_mul_q23n(o[k], cos.c64_v[k], cos.c64_s[k])
+        state.x[k] = fixed_clip23(fixed_mul_q23n(e[k] + t, cos.sw64_v[k], cos.sw64_s[k]) << sh.to_i64())
+        state.x[63 - k] = fixed_clip23(fixed_mul_q23n(e[k] - t, cos.dw64_v[k], cos.dw64_s[k]) << sh.to_i64())
+    }
+    let hi = cos.fir64_x96
+    for i in 0..64u64 {
+        let k = 63 - i
+        let sa = 0i64
+        let sb_acc = 0i64
+        let j: u64 = 0
+        while j < 1024 {
+            let idx1 = i + j
+            let idx2 = 64 + idx1
+            let t1 = if idx1 < 512 { hi[idx1].to_i64() } else { -hi[1023 - idx1].to_i64() }
+            let t2 = if idx2 < 512 { hi[idx2].to_i64() } else { -hi[1023 - idx2].to_i64() }
+            let xi = state.x[idx1].to_i64()
+            let xk = state.x[k + j].to_i64()
+            sa += t1 * fixed_clip23(xi - xk).to_i64()
+            sb_acc += t2 * fixed_clip23(-xi - xk).to_i64()
+            j += 128
+        }
+        out[out_off + i] = fixed_clip23(state.z[i].to_i64() + fixed_rs(sa, 20))
+        state.z[i] = fixed_clamp_i32(fixed_rs(sb_acc, 20))
+    }
+    let i: u64 = 1023
+    while i >= 64 {
+        state.x[i] = state.x[i - 64]
+        i -= 1
+    }
+    for m in 0..64u64 {
+        state.x[m] = 0
+    }
+}
+
+priv fn clone_qmf32_fixed_vec(src: [Qmf32FixedState], min_len: u64) -> Vec<Qmf32FixedState> {
+    let n = if src.len() > min_len { src.len() } else { min_len }
+    let out = Vec.with_capacity<Qmf32FixedState>(n)
+    for i in 0..n {
+        if i < src.len() {
+            let s = src[i]
+            let x = Vec.with_capacity<i32>(512)
+            for k in 0..512u64 { x.push(s.x[k]) }
+            let z = Vec.with_capacity<i32>(32)
+            for k in 0..32u64 { z.push(s.z[k]) }
+            out.push(Qmf32FixedState { x: move x, z: move z })
+        } else {
+            out.push(qmf32_fixed_new())
+        }
+    }
+    out
+}
+
+priv fn clone_qmf64_fixed_vec(src: [Qmf64FixedState], min_len: u64) -> Vec<Qmf64FixedState> {
+    let n = if src.len() > min_len { src.len() } else { min_len }
+    let out = Vec.with_capacity<Qmf64FixedState>(n)
+    for i in 0..n {
+        if i < src.len() {
+            let s = src[i]
+            let x = Vec.with_capacity<i32>(1024)
+            for k in 0..1024u64 { x.push(s.x[k]) }
+            let z = Vec.with_capacity<i32>(64)
+            for k in 0..64u64 { z.push(s.z[k]) }
+            out.push(Qmf64FixedState { x: move x, z: move z })
+        } else {
+            out.push(qmf64_fixed_new())
+        }
+    }
+    out
+}
+
+priv fn swap_qmf32_fixed(mut v: Vec<Qmf32FixedState>, i: u64, move val: Qmf32FixedState) -> Qmf32FixedState {
+    Vec.replace(mut v, i, move val) catch { std.NotFound { .. } => qmf32_fixed_new() }
+}
+
+priv fn swap_qmf64_fixed(mut v: Vec<Qmf64FixedState>, i: u64, move val: Qmf64FixedState) -> Qmf64FixedState {
+    Vec.replace(mut v, i, move val) catch { std.NotFound { .. } => qmf64_fixed_new() }
+}
+
+/// Recombines XLL frequency bands 0 and 1 (`b0.len() == b1.len() == n`) into `2 * n` lossless
+/// full-rate samples using the 7-sample decimator history `hist[0..7]` (band 1 segment 0).
+priv fn xll_assemble_2band(b0: [i32], b1: [i32], hist: [i32]) -> Vec<i32> fails { media.core.Error } {
+    if b0.len() != b1.len() || hist.len() < 7 {
+        fail .Malformed
+    }
+    let n = b0.len()
+    let delay: [i64; 7] = [0; 7]
+    for i in 0..7u64 {
+        delay[i] = hist[6 - i].to_i64()
+    }
+    let out = Vec.with_capacity<i32>(n * 2)
+    for t in 0..n {
+        let x = b0[t].to_i64()
+        let y = -b1[t].to_i64()
+        // 4-step Daubechies-Sweldens lifting of diag(sqrt(2), 1 / sqrt(2)).
+        x += fixed_rs(1_737_338i64 * y, 23)
+        y += fixed_rs(-5_931_642i64 * x, 22)
+        x += fixed_rs(-2_456_966i64 * y, 23)
+        y += x
+        // 8-stage orthogonal Givens lifting lattice with 7 unit delays on the x-branch.
+        for s in 0..8u64 {
+            let a = XLL_2BAND_LIFT_A[s].to_i64()
+            let b = XLL_2BAND_LIFT_B[s].to_i64()
+            x -= fixed_rs(a * y, 23)
+            y += fixed_rs(b * x, 23)
+            x -= fixed_rs(a * y, 23)
+            if s < 7 {
+                let nx = delay[s]
+                delay[s] = x
+                x = nx
+            }
+        }
+        out.push(xll_wrap_i32(-y))
+        out.push(xll_wrap_i32(x))
+    }
+    out
+}

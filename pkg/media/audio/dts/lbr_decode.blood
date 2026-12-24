@@ -1,0 +1,1922 @@
+/// Clean-room DTS Express / LBR (Low Bit Rate) audio synthesis internals
+/// (ETSI TS 102 114 V1.6.1 §9.6–§9.9):
+/// - LSB-first chunk bit reader and index-hopping Huffman/VLC decoder
+/// - Tonal component decoder (groups 0..=4, combined `0x10`/`0x16`, scalefactors `0x0E`,
+///   per-group `0x11..=0x15` and `0x17..=0x1B`, `dAmp`/`dPh` multichannel) and MDCT-domain
+///   overlap ring synthesis
+/// - Residual decoder (`Grid1`, `HiGrids`, `TimeSamples1`, `TimeSamples2`, `Grid2`/`Grid3`,
+///   `avgG3`, `stGrid` partial stereo, `QLevels` 1..=5, 8th-order LPC with cross-frame
+///   16-sample-shifted state, M/S and `lrms` stereo matrices, and hybrid 8-pt MDCT +
+///   aliasing cancellation + long IMDCT synthesis via `media.dsp.MdctPlan`)
+/// - LFE ADPCM decoder (`0x0A`, 16-bit and 24-bit, Tables 9-52..9-55) with normative
+///   DTS Annex D.9 `LFE_64X_HALF` linear-phase polyphase upsampling (ETSI §9.6.5.2 does not
+///   tabulate decoder-specific IIR upsampling filter coefficients).
+namespace media.audio.dts
+
+priv const LBR_MAX_FB_CHANNELS: u64 = 5
+priv const LBR_MAX_SUBBANDS: u64 = 32
+priv const LBR_MAX_G1_BANDS: u64 = 11
+priv const LBR_MAX_G2_BANDS: u64 = 3
+priv const LBR_TONAL_RING: u64 = 128
+priv const LBR_SF_SAMPLES: u64 = 128
+priv const LBR_SQRT2: f64 = 1.4142135623730951
+priv const LBR_SQRT8: f64 = 2.8284271247461903
+priv const LBR_INV_SQRT2: f64 = 0.7071067811865475
+
+/// Validated, compact decoding parameters derived from `LbrInitInfo` (`<= 64` bytes).
+@derive(Copy, Eq, Show)
+priv struct LbrParams {
+    priv sample_rate: u32
+    priv frame_samples: u32
+    priv original_bitrate: u32
+    priv speaker_mask: u16
+    priv m: u16
+    priv freq_range: u8
+    priv bl_shift: u8
+    priv nsubbands: u8
+    priv sb_bits: u8
+    priv n_fb: u8
+    priv ch_bits: u8
+    priv has_lfe: bool
+    priv total_ch: u8
+    priv g3_avg_only_start_sb: u8
+    priv min_mono_sb: u8
+    priv max_mono_sb: u8
+    priv ng1_bands: u8
+    priv ng2_bands: u8
+    priv n_pairs: u8
+}
+
+/// Byte span of a decoded LBR chunk inside the input packet (`<= 64` bytes).
+@derive(Copy, Eq, Show)
+priv struct LbrSpan {
+    priv present: bool
+    priv offset: u64
+    priv len: u64
+}
+
+priv fn LbrSpan.empty() -> LbrSpan {
+    LbrSpan { present: false, offset: 0, len: 0 }
+}
+
+/// LSB-first bit reader over an LBR chunk payload (`<= 64` bytes).
+@derive(Copy, Eq, Show)
+priv struct LbrBits {
+    priv start: u64
+    priv bit_pos: u64
+    priv total_bits: u64
+}
+
+priv fn LbrBits.new(span: LbrSpan, data_len: u64) -> LbrBits fails { media.core.Error } {
+    if span.offset > data_len || span.len > data_len - span.offset {
+        fail .Truncated
+    }
+    if span.len > (std.u64.MAX / 8) {
+        fail .LimitExceeded
+    }
+    LbrBits {
+        start: span.offset
+        bit_pos: 0
+        total_bits: span.len * 8
+    }
+}
+
+priv fn LbrBits.remaining(r: LbrBits) -> u64 {
+    r.total_bits - r.bit_pos
+}
+
+priv fn lbr_read_bits(data: [u8], mut r: LbrBits, count: u8) -> u32 fails { media.core.Error } {
+    if count == 0 {
+        return 0
+    }
+    let cnt = count.to_u64()
+    if cnt > 32 || cnt > r.total_bits - r.bit_pos {
+        fail .Truncated
+    }
+    let out: u32 = 0
+    let shift: u32 = 0
+    let rem = cnt
+    while rem > 0 {
+        let byte_idx = r.start + (r.bit_pos >> 3)
+        let bit_off = (r.bit_pos & 7).to_u32()
+        let avail = 8 - bit_off.to_u64()
+        let take = if rem < avail { rem } else { avail }
+        let mask: u32 = (1u32 << take.to_u32()) - 1u32
+        let part = (data[byte_idx].to_u32() >> bit_off) & mask
+        out = out | (part << shift)
+        r.bit_pos += take
+        shift += take.to_u32()
+        rem -= take
+    }
+    out
+}
+
+/// Peeks `count` (`<= 8`) bits LSB-first without advancing, zero-padding past end of chunk.
+priv fn lbr_peek_bits(data: [u8], r: LbrBits, count: u8) -> u32 {
+    let out: u32 = 0
+    let i: u64 = 0
+    let cnt = count.to_u64()
+    while i < cnt {
+        let p = r.bit_pos + i
+        if p < r.total_bits {
+            let b = (data[r.start + (p >> 3)] >> (p & 7).to_u8()) & 1u8
+            out = out | (b.to_u32() << i.to_u32())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn lbr_read_bit(data: [u8], mut r: LbrBits) -> u32 fails { media.core.Error } {
+    if r.bit_pos >= r.total_bits {
+        fail .Truncated
+    }
+    let b = (data[r.start + (r.bit_pos >> 3)] >> (r.bit_pos & 7).to_u8()) & 1u8
+    r.bit_pos += 1
+    b.to_u32()
+}
+
+priv fn lbr_read_escape(data: [u8], mut r: LbrBits) -> u32 fails { media.core.Error } {
+    let nb = (lbr_read_bits(data, mut r, 3)? + 1u32).to_u8()
+    lbr_read_bits(data, mut r, nb)?
+}
+
+/// Decodes one variable-length symbol from an ETSI §9.9 index-hopping Huffman tree
+/// (Table 9-18; leaf `b == 0` escapes via `nb = read(3) + 1; read(nb)`).
+priv fn lbr_read_vlc(data: [u8], mut r: LbrBits, table: [u8]) -> u32 fails { media.core.Error } {
+    let nodes = table.len() >> 1
+    let idx: u64 = 1
+    let steps: u32 = 0
+    while steps < 32 {
+        if idx >= nodes {
+            fail .Malformed
+        }
+        let a = table[idx * 2]
+        let b = table[idx * 2 + 1]
+        if a == 0xFF {
+            if b == 0 {
+                return lbr_read_escape(data, mut r)?
+            }
+            return (b - 1u8).to_u32()
+        }
+        let bit = lbr_read_bit(data, mut r)?
+        let step: u64 = if bit == 0 { a.to_u64() } else { b.to_u64() }
+        if step == 0 || step >= nodes - idx {
+            fail .Malformed
+        }
+        idx += step
+        steps += 1
+    }
+    fail .Malformed
+}
+
+/// Decodes one Grid2 VLC symbol (ETSI Table 9-27 plus verified Kraft-1 escape subtree).
+priv fn lbr_read_grid2_sym(data: [u8], mut r: LbrBits) -> u32 fails { media.core.Error } {
+    let pk = lbr_peek_bits(data, r, 5).to_u64()
+    let entry = LBR_GRID2_CODES[pk]
+    let bl = (entry >> 5).to_u64()
+    let sym = (entry & 31u8).to_u32()
+    if bl > r.remaining() {
+        fail .Truncated
+    }
+    r.bit_pos += bl
+    if sym < 31 {
+        return sym
+    }
+    if lbr_read_bit(data, mut r)? != 0 { return 6 }
+    if lbr_read_bit(data, mut r)? != 0 { return 7 }
+    if lbr_read_bit(data, mut r)? != 0 { return 8 }
+    if lbr_read_bit(data, mut r)? != 0 { return 9 }
+    let b0 = lbr_read_bit(data, mut r)?
+    let b1 = lbr_read_bit(data, mut r)?
+    if b0 == 0 && b1 == 0 { return 10 }
+    if b0 == 1 && b1 == 1 { return 11 }
+    if b0 == 0 && b1 == 1 {
+        if lbr_read_bit(data, mut r)? == 0 { return 12 }
+        return 16
+    }
+    // b0 == 1, b1 == 0
+    let b2 = lbr_read_bit(data, mut r)?
+    let b3 = lbr_read_bit(data, mut r)?
+    if b2 == 1 && b3 == 0 { return 14 }
+    if b2 == 0 && b3 == 1 { return 17 }
+    if b2 == 0 && b3 == 0 {
+        if lbr_read_bit(data, mut r)? == 0 { return 18 }
+        return 13
+    }
+    // b2 == 1, b3 == 1
+    if lbr_read_bit(data, mut r)? == 0 { return 15 }
+    lbr_read_escape(data, mut r)?
+}
+
+/// Decodes one Grid3 VLC symbol (ETSI Table 9-30 plus verified Kraft-1 escape subtree).
+priv fn lbr_read_grid3_sym(data: [u8], mut r: LbrBits) -> u32 fails { media.core.Error } {
+    let pk = lbr_peek_bits(data, r, 5).to_u64()
+    let entry = LBR_GRID3_CODES[pk]
+    let bl = (entry >> 5).to_u64()
+    let sym = (entry & 31u8).to_u32()
+    if bl > r.remaining() {
+        fail .Truncated
+    }
+    r.bit_pos += bl
+    if sym < 31 {
+        return sym
+    }
+    if lbr_read_bit(data, mut r)? == 0 { return 13 }
+    if lbr_read_bit(data, mut r)? != 0 { return 19 }
+    if lbr_read_bit(data, mut r)? == 0 { return 12 }
+    if lbr_read_bit(data, mut r)? != 0 { return 20 }
+    if lbr_read_bit(data, mut r)? == 0 { return 11 }
+    if lbr_read_bit(data, mut r)? != 0 { return 21 }
+    if lbr_read_bit(data, mut r)? == 0 { return 10 }
+    lbr_read_escape(data, mut r)?
+}
+
+/// Persistent per-fullband-channel synthesis state.
+priv struct LbrChState {
+    priv tonal_ring: Vec<f64>     // LBR_TONAL_RING * m
+    priv short_hist: Vec<f64>     // 32 * 4 (last 4 subband samples for 8-pt MDCT overlap)
+    priv imdct_hist: Vec<f64>     // m (second half of previous IMDCT block)
+    priv lpc_prev_a: Vec<f64>     // 3 * 8 (LPC direct-form coeffs from trailing block of previous frame)
+    priv lpc_hist: Vec<f64>       // 3 * 8 (last 8 post-LPC samples; [0] = y[n-1])
+    priv part_st_prev: Vec<f64>   // 8 (last partial-stereo linear gain per 4-subband group)
+}
+
+priv fn lbr_zeros_f64(n: u64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+priv fn lbr_zeros_u8(n: u64) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+priv fn lbr_zeros_i32(n: u64) -> Vec<i32> {
+    let v = Vec.with_capacity<i32>(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+priv fn lbr_zeros_bool(n: u64) -> Vec<bool> {
+    let v = Vec.with_capacity<bool>(n)
+    for _ in 0..n { v.push(false) }
+    v
+}
+
+priv fn lbr_clone_f64(src: [f64]) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(src.len())
+    for i in 0..src.len() { v.push(src[i]) }
+    v
+}
+
+priv fn LbrChState.new(m: u64) -> LbrChState {
+    let ps = Vec.with_capacity<f64>(8)
+    for _ in 0..8u64 { ps.push(1.0) }
+    LbrChState {
+        tonal_ring: lbr_zeros_f64(LBR_TONAL_RING * m)
+        short_hist: lbr_zeros_f64(LBR_MAX_SUBBANDS * 4)
+        imdct_hist: lbr_zeros_f64(m)
+        lpc_prev_a: lbr_zeros_f64(24)
+        lpc_hist: lbr_zeros_f64(24)
+        part_st_prev: move ps
+    }
+}
+
+priv fn LbrChState.clone_state(s: LbrChState) -> LbrChState {
+    LbrChState {
+        tonal_ring: lbr_clone_f64(s.tonal_ring)
+        short_hist: lbr_clone_f64(s.short_hist)
+        imdct_hist: lbr_clone_f64(s.imdct_hist)
+        lpc_prev_a: lbr_clone_f64(s.lpc_prev_a)
+        lpc_hist: lbr_clone_f64(s.lpc_hist)
+        part_st_prev: lbr_clone_f64(s.part_st_prev)
+    }
+}
+
+/// Persistent decoder state staged per frame for atomic error recovery.
+priv struct LbrState {
+    priv params: Option<LbrParams>
+    priv ring_pos: u64
+    priv channels: Vec<LbrChState>
+    priv lfe_hist: Vec<f64>       // 8 decimated LFE samples for 512-tap polyphase FIR
+}
+
+priv fn lbr_state_empty() -> LbrState {
+    LbrState.empty()
+}
+
+priv fn lbr_state_clone(s: LbrState) -> LbrState {
+    s.clone_state()
+}
+
+priv fn LbrState.empty() -> LbrState {
+    LbrState {
+        params: .None
+        ring_pos: 0
+        channels: []
+        lfe_hist: []
+    }
+}
+
+priv fn LbrState.for_params(p: LbrParams) -> LbrState {
+    let chs = Vec.with_capacity<LbrChState>(p.n_fb.to_u64())
+    for _ in 0..p.n_fb.to_u64() {
+        chs.push(LbrChState.new(p.m.to_u64()))
+    }
+    let lfe = if p.has_lfe { lbr_zeros_f64(8) } else { [] }
+    LbrState {
+        params: .Some(p)
+        ring_pos: 0
+        channels: move chs
+        lfe_hist: move lfe
+    }
+}
+
+priv fn LbrState.clone_state(s: LbrState) -> LbrState {
+    let chs = Vec.with_capacity<LbrChState>(s.channels.len())
+    for i in 0..s.channels.len() {
+        chs.push(s.channels[i].clone_state())
+    }
+    LbrState {
+        params: s.params
+        ring_pos: s.ring_pos
+        channels: move chs
+        lfe_hist: lbr_clone_f64(s.lfe_hist)
+    }
+}
+
+priv fn lbr_derive_params(init: LbrInitInfo, limits: media.core.Limits) -> LbrParams fails { media.core.Error } {
+    if init.sample_rate > limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    if init.channels.to_u64() > limits.max_channels.to_u64() {
+        fail .LimitExceeded
+    }
+    if init.version_major != 8 {
+        fail .Unsupported
+    }
+    if init.has_stereo_downmix || init.has_multichannel_downmix {
+        fail .Unsupported
+    }
+    if init.speaker_mask == 0 {
+        fail .Malformed
+    }
+    // Only base speaker masks C (0x01), LR (0x02), LsRs (0x04), and LFE1 (0x08) have verified
+    // coded channel layouts in DTS Express (verified against black-box ffmpeg 6.1.1 dca output).
+    if (init.speaker_mask & 0xFFF0u16) != 0 {
+        fail .Unsupported
+    }
+    let has_lfe_mask = (init.speaker_mask & 0x0008u16) != 0
+    if init.has_lfe && !has_lfe_mask {
+        fail .Malformed
+    }
+    let has_lfe = has_lfe_mask
+    let n_fb_u16 = if has_lfe {
+        if init.channels == 0 { fail .Malformed }
+        init.channels - 1u16
+    } else {
+        init.channels
+    }
+    if n_fb_u16 == 0 || n_fb_u16.to_u64() > LBR_MAX_FB_CHANNELS {
+        fail .Unsupported
+    }
+    let bl_shift: u8 = match init.bandlimit {
+        .None => 0
+        .Ratio1_2 => 1
+        .Ratio1_4 => 2
+        _ => fail .Unsupported
+    }
+    let base_nsb: u8 = 8u8 << init.freq_range
+    if bl_shift > 2 {
+        fail .Unsupported
+    }
+    let nsubbands: u8 = base_nsb >> bl_shift
+    if nsubbands < 2 || nsubbands > 32 {
+        fail .Unsupported
+    }
+    let sb_bits: u8 = if nsubbands <= 2 {
+        1
+    } else if nsubbands <= 4 {
+        2
+    } else if nsubbands <= 8 {
+        3
+    } else if nsubbands <= 16 {
+        4
+    } else {
+        5
+    }
+    let m: u16 = 32u16 << init.freq_range
+    let n_fb = n_fb_u16.to_u8()
+    let ch_bits: u8 = if n_fb <= 1 {
+        0
+    } else if n_fb <= 2 {
+        1
+    } else if n_fb <= 4 {
+        2
+    } else {
+        3
+    }
+    // ETSI Table 9-20 (InitializeParameters), using original_bitrate and fullband channel count.
+    let base_br: u64 = 500 + 250 * n_fb.to_u64()
+    let orig_br = init.original_bitrate.to_u64()
+    let avg_g3_khz: u64 = if orig_br >= 176 * base_br {
+        24
+    } else if orig_br >= 100 * base_br {
+        18
+    } else {
+        16
+    }
+    let nyq = (init.sample_rate / 2).to_u64()
+    let nsb_u = nsubbands.to_u64()
+    let base_nsb_u = base_nsb.to_u64()
+    let g3_avg_raw = (base_nsb_u * 1000 * avg_g3_khz) / nyq
+    let g3_avg_only_start_sb = (if g3_avg_raw > nsb_u { nsb_u } else { g3_avg_raw }).to_u8()
+    let min_mono_raw = (base_nsb_u * 2000) / nyq
+    let min_mono_sb = (if min_mono_raw > nsb_u { nsb_u } else { min_mono_raw }).to_u8()
+    let max_mono_raw = (base_nsb_u * 14000) / nyq
+    let max_mono_sb = (if max_mono_raw > nsb_u { nsb_u } else { max_mono_raw }).to_u8()
+    let ng1_bands = LBR_SF_TO_G1[nsb_u - 1] + 1u8
+    let ng2_bands = LBR_SF_TO_G2[nsb_u - 1] + 1u8
+    let n_pairs = ((n_fb.to_u64() + 1) / 2).to_u8()
+    LbrParams {
+        sample_rate: init.sample_rate
+        frame_samples: init.frame_samples
+        original_bitrate: init.original_bitrate
+        speaker_mask: init.speaker_mask
+        m
+        freq_range: init.freq_range
+        bl_shift
+        nsubbands
+        sb_bits
+        n_fb
+        ch_bits
+        has_lfe
+        total_ch: init.channels.to_u8()
+        g3_avg_only_start_sb
+        min_mono_sb
+        max_mono_sb
+        ng1_bands
+        ng2_bands
+        n_pairs
+    }
+}
+
+priv fn lbr_params_compatible(a: LbrParams, b: LbrParams) -> bool {
+    a.sample_rate == b.sample_rate &&
+        a.speaker_mask == b.speaker_mask &&
+        a.freq_range == b.freq_range &&
+        a.bl_shift == b.bl_shift &&
+        a.n_fb == b.n_fb &&
+        a.has_lfe == b.has_lfe
+}
+
+priv fn lbr_pow2_half(steps: i32) -> f64 {
+    // Computes 2^(steps / 2.0) accurately without external exp2 helpers.
+    if steps < -200 {
+        return 0.0
+    }
+    if steps > 200 {
+        return 0.0
+    }
+    let half = steps / 2
+    let rem = steps - half * 2
+    let v = 1.0
+    if half > 0 {
+        for _ in 0..half.to_u64() { v *= 2.0 }
+    } else if half < 0 {
+        for _ in 0..(-half).to_u64() { v *= 0.5 }
+    }
+    if rem == 1 {
+        v *= LBR_SQRT2
+    } else if rem == -1 {
+        v *= LBR_INV_SQRT2
+    }
+    v
+}
+
+/// Linear tonal amplitude normalized for `media.dsp.MdctPlan.inverse` (factor `2 / M`) at `M = 128`.
+priv fn lbr_tonal_amp(amp_tot: u32) -> f64 {
+    if amp_tot == 0 {
+        return LBR_SCF_AMP[0] * LBR_SQRT8
+    }
+    if amp_tot == 1 {
+        return LBR_SCF_AMP[1] * LBR_SQRT8
+    }
+    if amp_tot < 56 {
+        return LBR_SCF_AMP[amp_tot.to_u64()] * LBR_SQRT8
+    }
+    if amp_tot >= 128 {
+        return 0.0
+    }
+    // 2^(0.5 * amp_tot - 20.75) = 2^(0.5 * (amp_tot - 40)) * 2^(-0.75)
+    let base = LBR_SCF_AMP[40] * LBR_SQRT8
+    base * lbr_pow2_half(amp_tot.to_i32() - 40i32)
+}
+
+/// Linear residual scalefactor gain for index `idx` (`0..=55` valid; otherwise `0.0`).
+priv fn lbr_scf_gain(idx: i32) -> f64 {
+    if idx < 0 || idx >= 56 {
+        return 0.0
+    }
+    LBR_SCF_AMP[idx.to_u64()]
+}
+
+/// Linear partial-stereo gain for `v = stGrid + nMin` (ETSI Table 9-23 / §9.6.3.7).
+priv fn lbr_st_grid_gain(v: u32) -> f64 {
+    if v < 2 {
+        return 1.0
+    }
+    if v >= 128 {
+        return 0.0
+    }
+    let mag = (v >> 1).to_i32()
+    // 2^(0.5 * mag - 0.25) = 2^(0.5 * (mag - 1) + 0.25); 2^0.25 = 1.189207115002721
+    let g_even = 1.189207115002721 * lbr_pow2_half(mag - 1i32)
+    if (v & 1) == 0 { g_even } else { 1.0 / g_even }
+}
+
+/// Maps `g in 0..=4` (0 = longest 64-block/1-subframe, 4 = shortest 4-block/16-subframe)
+/// to its `prsDist` VLC table.
+priv fn lbr_read_prs_dist(data: [u8], mut r: LbrBits, g: u64) -> u32 fails { media.core.Error } {
+    match g {
+        0 => lbr_read_vlc(data, mut r, LBR_VLC_PRS_DIST_0)?
+        1 => lbr_read_vlc(data, mut r, LBR_VLC_PRS_DIST_1)?
+        2 => lbr_read_vlc(data, mut r, LBR_VLC_PRS_DIST_2)?
+        3 => lbr_read_vlc(data, mut r, LBR_VLC_PRS_DIST_3)?
+        _ => lbr_read_vlc(data, mut r, LBR_VLC_PRS_DIST_4)?
+    }
+}
+
+/// Accumulates one tonal base function into `ring` (length `LBR_TONAL_RING * m`).
+priv fn lbr_synth_tone(
+    mut ring: Vec<f64>,
+    ring_pos: u64,
+    m: u64,
+    g: u64,
+    sf_pos: u64,
+    freq: u64,
+    amp_tot: u32,
+    phase: u32,
+) {
+    let ng = 4 - g
+    let shift = ng + 1
+    let nblks = (64 >> g) - 1
+    let x_freq = freq >> shift
+    let f_dlt = (freq & ((1 << shift) - 1)) << (4 - ng)
+    let cph_i = (160i32 + 64i32 * (x_freq & 3).to_i32() - 32i32 * (phase & 7).to_i32() - 4i32 * f_dlt.to_i32()) & 255i32
+    let prot_i = (256i32 - (f_dlt.to_i32() + (x_freq & 1).to_i32() * 32i32) * 4i32) & 255i32
+    let amp_lin = lbr_tonal_amp(amp_tot) * (m.to_f64() / 128.0)
+    let start_blk = 22 + sf_pos * (32 >> g)
+    let cph = cph_i
+    let corr_base = f_dlt * 11
+    for idx in 0..nblks {
+        let env = LBR_WAV_SYN_ENV[((idx + 1) << g) - 1]
+        let ca = amp_lin * env
+        let slot_base = ((ring_pos + start_blk + idx) & (LBR_TONAL_RING - 1)) * m
+        for off_i in 0..11u64 {
+            let off = off_i.to_i32() - 5i32
+            let ang_idx = ((cph + off * 64i32) & 255i32).to_u64()
+            let val = ca * LBR_CORR_CF[corr_base + off_i] * LBR_SIN_256[ang_idx]
+            let k = x_freq.to_i32() + off
+            if k < 0 {
+                if x_freq > 0 {
+                    let mk = (-k - 1i32).to_u64()
+                    if mk < m {
+                        ring[slot_base + mk] = lbr_sanitize_f64(ring[slot_base + mk] + val)
+                    }
+                }
+            } else {
+                let ku = k.to_u64()
+                if ku < m {
+                    ring[slot_base + ku] = lbr_sanitize_f64(ring[slot_base + ku] + val)
+                }
+            }
+        }
+        cph = (cph + prot_i) & 255i32
+    }
+}
+
+/// Replaces non-finite values with `0.0` and clamps magnitudes to `[-1.0e12, 1.0e12]` so extreme
+/// scale factors or switching LPC states can never emit `Inf`/`NaN` into `f32` PCM planes.
+priv fn lbr_sanitize_f64(v: f64) -> f64 {
+    if v != v || v == std.f64.INFINITY || v == std.f64.NEG_INFINITY {
+        0.0
+    } else if v > 1.0e12 {
+        1.0e12
+    } else if v < -1.0e12 {
+        -1.0e12
+    } else {
+        v
+    }
+}
+
+/// Decodes one tonal group (`g in 0..=4`) from `r` into `state.channels`.
+priv fn lbr_decode_tonal_group(
+    data: [u8],
+    mut r: LbrBits,
+    p: LbrParams,
+    scf: [u8],
+    g: u64,
+    mut state: LbrState,
+) fails { media.core.Error } {
+    let n_sf: u64 = 1 << g
+    let ng = 4 - g
+    let shift = ng + 1
+    let m_u = p.m.to_u64()
+    let m_active = p.nsubbands.to_u64() * 4
+    let n_fb = p.n_fb.to_u64()
+    let ch_bits = p.ch_bits
+    let sf: u64 = 0
+    let freq: u64 = 0
+    while sf < n_sf {
+        let code = lbr_read_prs_dist(data, mut r, g)?
+        if code.to_u64() >= 44 {
+            fail .Malformed
+        }
+        let extra_bits = (code >> 2).to_u8()
+        let extra = if extra_bits > 0 { lbr_read_bits(data, mut r, extra_bits)? } else { 0 }
+        let fdiff = LBR_FST_AMP[code.to_u64()].to_u64() + extra.to_u64()
+        if fdiff == 0 {
+            sf += 1
+            freq = 0
+            continue
+        }
+        if fdiff == 1 {
+            sf += 8
+            freq = 0
+            continue
+        }
+        freq += fdiff - 1
+        let x_freq = freq >> shift
+        if m_active <= 5 || x_freq + 5 >= m_active {
+            fail .Malformed
+        }
+        let main_ch: u64 = if ch_bits > 0 {
+            lbr_read_bits(data, mut r, ch_bits)?.to_u64()
+        } else {
+            0
+        }
+        if main_ch >= n_fb {
+            fail .Malformed
+        }
+        let amp_off = lbr_read_vlc(data, mut r, LBR_VLC_TNL_SCF)?
+        let phase = lbr_read_bits(data, mut r, 3)?
+        let sf_grp = LBR_FREQ_TO_SF[x_freq >> 2].to_u64()
+        let main_amp = scf[sf_grp].to_u32() + amp_off
+        // Extract and restore channel ring to call helper cleanly.
+        let ch_tmp = LbrChState {
+            tonal_ring: []
+            short_hist: []
+            imdct_hist: []
+            lpc_prev_a: []
+            lpc_hist: []
+            part_st_prev: []
+        }
+        let mc_st = Vec.replace(mut state.channels, main_ch, move ch_tmp) catch {
+            std.NotFound { .. } => fail .Malformed
+        }
+        lbr_synth_tone(mut mc_st.tonal_ring, state.ring_pos, m_u, g, sf, freq, main_amp, phase)
+        let _ = Vec.replace(mut state.channels, main_ch, move mc_st) catch {
+            std.NotFound { .. } => fail .Malformed
+        }
+        // Secondary channels (ETSI Table 9-17).
+        for ch in 0..n_fb {
+            if ch == main_ch {
+                continue
+            }
+            let present = lbr_read_bit(data, mut r)?
+            if present != 0 {
+                let d_amp = lbr_read_vlc(data, mut r, LBR_VLC_D_AMP)?
+                let d_ph = lbr_read_vlc(data, mut r, LBR_VLC_D_PH)?
+                if d_amp <= main_amp {
+                    let sec_amp = main_amp - d_amp
+                    let sec_ph = (phase.wrapping_sub(d_ph)) & 7u32
+                    let sc_empty = LbrChState {
+                        tonal_ring: []
+                        short_hist: []
+                        imdct_hist: []
+                        lpc_prev_a: []
+                        lpc_hist: []
+                        part_st_prev: []
+                    }
+                    let sc_st = Vec.replace(mut state.channels, ch, move sc_empty) catch {
+                        std.NotFound { .. } => fail .Malformed
+                    }
+                    lbr_synth_tone(mut sc_st.tonal_ring, state.ring_pos, m_u, g, sf, freq, sec_amp, sec_ph)
+                    let _ = Vec.replace(mut state.channels, ch, move sc_st) catch {
+                        std.NotFound { .. } => fail .Malformed
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decodes 8 interpolated Grid1 scalefactors into `dst[base..base+8]` (ETSI Table 9-29).
+priv fn lbr_decode_grid1_band(
+    data: [u8],
+    mut r: LbrBits,
+    mut dst: Vec<i32>,
+    base: u64,
+) fails { media.core.Error } {
+    let prev = lbr_read_vlc(data, mut r, LBR_VLC_FST_RSD_AMP)?.to_i32()
+    dst[base] = prev
+    let pos: u64 = 0
+    while pos < 7 {
+        let dist = lbr_read_vlc(data, mut r, LBR_VLC_RSD_APPX)?.to_u64() + 1
+        if dist > 7 - pos {
+            fail .Malformed
+        }
+        let code = lbr_read_vlc(data, mut r, LBR_VLC_RSD_AMP)?
+        let delta: i32 = if (code & 1) != 0 {
+            ((code + 1) >> 1).to_i32()
+        } else {
+            -((code >> 1).to_i32())
+        }
+        let next = prev + delta
+        let d_i = dist.to_i32()
+        for i in 1..dist {
+            dst[base + pos + i] = prev + (delta * i.to_i32()) / d_i
+        }
+        pos += dist
+        dst[base + pos] = next
+        prev = next
+    }
+}
+
+/// Decodes `end_b - start_b` Grid2 bands (`64` values each) into `dst[band*64 .. band*64+64]`.
+priv fn lbr_decode_grid2(
+    data: [u8],
+    mut r: LbrBits,
+    start_b: u64,
+    end_b: u64,
+    ng2_max: u64,
+    mut dst: Vec<i32>,
+) fails { media.core.Error } {
+    let hi = if end_b > ng2_max { ng2_max } else { end_b }
+    let b = start_b
+    while b < hi {
+        for grp in 0..8u64 {
+            if r.remaining() < 1 {
+                return
+            }
+            let flag = lbr_read_bit(data, mut r)?
+            if flag != 0 {
+                let base = b * 64 + grp * 8
+                for j in 0..8u64 {
+                    dst[base + j] = lbr_read_grid2_sym(data, mut r)?.to_i32()
+                }
+            }
+        }
+        b += 1
+    }
+}
+
+/// Decodes `end_sb - start_sb` LPC subbands (`2` blocks of 8 for `sb < 2`, `1` block for `sb == 2`).
+priv fn lbr_decode_lpc(
+    data: [u8],
+    mut r: LbrBits,
+    start_sb: u64,
+    end_sb: u64,
+    n_pair_ch: u64,
+    mut lpc_q: Vec<u8>,
+) fails { media.core.Error } {
+    for sb in start_sb..end_sb {
+        let nblks: u64 = if sb < 2 { 2 } else { 1 }
+        for c in 0..n_pair_ch {
+            for blk in 0..nblks {
+                let base = ((c * 3 + sb) * 2 + blk) * 8
+                for k in 0..8u64 {
+                    if r.remaining() < 4 {
+                        return
+                    }
+                    lpc_q[base + k] = lbr_read_bits(data, mut r, 4)?.to_u8()
+                }
+            }
+            if nblks == 1 {
+                let b0 = ((c * 3 + sb) * 2) * 8
+                let b1 = b0 + 8
+                for k in 0..8u64 {
+                    lpc_q[b1 + k] = lpc_q[b0 + k]
+                }
+            }
+        }
+    }
+}
+
+/// Converts 8 quantized 4-bit reflection indices into direct-form LPC coefficients `a[0..8]`
+/// via Levinson-Durbin recursion.
+priv fn lbr_rc_to_lpc(q: [u8], q_off: u64, mut a: Vec<f64>, a_off: u64) {
+    let cur: [f64; 8] = [0.0; 8]
+    for m in 0..8u64 {
+        let k = LBR_LPC_RC[(q[q_off + m] & 0x0Fu8).to_u64()]
+        let next: [f64; 8] = [0.0; 8]
+        for j in 0..m {
+            next[j] = cur[j] + k * cur[m - 1 - j]
+        }
+        next[m] = k
+        for j in 0..(m + 1) {
+            cur[j] = next[j]
+        }
+    }
+    for j in 0..8u64 {
+        a[a_off + j] = cur[j]
+    }
+}
+
+/// Per-channel-pair residual workspace for one frame.
+priv struct LbrPairWork {
+    priv is_mono: bool
+    priv has_hi: bool
+    priv has_st_grid: bool
+    priv q_levels: Vec<u8>       // 32
+    priv reord: Vec<u8>          // 32 (recorded nSbReordered per slot)
+    priv g1: Vec<i32>            // 2 * 11 * 8
+    priv avg_g3: Vec<i32>        // 2 * 32
+    priv g2: Vec<i32>            // 2 * 3 * 64
+    priv g3: Vec<i32>            // 2 * 32 * 8
+    priv g3_have: Vec<bool>      // 2 * 32
+    priv lpc_q: Vec<u8>          // 2 * 3 * 2 * 8
+    priv ms_mask: Vec<u8>        // 32
+    priv lrms_mask: Vec<u8>      // 32
+    priv ts: Vec<f64>            // 2 * 32 * 128
+    priv ts_have: Vec<bool>      // 2 * 32
+    priv st_grid: Vec<f64>       // 2 * 8 * 4 (linear target gains)
+}
+
+priv fn LbrPairWork.new(is_mono: bool) -> LbrPairWork {
+    let lpc_q = Vec.with_capacity<u8>(96)
+    for _ in 0..96u64 { lpc_q.push(8) } // 8 = 0.0 reflection coeff
+    let st_grid = Vec.with_capacity<f64>(64)
+    for _ in 0..64u64 { st_grid.push(1.0) }
+    LbrPairWork {
+        is_mono
+        has_hi: false
+        has_st_grid: false
+        q_levels: lbr_zeros_u8(LBR_MAX_SUBBANDS)
+        reord: lbr_zeros_u8(LBR_MAX_SUBBANDS)
+        g1: lbr_zeros_i32(2 * LBR_MAX_G1_BANDS * 8)
+        avg_g3: lbr_zeros_i32(2 * LBR_MAX_SUBBANDS)
+        g2: lbr_zeros_i32(2 * LBR_MAX_G2_BANDS * 64)
+        g3: lbr_zeros_i32(2 * LBR_MAX_SUBBANDS * 8)
+        g3_have: lbr_zeros_bool(2 * LBR_MAX_SUBBANDS)
+        lpc_q: move lpc_q
+        ms_mask: lbr_zeros_u8(LBR_MAX_SUBBANDS)
+        lrms_mask: lbr_zeros_u8(LBR_MAX_SUBBANDS)
+        ts: lbr_zeros_f64(2 * LBR_MAX_SUBBANDS * LBR_SF_SAMPLES)
+        ts_have: lbr_zeros_bool(2 * LBR_MAX_SUBBANDS)
+        st_grid: move st_grid
+    }
+}
+
+/// Computes `QLevels[0..nsubbands]` from the 8-bit quantizer profile (ETSI Table 9-24).
+priv fn lbr_init_qlevels(qprof: u8, p: LbrParams, mut q: Vec<u8>) {
+    let ol = ((qprof & 0x38u8) >> 3).to_u64()
+    let st = ((qprof & 0xC0u8) >> 6).to_u64()
+    let max_sb = (qprof & 0x07u8).to_u64()
+    let nsb = p.nsubbands.to_u64()
+    let sr = p.sample_rate.to_u64()
+    let base_nsb = (8u8 << p.freq_range).to_u64()
+    let raw: [u8; 32] = [1; 32]
+    for sb in 0..nsb {
+        let f_hz = (sb * sr) / base_nsb
+        let a = 18000 / ((12 * f_hz) / 1000 + 100 + 40 * st) + 20 * ol
+        let ql: u8 = if a <= 95 {
+            1
+        } else if a <= 140 {
+            2
+        } else if a <= 180 {
+            3
+        } else if a <= 230 {
+            4
+        } else {
+            5
+        }
+        raw[sb] = ql
+        q[sb] = ql
+    }
+    if max_sb > 0 && max_sb < nsb {
+        if max_sb == 1 {
+            q[0] = raw[1]
+            q[1] = raw[0]
+        } else if max_sb == 2 && nsb > 3 {
+            q[0] = raw[3]
+            q[1] = raw[1]
+            q[2] = raw[0]
+            q[3] = raw[2]
+        } else {
+            for i in 0..max_sb {
+                q[i] = raw[i + 1]
+            }
+            q[max_sb] = raw[0]
+        }
+    }
+}
+
+/// Decodes 128 time samples for one `(pair_ch, sb)` using `ql in 1..=5` (ETSI Table 9-28).
+priv fn lbr_decode_ts_samples(
+    data: [u8],
+    mut r: LbrBits,
+    ql: u8,
+    mut ts: Vec<f64>,
+    dst_base: u64,
+) -> bool fails { media.core.Error } {
+    if r.remaining() < 1 {
+        return false
+    }
+    let mode = lbr_read_bit(data, mut r)?
+    match ql {
+        1 => {
+            if r.remaining() < 128 {
+                let avail = r.remaining()
+                for i in 0..avail {
+                    let b = lbr_read_bit(data, mut r)?.to_u64()
+                    ts[dst_base + i] = LBR_LEVELS_Q1[b]
+                }
+                return avail == 128
+            }
+            for i in 0..128u64 {
+                let b = lbr_read_bit(data, mut r)?.to_u64()
+                ts[dst_base + i] = LBR_LEVELS_Q1[b]
+            }
+            true
+        }
+        2 => {
+            if mode == 0 {
+                // 5-in-8 base-3 packing (26 bytes for 128 samples).
+                let out_i: u64 = 0
+                while out_i < 128 {
+                    if r.remaining() < 8 {
+                        return false
+                    }
+                    let raw = lbr_read_bits(data, mut r, 8)?
+                    let v = if raw > 242 { 121u32 } else { raw }
+                    let d4 = v % 3; let t3 = v / 3
+                    let d3 = t3 % 3; let t2 = t3 / 3
+                    let d2 = t2 % 3; let t1 = t2 / 3
+                    let d1 = t1 % 3; let d0 = t1 / 3
+                    let ds: [u32; 5] = [d0, d1, d2, d3, d4]
+                    for j in 0..5u64 {
+                        if out_i < 128 {
+                            ts[dst_base + out_i] = LBR_LEVELS_Q2[ds[j].to_u64()]
+                            out_i += 1
+                        }
+                    }
+                }
+                true
+            } else {
+                // Huffman: 0 -> 0.0, 10 -> -0.645, 11 -> +0.645.
+                for i in 0..128u64 {
+                    if r.remaining() < 1 {
+                        return false
+                    }
+                    let b0 = lbr_read_bit(data, mut r)?
+                    if b0 == 0 {
+                        ts[dst_base + i] = 0.0
+                    } else {
+                        if r.remaining() < 1 {
+                            return false
+                        }
+                        let b1 = lbr_read_bit(data, mut r)?
+                        ts[dst_base + i] = if b1 == 0 { LBR_LEVELS_Q2[0] } else { LBR_LEVELS_Q2[2] }
+                    }
+                }
+                true
+            }
+        }
+        3 => {
+            if mode != 0 {
+                // 5-level Huffman mode is not tabulated in ETSI TS 102 114 V1.6.1 §9.6.3.
+                fail .Unsupported
+            }
+            // 3-in-7 base-5 packing (43 groups for 128 samples).
+            let out_i: u64 = 0
+            while out_i < 128 {
+                if r.remaining() < 7 {
+                    return false
+                }
+                let raw = lbr_read_bits(data, mut r, 7)?
+                let v = if raw > 124 { 62u32 } else { raw }
+                let d2 = v % 5; let t1 = v / 5
+                let d1 = t1 % 5; let d0 = t1 / 5
+                let ds: [u32; 3] = [d0, d1, d2]
+                for j in 0..3u64 {
+                    if out_i < 128 {
+                        ts[dst_base + out_i] = LBR_LEVELS_Q3[ds[j].to_u64()]
+                        out_i += 1
+                    }
+                }
+            }
+            true
+        }
+        4 => {
+            if mode != 0 {
+                fail .Unsupported
+            }
+            // 8-level Huffman via 6-bit LSB-first table LBR_Q4_VLC.
+            for i in 0..128u64 {
+                let pk = lbr_peek_bits(data, r, 6).to_u64()
+                let entry = LBR_Q4_VLC[pk]
+                let bl = (entry >> 3).to_u64()
+                let sym = (entry & 7u8).to_u64()
+                if bl > r.remaining() {
+                    return false
+                }
+                r.bit_pos += bl
+                ts[dst_base + i] = LBR_LEVELS_Q4[sym]
+            }
+            true
+        }
+        _ => {
+            // 16-level fixed 4-bit packing (512 bits for 128 samples).
+            for i in 0..128u64 {
+                if r.remaining() < 4 {
+                    return false
+                }
+                let sym = lbr_read_bits(data, mut r, 4)?.to_u64()
+                ts[dst_base + i] = LBR_LEVELS_Q5[sym]
+            }
+            true
+        }
+    }
+}
+
+/// Decodes a subband range of `DecodeTS` (ETSI Table 9-28).
+priv fn lbr_decode_ts_range(
+    data: [u8],
+    mut r: LbrBits,
+    p: LbrParams,
+    start_sb: u64,
+    end_sb: u64,
+    ch_flag: u8,
+    mut w: LbrPairWork,
+) fails { media.core.Error } {
+    let nsb = p.nsubbands.to_u64()
+    let hi = if end_sb > nsb { nsb } else { end_sb }
+    let min_mono = p.min_mono_sb.to_u64()
+    let max_mono = p.max_mono_sb.to_u64()
+    let g3_end = p.g3_avg_only_start_sb.to_u64()
+    let idx = start_sb
+    while idx < hi {
+        if r.remaining() == 0 {
+            return
+        }
+        let sb: u64 = if idx >= 6 {
+            if ch_flag == 0 || idx >= max_mono {
+                if r.remaining() < p.sb_bits.to_u64() {
+                    return
+                }
+                let v = lbr_read_bits(data, mut r, p.sb_bits)?.to_u64()
+                if v >= nsb {
+                    fail .Malformed
+                }
+                w.reord[idx] = v.to_u8()
+                v
+            } else {
+                w.reord[idx].to_u64()
+            }
+        } else {
+            w.reord[idx] = idx.to_u8()
+            idx
+        }
+        // Grid3 scalefactors for this subband (or bulk-decoded at slot 12).
+        let g3_ch_start: u64 = if w.is_mono { 0 } else if ch_flag == 0 { 0 } else { 1 }
+        let g3_ch_end: u64 = if w.is_mono { 1 } else if ch_flag == 0 { 1 } else { 2 }
+        if idx == 12 {
+            if g3_end > 4 {
+                for gs in 4..g3_end {
+                    for c in g3_ch_start..g3_ch_end {
+                        if !w.g3_have[c * LBR_MAX_SUBBANDS + gs] {
+                            let base = (c * LBR_MAX_SUBBANDS + gs) * 8
+                            for k in 0..8u64 {
+                                if r.remaining() < 1 {
+                                    return
+                                }
+                                w.g3[base + k] = lbr_read_grid3_sym(data, mut r)?.to_i32() - 16i32
+                            }
+                            w.g3_have[c * LBR_MAX_SUBBANDS + gs] = true
+                        }
+                    }
+                }
+            }
+        } else if sb >= 4 && idx < 12 {
+            for c in g3_ch_start..g3_ch_end {
+                if !w.g3_have[c * LBR_MAX_SUBBANDS + sb] {
+                    let base = (c * LBR_MAX_SUBBANDS + sb) * 8
+                    for k in 0..8u64 {
+                        if r.remaining() < 1 {
+                            return
+                        }
+                        w.g3[base + k] = lbr_read_grid3_sym(data, mut r)?.to_i32() - 16i32
+                    }
+                    w.g3_have[c * LBR_MAX_SUBBANDS + sb] = true
+                }
+            }
+        }
+        // Stereo matrix masks (`ms` in pass 0 / upper pass 1; `lrms` in pass 1 for sb >= min_mono).
+        if !w.is_mono {
+            if ch_flag == 0 || idx >= max_mono {
+                if r.remaining() < 8 {
+                    return
+                }
+                w.ms_mask[sb] = lbr_read_bits(data, mut r, 8)?.to_u8()
+            }
+            if ch_flag == 1 && sb >= min_mono {
+                if r.remaining() < 8 {
+                    return
+                }
+                w.lrms_mask[sb] = lbr_read_bits(data, mut r, 8)?.to_u8()
+            }
+        }
+        let c_start: u64 = 0
+        let c_end: u64 = if w.is_mono { 1 } else { 2 }
+        if !w.is_mono && sb >= min_mono && idx < max_mono {
+            if ch_flag == 0 {
+                c_end = 1
+            } else {
+                c_start = 1
+            }
+        }
+        let ql = w.q_levels[idx]
+        for c in c_start..c_end {
+            let dst_base = (c * LBR_MAX_SUBBANDS + sb) * LBR_SF_SAMPLES
+            let ok = lbr_decode_ts_samples(data, mut r, ql, mut w.ts, dst_base)?
+            if ok {
+                w.ts_have[c * LBR_MAX_SUBBANDS + sb] = true
+            } else {
+                for k in 0..LBR_SF_SAMPLES {
+                    w.ts[dst_base + k] = 0.0
+                }
+                return
+            }
+        }
+        idx += 1
+    }
+}
+
+/// Decodes and reconstructs all residual subband samples for one channel pair `pair_idx`.
+priv fn lbr_decode_pair(
+    data: [u8],
+    p: LbrParams,
+    pair_idx: u64,
+    g1_span: LbrSpan,
+    hi_span: LbrSpan,
+    ts1_span: LbrSpan,
+    ts2_span: LbrSpan,
+    mut state: LbrState,
+    mut sb_out: Vec<f64>,   // p.n_fb * 32 * 128
+) fails { media.core.Error } {
+    let ch0 = pair_idx * 2
+    let is_mono = (ch0 + 1) >= p.n_fb.to_u64()
+    let n_pair_ch: u64 = if is_mono { 1 } else { 2 }
+    let nsb = p.nsubbands.to_u64()
+    let ng1 = p.ng1_bands.to_u64()
+    let ng2 = p.ng2_bands.to_u64()
+    let w = LbrPairWork.new(is_mono)
+
+    // 1. Grid1 chunk (0x30 + pair)
+    if g1_span.present {
+        let r = LbrBits.new(g1_span, data.len())?
+        for b in 2..ng1 {
+            if r.remaining() == 0 { break }
+            lbr_decode_grid1_band(data, mut r, mut w.g1, b * 8)?
+        }
+        if nsb > 4 {
+            let navg = nsb - 4
+            for i in 0..navg {
+                if r.remaining() == 0 { break }
+                let v = lbr_read_vlc(data, mut r, LBR_VLC_AVG_G3)?.to_i32() - 16i32
+                w.avg_g3[4 + i] = v
+                if !is_mono {
+                    w.avg_g3[LBR_MAX_SUBBANDS + 4 + i] = v
+                }
+            }
+        }
+        // Optional partial-stereo grid (stGrid) for stereo pairs.
+        if !is_mono && r.remaining() >= 8 {
+            let m0 = lbr_read_bits(data, mut r, 4)?
+            let m1 = lbr_read_bits(data, mut r, 4)?
+            let mins: [u32; 2] = [m0, m1]
+            let bi: u64 = 0
+            let sb_cur: u64 = 2
+            while sb_cur < nsb && bi < 8 {
+                for c in 0..2u64 {
+                    for s in 0..4u64 {
+                        if r.remaining() == 0 { break }
+                        let v = lbr_read_vlc(data, mut r, LBR_VLC_ST_GRID)? + mins[c]
+                        w.st_grid[(c * 8 + bi) * 4 + s] = lbr_st_grid_gain(v)
+                    }
+                }
+                bi += 1
+                sb_cur += 4
+            }
+            w.has_st_grid = true
+        }
+    }
+
+    // 2. HiGrids chunk (0x40 + pair)
+    if hi_span.present {
+        let r = LbrBits.new(hi_span, data.len())?
+        if r.remaining() >= 8 {
+            let qprof = lbr_read_bits(data, mut r, 8)?.to_u8()
+            lbr_init_qlevels(qprof, p, mut w.q_levels)
+            w.has_hi = true
+            lbr_decode_lpc(data, mut r, 0, 2, n_pair_ch, mut w.lpc_q)?
+            lbr_decode_ts_range(data, mut r, p, 0, 2, 0, mut w)?
+            let hi_g1 = if ng1 < 2 { ng1 } else { 2 }
+            for b in 0..hi_g1 {
+                for c in 0..n_pair_ch {
+                    if r.remaining() == 0 { break }
+                    lbr_decode_grid1_band(data, mut r, mut w.g1, (c * LBR_MAX_G1_BANDS + b) * 8)?
+                }
+            }
+        }
+    }
+
+    // 3. TimeSamples1 chunk (0x50 + pair)
+    if ts1_span.present && w.has_hi {
+        let r = LbrBits.new(ts1_span, data.len())?
+        if nsb > 2 {
+            lbr_decode_lpc(data, mut r, 2, 3, n_pair_ch, mut w.lpc_q)?
+        }
+        lbr_decode_ts_range(data, mut r, p, 2, 4, 0, mut w)?
+        lbr_decode_grid2(data, mut r, 0, 1, ng2, mut w.g2)?
+        lbr_decode_ts_range(data, mut r, p, 4, 6, 0, mut w)?
+    }
+
+    // 4. TimeSamples2 chunk (0x60 + pair)
+    if ts2_span.present && w.has_hi {
+        let r = LbrBits.new(ts2_span, data.len())?
+        lbr_decode_grid2(data, mut r, 1, ng2, ng2, mut w.g2)?
+        let pass1_end: u64 = if is_mono { nsb } else { p.max_mono_sb.to_u64() }
+        if pass1_end > 6 {
+            lbr_decode_ts_range(data, mut r, p, 6, pass1_end, 0, mut w)?
+        }
+        if !is_mono && r.remaining() > 0 {
+            let g1_ok = for b in 2..ng1 {
+                if r.remaining() == 0 { break false }
+                lbr_decode_grid1_band(data, mut r, mut w.g1, (LBR_MAX_G1_BANDS + b) * 8)?
+            } else {
+                true
+            }
+            if g1_ok && nsb > 4 {
+                let navg = nsb - 4
+                for i in 0..navg {
+                    if r.remaining() == 0 { break }
+                    w.avg_g3[LBR_MAX_SUBBANDS + 4 + i] = lbr_read_vlc(data, mut r, LBR_VLC_AVG_G3)?.to_i32() - 16i32
+                }
+            }
+            if g1_ok && r.remaining() > 0 {
+                // DecodeGrid2 for ch1 (bands 0..ng2)
+                let b: u64 = 0
+                while b < ng2 {
+                    for grp in 0..8u64 {
+                        if r.remaining() < 1 { break }
+                        let flag = lbr_read_bit(data, mut r)?
+                        if flag != 0 {
+                            let base = (LBR_MAX_G2_BANDS + b) * 64 + grp * 8
+                            for j in 0..8u64 {
+                                w.g2[base + j] = lbr_read_grid2_sym(data, mut r)?.to_i32()
+                            }
+                        }
+                    }
+                    b += 1
+                }
+            }
+            if g1_ok && r.remaining() > 0 {
+                lbr_decode_ts_range(data, mut r, p, p.min_mono_sb.to_u64(), nsb, 1, mut w)?
+            }
+        }
+    }
+
+    // 5. Reconstruct scaled subband samples (Grid1 + Grid2 + Grid3 + avgG3), then M/S / lrms / partial stereo, then LPC.
+    // Global scale: (M / 128) * sqrt(32 / nsubbands).
+    let nsb_scale: f64 = match nsb {
+        32 => 1.0
+        16 => LBR_SQRT2
+        8 => 2.0
+        4 => LBR_SQRT8
+        2 => 4.0
+        _ => std.f64.sqrt(32.0 / nsb.to_f64())
+    }
+    let glob_scale = (p.m.to_f64() / 128.0) * nsb_scale
+    let min_mono = p.min_mono_sb.to_u64()
+    let max_mono = p.max_mono_sb.to_u64()
+
+    for c in 0..n_pair_ch {
+        let g1_ch = c * LBR_MAX_G1_BANDS
+        let g2_ch = c * LBR_MAX_G2_BANDS
+        for sb in 0..nsb {
+            if !w.ts_have[c * LBR_MAX_SUBBANDS + sb] {
+                continue
+            }
+            let lo_b = LBR_G1_LO[sb].to_u64()
+            let num = LBR_G1_NUM[sb].to_i32()
+            let den = LBR_G1_DEN[sb].to_i32()
+            let g2_b = LBR_SF_TO_G2[sb].to_u64()
+            let avg = if sb >= 4 { w.avg_g3[c * LBR_MAX_SUBBANDS + sb] } else { 0i32 }
+            let ts_base = (c * LBR_MAX_SUBBANDS + sb) * LBR_SF_SAMPLES
+            let g3_base = (c * LBR_MAX_SUBBANDS + sb) * 8
+            for k in 0..LBR_SF_SAMPLES {
+                let slot = k >> 4
+                let a = w.g1[(g1_ch + lo_b) * 8 + slot]
+                let g1_v = if num == 0 {
+                    a
+                } else {
+                    let b_v = if lo_b + 1 < ng1 {
+                        w.g1[(g1_ch + lo_b + 1) * 8 + slot]
+                    } else {
+                        0i32
+                    }
+                    let w1 = (num * 256i32 + den) / (2i32 * den)
+                    let w0 = 128i32 - w1
+                    (w0 * a + w1 * b_v) >> 7
+                }
+                let scf_i = if sb < 4 {
+                    g1_v
+                } else {
+                    let g2_v = w.g2[(g2_ch + g2_b) * 64 + (k >> 1)]
+                    let g3_v = if w.g3_have[c * LBR_MAX_SUBBANDS + sb] {
+                        w.g3[g3_base + slot]
+                    } else {
+                        0i32
+                    }
+                    g1_v - g2_v - avg - g3_v
+                }
+                w.ts[ts_base + k] *= lbr_scf_gain(scf_i) * glob_scale
+            }
+        }
+    }
+
+    // Stereo coupling (after scaling, before LPC).
+    if !is_mono {
+        for sb in 0..nsb {
+            let have0 = w.ts_have[sb]
+            let have1 = w.ts_have[LBR_MAX_SUBBANDS + sb]
+            let b0 = sb * LBR_SF_SAMPLES
+            let b1 = (LBR_MAX_SUBBANDS + sb) * LBR_SF_SAMPLES
+            let ms = w.ms_mask[sb]
+            if have0 && have1 {
+                if sb < min_mono {
+                    for slot in 0..8u64 {
+                        if ((ms >> slot.to_u8()) & 1u8) != 0 {
+                            let s0 = slot * 16
+                            for j in 0..16u64 {
+                                let x0 = w.ts[b0 + s0 + j]
+                                let x1 = w.ts[b1 + s0 + j]
+                                w.ts[b0 + s0 + j] = 0.5 * (x0 + x1)
+                                w.ts[b1 + s0 + j] = 0.5 * (x0 - x1)
+                            }
+                        }
+                    }
+                } else {
+                    let lrms = w.lrms_mask[sb]
+                    for slot in 0..8u64 {
+                        if ((lrms >> slot.to_u8()) & 1u8) != 0 {
+                            let neg = ((ms >> slot.to_u8()) & 1u8) != 0
+                            let s0 = slot * 16
+                            for j in 0..16u64 {
+                                let x0 = w.ts[b0 + s0 + j]
+                                let x1 = w.ts[b1 + s0 + j]
+                                w.ts[b0 + s0 + j] = x1
+                                w.ts[b1 + s0 + j] = if neg { -x0 } else { x0 }
+                            }
+                        }
+                    }
+                }
+            } else if have0 && !have1 && sb >= min_mono && sb < max_mono {
+                // Partial stereo: copy ch0 to ch1 and ramp linear stGrid gains if present.
+                for k in 0..LBR_SF_SAMPLES {
+                    w.ts[b1 + k] = w.ts[b0 + k]
+                }
+                w.ts_have[LBR_MAX_SUBBANDS + sb] = true
+                if w.has_st_grid && sb >= 2 {
+                    let bi = (sb - 2) / 4
+                    if bi < 8 {
+                        let g0_prev = state.channels[ch0].part_st_prev[bi]
+                        let g1_prev = state.channels[ch0 + 1].part_st_prev[bi]
+                        let p0 = g0_prev
+                        let p1 = g1_prev
+                        for seg in 0..4u64 {
+                            let t0 = w.st_grid[bi * 4 + seg]
+                            let t1 = w.st_grid[(8 + bi) * 4 + seg]
+                            let step0 = (t0 - p0) / 32.0
+                            let step1 = (t1 - p1) / 32.0
+                            let base = seg * 32
+                            for j in 0..32u64 {
+                                let jf = j.to_f64()
+                                w.ts[b0 + base + j] *= p0 + step0 * jf
+                                w.ts[b1 + base + j] *= p1 + step1 * jf
+                            }
+                            p0 = t0
+                            p1 = t1
+                        }
+                    }
+                }
+            }
+        }
+        // Commit end-of-frame partial-stereo gain history per 4-subband group.
+        if w.has_st_grid {
+            let bi: u64 = 0
+            let sb_cur: u64 = 2
+            while sb_cur < nsb && bi < 8 {
+                state.channels[ch0].part_st_prev[bi] = w.st_grid[bi * 4 + 3]
+                state.channels[ch0 + 1].part_st_prev[bi] = w.st_grid[(8 + bi) * 4 + 3]
+                bi += 1
+                sb_cur += 4
+            }
+        }
+    }
+
+    // 8th-order LPC synthesis for subbands 0..=2 (16-sample-shifted 64-sample blocks).
+    let lpc_sbs = if nsb < 3 { nsb } else { 3 }
+    let cur_a = lbr_zeros_f64(16)
+    for c in 0..n_pair_ch {
+        let g_ch = ch0 + c
+        for sb in 0..lpc_sbs {
+            let q0_off = ((c * 3 + sb) * 2) * 8
+            let q1_off = q0_off + 8
+            lbr_rc_to_lpc(w.lpc_q, q0_off, mut cur_a, 0)
+            lbr_rc_to_lpc(w.lpc_q, q1_off, mut cur_a, 8)
+            let ts_base = (c * LBR_MAX_SUBBANDS + sb) * LBR_SF_SAMPLES
+            let st_off = sb * 8
+            if w.ts_have[c * LBR_MAX_SUBBANDS + sb] {
+                for i in 0..LBR_SF_SAMPLES {
+                    let v = w.ts[ts_base + i]
+                    if i < 16 {
+                        for j in 0..8u64 {
+                            v -= state.channels[g_ch].lpc_prev_a[st_off + j] * state.channels[g_ch].lpc_hist[st_off + j]
+                        }
+                    } else if i < 80 {
+                        for j in 0..8u64 {
+                            v -= cur_a[j] * state.channels[g_ch].lpc_hist[st_off + j]
+                        }
+                    } else {
+                        for j in 0..8u64 {
+                            v -= cur_a[8 + j] * state.channels[g_ch].lpc_hist[st_off + j]
+                        }
+                    }
+                    // Shift post-LPC history (hist[0] = most recent).
+                    let j: u64 = 7
+                    while j > 0 {
+                        state.channels[g_ch].lpc_hist[st_off + j] = state.channels[g_ch].lpc_hist[st_off + j - 1]
+                        j -= 1
+                    }
+                    let vs = lbr_sanitize_f64(v)
+                    state.channels[g_ch].lpc_hist[st_off] = vs
+                    w.ts[ts_base + i] = vs
+                }
+                for j in 0..8u64 {
+                    state.channels[g_ch].lpc_prev_a[st_off + j] = cur_a[8 + j]
+                }
+            } else {
+                for j in 0..8u64 {
+                    state.channels[g_ch].lpc_hist[st_off + j] = 0.0
+                    state.channels[g_ch].lpc_prev_a[st_off + j] = 0.0
+                }
+            }
+        }
+    }
+
+    // Copy reconstructed subband samples into global `sb_out`.
+    for c in 0..n_pair_ch {
+        let g_ch = ch0 + c
+        for sb in 0..nsb {
+            if w.ts_have[c * LBR_MAX_SUBBANDS + sb] {
+                let src = (c * LBR_MAX_SUBBANDS + sb) * LBR_SF_SAMPLES
+                let dst = (g_ch * LBR_MAX_SUBBANDS + sb) * LBR_SF_SAMPLES
+                for k in 0..LBR_SF_SAMPLES {
+                    sb_out[dst + k] = w.ts[src + k]
+                }
+            }
+        }
+    }
+}
+
+/// Decodes an LFE ADPCM chunk (`0x0A`, 16-bit or 24-bit) into 64 decimated samples (ETSI §9.6.5).
+priv fn lbr_decode_lfe_adpcm(data: [u8], span: LbrSpan) -> Vec<f64> fails { media.core.Error } {
+    if span.len < 35 {
+        fail .Truncated
+    }
+    let is24 = span.len >= 52
+    let r = LbrBits.new(span, data.len())?
+    let out = Vec.with_capacity<f64>(64)
+    if is24 {
+        let raw_ps = lbr_read_bits(data, mut r, 24)?
+        let mag = (raw_ps & 0x007FFFFFu32).to_f64()
+        let vp = if (raw_ps & 0x00800000u32) != 0 { -mag / 8388607.0 } else { mag / 8388607.0 }
+        let si_u = lbr_read_bits(data, mut r, 8)?
+        if si_u >= 144 {
+            fail .Malformed
+        }
+        let si = si_u.to_i32()
+        for _ in 0..64u64 {
+            let ss = LBR_LFE_STEP_24[si.to_u64()]
+            let code = lbr_read_bits(data, mut r, 6)?
+            let pd = ss * 0.03125
+            if (code & 16u32) != 0 { pd += ss }
+            if (code & 8u32) != 0 { pd += ss * 0.5 }
+            if (code & 4u32) != 0 { pd += ss * 0.25 }
+            if (code & 2u32) != 0 { pd += ss * 0.125 }
+            if (code & 1u32) != 0 { pd += ss * 0.0625 }
+            vp = if (code & 32u32) != 0 { vp - pd } else { vp + pd }
+            if vp > 3.0 { vp = 3.0 } else if vp < -3.0 { vp = -3.0 }
+            si += LBR_LFE_DELTA_24[(code & 31u32).to_u64()].to_i32()
+            if si < 0 { si = 0 } else if si > 143 { si = 143 }
+            out.push(vp)
+        }
+    } else {
+        let raw_ps = lbr_read_bits(data, mut r, 16)?
+        let mag = (raw_ps & 0x7FFFu32).to_f64()
+        let vp = if (raw_ps & 0x8000u32) != 0 { -mag / 32767.0 } else { mag / 32767.0 }
+        let si_u = lbr_read_bits(data, mut r, 8)?
+        if si_u >= 101 {
+            fail .Malformed
+        }
+        let si = si_u.to_i32()
+        for _ in 0..64u64 {
+            let ss = LBR_LFE_STEP_16[si.to_u64()]
+            let code = lbr_read_bits(data, mut r, 4)?
+            let pd = ss * 0.125
+            if (code & 4u32) != 0 { pd += ss }
+            if (code & 2u32) != 0 { pd += ss * 0.5 }
+            if (code & 1u32) != 0 { pd += ss * 0.25 }
+            vp = if (code & 8u32) != 0 { vp - pd } else { vp + pd }
+            if vp > 3.0 { vp = 3.0 } else if vp < -3.0 { vp = -3.0 }
+            si += LBR_LFE_DELTA_16[(code & 7u32).to_u64()].to_i32()
+            if si < 0 { si = 0 } else if si > 100 { si = 100 }
+            out.push(vp)
+        }
+    }
+    out
+}
+
+priv fn lbr_lfe_tap64(i: u64) -> f64 {
+    if i < 256 { LFE_64X_HALF[i] } else { LFE_64X_HALF[511 - i] }
+}
+
+/// Upsamples 64 decimated LFE samples to `frame_samples` (`16x`, `32x`, or `64x`) via the
+/// normative symmetric 512-tap `LFE_64X_HALF` polyphase FIR (subsampled with unity DC gain
+/// for `freq_range` 0 and 1, since ETSI §9.6.5.2 does not tabulate an LBR-specific LFE IIR).
+priv fn lbr_upsample_lfe(dec: [f64], freq_range: u8, mut hist: Vec<f64>) -> Vec<f64> {
+    let factor: u64 = 16 << freq_range.to_u64()
+    let stride: u64 = 64 / factor
+    let norm: f64 = 1.0
+    let out = Vec.with_capacity<f64>(64 * factor)
+    for s_i in 0..64u64 {
+        for j in 0..7u64 {
+            hist[j] = hist[j + 1]
+        }
+        hist[7] = if s_i < dec.len() { dec[s_i] } else { 0.0 }
+        for k in 0..factor {
+            let acc = 0.0
+            for j in 0..8u64 {
+                acc += hist[7 - j] * lbr_lfe_tap64(j * 64 + k * stride)
+            }
+            out.push(acc * norm)
+        }
+    }
+    out
+}
+
+/// Runs the hybrid filterbank (8-pt forward MDCT -> aliasing cancellation for `sb >= 12` ->
+/// add tonal MDCT ring -> `2*M`-pt IMDCT -> long window -> overlap-add) for one channel.
+priv fn lbr_synth_channel(
+    p: LbrParams,
+    plan: media.dsp.MdctPlan,
+    mdct8_plan: media.dsp.MdctPlan,
+    sb_out: [f64],
+    ch_idx: u64,
+    ring_pos: u64,
+    mut ch_st: LbrChState,
+) -> Vec<f64> fails { media.core.Error } {
+    let m = p.m.to_u64()
+    let nsb = p.nsubbands.to_u64()
+    let win_stride = 128 / m
+    let pcm = lbr_zeros_f64(32 * m)
+    let spec = lbr_zeros_f64(m)
+    let win_in = lbr_zeros_f64(8)
+    let ch_sb_base = ch_idx * LBR_MAX_SUBBANDS * LBR_SF_SAMPLES
+    for blk in 0..32u64 {
+        for k in 0..m { spec[k] = 0.0 }
+        for sb in 0..nsb {
+            let h_base = sb * 4
+            let s_base = ch_sb_base + sb * LBR_SF_SAMPLES + blk * 4
+            let nonzero = false
+            for j in 0..4u64 {
+                let hv = ch_st.short_hist[h_base + j]
+                let sv = sb_out[s_base + j]
+                if hv != 0.0 || sv != 0.0 { nonzero = true }
+                win_in[j] = hv * LBR_SHORT_WIN[j]
+                win_in[4 + j] = sv * LBR_SHORT_WIN[4 + j]
+                ch_st.short_hist[h_base + j] = sv
+            }
+            if nonzero {
+                let c4 = mdct8_plan.forward(win_in)?
+                for k in 0..4u64 {
+                    spec[sb * 4 + k] = c4[k]
+                }
+            }
+        }
+        // Aliasing cancellation butterflies on subband pairs (sb, sb+1) for sb >= 12 (ETSI §9.6.4).
+        if nsb > 13 {
+            for sb in 12..(nsb - 1) {
+                let l3 = spec[sb * 4 + 3]
+                let r0 = spec[(sb + 1) * 4]
+                let a1 = l3 * LBR_AL1
+                let b1 = r0 * LBR_AL1
+                spec[sb * 4 + 3] = l3 + b1 - a1
+                spec[(sb + 1) * 4] = r0 - b1 - a1
+                let l2 = spec[sb * 4 + 2]
+                let r1 = spec[(sb + 1) * 4 + 1]
+                let a2 = l2 * LBR_AL2
+                let b2 = r1 * LBR_AL2
+                spec[sb * 4 + 2] = l2 + b2 - a2
+                spec[(sb + 1) * 4 + 1] = r1 - b2 - a2
+            }
+        }
+        // Add and clear current tonal ring slot.
+        let slot_base = ((ring_pos + blk) & (LBR_TONAL_RING - 1)) * m
+        let any_spec = false
+        for k in 0..m {
+            let tv = ch_st.tonal_ring[slot_base + k]
+            if tv != 0.0 {
+                spec[k] += tv
+                ch_st.tonal_ring[slot_base + k] = 0.0
+            }
+            if spec[k] != 0.0 { any_spec = true }
+        }
+        let out_base = blk * m
+        if any_spec {
+            let y = plan.inverse(spec)?
+            for n in 0..m {
+                pcm[out_base + n] = lbr_sanitize_f64(ch_st.imdct_hist[n] + y[n] * LBR_LONG_WIN[n * win_stride])
+                ch_st.imdct_hist[n] = lbr_sanitize_f64(y[m + n] * LBR_LONG_WIN[(m - 1 - n) * win_stride])
+            }
+        } else {
+            for n in 0..m {
+                pcm[out_base + n] = ch_st.imdct_hist[n]
+                ch_st.imdct_hist[n] = 0.0
+            }
+        }
+    }
+    pcm
+}
+
+/// Converts a 16-bit LBR/ExSS speaker mask (Table 7-10) into a 32-bit DTS Table 6-22 mask.
+priv fn lbr_to_table622_mask(mask: u16) -> u32 {
+    let out: u32 = 0
+    if (mask & 0x0001u16) != 0 { out = out | (1u32 << 0) } // C
+    if (mask & 0x0002u16) != 0 { out = out | (1u32 << 1) | (1u32 << 2) } // L, R
+    if (mask & 0x0004u16) != 0 { out = out | (1u32 << 3) | (1u32 << 4) } // Ls, Rs
+    if (mask & 0x0008u16) != 0 { out = out | (1u32 << 5) } // LFE1
+    out
+}
+
+/// Reorders decoded LBR fullband channels (coded pairs first: LR, LsRs, then C) + optional LFE
+/// into standard SMPTE order (`FL, FR, FC, LFE, SL, SR`).
+priv fn lbr_reorder_smpte(
+    p: LbrParams,
+    move fb: Vec<Vec<f64>>,
+    move lfe: Option<Vec<f64>>,
+) -> (media.core.ChannelLayout, Vec<Vec<f64>>) {
+    let has_c = (p.speaker_mask & 0x0001u16) != 0
+    let has_lr = (p.speaker_mask & 0x0002u16) != 0
+    let has_lsrs = (p.speaker_mask & 0x0004u16) != 0
+    // Coded index map: LR (if present), LsRs (if present), C (if present).
+    let idx_l: i32 = -1
+    let idx_r: i32 = -1
+    let idx_ls: i32 = -1
+    let idx_rs: i32 = -1
+    let idx_c: i32 = -1
+    let cur: i32 = 0
+    if has_lr { idx_l = cur; idx_r = cur + 1; cur += 2 }
+    if has_lsrs { idx_ls = cur; idx_rs = cur + 1; cur += 2 }
+    if has_c { idx_c = cur }
+    let fb_mut = move fb
+    let out = Vec.with_capacity<Vec<f64>>(p.total_ch.to_u64())
+    if idx_l >= 0 { out.push(swap_vec_f64(mut fb_mut, idx_l.to_u64(), [])) }
+    if idx_r >= 0 { out.push(swap_vec_f64(mut fb_mut, idx_r.to_u64(), [])) }
+    if idx_c >= 0 { out.push(swap_vec_f64(mut fb_mut, idx_c.to_u64(), [])) }
+    if lfe is .Some(lv) { out.push(move lv) }
+    if idx_ls >= 0 { out.push(swap_vec_f64(mut fb_mut, idx_ls.to_u64(), [])) }
+    if idx_rs >= 0 { out.push(swap_vec_f64(mut fb_mut, idx_rs.to_u64(), [])) }
+    let layout = layout_from_speaker_mask(lbr_to_table622_mask(p.speaker_mask))
+    (layout, move out)
+}
+
+/// Clones `incoming` side data while charging `limits.max_side_data_items` and `max_side_data_bytes`.
+priv fn lbr_clone_side_data(
+    incoming: [media.core.SideData],
+    mut used_bytes: u64,
+    limits: media.core.Limits,
+) -> Vec<media.core.SideData> fails { media.core.Error } {
+    if incoming.len() > limits.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let out = Vec.with_capacity<media.core.SideData>(incoming.len())
+    for i in 0..incoming.len() {
+        let tag_len = incoming[i].tag.len()
+        let dat_len = incoming[i].data.len()
+        if tag_len > std.u64.MAX - dat_len {
+            fail .LimitExceeded
+        }
+        let item_bytes = tag_len + dat_len
+        if item_bytes > std.u64.MAX - used_bytes || used_bytes + item_bytes > limits.max_side_data_bytes {
+            fail .LimitExceeded
+        }
+        used_bytes += item_bytes
+        let buf = std.bytes.Bytes.with_capacity(dat_len)
+        for k in 0..dat_len {
+            buf.push_byte(incoming[i].data[k])
+        }
+        out.push(media.core.SideData {
+            kind: incoming[i].kind
+            tag: incoming[i].tag.clone()
+            data: std.bytes.Bytes.into_vec(move buf)
+        })
+    }
+    out
+}
+
+/// Core stateful LBR frame synthesis entry point (operates on a staged `work` state).
+priv fn lbr_decode_parsed_frame(
+    data: [u8],
+    lf: LbrFrame,
+    mut work: LbrState,
+    mut last_init: Option<LbrInitInfo>,
+    timing: media.core.Timestamp,
+    incoming_sd: [media.core.SideData],
+    limits: media.core.Limits,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let init: LbrInitInfo = match lf.header.init {
+        .Some(info) => {
+            last_init = .Some(info)
+            info
+        }
+        .None => {
+            let .Some(prev) = last_init else {
+                fail .Malformed
+            }
+            prev
+        }
+    }
+    let p = lbr_derive_params(init, limits)?
+    // Enforce output PCM + side-data byte budgets before allocating synthesis buffers.
+    let nch_u = p.total_ch.to_u64()
+    let nsamp_u = p.frame_samples.to_u64()
+    if nsamp_u > std.u64.MAX / 4 || nch_u > (limits.max_frame_bytes / (nsamp_u * 4)) {
+        fail .LimitExceeded
+    }
+    let pcm_bytes = nch_u * nsamp_u * 4
+    let used_sd: u64 = 0
+    let side_data = lbr_clone_side_data(incoming_sd, mut used_sd, limits)?
+    if pcm_bytes > std.u64.MAX - used_sd || pcm_bytes + used_sd > limits.max_output_bytes {
+        fail .LimitExceeded
+    }
+
+    // Initialize or reset staged state if stream parameters changed.
+    let need_init = match work.params {
+        .Some(prev_p) => !lbr_params_compatible(prev_p, p)
+        .None => true
+    }
+    if need_init {
+        work = LbrState.for_params(p)
+    } else {
+        work.params = .Some(p)
+    }
+
+    // Classify inner chunks so decode order is canonical (0x0E -> tonal -> residual -> LFE).
+    let scf_span = LbrSpan.empty()
+    let lfe_span = LbrSpan.empty()
+    let tonal_comb = LbrSpan.empty()
+    let tonal_comb_scf = LbrSpan.empty()
+    let tonal_grp: Vec<LbrSpan> = []
+    for _ in 0..5u64 { tonal_grp.push(LbrSpan.empty()) }
+    let n_pairs = p.n_pairs.to_u64()
+    let g1_spans: Vec<LbrSpan> = []
+    let hi_spans: Vec<LbrSpan> = []
+    let ts1_spans: Vec<LbrSpan> = []
+    let ts2_spans: Vec<LbrSpan> = []
+    for _ in 0..n_pairs {
+        g1_spans.push(LbrSpan.empty())
+        hi_spans.push(LbrSpan.empty())
+        ts1_spans.push(LbrSpan.empty())
+        ts2_spans.push(LbrSpan.empty())
+    }
+    for i in 0..lf.chunks.len() {
+        let ch = lf.chunks[i]
+        let sp = LbrSpan { present: true, offset: ch.data_offset, len: ch.data_len }
+        match ch.kind {
+            .Null | .Pad | .Watermark(_) => {}
+            .EmbeddedLevels | .TonalScfGroup(_) => fail .Unsupported
+            .LfeAdpcm => { lfe_span = sp }
+            .TonalScaleFactors => { scf_span = sp }
+            .Tonal => { tonal_comb = sp }
+            .TonalScf => { tonal_comb_scf = sp }
+            .TonalGroup(g1) => {
+                if g1 >= 1 && g1 <= 5 {
+                    tonal_grp[(5u8 - g1).to_u64()] = sp
+                }
+            }
+            .Grid1(pair) => {
+                if pair.to_u64() < n_pairs { g1_spans[pair.to_u64()] = sp }
+            }
+            .HiGrids(pair) => {
+                if pair.to_u64() < n_pairs { hi_spans[pair.to_u64()] = sp }
+            }
+            .TimeSamples1(pair) => {
+                if pair.to_u64() < n_pairs { ts1_spans[pair.to_u64()] = sp }
+            }
+            .TimeSamples2(pair) => {
+                if pair.to_u64() < n_pairs { ts2_spans[pair.to_u64()] = sp }
+            }
+            _ => {}
+        }
+    }
+
+    // 1. Tonal scale factors (reset to 0 each frame; 0x0E and/or 0x16 populate 6x6 bits).
+    let t_scf = lbr_zeros_u8(6)
+    if scf_span.present {
+        let r = LbrBits.new(scf_span, data.len())?
+        for i in 0..6u64 {
+            t_scf[i] = lbr_read_bits(data, mut r, 6)?.to_u8()
+        }
+    }
+    if tonal_comb_scf.present {
+        let r = LbrBits.new(tonal_comb_scf, data.len())?
+        for i in 0..6u64 {
+            t_scf[i] = lbr_read_bits(data, mut r, 6)?.to_u8()
+        }
+        for g in 0..5u64 {
+            lbr_decode_tonal_group(data, mut r, p, t_scf, g, mut work)?
+        }
+    }
+    if tonal_comb.present {
+        let r = LbrBits.new(tonal_comb, data.len())?
+        for g in 0..5u64 {
+            lbr_decode_tonal_group(data, mut r, p, t_scf, g, mut work)?
+        }
+    }
+    for g in 0..5u64 {
+        if tonal_grp[g].present {
+            let r = LbrBits.new(tonal_grp[g], data.len())?
+            lbr_decode_tonal_group(data, mut r, p, t_scf, g, mut work)?
+        }
+    }
+
+    // 2. Residual channel pairs.
+    let n_fb = p.n_fb.to_u64()
+    let sb_out = lbr_zeros_f64(n_fb * LBR_MAX_SUBBANDS * LBR_SF_SAMPLES)
+    for pair in 0..n_pairs {
+        lbr_decode_pair(
+            data, p, pair,
+            g1_spans[pair], hi_spans[pair], ts1_spans[pair], ts2_spans[pair],
+            mut work, mut sb_out,
+        )?
+    }
+
+    // 3. Hybrid filterbank synthesis (8-pt MDCT + aliasing cancellation + tonal ring + 2M-pt IMDCT).
+    let plan = media.dsp.MdctPlan.new(p.m.to_u64() * 2, limits)?
+    let mdct8_plan = media.dsp.MdctPlan.new(8, limits)?
+    let fb_pcm = Vec.with_capacity<Vec<f64>>(n_fb)
+    for ch in 0..n_fb {
+        let placeholder = LbrChState {
+            tonal_ring: []
+            short_hist: []
+            imdct_hist: []
+            lpc_prev_a: []
+            lpc_hist: []
+            part_st_prev: []
+        }
+        let ch_st = Vec.replace(mut work.channels, ch, move placeholder) catch {
+            std.NotFound { .. } => fail .Malformed
+        }
+        let pcm = lbr_synth_channel(p, plan, mdct8_plan, sb_out, ch, work.ring_pos, mut ch_st)?
+        let _ = Vec.replace(mut work.channels, ch, move ch_st) catch {
+            std.NotFound { .. } => fail .Malformed
+        }
+        fb_pcm.push(move pcm)
+    }
+    work.ring_pos = (work.ring_pos + 32) & (LBR_TONAL_RING - 1)
+
+    // 4. Optional LFE channel.
+    let lfe_pcm: Option<Vec<f64>> = if p.has_lfe {
+        if lfe_span.present {
+            let dec = lbr_decode_lfe_adpcm(data, lfe_span)?
+            .Some(lbr_upsample_lfe(dec, p.freq_range, mut work.lfe_hist))
+        } else {
+            let zeros = lbr_zeros_f64(64)
+            .Some(lbr_upsample_lfe(zeros, p.freq_range, mut work.lfe_hist))
+        }
+    } else {
+        .None
+    }
+
+    // 5. Reorder to SMPTE and pack planar F32p AudioFrame.
+    let (layout, ordered) = lbr_reorder_smpte(p, move fb_pcm, move lfe_pcm)
+    pack_f32p_frame(ordered, nsamp_u, p.sample_rate, layout, timing, move side_data, limits)?
+}
