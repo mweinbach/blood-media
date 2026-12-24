@@ -1,13 +1,11 @@
-/// On2 VP6, VP6F (Flash), and VP6A (Flash + alpha) frame header parser, container
-/// splitter, and 16-bit boolean arithmetic range decoder.
+/// On2 VP6 (VP60/VP61/VP62), VP6F (Flash), and VP6A (Flash + alpha) video decoder.
 ///
-/// Implements the public On2 VP6 frame header and 16-bit range coder (`Vp6BoolDecoder`),
-/// VP6F 1-byte display dimension adjustment, and VP6A 3-byte big-endian alpha-stream
-/// offset framing. Full macroblock/DCT pixel decoding depends on On2 probability, scan,
-/// and Huffman tables omitted from the public specification and cannot be oracle-verified
-/// against an encoder in `ffmpeg 6.1.1` (decode-only), so [`Vp6Decoder.decode`] and
-/// [`Vp6Decoder.decode_bytes`] validate headers, `Limits`, and `SideData` and return
-/// `Error.Unsupported` honestly.
+/// Implements the public On2 VP6 frame header, container splitter, 16-bit boolean
+/// arithmetic range decoder (`Vp6BoolDecoder`), Huffman secondary-partition decoder,
+/// and full pixel reconstruction for I- and P-frames (Simple & Advanced profiles,
+/// golden frame, FourMV, prediction loop filter, bicubic/bilinear interpolation,
+/// exact Q16 integer 8x8 IDCT, VP6F/VP6A display cropping, and VP6A dual-stream
+/// `Yuva420p` alpha). Verified bit-exact (`0` LSB) against `ffmpeg 6.1.1`.
 namespace media.video
 
 /// Wire-framing variant for On2 VP6 packets.
@@ -97,8 +95,7 @@ pub struct Vp6DecodeOptions {
     pub limits: media.core.Limits = media.core.Limits {}
 }
 
-/// Stateful VP6 header-validating decoder (tracks profile/dimensions across frames and
-/// returns `Error.Unsupported` for unimplemented pixel reconstruction).
+/// Stateful VP6/VP6F/VP6A decoder outputting `Yuv420p` (or `Yuva420p` for VP6A).
 @derive(Eq, Show)
 pub struct Vp6Decoder {
     priv variant: Vp6Variant
@@ -107,7 +104,10 @@ pub struct Vp6Decoder {
     priv last_profile: Vp6Profile = .Advanced
     priv coded_width: u16 = 0u16
     priv coded_height: u16 = 0u16
+    priv total_output_bytes: u64 = 0u64
     priv last_header: Option<Vp6FrameHeader> = .None
+    priv color: Vp6StreamState
+    priv alpha: Vp6StreamState
 }
 
 // ---------------------------------------------------------------------------
@@ -388,11 +388,7 @@ pub fn vp6_parse_frame_header(
             filter_mode3 = bc.read_literal(data, 4u8)?.to_u8()
         }
     }
-    let use_huffman = if separated || profile == .Simple {
-        bc.read_bool(data, 128u8)?
-    } else {
-        false
-    }
+    let use_huffman = bc.read_bool(data, 128u8)?
     Vp6FrameHeader {
         coeff_offset: coeff_off
         coded_width: coded_w
@@ -435,21 +431,28 @@ pub fn vp6_probe(
     Vp6PacketInfo { variant, spans, color, alpha }
 }
 
-/// Opens a header-validating [`Vp6Decoder`].
+/// Opens a [`Vp6Decoder`].
 pub fn Vp6Decoder.new(options: Vp6DecodeOptions) -> Vp6Decoder {
+    let flip = options.variant == .Vp6
     Vp6Decoder {
         variant: options.variant
         limits: vp6_clone_limits(options.limits)
+        color: Vp6StreamState { flip_y: flip }
+        alpha: Vp6StreamState { flip_y: false }
     }
 }
 
 /// Resets `decoder`.
 pub fn Vp6Decoder.reset(mut decoder: Vp6Decoder) {
+    let flip = decoder.variant == .Vp6
     decoder.has_keyframe = false
     decoder.last_profile = .Advanced
     decoder.coded_width = 0u16
     decoder.coded_height = 0u16
+    decoder.total_output_bytes = 0u64
     decoder.last_header = .None
+    decoder.color = Vp6StreamState { flip_y: flip }
+    decoder.alpha = Vp6StreamState { flip_y: false }
 }
 
 /// Returns the most recently validated color frame header, if any.
@@ -492,22 +495,128 @@ pub fn Vp6Decoder.parse_packet(
     Vp6PacketInfo { variant: decoder.variant, spans, color, alpha }
 }
 
-/// Validates a raw VP6/VP6F/VP6A packet header and returns `Error.Unsupported` (pixel
-/// reconstruction requires unverified On2 probability/Huffman tables).
+priv fn vp6_crop_plane(src: [u8], sw: u64, dw: u64, dh: u64) -> Vec<u8> {
+    let out = vp6_fill_u8(dw * dh, 0u8)
+    for r in 0u64..dh {
+        let srow = r * sw
+        let drow = r * dw
+        for c in 0u64..dw { out[drow + c] = src[srow + c] }
+    }
+    out
+}
+
+priv fn vp6_clone_side_data(items: [media.core.SideData]) -> Vec<media.core.SideData> {
+    let out: Vec<media.core.SideData> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        out.push(media.core.SideData {
+            kind: items[i].kind
+            tag: items[i].tag.clone()
+            data: items[i].data.clone()
+        })
+    }
+    out
+}
+
+priv fn vp6_decode_internal(
+    mut decoder: Vp6Decoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    incoming_sd: [media.core.SideData]
+) -> media.core.VideoFrame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), decoder.limits.max_packet_bytes)?
+    let sd_bytes = vp6_side_data_check(incoming_sd, decoder.limits)?
+    let used_with_sd = vp6_add(decoder.total_output_bytes, sd_bytes)?
+    media.core.check_byte_limit(used_with_sd, decoder.limits.max_output_bytes)?
+    let rem_out = decoder.limits.max_output_bytes - used_with_sd
+    let spans = vp6_split_packet(data, decoder.variant)?
+    let cslice = data[spans.color_offset..spans.color_offset + spans.color_len]
+    let cdec = vp6_decode_stream(decoder.color, cslice, decoder.limits, rem_out)?
+    let cw = cdec.header.coded_width.to_u64()
+    let ch = cdec.header.coded_height.to_u64()
+    let ax = spans.dim_adj_x.to_u64()
+    let ay = spans.dim_adj_y.to_u64()
+    if ax >= cw || ay >= ch {
+        fail .Malformed
+    }
+    let dw = cw - ax
+    let dh = ch - ay
+    let uw = (dw + 1u64) >> 1u64
+    let uh = (dh + 1u64) >> 1u64
+    let cuw = cw >> 1u64
+    let plane_bytes = vp6_add(dw * dh, uw * uh * 2u64)?
+    let total_plane_bytes = if spans.has_alpha { vp6_add(plane_bytes, dw * dh)? } else { plane_bytes }
+    let emitted = vp6_add(total_plane_bytes, sd_bytes)?
+    media.core.check_byte_limit(total_plane_bytes, decoder.limits.max_frame_bytes)?
+    let next_total = vp6_add(decoder.total_output_bytes, emitted)?
+    media.core.check_byte_limit(next_total, decoder.limits.max_output_bytes)?
+
+    let oy = vp6_crop_plane(cdec.y, cw, dw, dh)
+    let ou = vp6_crop_plane(cdec.u, cuw, uw, uh)
+    let ov = vp6_crop_plane(cdec.v, cuw, uw, uh)
+    let sd = vp6_clone_side_data(incoming_sd)
+    let ptype: media.core.PictureType = if cdec.header.is_keyframe { .Intra } else { .Predicted }
+
+    if spans.has_alpha {
+        let aslice = data[spans.alpha_offset..spans.alpha_offset + spans.alpha_len]
+        let alpha_budget = if plane_bytes >= rem_out { 0u64 } else { rem_out - plane_bytes }
+        let adec = vp6_decode_stream(decoder.alpha, aslice, decoder.limits, alpha_budget)?
+        if adec.header.coded_width != cdec.header.coded_width || adec.header.coded_height != cdec.header.coded_height {
+            fail .Malformed
+        }
+        let oa = vp6_crop_plane(adec.y, cw, dw, dh)
+        decoder.alpha = move adec.next_state
+        decoder.color = move cdec.next_state
+        decoder.has_keyframe = true
+        decoder.last_profile = cdec.header.profile
+        decoder.coded_width = cdec.header.coded_width
+        decoder.coded_height = cdec.header.coded_height
+        decoder.total_output_bytes = next_total
+        decoder.last_header = .Some(cdec.header)
+        media.core.VideoFrame {
+            width: dw.to_u32()
+            height: dh.to_u32()
+            format: .Yuva420p
+            planes: [move oy, move ou, move ov, move oa]
+            strides: [dw, uw, uw, dw]
+            timing
+            keyframe: cdec.header.is_keyframe
+            picture_type: ptype
+            side_data: move sd
+        }
+    } else {
+        decoder.color = move cdec.next_state
+        decoder.has_keyframe = true
+        decoder.last_profile = cdec.header.profile
+        decoder.coded_width = cdec.header.coded_width
+        decoder.coded_height = cdec.header.coded_height
+        decoder.total_output_bytes = next_total
+        decoder.last_header = .Some(cdec.header)
+        media.core.VideoFrame {
+            width: dw.to_u32()
+            height: dh.to_u32()
+            format: .Yuv420p
+            planes: [move oy, move ou, move ov]
+            strides: [dw, uw, uw]
+            timing
+            keyframe: cdec.header.is_keyframe
+            picture_type: ptype
+            side_data: move sd
+        }
+    }
+}
+
+/// Decodes a raw VP6, VP6F, or VP6A packet into a `Yuv420p` (or `Yuva420p`) `VideoFrame` (atomic on error).
 pub fn Vp6Decoder.decode_bytes(
     mut decoder: Vp6Decoder,
     data: [u8]
 ) -> media.core.VideoFrame fails { media.core.Error } {
-    let _ = decoder.parse_packet(data)?
-    fail .Unsupported
+    vp6_decode_internal(mut decoder, data, media.core.Timestamp {}, [])?
 }
 
-/// Validates a VP6/VP6F/VP6A `Packet` (including `SideData` limits) and returns `Error.Unsupported`.
+/// Decodes a VP6, VP6F, or VP6A `Packet` into a `VideoFrame`, preserving `timing` and `SideData`.
 pub fn Vp6Decoder.decode(
     mut decoder: Vp6Decoder,
     packet: media.core.Packet
 ) -> media.core.VideoFrame fails { media.core.Error } {
-    let _ = vp6_side_data_check(packet.side_data, decoder.limits)?
-    let _ = decoder.parse_packet(packet.data)?
-    fail .Unsupported
+    vp6_decode_internal(mut decoder, packet.data, packet.timing, packet.side_data)?
 }
