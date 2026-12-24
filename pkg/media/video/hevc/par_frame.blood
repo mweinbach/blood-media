@@ -1,0 +1,322 @@
+/// Parallel non-reference `TRAIL_N` (+ optional trailing `TRAIL_R`) frame batching for HEVC `decode_packet_par`.
+/// Consecutive `TRAIL_N` (`unit_type == 0`) single-slice HVCC packets do not alter POC `prev_tid0_pic` and are
+/// never referenced by each other or the following `TRAIL_R` (`unit_type == 1`) picture, so all queued frames
+/// (up to `min(Tasks.width(), 4)`) decode + deblock + SAO concurrently in one `par_for_chunks_mut` sweep, then
+/// commit to the DPB strictly in decode order (with lowest-index error semantics). Bit-exact with `decode_packet`.
+namespace media.video.hevc
+
+priv struct HevcParPending {
+    pub nal: NalUnit
+    pub timing: media.core.Timestamp
+    pub hdr: SliceHeader
+    pub sps: Sps
+    pub pps: Pps
+    pub est_bytes: u64
+}
+
+priv enum HevcParFrameJob {
+    Empty
+    Ready {
+        nal: NalUnit
+        hdr: SliceHeader
+        sps: Sps
+        pps: Pps
+        ref_l0: Vec<i32>
+        ref_l1: Vec<i32>
+        pic: Picture
+        fs: FrameState
+        staged_poc: PocState
+        filtered: bool
+        err: Option<media.core.Error>
+    }
+}
+
+priv fn hevc_fs_take(mut dec: Decoder, sps: Sps, pps: Pps, move tm: TileMap) -> FrameState {
+    let slot: Option<FrameState> = if dec.pool_fs.is_some() {
+        std.mem.take(mut dec.pool_fs)
+    } else if !dec.fs_pool.is_empty() {
+        match (try dec.fs_pool.pop()) { .Ok(v) => .Some(move v), .Err(_) => .None }
+    } else {
+        .None
+    }
+    fs_alloc_or_reuse(mut slot, sps, pps, move tm)
+}
+
+priv fn hevc_fs_put(mut dec: Decoder, move fs: FrameState) {
+    if dec.fs_pool.len() < 4u64 {
+        dec.fs_pool.push(move fs)
+    }
+}
+
+priv fn hevc_pending_try_make(dec: Decoder, nal: NalUnit, timing: media.core.Timestamp, want_ut: u8) -> Option<HevcParPending> {
+    if nal.unit_type != want_ut || nal.layer_id != 0u8 || nal.temporal_id_plus1 == 0u8 || nal.temporal_id_plus1 > 7u8 {
+        return .None
+    }
+    if nal.rbsp.len() > dec.config.limits.max_packet_bytes || nal.epb_raw_offsets.len() > dec.config.limits.max_index_entries {
+        return .None
+    }
+    let raw_len = match (try { checked_add_u64(nal.rbsp.len(), nal.epb_raw_offsets.len())? }) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if nal.epb_raw_offsets.len() > dec.config.limits.max_packet_bytes / 4u64 { return .None }
+    let parsed_res = try {
+        parse_slice_header_with_raw_len(nal.rbsp.view_of(), raw_len, want_ut, dec.sps.view_of(), dec.pps.view_of(), .None, dec.config.limits)?
+    }
+    let .Ok(parsed) = parsed_res else { return .None }
+    let hdr = parsed.0; let sps = parsed.1; let pps = parsed.2
+    if !hdr.first_slice_segment_in_pic_flag || hdr.dependent_slice_segment_flag || sps.long_term_ref_pics_present_flag {
+        return .None
+    }
+    if sps.pic_width_in_luma_samples.to_u64() * sps.pic_height_in_luma_samples.to_u64() < 100_000u64 {
+        return .None
+    }
+    let est_res = try { pic_check_sps_pps_limits(sps, pps, 0u64, dec.config.limits)? }
+    let .Ok(est_bytes) = est_res else { return .None }
+    if (try { let _ = build_tile_map(sps, pps)?; true }) is .Err(_) { return .None }
+    if dec.config.limits.max_index_entries == 0u64 { return .None }
+    .Some(HevcParPending { nal: nal.clone(), timing, hdr: move hdr, sps: move sps, pps: move pps, est_bytes })
+}
+
+priv fn hevc_rps_refs_poc(hdr: SliceHeader, poc: i32, target: i32) -> bool {
+    for i in 0u64..hdr.st_rps.delta_poc_neg.len() {
+        if poc + hdr.st_rps.delta_poc_neg[i] == target { return true }
+    }
+    for i in 0u64..hdr.st_rps.delta_poc_pos.len() {
+        if poc + hdr.st_rps.delta_poc_pos[i] == target { return true }
+    }
+    false
+}
+
+priv fn hevc_drain_pending_seq(
+    mut dec: Decoder,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) fails { media.core.Error } {
+    if dec.par_pending.is_empty() { return }
+    let items = std.mem.take(mut dec.par_pending)
+    for item in move items {
+        dec_process_nal(mut dec, item.nal, item.timing, mut out, mut out_budget)?
+    }
+}
+
+/// Decodes buffered `TRAIL_N` frames together with an optional trailing `TRAIL_R` frame in one
+/// `par_for_chunks_mut` sweep. Returns `true` iff `trailing` was consumed.
+priv fn hevc_flush_pending_par(
+    mut dec: Decoder,
+    move trailing: Option<HevcParPending>,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) -> bool needs { std.tasks.Tasks } fails { media.core.Error } {
+    if dec.par_pending.is_empty() { return false }
+    let pend = std.mem.take(mut dec.par_pending)
+    let k = pend.len()
+    let has_tr = trailing.is_some()
+    let total = if has_tr { k + 1u64 } else { k }
+    let tw = std.tasks.Tasks.width()
+    if total < 2u64 || tw < 2u64 || dec.dpb.slots.len() > 32u64 {
+        for item in move pend {
+            dec_maybe_finish_before_nal_par(mut dec, item.nal, mut out, mut out_budget)?
+            dec_process_nal(mut dec, item.nal, item.timing, mut out, mut out_budget)?
+        }
+        return false
+    }
+    dec_finish_picture_par(mut dec, mut out, mut out_budget)?
+    if dec.dpb.slots.len() > 32u64 {
+        for item in move pend {
+            dec_process_nal(mut dec, item.nal, item.timing, mut out, mut out_budget)?
+        }
+        return false
+    }
+
+    let max_ob = dec.config.limits.max_output_bytes
+    let dpb_bytes = dpb_live_bytes(dec.dpb)
+    let need_batch: u64 = 0u64
+    let ok_batch = true
+    let batch_pocs: [i32; 8] = [0i32; 8]
+    let poc_chk = dec.poc_state
+    for i in 0u64..k {
+        let it = pend[i]
+        let pr = poc_derive(mut poc_chk, it.nal.unit_type, it.nal.temporal_id(), it.hdr.pic_order_cnt_lsb, it.sps.max_poc_lsb())
+        let p = pr.0
+        for j in 0u64..i {
+            if p == batch_pocs[j] || hevc_rps_refs_poc(it.hdr, p, batch_pocs[j]) { ok_batch = false }
+        }
+        for j in 0u64..dec.dpb.slots.len() {
+            if dec.dpb.slots[j].poc == p { ok_batch = false }
+        }
+        batch_pocs[i] = p
+        let fs_est: u64 = if i == 0u64 { 0u64 } else { it.sps.pic_width_in_luma_samples.to_u64() * it.sps.pic_height_in_luma_samples.to_u64() * 2u64 + 65_536u64 }
+        if dpb_bytes > max_ob || need_batch > max_ob - dpb_bytes
+            || it.est_bytes > max_ob - dpb_bytes - need_batch
+            || fs_est > max_ob - dpb_bytes - need_batch - it.est_bytes
+        {
+            ok_batch = false
+        } else {
+            need_batch += it.est_bytes + fs_est
+        }
+    }
+    let use_tr = has_tr && ok_batch && k < 7u64
+    if trailing is .Some(tr) && use_tr {
+        let pr = poc_derive(mut poc_chk, tr.nal.unit_type, tr.nal.temporal_id(), tr.hdr.pic_order_cnt_lsb, tr.sps.max_poc_lsb())
+        let p = pr.0
+        for j in 0u64..k {
+            if p == batch_pocs[j] || hevc_rps_refs_poc(tr.hdr, p, batch_pocs[j]) { use_tr = false }
+        }
+        for j in 0u64..dec.dpb.slots.len() {
+            if dec.dpb.slots[j].poc == p { use_tr = false }
+        }
+        let fs_est = tr.sps.pic_width_in_luma_samples.to_u64() * tr.sps.pic_height_in_luma_samples.to_u64() * 2u64 + 65_536u64
+        if dpb_bytes > max_ob || need_batch > max_ob - dpb_bytes
+            || tr.est_bytes > max_ob - dpb_bytes - need_batch
+            || fs_est > max_ob - dpb_bytes - need_batch - tr.est_bytes
+        {
+            use_tr = false
+        }
+    }
+    if !ok_batch || (!use_tr && k < 2u64) {
+        for item in move pend {
+            dec_process_nal(mut dec, item.nal, item.timing, mut out, mut out_budget)?
+        }
+        return false
+    }
+
+    // Snapshot `ref_kind` so every frame's RPS derives exact sequential slot indices without pruning `dpb.slots`.
+    let old_len = dec.dpb.slots.len()
+    let old_kinds: [u8; 32] = [REF_UNUSED; 32]
+    for i in 0u64..old_len { old_kinds[i] = dec.dpb.slots[i].ref_kind }
+
+    let ordered: Vec<HevcParPending> = move pend
+    if use_tr {
+        if move trailing is .Some(tr) { ordered.push(move tr) }
+    }
+    let m = ordered.len()
+    let jobs: Vec<HevcParFrameJob> = Vec.with_capacity(m)
+    let poc_tmp = dec.poc_state
+    let cur_reserved = dpb_bytes
+    let setup_res = try {
+        for it in move ordered {
+            let hdr = it.hdr; let sps = it.sps; let pps = it.pps
+            let tm = build_tile_map(sps, pps)?
+            let pr = poc_derive(mut poc_tmp, it.nal.unit_type, it.nal.temporal_id(), hdr.pic_order_cnt_lsb, sps.max_poc_lsb())
+            hdr.poc = pr.0
+            hdr.no_rasl_output_flag = pr.1
+            let rps = dpb_apply_rps(mut dec.dpb, hdr, sps)
+            let lists = dpb_build_ref_lists(hdr, rps)
+            let r0 = lists.0; let r1 = lists.1
+            let pid = dec.dpb.next_pic_id; dec.dpb.next_pic_id += 1
+            let seq = dec.dpb.next_seq_order; dec.dpb.next_seq_order += 1
+            let color = sps.color_descriptor()
+            let pic = pic_alloc_or_reuse(mut dec.dpb, sps, pid, seq, it.timing, color, [], it.est_bytes, cur_reserved, dec.config.limits)?
+            pic.poc = hdr.poc
+            pic.ref_kind = REF_SHORT_TERM
+            pic.needed_for_output = hdr.pic_output_flag
+            pic.is_rasl = false
+            pic.keyframe = false
+            pic.picture_type = match hdr.slice_type { .I => .Intra, .P => .Predicted, .B => .Bipredicted }
+            cur_reserved += pic.mem_bytes
+            let fs = hevc_fs_take(mut dec, sps, pps, move tm)
+            fs.slices.push(SliceFilterInfo {
+                deblock_disabled: hdr.deblocking_filter_disabled_flag
+                beta_offset_div2: hdr.beta_offset_div2
+                tc_offset_div2: hdr.tc_offset_div2
+                lf_across_slices: hdr.loop_filter_across_slices_enabled_flag
+                sao_luma: hdr.sao_luma_flag
+                sao_chroma: hdr.sao_chroma_flag
+            })
+            jobs.push(.Ready { nal: move it.nal, hdr: move hdr, sps: move sps, pps: move pps, ref_l0: move r0, ref_l1: move r1, pic: move pic, fs: move fs, staged_poc: poc_tmp, filtered: false, err: .None })
+        }
+    }
+    // Always restore original `ref_kind`s (note `REF_LONG_TERM` never changes since `long_term_ref_pics_present_flag == false`).
+    let ki: u64 = 0u64
+    for slot in mut dec.dpb.slots {
+        if ki < old_len { slot.ref_kind = old_kinds[ki] }
+        ki += 1u64
+    }
+    setup_res?
+
+    if use_tr && m >= 2u64 {
+        let last = std.mem.replace(mut jobs[m - 1u64], .Empty)
+        let first = std.mem.replace(mut jobs[0], move last)
+        jobs[m - 1u64] = move first
+    }
+
+    let jv = jobs.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut jv, 1u64) { _ci, mut chunk =>
+        match std.mem.replace(mut chunk[0], .Empty) {
+            .Ready { nal, hdr, sps, pps, ref_l0, ref_l1, pic, fs, staged_poc, filtered: _, err: _ } => {
+                let r = try {
+                    decode_slice_data(nal.rbsp.view_of(), nal.epb_raw_offsets.view_of(), hdr, sps, pps, dec.dpb, ref_l0.view_of(), ref_l1.view_of(), 0u16, mut pic, mut fs)?
+                }
+                let filt = false
+                let pe: Option<media.core.Error> = match r {
+                    .Ok(_) => {
+                        let all_ok = for bi in 0u64..fs.ctb_decoded.len() { if !fs.ctb_decoded[bi] { break false } } else { true }
+                        if all_ok {
+                            pic.needs_zero_undecoded = false
+                            deblock_frame(mut pic, fs, sps, pps)
+                            sao_frame(mut pic, fs, sps, pps)
+                            filt = true
+                        }
+                        .None
+                    }
+                    .Err(e) => .Some(e)
+                }
+                chunk[0] = .Ready { nal: move nal, hdr: move hdr, sps: move sps, pps: move pps, ref_l0: move ref_l0, ref_l1: move ref_l1, pic: move pic, fs: move fs, staged_poc, filtered: filt, err: pe }
+            }
+            .Empty => {}
+        }
+    }
+
+    if use_tr && m >= 2u64 {
+        let last = std.mem.replace(mut jobs[0], .Empty)
+        let first = std.mem.replace(mut jobs[m - 1u64], move last)
+        jobs[0] = move first
+    }
+    let first_err: Option<media.core.Error> = .None
+    let ji: u64 = 0u64
+    for job in move jobs {
+        let is_last = ji + 1u64 == m
+        ji += 1u64
+        match move job {
+            .Ready { nal: _, hdr, sps, pps, ref_l0: _, ref_l1: _, pic, fs, staged_poc, filtered, err } => {
+                if first_err.is_some() {
+                    hevc_fs_put(mut dec, move fs)
+                    continue
+                }
+                let _ = dpb_apply_rps(mut dec.dpb, hdr, sps)
+                dpb_bump_before_pic(mut dec.dpb, sps, mut out, mut out_budget)?
+                let rps_f = dpb_apply_rps(mut dec.dpb, hdr, sps)
+                dec.poc_state = staged_poc
+                dec.active_sps_id = .Some(sps.id)
+                dec.cur_skip_rasl = false
+                if err is .Some(e) {
+                    hevc_fs_put(mut dec, move fs)
+                    first_err = .Some(e)
+                    continue
+                }
+                if filtered {
+                    hevc_fs_put(mut dec, move fs)
+                    dpb_insert_picture(mut dec.dpb, move pic, sps, mut out, mut out_budget)?
+                    dpb_trim_pool(mut dec.dpb, dpb_live_bytes(dec.dpb), max_ob)
+                } else {
+                    dec.cur_pic = .Some(move pic)
+                    dec.cur_fs = .Some(move fs)
+                    dec.cur_hdr = .Some(move hdr)
+                    dec.cur_sps = .Some(move sps)
+                    dec.cur_pps = .Some(move pps)
+                    dec.cur_rps = .Some(move rps_f)
+                    if !is_last {
+                        dec_finish_picture(mut dec, mut out, mut out_budget)?
+                    }
+                }
+            }
+            .Empty => {}
+        }
+    }
+    if first_err is .Some(e) {
+        dec_clear_current(mut dec)
+        fail e
+    }
+    use_tr
+}

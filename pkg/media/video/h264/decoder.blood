@@ -18,6 +18,9 @@ pub struct Decoder {
     priv cur_sps: Option<Sps> = .None
     priv cur_pps: Option<Pps> = .None
     priv pool_fs: Option<FrameState> = .None
+    priv fs_pool: Vec<FrameState> = []
+    priv par_plan: Option<ParPlan> = .None
+    priv par_pending: Vec<H264ParPending> = []
     // Pending SEI side data and optional alternative transfer for the next access unit.
     priv pending_side_data: Vec<media.core.SideData>
     priv pending_alt_transfer: Option<media.core.ColorTransfer> = .None
@@ -87,6 +90,9 @@ pub fn Decoder.reset(mut dec: Decoder) {
     dec.cur_sps = .None
     dec.cur_pps = .None
     dec.pool_fs = .None
+    dec.fs_pool.clear()
+    dec.par_plan = .None
+    dec.par_pending.clear()
     dec.pending_side_data.clear()
     dec.pending_alt_transfer = .None
     dec.pending_recovery_point = .None
@@ -144,6 +150,9 @@ pub fn Decoder.decode_nals(
     pkt_side_data: [media.core.SideData],
 ) -> Vec<media.core.VideoFrame> fails { media.core.Error } {
     check_side_data_batch_fit(dec.pending_side_data.view_of(), pkt_side_data, dec.config.limits)?
+    let out: Vec<media.core.VideoFrame> = []
+    let out_budget = dec.config.limits.max_output_bytes
+    h264_drain_pending_seq(mut dec, mut out, mut out_budget)?
     for i in 0..pkt_side_data.len() {
         dec.pending_side_data.push(media.core.SideData {
             kind: pkt_side_data[i].kind
@@ -151,8 +160,6 @@ pub fn Decoder.decode_nals(
             data: pkt_side_data[i].data.clone()
         })
     }
-    let out: Vec<media.core.VideoFrame> = []
-    let out_budget = dec.config.limits.max_output_bytes
     for i in 0..nals.len() {
         dec_process_nal(mut dec, nals[i], timing, mut out, mut out_budget)?
     }
@@ -163,6 +170,8 @@ pub fn Decoder.decode_nals(
 pub fn Decoder.flush(mut dec: Decoder) -> Vec<media.core.VideoFrame> {
     let out: Vec<media.core.VideoFrame> = []
     let budget = std.u64.MAX
+    let rp = try { h264_drain_pending_seq(mut dec, mut out, mut budget)?; true }
+    let _ = rp.is_ok()
     let r = try { dec_finish_picture(mut dec, mut out, mut budget)?; true }
     let _ = r.is_ok()
     dec_clear_current(mut dec)
@@ -171,13 +180,15 @@ pub fn Decoder.flush(mut dec: Decoder) -> Vec<media.core.VideoFrame> {
     out
 }
 
-/// Parallel variant of `decode_packet` running in-loop deblocking concurrently across `std.tasks.Tasks`
-/// (bit-exact with `decode_packet`; falls back directly when `Tasks.width() <= 1`).
+/// Parallel variant of `decode_packet` running in-loop deblocking, decoupled inter-slice reconstruction,
+/// and non-reference frame batching concurrently across `std.tasks.Tasks` (bit-exact with `decode_packet`;
+/// falls back directly when `Tasks.width() <= 1`).
 pub fn Decoder.decode_packet_par(
     mut dec: Decoder,
     packet: media.core.Packet,
 ) -> Vec<media.core.VideoFrame> needs { std.tasks.Tasks } fails { media.core.Error } {
-    if std.tasks.Tasks.width() <= 1u64 {
+    let tw = std.tasks.Tasks.width()
+    if tw <= 1u64 {
         return dec.decode_packet(packet)?
     }
     dec.last_timing = packet.timing
@@ -185,7 +196,54 @@ pub fn Decoder.decode_packet_par(
         .Some(ls) => split_avcc(packet.data.view_of(), ls, dec.config.limits)?
         .None => split_annexb(packet.data.view_of(), dec.config.limits)?
     }
-    dec.decode_nals_par(nals, packet.timing, packet.side_data.view_of())?
+    let out: Vec<media.core.VideoFrame> = []
+    let out_budget = dec.config.limits.max_output_bytes
+    if dec.nal_length_size.is_some() && nals.len() == 1u64 && packet.side_data.is_empty()
+        && dec.pending_side_data.is_empty() && dec.pending_alt_transfer.is_none() && dec.pending_recovery_point.is_none()
+    {
+        let max_batch: u64 = if tw > 4u64 { 4u64 } else { tw }
+        let n0 = nals[0]
+        if n0.unit_type == NAL_SLICE && n0.ref_idc == 0u8 {
+            let q_bytes: u64 = 0u64
+            for i in 0u64..dec.par_pending.len() { q_bytes += dec.par_pending[i].nal.rbsp.len() }
+            let rb_len = n0.rbsp.len()
+            let lim_pkt = dec.config.limits.max_packet_bytes
+            if q_bytes <= lim_pkt && rb_len <= lim_pkt - q_bytes {
+                if h264_pending_try_make(dec, n0, packet.timing, true) is .Some(p) {
+                    dec.par_pending.push(move p)
+                    if dec.par_pending.len() >= max_batch {
+                        let _ = h264_flush_pending_par(mut dec, .None, mut out, mut out_budget)?
+                    }
+                    return out
+                }
+            }
+        } else if !dec.par_pending.is_empty() && n0.unit_type == NAL_SLICE && n0.ref_idc != 0u8 && dec.par_pending.len() < max_batch {
+            if h264_pending_try_make(dec, n0, packet.timing, false) is .Some(tr) {
+                if h264_flush_pending_par(mut dec, .Some(move tr), mut out, mut out_budget)? {
+                    return out
+                }
+            }
+        }
+    }
+    if !dec.par_pending.is_empty() {
+        let _ = h264_flush_pending_par(mut dec, .None, mut out, mut out_budget)?
+    }
+    check_side_data_batch_fit(dec.pending_side_data.view_of(), packet.side_data.view_of(), dec.config.limits)?
+    for i in 0..packet.side_data.len() {
+        dec.pending_side_data.push(media.core.SideData {
+            kind: packet.side_data[i].kind
+            tag: packet.side_data[i].tag.clone()
+            data: packet.side_data[i].data.clone()
+        })
+    }
+    for i in 0..nals.len() {
+        if dec_try_process_inter_par(mut dec, nals[i], packet.timing, mut out, mut out_budget)? {
+            continue
+        }
+        dec_maybe_finish_before_nal_par(mut dec, nals[i], mut out, mut out_budget)?
+        dec_process_nal(mut dec, nals[i], packet.timing, mut out, mut out_budget)?
+    }
+    out
 }
 
 /// Parallel variant of `decode_annexb` running in-loop deblocking concurrently across `std.tasks.Tasks`.
@@ -211,6 +269,11 @@ pub fn Decoder.decode_nals_par(
         return dec.decode_nals(nals, timing, pkt_side_data)?
     }
     check_side_data_batch_fit(dec.pending_side_data.view_of(), pkt_side_data, dec.config.limits)?
+    let out: Vec<media.core.VideoFrame> = []
+    let out_budget = dec.config.limits.max_output_bytes
+    if !dec.par_pending.is_empty() {
+        let _ = h264_flush_pending_par(mut dec, .None, mut out, mut out_budget)?
+    }
     for i in 0..pkt_side_data.len() {
         dec.pending_side_data.push(media.core.SideData {
             kind: pkt_side_data[i].kind
@@ -218,22 +281,25 @@ pub fn Decoder.decode_nals_par(
             data: pkt_side_data[i].data.clone()
         })
     }
-    let out: Vec<media.core.VideoFrame> = []
-    let out_budget = dec.config.limits.max_output_bytes
     for i in 0..nals.len() {
+        if dec_try_process_inter_par(mut dec, nals[i], timing, mut out, mut out_budget)? {
+            continue
+        }
         dec_maybe_finish_before_nal_par(mut dec, nals[i], mut out, mut out_budget)?
         dec_process_nal(mut dec, nals[i], timing, mut out, mut out_budget)?
     }
     out
 }
 
-/// Parallel variant of `flush` finalizing the in-progress picture with `deblock_frame_u8_par`.
+/// Parallel variant of `flush` draining any pending batch and finalizing the in-progress picture.
 pub fn Decoder.flush_par(mut dec: Decoder) -> Vec<media.core.VideoFrame> needs { std.tasks.Tasks } {
     if std.tasks.Tasks.width() <= 1u64 {
         return dec.flush()
     }
     let out: Vec<media.core.VideoFrame> = []
     let budget = std.u64.MAX
+    let rp = try { let _ = h264_flush_pending_par(mut dec, .None, mut out, mut budget)?; true }
+    let _ = rp.is_ok()
     let r = try { dec_finish_picture_par(mut dec, mut out, mut budget)?; true }
     let _ = r.is_ok()
     dec_clear_current(mut dec)
@@ -314,6 +380,258 @@ priv fn dec_finish_picture_par(
     dpb_trim_pool(mut dec.dpb, dpb_live_bytes(dec.dpb), dec.config.limits.max_output_bytes)
 }
 
+priv fn dec_try_process_inter_par(
+    mut dec: Decoder,
+    nal: NalUnit,
+    timing: media.core.Timestamp,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) -> bool needs { std.tasks.Tasks } fails { media.core.Error } {
+    let ut = nal.unit_type
+    if ut != NAL_SLICE { return false }
+    let parsed_res = try {
+        parse_slice_header(nal.rbsp.view_of(), nal.ref_idc, ut, dec.sps.view_of(), dec.pps.view_of())?
+    }
+    let .Ok(parsed) = parsed_res else { return false }
+    let hdr = parsed.0
+    if hdr.redundant_pic_cnt > 0u32 || hdr.first_mb_in_slice != 0u32 || hdr.idr_pic_flag { return false }
+    if !(hdr.slice_type is .P) && !(hdr.slice_type is .B) { return false }
+    let sps = parsed.1
+    let pps = parsed.2
+    if !pps.entropy_coding_mode_flag || pps.constrained_intra_pred_flag || sps.separate_colour_plane_flag
+        || sps.chroma_array_type() != 1u8 || sps.bit_depth_luma_minus8 != 0u8 || sps.bit_depth_chroma_minus8 != 0u8
+        || sps.qpprime_y_zero_transform_bypass_flag
+    {
+        return false
+    }
+    let num_mbs = sps.mb_width().to_u64() * sps.mb_height().to_u64()
+    if num_mbs < 1_000u64 { return false }
+    let need_new = match dec.cur_hdr {
+        .None => true
+        .Some(prev) => sl_is_new_picture(prev, hdr, sps, pps) || hdr.colour_plane_id == prev.colour_plane_id
+    }
+    if !need_new { return false }
+    let pending_sd_bytes = match try { side_data_used_bytes(dec.pending_side_data.view_of(), dec.config.limits.max_side_data_bytes)? } {
+        .Ok(b) => b
+        .Err(_) => return false
+    }
+    let est_pic_bytes = match try { pic_check_sps_limits(sps, pending_sd_bytes, dec.config.limits)? } {
+        .Ok(b) => b
+        .Err(_) => return false
+    }
+    let snap_bytes: u64 = 416u64
+    let max_fb = dec.config.limits.max_frame_bytes
+    let max_ob = dec.config.limits.max_output_bytes
+    if est_pic_bytes > max_fb || snap_bytes > max_fb - est_pic_bytes { return false }
+    let cur_dpb_bytes = dpb_live_bytes(dec.dpb)
+    if cur_dpb_bytes > max_ob || est_pic_bytes + snap_bytes > max_ob - cur_dpb_bytes { return false }
+
+    // Decide whether we can overlap deblocking `dec.cur_pic` with parsing this slice (Wave A).
+    let can_overlap = match (dec.cur_pic, dec.cur_hdr, dec.cur_sps) {
+        (.Some(cp), .Some(ch), .Some(cs)) => {
+            if !cp.is_u8 || cp.needs_zero_undecoded || cp.mb_w.to_u64() * cp.mb_h.to_u64() < 1_000u64
+                || par_hdr_has_mmco5(ch) || ch.marking.no_output_of_prior_pics_flag
+            {
+                false
+            } else {
+                let eff_has = ch.nal_ref_idc != 0u8 || dec.dpb.has_prev_ref
+                let eff_fn = if ch.nal_ref_idc != 0u8 { ch.frame_num } else { dec.dpb.prev_ref_frame_num }
+                let max_fn = 1u32 << (sps.log2_max_frame_num_minus4.to_u32() + 4u32)
+                let no_gap = !eff_has || hdr.frame_num == eff_fn || hdr.frame_num == (eff_fn + 1u32) % max_fn
+                let fits_both = cur_dpb_bytes <= max_ob && cp.mem_bytes <= max_ob - cur_dpb_bytes
+                    && est_pic_bytes + snap_bytes <= max_ob - cur_dpb_bytes - cp.mem_bytes
+                no_gap && fits_both && !cs.separate_colour_plane_flag
+            }
+        }
+        _ => false
+    }
+
+    dec.active_sps_id = .Some(sps.id)
+    let has_prev = false
+    let prev_slot: u64 = 0u64
+    let prev_id: u64 = 0u64
+    let prev_fs_opt: Option<FrameState> = .None
+    let prev_sps_opt: Option<Sps> = .None
+    let prev_pps_opt: Option<Pps> = .None
+    if can_overlap {
+        let .Some(ppic) = std.mem.take(mut dec.cur_pic) else { return false }
+        let .Some(pfs) = std.mem.take(mut dec.cur_fs) else { dec_clear_current(mut dec); return false }
+        let .Some(phdr) = std.mem.take(mut dec.cur_hdr) else { dec_clear_current(mut dec); return false }
+        let .Some(psps) = std.mem.take(mut dec.cur_sps) else { dec_clear_current(mut dec); return false }
+        let .Some(ppps) = std.mem.take(mut dec.cur_pps) else { dec_clear_current(mut dec); return false }
+        let ins = dpb_insert_no_bump(mut dec.dpb, move ppic, phdr, psps, mut out, mut out_budget)?
+        prev_slot = ins.0
+        prev_id = ins.1
+        prev_fs_opt = .Some(move pfs)
+        prev_sps_opt = .Some(move psps)
+        prev_pps_opt = .Some(move ppps)
+        has_prev = true
+    } else {
+        dec_finish_picture_par(mut dec, mut out, mut out_budget)?
+        dpb_handle_gaps(mut dec.dpb, mut dec.poc_state, hdr, sps, mut out, mut out_budget)?
+    }
+
+    let post_dpb_bytes = dpb_live_bytes(dec.dpb)
+    if post_dpb_bytes > max_ob || est_pic_bytes + snap_bytes > max_ob - post_dpb_bytes {
+        if has_prev {
+            if prev_sps_opt is .Some(psps) && prev_fs_opt is .Some(pfs) && prev_pps_opt is .Some(ppps) {
+                let p_take = std.mem.take(mut dec.dpb.slots[prev_slot].y8)
+                let cb_take = std.mem.take(mut dec.dpb.slots[prev_slot].cb8)
+                let cr_take = std.mem.take(mut dec.dpb.slots[prev_slot].cr8)
+                deblock_frame_u8_masked(mut p_take.view_of_mut(), mut cb_take.view_of_mut(), mut cr_take.view_of_mut(), 3u8, dec.dpb.slots[prev_slot], pfs, psps, ppps)
+                dec.dpb.slots[prev_slot].y8 = move p_take
+                dec.dpb.slots[prev_slot].cb8 = move cb_take
+                dec.dpb.slots[prev_slot].cr8 = move cr_take
+                h264_fs_put(mut dec, move pfs)
+                dpb_bump_for_output(mut dec.dpb, psps, prev_id, mut out, mut out_budget)?
+                dpb_trim_pool(mut dec.dpb, dpb_live_bytes(dec.dpb), max_ob)
+            }
+        }
+        fail .LimitExceeded
+    }
+
+    let poc = poc_compute_frame(mut dec.poc_state, hdr, sps)
+    hdr.poc = poc
+    let color = sps.color_descriptor()
+    if dec.pending_alt_transfer is .Some(tr) { color.transfer = tr; dec.pending_alt_transfer = .None }
+    let sd = std.mem.take(mut dec.pending_side_data)
+    let is_recovery = dec.pending_recovery_point.is_some()
+    dec.pending_recovery_point = .None
+    let pid = dec.dpb.next_pic_id; dec.dpb.next_pic_id += 1
+    let seq = dec.dpb.next_seq_order; dec.dpb.next_seq_order += 1
+    let pic = pic_alloc_or_reuse_u8(mut dec.dpb, sps, pid, seq, timing, color, move sd, post_dpb_bytes, dec.config.limits)?
+    pic.frame_num = hdr.frame_num
+    pic.pic_num = hdr.frame_num.to_i32()
+    pic.poc = poc
+    pic.keyframe = is_recovery
+    pic.picture_type = if hdr.slice_type is .B { .Bipredicted } else { .Predicted }
+    pic.mem_bytes += snap_bytes
+    let fs = h264_fs_take(mut dec, sps)
+    fs.slice_disable_deblock.push(hdr.disable_deblocking_filter_idc)
+    fs.slice_alpha_off.push(hdr.slice_alpha_c0_offset)
+    fs.slice_beta_off.push(hdr.slice_beta_offset)
+
+    let pre_bump_slots = dec.dpb.slots.len()
+    let lists = dpb_build_ref_lists(mut dec.dpb, hdr, sps)
+    let ref_l0 = lists.0
+    let ref_l1 = lists.1
+    for r in 0u64..16u64 {
+        let s0: i32 = if r < ref_l0.len() { ref_l0[r] } else { -1 }
+        if s0 >= 0 && s0.to_u64() < dec.dpb.slots.len() {
+            let su = s0.to_u64()
+            pic.slice_ref_pic_id_l0.push(dec.dpb.slots[su].pic_id)
+            pic.slice_ref_poc_l0.push(dec.dpb.slots[su].poc)
+            pic.slice_ref_lt_l0.push(dec.dpb.slots[su].ref_kind == REF_LONG_TERM)
+        } else {
+            pic.slice_ref_pic_id_l0.push(0); pic.slice_ref_poc_l0.push(0); pic.slice_ref_lt_l0.push(false)
+        }
+        let s1: i32 = if r < ref_l1.len() { ref_l1[r] } else { -1 }
+        if s1 >= 0 && s1.to_u64() < dec.dpb.slots.len() {
+            let su = s1.to_u64()
+            pic.slice_ref_pic_id_l1.push(dec.dpb.slots[su].pic_id)
+            pic.slice_ref_poc_l1.push(dec.dpb.slots[su].poc)
+            pic.slice_ref_lt_l1.push(dec.dpb.slots[su].ref_kind == REF_LONG_TERM)
+        } else {
+            pic.slice_ref_pic_id_l1.push(0); pic.slice_ref_poc_l1.push(0); pic.slice_ref_lt_l1.push(false)
+        }
+    }
+
+    let plan = match std.mem.take(mut dec.par_plan) {
+        .Some(p) => move p
+        .None => ParPlan {}
+    }
+
+    // Wave A: overlap deblocking previous frame's Y and Cb/Cr with CABAC+MV+residual parse of current slice.
+    let parse_err: Option<media.core.Error> = .None
+    if has_prev {
+        let .Some(pfs) = move prev_fs_opt else { fail .Malformed }
+        let .Some(psps) = move prev_sps_opt else { fail .Malformed }
+        let .Some(ppps) = move prev_pps_opt else { fail .Malformed }
+        let py_v = std.mem.take(mut dec.dpb.slots[prev_slot].y8)
+        let pcb_v = std.mem.take(mut dec.dpb.slots[prev_slot].cb8)
+        let pcr_v = std.mem.take(mut dec.dpb.slots[prev_slot].cr8)
+        let jobs: Vec<ParWaveAJob> = [
+            .Parse { pic: move pic, fs: move fs, plan: move plan, err: .None }
+            .DeblockY(move py_v)
+            .DeblockC { cb: move pcb_v, cr: move pcr_v }
+        ]
+        let jv = jobs.view_of_mut()
+        let rbsp = nal.rbsp.view_of()
+        let r0v = ref_l0.view_of()
+        let r1v = ref_l1.view_of()
+        std.tasks.par_for_chunks_mut(mut jv, 1u64) { _ci, mut chunk =>
+            match std.mem.replace(mut chunk[0], .Empty) {
+                .Parse { pic: mp, fs: mfs, plan: mpl, err: _ } => {
+                    let pr = try { parse_inter_slice_u8(rbsp, hdr, sps, pps, dec.dpb, r0v, r1v, 0u16, mut mp, mut mfs, mut mpl)? }
+                    let pe: Option<media.core.Error> = match pr { .Ok(_) => .None, .Err(e) => .Some(e) }
+                    chunk[0] = .Parse { pic: move mp, fs: move mfs, plan: move mpl, err: pe }
+                }
+                .DeblockY(yv) => {
+                    let ec1: [u8; 0] = []; let ec2: [u8; 0] = []
+                    deblock_frame_u8_masked(mut yv.view_of_mut(), mut ec1, mut ec2, 1u8, dec.dpb.slots[prev_slot], pfs, psps, ppps)
+                    chunk[0] = .DeblockY(move yv)
+                }
+                .DeblockC { cb, cr } => {
+                    let ey: [u8; 0] = []
+                    deblock_frame_u8_masked(mut ey, mut cb.view_of_mut(), mut cr.view_of_mut(), 2u8, dec.dpb.slots[prev_slot], pfs, psps, ppps)
+                    chunk[0] = .DeblockC { cb: move cb, cr: move cr }
+                }
+                .Empty => {}
+            }
+        }
+        if std.mem.replace(mut jobs[1], .Empty) is .DeblockY(yv) { dec.dpb.slots[prev_slot].y8 = move yv }
+        if std.mem.replace(mut jobs[2], .Empty) is .DeblockC { cb, cr } {
+            dec.dpb.slots[prev_slot].cb8 = move cb
+            dec.dpb.slots[prev_slot].cr8 = move cr
+        }
+        if std.mem.replace(mut jobs[0], .Empty) is .Parse { pic: mp, fs: mfs, plan: mpl, err: pe } {
+            pic = move mp; fs = move mfs; plan = move mpl; parse_err = pe
+        } else {
+            h264_fs_put(mut dec, move pfs)
+            dpb_bump_for_output(mut dec.dpb, psps, prev_id, mut out, mut out_budget)?
+            dpb_trim_pool(mut dec.dpb, dpb_live_bytes(dec.dpb), max_ob)
+            fail .Malformed
+        }
+        h264_fs_put(mut dec, move pfs)
+        dpb_bump_for_output(mut dec.dpb, psps, prev_id, mut out, mut out_budget)?
+        dpb_trim_pool(mut dec.dpb, dpb_live_bytes(dec.dpb), max_ob)
+    } else {
+        let pr = try { parse_inter_slice_u8(nal.rbsp.view_of(), hdr, sps, pps, dec.dpb, ref_l0.view_of(), ref_l1.view_of(), 0u16, mut pic, mut fs, mut plan)? }
+        if pr is .Err(e) { parse_err = .Some(e) }
+    }
+
+    if parse_err is .Some(e) {
+        dec.par_plan = .Some(move plan)
+        dec_clear_current(mut dec)
+        fail e
+    }
+
+    // Wave B: parallel inter MC + IDCT across Y bands (and Cb/Cr on 720p+) + serial intra MBs.
+    let rec_lists = if has_prev && dec.dpb.slots.len() != pre_bump_slots {
+        dpb_build_ref_lists(mut dec.dpb, hdr, sps)
+    } else {
+        (move ref_l0, move ref_l1)
+    }
+    let rec_res = try {
+        par_reconstruct_inter_slice_u8(mut pic, fs, dec.dpb, rec_lists.0.view_of(), rec_lists.1.view_of(), hdr, sps, pps, plan)?
+    }
+    dec.par_plan = .Some(move plan)
+    match rec_res {
+        .Ok(_) => {
+            dec.cur_pic = .Some(move pic)
+            dec.cur_fs = .Some(move fs)
+            dec.cur_sps = .Some(sps.clone())
+            dec.cur_pps = .Some(pps.clone())
+            dec.cur_hdr = .Some(hdr.clone())
+            true
+        }
+        .Err(e) => {
+            dec_clear_current(mut dec)
+            fail e
+        }
+    }
+}
+
 priv fn dec_clear_current(mut dec: Decoder) {
     dec.cur_pic = .None
     dec.cur_fs = .None
@@ -321,6 +639,9 @@ priv fn dec_clear_current(mut dec: Decoder) {
     dec.cur_sps = .None
     dec.cur_pps = .None
     dec.pool_fs = .None
+    dec.fs_pool.clear()
+    dec.par_plan = .None
+    dec.par_pending.clear()
 }
 
 priv fn dec_process_nal(
