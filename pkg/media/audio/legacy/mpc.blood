@@ -1,23 +1,35 @@
-/// Musepack SV7 (`MP+`) and SV8 (`MPCK`) stream-header parser.
+/// Musepack SV7 (`MP+`) and SV8 (`MPCK`) stream-header parser and full decoder.
 ///
-/// Parses:
-/// - **SV7 (`"MP+"`)**: bitstream version, frame count, max level, sampling rate (`44.1`/`48`/
-///   `37.8`/`32` kHz), profile nibble, `max_band`, intensity/mid-side stereo flags, ReplayGain
-///   title/album fields, `true_gapless`, `last_frame_samples`, and encoder version.
-/// - **SV8 (`"MPCK"`)**: packet framing (2-byte ASCII key + big-endian base-128 size), `SH`
-///   stream header with IEEE CRC-32 verification, stream version, `sample_count`,
-///   `beginning_silence`, sampling rate, `max_band`, channels, mid-side flag, and `block_pwr`.
-///
-/// **Honest boundary:** Unverified 32-band SV7/SV8 Huffman and scale-factor codebooks are not
-/// fabricated or copied; [`MpcDecoder.decode_packet`] validates packet limits and returns
-/// `fail .Unsupported`.
+/// Supports:
+/// - **SV8 (`"MPCK"`)**: packet framing (`SH`, `RG`, `EI`, `SO`, `ST`, `AP`, `CT`, `SE`), IEEE
+///   CRC-32 verification of `SH`, raw per-`AP`-packet decoding (with `1 << block_pwr` frames per
+///   packet, keyframe + delta band/SCF coding), raw single-frame decoding, 2-byte `SH` flags
+///   extradata, canonical Huffman decoding, truncated-binary (`log2`) and combinatorial
+///   enumerative (`C(n, k)`) coding, mid/side stereo, PNS noise substitution (`res == -1`),
+///   true-gapless `beginning_silence` + 481-sample PQMF delay and `sample_count` trimming, and
+///   `RG` ReplayGain `SideData` preservation.
+/// - **SV7 (`"MP+"`)**: 28-byte header parsing (32-bit LE word-swapped bitstream), 20-bit
+///   frame-length framing, 11-bit final-frame sample count, SV7 Huffman A/B codebooks (`res 1..7`),
+///   raw quantized samples (`res 8..17`), PNS (`res == -1`), mid/side stereo, differential SCF,
+///   and 481-sample synthesis delay / true-gapless trimming.
+/// - **Synthesis**: 32-band ISO/IEC 11172-3 PQMF synthesis filterbank reusing
+///   `AMPG_SYNTH_WINDOW_Q16` and `ampg_synth_subband_t_simd`, outputting planar `F32p` PCM.
 namespace media.audio
 
 /// 4-byte Musepack SV8 container signature (`"MPCK"`, big-endian).
 pub const AMPC_SV8_MAGIC: u32 = 0x4D50_434B
 
-/// Musepack SV7 sampling-rate table (Hz).
+/// Samples per Musepack audio frame (`36 * 32`).
+pub const AMPC_FRAME_SAMPLES: u64 = 1_152
+
+/// Polyphase quadrature synthesis filterbank group delay in samples.
+pub const AMPC_SYNTH_DELAY: u64 = 481
+
 priv const AMPC_SAMPLE_RATES: [u32; 4] = [44_100, 48_000, 37_800, 32_000]
+priv const AMPC_SV8_Q_THRES: [u32; 9] = [0, 0, 3, 0, 0, 1, 3, 4, 8]
+priv const AMPC_MAX_BLOCK_PWR: u8 = 12
+priv const AMPC_STATE_SCRATCH_BYTES: u64 = 32_768
+priv const AMPC_REPLAYGAIN_TAG: str = "mpc.replaygain"
 
 /// Musepack bitstream generation.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -34,7 +46,7 @@ pub struct MpcStreamHeader {
     pub version: MpcVersion
     pub sample_rate: u32
     pub channels: u16
-    /// Highest active subband count (`1..=32`).
+    /// Highest active subband count (`1..=32` for SV7; SV8 stored `max_band + 1`, `1..=31`).
     pub max_band: u8
     pub mid_side: bool
     pub intensity_stereo: bool
@@ -42,19 +54,19 @@ pub struct MpcStreamHeader {
     pub true_gapless: bool
     /// Total frame count (SV7) or `0` when SV8.
     pub frame_count: u32
-    /// Total PCM sample count per channel (SV8; `0` if unknown or SV7).
+    /// Total PCM sample count per channel including `beginning_silence` (SV8; `0` if unknown or SV7).
     pub sample_count: u64
     /// Leading encoder delay samples to discard (SV8).
     pub beginning_silence: u32
     /// Trailing samples in last frame (SV7 `true_gapless`).
     pub last_frame_samples: u16
-    /// `frames_per_packet = 4^block_pwr` exponent (SV8).
+    /// `frames_per_packet = 1 << block_pwr` exponent (SV8, always even `0..=12`).
     pub block_pwr: u8
     /// Encoder version byte (SV7; `0` for SV8).
     pub encoder_version: u8
 }
 
-/// One SV8 packet header (`2`-byte key, total length including key+size, payload offset/size).
+/// One SV8 packet header (`2`-byte key, payload offset/size, and next packet offset).
 @derive(Copy, Eq, Show)
 pub struct MpcSv8Packet {
     /// 2-byte ASCII packet key packed big-endian (e.g. `0x5348` = `"SH"`, `0x4150` = `"AP"`).
@@ -64,10 +76,45 @@ pub struct MpcSv8Packet {
     pub next_offset: u64
 }
 
-/// Probe-only Musepack decoder stub returning `.Unsupported` for essence decode.
+priv struct MpcTables {
+    priv synth_cos_t: Vec<f64>
+    priv synth_win: Vec<f64>
+    priv scf_gain: Vec<f64>
+    /// Pascal triangle `C(n, k)` for `n in 0..=32`, `k in 0..=16` (`row = n`, `col = k`).
+    priv cnk: Vec<u32>
+}
+
+priv struct MpcState {
+    priv synth_l: Vec<f64>
+    priv synth_r: Vec<f64>
+    priv pos_l: u64
+    priv pos_r: u64
+    priv scf_l: Vec<i32>
+    priv scf_r: Vec<i32>
+    priv scfi_l: Vec<u8>
+    priv scfi_r: Vec<u8>
+    priv res_l: Vec<i8>
+    priv res_r: Vec<i8>
+    priv dscf_flag_l: Vec<bool>
+    priv dscf_flag_r: Vec<bool>
+    priv ms_flag: Vec<bool>
+    priv last_max_band: u64
+    priv r1: u32
+    priv r2: u32
+    priv samples_total: u64
+    priv decoded_samples: u64
+    priv samples_to_skip: u64
+    priv emitted_bytes: u64
+    priv trimming: bool
+}
+
+/// Stateful Musepack SV7/SV8 audio decoder.
 pub struct MpcDecoder {
     priv header: MpcStreamHeader
     priv limits: media.core.Limits
+    priv tables: Option<MpcTables>
+    priv state: Option<MpcState>
+    priv trimming: bool
 }
 
 /// Probes whether `data` starts with `"MP+"` (SV7) or `"MPCK"` (SV8).
@@ -108,6 +155,13 @@ pub fn ampc_parse_sv7_header(
     limits: media.core.Limits,
 ) -> MpcStreamHeader fails { media.core.Error } {
     media.core.check_byte_limit(data.len(), limits.max_probe_bytes)?
+    ampc_parse_sv7_header_inner(data, limits)?
+}
+
+priv fn ampc_parse_sv7_header_inner(
+    data: [u8],
+    limits: media.core.Limits,
+) -> MpcStreamHeader fails { media.core.Error } {
     if data.len() < 28 {
         fail .Truncated
     }
@@ -119,17 +173,15 @@ pub fn ampc_parse_sv7_header(
         fail .Unsupported
     }
     let frame_count = std.bytes.load_u32_le(data, 4)
-    let _max_level = std.bytes.load_u16_le(data, 8)
-    let b10 = data[10]
-    let b11 = data[11]
-    let sr_idx = (b10 & 0x03u8).to_u64()
-    let profile = (b10 >> 4) & 0x0Fu8
-    let raw_max_band = b11 & 0x3Fu8
+    let flags = std.bytes.load_u32_le(data, 8)
+    let sr_idx = ((flags >> 16) & 0x03u32).to_u64()
+    let profile = ((flags >> 20) & 0x0Fu32).to_u8()
+    let raw_max_band = ((flags >> 24) & 0x3Fu32).to_u8()
     if raw_max_band > 31 {
         fail .Malformed
     }
-    let intensity_stereo = ((b11 >> 6) & 1u8) != 0
-    let mid_side = ((b11 >> 7) & 1u8) != 0
+    let mid_side = ((flags >> 30) & 1u32) != 0
+    let intensity_stereo = ((flags >> 31) & 1u32) != 0
     let sample_rate = AMPC_SAMPLE_RATES[sr_idx]
     let channels: u16 = 2
     if sample_rate > limits.max_sample_rate || channels > limits.max_channels {
@@ -138,6 +190,9 @@ pub fn ampc_parse_sv7_header(
     let w20 = std.bytes.load_u32_le(data, 20)
     let true_gapless = ((w20 >> 31) & 1u32) != 0
     let last_frame_samples = ((w20 >> 20) & 0x7FFu32).to_u16()
+    if last_frame_samples > AMPC_FRAME_SAMPLES.to_u16() {
+        fail .Malformed
+    }
     let encoder_version = data[27]
     MpcStreamHeader {
         version: .Sv7
@@ -164,8 +219,20 @@ pub fn ampc_parse_sv8_packet(
     limits: media.core.Limits,
 ) -> MpcSv8Packet fails { media.core.Error } {
     media.core.check_byte_limit(data.len(), limits.max_probe_bytes)?
+    ampc_read_sv8_packet_at(data, at)?
+}
+
+priv fn ampc_read_sv8_packet_at(
+    data: [u8],
+    at: u64,
+) -> MpcSv8Packet fails { media.core.Error } {
     if at > data.len() || data.len() - at < 3 {
         fail .Truncated
+    }
+    let k0 = data[at]
+    let k1 = data[at + 1]
+    if k0 < 'A' || k0 > 'Z' || k1 < 'A' || k1 > 'Z' {
+        fail .Malformed
     }
     let key = std.bytes.load_u16_be(data, at)
     let (total_sz, sz_len) = ampc_read_varint(data, at + 2)?
@@ -205,7 +272,7 @@ pub fn ampc_parse_sv8_header(
         if seen > limits.max_index_entries || seen > 256 {
             fail .LimitExceeded
         }
-        let pkt = ampc_parse_sv8_packet(data, at, limits)?
+        let pkt = ampc_read_sv8_packet_at(data, at)?
         if pkt.key == 0x5348u16 {
             return ampc_parse_sv8_sh(data[pkt.payload_offset..pkt.next_offset], limits)?
         }
@@ -215,6 +282,27 @@ pub fn ampc_parse_sv8_header(
         at = pkt.next_offset
     }
     fail .NotFound
+}
+
+/// Parses a raw SV8 `SH` packet payload (starting with its 4-byte BE IEEE CRC-32).
+pub fn ampc_parse_sv8_sh_payload(
+    payload: [u8],
+    limits: media.core.Limits,
+) -> MpcStreamHeader fails { media.core.Error } {
+    media.core.check_byte_limit(payload.len(), limits.max_extradata_bytes)?
+    ampc_parse_sv8_sh(payload, limits)?
+}
+
+/// Parses the 2-byte SV8 `SH` stream-flags trailer (container extradata format).
+pub fn ampc_parse_sv8_flags(
+    flags: [u8],
+    limits: media.core.Limits,
+) -> MpcStreamHeader fails { media.core.Error } {
+    media.core.check_byte_limit(flags.len(), limits.max_extradata_bytes)?
+    if flags.len() < 2 {
+        fail .Truncated
+    }
+    ampc_header_from_sv8_flags(flags[0], flags[1], 0, 0, limits)?
 }
 
 priv fn ampc_parse_sv8_sh(
@@ -239,21 +327,38 @@ priv fn ampc_parse_sv8_sh(
     if body.len() < flags_off || body.len() - flags_off < 2 {
         fail .Truncated
     }
-    let f0 = body[flags_off]
-    let f1 = body[flags_off + 1]
+    if sample_count > std.u64.MAX - AMPC_SYNTH_DELAY || beg_sil > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    ampc_header_from_sv8_flags(body[flags_off], body[flags_off + 1], sample_count, beg_sil.to_u32(), limits)?
+}
+
+priv fn ampc_header_from_sv8_flags(
+    f0: u8,
+    f1: u8,
+    sample_count: u64,
+    beginning_silence: u32,
+    limits: media.core.Limits,
+) -> MpcStreamHeader fails { media.core.Error } {
     let sr_idx = ((f0 >> 5) & 0x07u8).to_u64()
     if sr_idx >= 4 {
         fail .Malformed
     }
     let raw_max_band = f0 & 0x1Fu8
+    if raw_max_band >= 31 {
+        fail .Malformed
+    }
     let channels = (((f1 >> 4) & 0x0Fu8) + 1).to_u16()
+    if channels == 0 || channels > 2 {
+        fail .Unsupported
+    }
     let mid_side = ((f1 >> 3) & 1u8) != 0
     let block_pwr = (f1 & 0x07u8) * 2
+    if block_pwr > AMPC_MAX_BLOCK_PWR {
+        fail .Unsupported
+    }
     let sample_rate = AMPC_SAMPLE_RATES[sr_idx]
     if sample_rate > limits.max_sample_rate || channels > limits.max_channels {
-        fail .LimitExceeded
-    }
-    if beg_sil > std.u32.MAX.to_u64() {
         fail .LimitExceeded
     }
     MpcStreamHeader {
@@ -267,7 +372,7 @@ priv fn ampc_parse_sv8_sh(
         true_gapless: true
         frame_count: 0
         sample_count
-        beginning_silence: beg_sil.to_u32()
+        beginning_silence
         last_frame_samples: 0
         block_pwr
         encoder_version: 0
@@ -296,23 +401,1486 @@ priv fn ampc_read_varint(data: [u8], at: u64) -> (u64, u64) fails { media.core.E
     fail .Malformed
 }
 
-/// Creates a probe-only [`MpcDecoder`] from a parsed stream header.
+/// Creates a [`MpcDecoder`] from a parsed stream header (decoder buffers are allocated lazily
+/// after checking `config.limits` on the first decode call).
 pub fn MpcDecoder.new(header: MpcStreamHeader, config: DecodeConfig) -> MpcDecoder {
-    MpcDecoder { header, limits: config.limits.clone() }
+    MpcDecoder {
+        header
+        limits: config.limits.clone()
+        tables: .None
+        state: .None
+        trimming: true
+    }
+}
+
+/// Creates a [`MpcDecoder`] from `"MPCK"` stream bytes, `"MP+"` header bytes, a raw SV8 `SH`
+/// payload, or 2-byte SV8 `SH` flag extradata.
+pub fn MpcDecoder.from_extradata(
+    extradata: [u8],
+    config: DecodeConfig,
+) -> MpcDecoder fails { media.core.Error } {
+    media.core.check_byte_limit(extradata.len(), config.limits.max_extradata_bytes)?
+    let hdr = if extradata.len() == 2 {
+        ampc_parse_sv8_flags(extradata, config.limits)?
+    } else if ampc_probe(extradata) is .Some(_) {
+        ampc_parse_header(extradata, config.limits)?
+    } else if extradata.len() >= 9 {
+        ampc_parse_sv8_sh(extradata, config.limits)?
+    } else {
+        fail .Truncated
+    }
+    MpcDecoder.new(hdr, config)
 }
 
 /// Returns the parsed Musepack stream header.
 pub fn MpcDecoder.header(dec: MpcDecoder) -> MpcStreamHeader { dec.header }
 
-/// Validates packet byte limit and honestly fails with `.Unsupported` because SV7/SV8 subband
-/// Huffman decoding is not implemented.
+/// Enables or disables gapless lead-in (`481 + beginning_silence`) and end-of-stream trimming.
+pub fn MpcDecoder.set_trimming(mut dec: MpcDecoder, enabled: bool) {
+    dec.trimming = enabled
+    if dec.state is .Some(_) {
+        dec.state = .None
+    }
+}
+
+/// Resets filterbank, scale-factor, PRNG, and sample-position state.
+pub fn MpcDecoder.reset(mut dec: MpcDecoder) {
+    dec.state = .None
+}
+
+/// Decodes one demuxed Musepack packet without mutating `dec` (preserves borrow-only
+/// compatibility with existing `decode_packet` callers). For multi-packet streams that share
+/// PQMF synthesis filterbank and gapless-trimming state, call [`MpcDecoder.decode_next_packet`].
 pub fn MpcDecoder.decode_packet(
     dec: MpcDecoder,
     packet: media.core.Packet,
 ) -> media.core.AudioFrame fails { media.core.Error } {
-    media.core.check_byte_limit(packet.data.len(), dec.limits.max_packet_bytes)?
-    if packet.data.is_empty() {
+    let tmp = MpcDecoder {
+        header: dec.header
+        limits: dec.limits.clone()
+        tables: .None
+        state: match dec.state {
+            .Some(s) => .Some(ampc_clone_state(s))
+            .None => .None
+        }
+        trimming: dec.trimming
+    }
+    tmp.decode_next_packet(packet)?
+}
+
+/// Decodes one demuxed Musepack packet while advancing decoder state atomically, preserving
+/// packet timing and `SideData`.
+///
+/// - For **SV8**, `packet.data` is one raw `AP` packet payload containing up to `1 << block_pwr`
+///   frames (frame 0 is always a keyframe).
+/// - For **SV7**, `packet.data` is one standalone MSB-first (32-bit word-swapped) frame payload.
+pub fn MpcDecoder.decode_next_packet(
+    mut dec: MpcDecoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let raw = packet.data.view_of()
+    media.core.check_byte_limit(raw.len(), dec.limits.max_packet_bytes)?
+    let sd_bytes = ampc_measure_side_data(packet.side_data.view_of(), dec.limits)?
+    if raw.is_empty() {
         fail .Truncated
     }
-    fail .Unsupported
+    let frame = match dec.header.version {
+        .Sv8 => ampc_decode_sv8_ap_inner(mut dec, raw, packet.timing, sd_bytes)?
+        .Sv7 => ampc_decode_sv7_frame_inner(mut dec, raw, 0, packet.timing, sd_bytes)?
+    }
+    let sd = ampc_copy_side_data(packet.side_data.view_of())
+    media.core.AudioFrame { side_data: move sd, ..frame }
+}
+
+/// Decodes a single standalone SV8 audio frame starting at bit 0 of `data`.
+pub fn MpcDecoder.decode_sv8_frame(
+    mut dec: MpcDecoder,
+    data: [u8],
+    is_key_frame: bool,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    if dec.header.version != .Sv8 {
+        fail .InvalidArgument
+    }
+    media.core.check_byte_limit(data.len(), dec.limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    let _ = ampc_mul_u64(data.len(), 8)?
+    ampc_ensure_init(mut dec)?
+    let .Some(tbl) = dec.tables else { fail .InvalidArgument }
+    let .Some(cur) = dec.state else { fail .InvalidArgument }
+    let st = ampc_clone_state(cur)
+    let ch = dec.header.channels.to_u64()
+    let max_frame_bytes = ampc_mul_u64(ampc_mul_u64(AMPC_FRAME_SAMPLES, ch)?, 4)?
+    media.core.check_byte_limit(max_frame_bytes, dec.limits.max_frame_bytes)?
+    let pos = media.bitstream.BitPos.new()
+    let out_l = Vec.with_capacity<f64>(AMPC_FRAME_SAMPLES)
+    let out_r = Vec.with_capacity<f64>(AMPC_FRAME_SAMPLES)
+    let _ = ampc_run_one_frame(dec.header, tbl, mut st, data, mut pos, is_key_frame, false, mut out_l, mut out_r)?
+    let produced = out_l.len()
+    let out_bytes = ampc_mul_u64(ampc_mul_u64(produced, ch)?, 4)?
+    let next_emitted = ampc_add_u64(st.emitted_bytes, out_bytes)?
+    media.core.check_byte_limit(next_emitted, dec.limits.max_output_bytes)?
+    st.emitted_bytes = next_emitted
+    dec.state = .Some(move st)
+    ampc_pack_frame(out_l.view_of(), out_r.view_of(), ch, dec.header.sample_rate, media.core.Timestamp {})
+}
+
+/// Decodes a single standalone SV7 frame from 32-bit word-swapped (MSB-first) bytes starting at
+/// `bit_offset` (`0..=7`).
+pub fn MpcDecoder.decode_sv7_frame(
+    mut dec: MpcDecoder,
+    data: [u8],
+    bit_offset: u8,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    if dec.header.version != .Sv7 || bit_offset > 7 {
+        fail .InvalidArgument
+    }
+    media.core.check_byte_limit(data.len(), dec.limits.max_packet_bytes)?
+    if data.is_empty() {
+        fail .Truncated
+    }
+    ampc_decode_sv7_frame_inner(mut dec, data, bit_offset, media.core.Timestamp {}, 0)?
+}
+
+/// Decodes a complete Musepack SV7 (`"MP+"`) or SV8 (`"MPCK"`) stream with true-gapless trimming
+/// and preserves SV8 `RG` ReplayGain payloads as `SideData`.
+pub fn ampc_decode_stream(
+    data: [u8],
+    config: DecodeConfig,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    ampc_decode_stream_mode(data, config, true)?
+}
+
+/// Decodes a complete Musepack SV7 or SV8 stream without lead-in/tail trimming (raw synthesized
+/// 1152-sample frames).
+pub fn ampc_decode_stream_raw(
+    data: [u8],
+    config: DecodeConfig,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    ampc_decode_stream_mode(data, config, false)?
+}
+
+priv fn ampc_decode_stream_mode(
+    data: [u8],
+    config: DecodeConfig,
+    trimming: bool,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let limits = config.limits
+    media.core.check_byte_limit(data.len(), limits.max_output_bytes)?
+    if data.len() < 4 {
+        fail .Truncated
+    }
+    let .Some(ver) = ampc_probe(data) else {
+        fail .Malformed
+    }
+    match ver {
+        .Sv8 => ampc_decode_sv8_stream(data, config, trimming)?
+        .Sv7 => ampc_decode_sv7_stream(data, config, trimming)?
+    }
+}
+
+priv fn ampc_decode_sv8_stream(
+    data: [u8],
+    config: DecodeConfig,
+    trimming: bool,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let limits = config.limits
+    let at: u64 = 4
+    let seen: u64 = 0
+    let hdr_opt: Option<MpcStreamHeader> = .None
+    let dec_opt: Option<MpcDecoder> = .None
+    let side_data: Vec<media.core.SideData> = []
+    let sd_bytes: u64 = 0
+    let plane_l = std.bytes.Bytes.new()
+    let plane_r = std.bytes.Bytes.new()
+    let total_samples: u64 = 0
+    let saw_se = false
+
+    while at < data.len() {
+        seen += 1
+        if seen > limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let pkt = ampc_read_sv8_packet_at(data, at)?
+        let payload = data[pkt.payload_offset..pkt.next_offset]
+        if pkt.key == 0x5348u16 {
+            // SH: stream header (at most one per stream).
+            if hdr_opt is .Some(_) {
+                fail .Malformed
+            }
+            let hdr = ampc_parse_sv8_sh(payload, limits)?
+            let d = MpcDecoder.new(hdr, config.clone())
+            d.set_trimming(trimming)
+            hdr_opt = .Some(hdr)
+            dec_opt = .Some(move d)
+        } else if pkt.key == 0x5247u16 {
+            // RG: ReplayGain
+            let entry = ampc_add_u64(AMPC_REPLAYGAIN_TAG.len(), payload.len())?
+            let next_sd = ampc_add_u64(sd_bytes, entry)?
+            if side_data.len() >= limits.max_side_data_items || next_sd > limits.max_side_data_bytes {
+                fail .LimitExceeded
+            }
+            media.core.check_byte_limit(ampc_add_u64(plane_l.len(), ampc_add_u64(plane_r.len(), next_sd)?)?, limits.max_output_bytes)?
+            let copy = Vec.with_capacity<u8>(payload.len())
+            for i in 0u64..payload.len() { copy.push(payload[i]) }
+            side_data.push(media.core.SideData { kind: .ReplayGain, tag: AMPC_REPLAYGAIN_TAG, data: move copy })
+            sd_bytes = next_sd
+        } else if pkt.key == 0x4150u16 {
+            // AP: audio packet
+            let .Some(d) = dec_opt else { fail .Malformed }
+            let frame = ampc_decode_sv8_ap_inner(mut d, payload, media.core.Timestamp {}, 0)?
+            let ch = d.header.channels.to_u64()
+            let next_samples = ampc_add_u64(total_samples, frame.sample_count.to_u64())?
+            let out_bytes = ampc_mul_u64(ampc_mul_u64(next_samples, ch)?, 4)?
+            media.core.check_byte_limit(out_bytes, limits.max_frame_bytes)?
+            media.core.check_byte_limit(ampc_add_u64(out_bytes, sd_bytes)?, limits.max_output_bytes)?
+            if frame.sample_count > 0 {
+                plane_l.push_bytes(frame.planes[0].view_of())
+                if ch > 1 {
+                    plane_r.push_bytes(frame.planes[1].view_of())
+                }
+            }
+            total_samples = next_samples
+            dec_opt = .Some(move d)
+        } else if pkt.key == 0x5345u16 {
+            // SE: stream end
+            saw_se = true
+            break
+        } else {
+            // EI, SO, ST, CT, and other valid uppercase packets are skipped cleanly.
+            let _ = payload
+        }
+        at = pkt.next_offset
+    }
+    if !saw_se { fail .Truncated }
+    let .Some(hdr) = hdr_opt else { fail .Malformed }
+    if total_samples > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let planes: Vec<Vec<u8>> = if hdr.channels > 1 {
+        [std.bytes.Bytes.into_vec(move plane_l), std.bytes.Bytes.into_vec(move plane_r)]
+    } else {
+        [std.bytes.Bytes.into_vec(move plane_l)]
+    }
+    media.core.AudioFrame {
+        sample_rate: hdr.sample_rate
+        sample_count: total_samples.to_u32()
+        format: .F32p
+        layout: ampc_layout_for_channels(hdr.channels)
+        planes: move planes
+        timing: media.core.Timestamp {}
+        side_data: move side_data
+    }
+}
+
+priv fn ampc_decode_sv7_stream(
+    data: [u8],
+    config: DecodeConfig,
+    trimming: bool,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let limits = config.limits
+    let hdr = ampc_parse_sv7_header_inner(data, limits)?
+    // Swap 32-bit LE words starting at byte 4 into BE byte order (zero-pad final partial word).
+    // SV7 header consumes 5 full 32-bit words (20 bytes) plus the top 8 bits of word 5
+    // (encoder_version at original byte 27), leaving frame 0's 20-bit size at swapped byte 21.
+    if hdr.frame_count.to_u64() > limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let body_len = data.len() - 4
+    let padded = ampc_add_u64(body_len, 3)? & 0xFFFF_FFFF_FFFF_FFFCu64
+    let swap_len = ampc_add_u64(padded, 4)?
+    media.core.check_byte_limit(ampc_add_u64(swap_len, AMPC_STATE_SCRATCH_BYTES)?, limits.max_output_bytes)?
+    let _ = ampc_mul_u64(swap_len, 8)?
+    let swapped = Vec.filled<u8>(swap_len, 0)
+    let w: u64 = 0
+    while w < padded {
+        let base = 4 + w
+        let b0: u8 = if base < data.len() { data[base] } else { 0 }
+        let b1: u8 = if base + 1 < data.len() { data[base + 1] } else { 0 }
+        let b2: u8 = if base + 2 < data.len() { data[base + 2] } else { 0 }
+        let b3: u8 = if base + 3 < data.len() { data[base + 3] } else { 0 }
+        swapped[w] = b3
+        swapped[w + 1] = b2
+        swapped[w + 2] = b1
+        swapped[w + 3] = b0
+        w += 4
+    }
+
+    let dec = MpcDecoder.new(hdr, config)
+    dec.set_trimming(trimming)
+    ampc_ensure_init(mut dec)?
+    let .Some(tbl) = dec.tables else { fail .InvalidArgument }
+    let .Some(st) = dec.state else { fail .InvalidArgument }
+    let pos = media.bitstream.BitPos.at_byte(21)?
+    let fc = hdr.frame_count.to_u64()
+    let plane_l = std.bytes.Bytes.new()
+    let plane_r = std.bytes.Bytes.new()
+    let total_samples: u64 = 0
+    let sw_view = swapped.view_of()
+    let valid_bits = ampc_mul_u64(body_len, 8)?
+
+    for _ in 0u64..fc {
+        if pos.bit_offset > valid_bits || valid_bits - pos.bit_offset < 20 {
+            fail .Truncated
+        }
+        let frame_bits = media.bitstream.read_bits_be(sw_view, mut pos, 20)?
+        if frame_bits > 34_816 {
+            fail .Malformed
+        }
+        let start_bit = pos.bit_offset
+        if start_bit > valid_bits || valid_bits - start_bit < frame_bits {
+            fail .Truncated
+        }
+        let out_l = Vec.with_capacity<f64>(AMPC_FRAME_SAMPLES)
+        let out_r = Vec.with_capacity<f64>(AMPC_FRAME_SAMPLES)
+        let keep_going = ampc_run_one_frame(hdr, tbl, mut st, sw_view, mut pos, false, true, mut out_l, mut out_r)?
+        if !keep_going {
+            break
+        }
+        let used = pos.bit_offset - start_bit
+        let need_last_bits = st.decoded_samples >= st.samples_total
+            && (st.decoded_samples - st.samples_total) < AMPC_FRAME_SAMPLES
+        let expect_bits = if need_last_bits { frame_bits + 11 } else { frame_bits }
+        if used != expect_bits && used != frame_bits {
+            fail .Malformed
+        }
+        let got = out_l.len()
+        if got > 0 {
+            let next_samples = ampc_add_u64(total_samples, got)?
+            let out_bytes = ampc_mul_u64(next_samples, 8)?
+            media.core.check_byte_limit(out_bytes, limits.max_frame_bytes)?
+            media.core.check_byte_limit(out_bytes, limits.max_output_bytes)?
+            for i in 0u64..got {
+                plane_l.push_u32_le(out_l[i].to_f32().to_bits())
+                plane_r.push_u32_le(out_r[i].to_f32().to_bits())
+            }
+            total_samples = next_samples
+        }
+    }
+    if total_samples > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    media.core.AudioFrame {
+        sample_rate: hdr.sample_rate
+        sample_count: total_samples.to_u32()
+        format: .F32p
+        layout: .Stereo
+        planes: [std.bytes.Bytes.into_vec(move plane_l), std.bytes.Bytes.into_vec(move plane_r)]
+        timing: media.core.Timestamp {}
+        side_data: []
+    }
+}
+
+priv fn ampc_decode_sv8_ap_inner(
+    mut dec: MpcDecoder,
+    payload: [u8],
+    timing: media.core.Timestamp,
+    sd_bytes: u64,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    media.core.check_byte_limit(payload.len(), dec.limits.max_packet_bytes)?
+    let _ = ampc_mul_u64(payload.len(), 8)?
+    if dec.header.block_pwr > AMPC_MAX_BLOCK_PWR {
+        fail .Unsupported
+    }
+    ampc_ensure_init(mut dec)?
+    let .Some(tbl) = dec.tables else { fail .InvalidArgument }
+    let .Some(cur) = dec.state else { fail .InvalidArgument }
+    let st = ampc_clone_state(cur)
+    let ch = dec.header.channels.to_u64()
+    let fpp = 1u64 << dec.header.block_pwr.to_u64()
+    let pos = media.bitstream.BitPos.new()
+    let total_bits = payload.len() * 8
+    let target_end = if st.samples_total != 0 { ampc_add_u64(st.samples_total, AMPC_SYNTH_DELAY)? } else { 0u64 }
+    let out_l: Vec<f64> = []
+    let out_r: Vec<f64> = []
+
+    for fi in 0u64..fpp {
+        if target_end != 0 && st.decoded_samples >= target_end {
+            break
+        }
+        let is_key = fi == 0
+        if pos.bit_offset >= total_bits {
+            if st.samples_total == 0 && !is_key {
+                break
+            }
+            fail .Truncated
+        }
+        if fi >= dec.limits.max_index_entries || (st.decoded_samples / AMPC_FRAME_SAMPLES) >= dec.limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let will_emit: u64 = if !st.trimming {
+            AMPC_FRAME_SAMPLES
+        } else {
+            let after_end: u64 = if target_end != 0 {
+                let rem = target_end - st.decoded_samples
+                if rem < AMPC_FRAME_SAMPLES { rem } else { AMPC_FRAME_SAMPLES }
+            } else {
+                AMPC_FRAME_SAMPLES
+            }
+            if st.samples_to_skip >= after_end { 0 } else { after_end - st.samples_to_skip }
+        }
+        let proj_bytes = ampc_mul_u64(ampc_mul_u64(ampc_add_u64(out_l.len(), will_emit)?, ch)?, 4)?
+        media.core.check_byte_limit(proj_bytes, dec.limits.max_frame_bytes)?
+        media.core.check_byte_limit(ampc_add_u64(ampc_add_u64(st.emitted_bytes, proj_bytes)?, sd_bytes)?, dec.limits.max_output_bytes)?
+        let keep_going = ampc_run_one_frame(dec.header, tbl, mut st, payload, mut pos, is_key, false, mut out_l, mut out_r)?
+        if !keep_going {
+            break
+        }
+        let cur_bytes = ampc_mul_u64(ampc_mul_u64(out_l.len(), ch)?, 4)?
+        media.core.check_byte_limit(cur_bytes, dec.limits.max_frame_bytes)?
+        media.core.check_byte_limit(ampc_add_u64(ampc_add_u64(st.emitted_bytes, cur_bytes)?, sd_bytes)?, dec.limits.max_output_bytes)?
+    }
+    let rem_bits = total_bits - pos.bit_offset
+    if rem_bits > 7 && (target_end == 0 || st.decoded_samples < target_end) {
+        // Every frame in a full AP packet must end on the final padding byte (0..7 trailing bits).
+        fail .Malformed
+    }
+    let produced = out_l.len()
+    let out_bytes = ampc_mul_u64(ampc_mul_u64(produced, ch)?, 4)?
+    let next_emitted = ampc_add_u64(ampc_add_u64(st.emitted_bytes, out_bytes)?, sd_bytes)?
+    media.core.check_byte_limit(next_emitted, dec.limits.max_output_bytes)?
+    st.emitted_bytes = next_emitted
+    dec.state = .Some(move st)
+    ampc_pack_frame(out_l.view_of(), out_r.view_of(), ch, dec.header.sample_rate, timing)
+}
+
+priv fn ampc_decode_sv7_frame_inner(
+    mut dec: MpcDecoder,
+    data: [u8],
+    bit_offset: u8,
+    timing: media.core.Timestamp,
+    sd_bytes: u64,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let _ = ampc_mul_u64(data.len(), 8)?
+    ampc_ensure_init(mut dec)?
+    let .Some(tbl) = dec.tables else { fail .InvalidArgument }
+    let .Some(cur) = dec.state else { fail .InvalidArgument }
+    let st = ampc_clone_state(cur)
+    let ch = dec.header.channels.to_u64()
+    let max_frame_bytes = ampc_mul_u64(ampc_mul_u64(AMPC_FRAME_SAMPLES, ch)?, 4)?
+    media.core.check_byte_limit(max_frame_bytes, dec.limits.max_frame_bytes)?
+    let pos = media.bitstream.BitPos { bit_offset: bit_offset.to_u64() }
+    let out_l = Vec.with_capacity<f64>(AMPC_FRAME_SAMPLES)
+    let out_r = Vec.with_capacity<f64>(AMPC_FRAME_SAMPLES)
+    let _ = ampc_run_one_frame(dec.header, tbl, mut st, data, mut pos, false, false, mut out_l, mut out_r)?
+    let produced = out_l.len()
+    let out_bytes = ampc_mul_u64(ampc_mul_u64(produced, ch)?, 4)?
+    let next_emitted = ampc_add_u64(ampc_add_u64(st.emitted_bytes, out_bytes)?, sd_bytes)?
+    media.core.check_byte_limit(next_emitted, dec.limits.max_output_bytes)?
+    st.emitted_bytes = next_emitted
+    dec.state = .Some(move st)
+    ampc_pack_frame(out_l.view_of(), out_r.view_of(), ch, dec.header.sample_rate, timing)
+}
+
+priv fn ampc_run_one_frame(
+    hdr: MpcStreamHeader,
+    tbl: MpcTables,
+    mut st: MpcState,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    is_key_frame: bool,
+    read_sv7_tail: bool,
+    mut out_l: Vec<f64>,
+    mut out_r: Vec<f64>,
+) -> bool fails { media.core.Error } {
+    let has_limit = st.samples_total != 0
+    let target_end = if has_limit { ampc_add_u64(st.samples_total, AMPC_SYNTH_DELAY)? } else { 0u64 }
+    let samples_left: u64 = if has_limit {
+        if st.decoded_samples >= target_end {
+            return false
+        }
+        target_end - st.decoded_samples
+    } else {
+        AMPC_FRAME_SAMPLES
+    }
+
+    let q_l = Vec.filled<i32>(32 * 36, 0)
+    let q_r = Vec.filled<i32>(32 * 36, 0)
+    match hdr.version {
+        .Sv8 => ampc_read_sv8_frame(hdr, tbl, mut st, data, mut pos, is_key_frame, mut q_l, mut q_r)?
+        .Sv7 => ampc_read_sv7_frame(hdr, mut st, data, mut pos, mut q_l, mut q_r)?
+    }
+
+    let frame_l = Vec.filled<f64>(AMPC_FRAME_SAMPLES, 0.0)
+    let frame_r = Vec.filled<f64>(AMPC_FRAME_SAMPLES, 0.0)
+    let do_synth = !st.trimming || st.samples_to_skip < AMPC_FRAME_SAMPLES + AMPC_SYNTH_DELAY
+    if do_synth {
+        let last_band = ampc_last_band(hdr)
+        let sub_l = Vec.filled<f64>(32, 0.0)
+        let sub_r = Vec.filled<f64>(32, 0.0)
+        let fl_mut = frame_l.slice_mut(0, AMPC_FRAME_SAMPLES)
+        let fr_mut = frame_r.slice_mut(0, AMPC_FRAME_SAMPLES)
+        for s in 0u64..36 {
+            let grp = s / 12
+            for b in 0u64..=last_band {
+                let rl = st.res_l[b].to_i32()
+                let rr = st.res_r[b].to_i32()
+                let qidx = b * 36 + s
+                let vl: f64 = if rl != 0 {
+                    let sc = (st.scf_l[b * 3 + grp] & 0xFF).to_u64()
+                    (AMPC_CC[(rl + 1).to_u64()] * tbl.scf_gain[sc]) * q_l[qidx].to_f64()
+                } else {
+                    0.0
+                }
+                let vr: f64 = if rr != 0 {
+                    let sc = (st.scf_r[b * 3 + grp] & 0xFF).to_u64()
+                    (AMPC_CC[(rr + 1).to_u64()] * tbl.scf_gain[sc]) * q_r[qidx].to_f64()
+                } else {
+                    0.0
+                }
+                if st.ms_flag[b] {
+                    sub_l[b] = vl + vr
+                    sub_r[b] = vl - vr
+                } else {
+                    sub_l[b] = vl
+                    sub_r[b] = vr
+                }
+            }
+            for b in (last_band + 1)..32 {
+                sub_l[b] = 0.0
+                sub_r[b] = 0.0
+            }
+            st.pos_l = (st.pos_l + 960u64) & 1023u64
+            let vl_mut = st.synth_l.slice_mut(0, 1024)
+            ampg_synth_subband_t_simd(
+                tbl.synth_cos_t.view_of(),
+                tbl.synth_win.view_of(),
+                sub_l.view_of(),
+                mut vl_mut,
+                st.pos_l,
+                mut fl_mut,
+                s * 32,
+            )
+            if hdr.channels > 1 {
+                st.pos_r = (st.pos_r + 960u64) & 1023u64
+                let vr_mut = st.synth_r.slice_mut(0, 1024)
+                ampg_synth_subband_t_simd(
+                    tbl.synth_cos_t.view_of(),
+                    tbl.synth_win.view_of(),
+                    sub_r.view_of(),
+                    mut vr_mut,
+                    st.pos_r,
+                    mut fr_mut,
+                    s * 32,
+                )
+            }
+        }
+    }
+
+    st.decoded_samples += AMPC_FRAME_SAMPLES
+
+    if read_sv7_tail && hdr.version == .Sv7 && has_limit {
+        let diff_ok = st.decoded_samples >= st.samples_total
+            && (st.decoded_samples - st.samples_total) < AMPC_FRAME_SAMPLES
+        if diff_ok {
+            let lfs = media.bitstream.read_bits_be(data, mut pos, 11)?
+            if hdr.true_gapless && st.decoded_samples == st.samples_total {
+                let eff = if lfs == 0 { AMPC_FRAME_SAMPLES } else if lfs > AMPC_FRAME_SAMPLES { fail .Malformed } else { lfs }
+                let trim_end = AMPC_FRAME_SAMPLES - eff
+                if trim_end <= st.samples_total {
+                    st.samples_total -= trim_end
+                }
+                if trim_end <= samples_left {
+                    samples_left -= trim_end
+                } else {
+                    samples_left = 0
+                }
+            }
+        }
+    }
+
+    if !st.trimming {
+        for i in 0u64..AMPC_FRAME_SAMPLES {
+            out_l.push(frame_l[i])
+            if hdr.channels > 1 { out_r.push(frame_r[i]) }
+        }
+        return true
+    }
+
+    let keep = if samples_left > AMPC_FRAME_SAMPLES { AMPC_FRAME_SAMPLES } else { samples_left }
+    let start: u64 = if st.samples_to_skip >= keep {
+        st.samples_to_skip -= keep
+        keep
+    } else {
+        let s0 = st.samples_to_skip
+        st.samples_to_skip = 0
+        s0
+    }
+    for i in start..keep {
+        out_l.push(frame_l[i])
+        if hdr.channels > 1 { out_r.push(frame_r[i]) }
+    }
+    true
+}
+
+priv fn ampc_last_band(hdr: MpcStreamHeader) -> u64 {
+    match hdr.version {
+        .Sv7 => if hdr.max_band == 0 { 0 } else if hdr.max_band > 32 { 31 } else { (hdr.max_band - 1).to_u64() }
+        .Sv8 => if hdr.max_band > 31 { 31 } else { hdr.max_band.to_u64() }
+    }
+}
+
+priv fn ampc_read_sv8_frame(
+    hdr: MpcStreamHeader,
+    tbl: MpcTables,
+    mut st: MpcState,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    is_key_frame: bool,
+    mut q_l: Vec<i32>,
+    mut q_r: Vec<i32>,
+) fails { media.core.Error } {
+    let last_band = ampc_last_band(hdr)
+    let max_bands_limit = if last_band + 1 > 32 { 32 } else { last_band + 1 }
+    let max_used: u64 = if is_key_frame {
+        ampc_read_log(data, mut pos, last_band + 1)?
+    } else {
+        let d = ampc_read_can(data, mut pos, AMPC_SV8_H_BANDS, AMPC_SV8_S_BANDS)?.to_i32()
+        let v = st.last_max_band.to_i32() + d
+        let w = if v > 32 { v - 33 } else if v < 0 { v + 33 } else { v }
+        if w < 0 || w > 32 { fail .Malformed }
+        w.to_u64()
+    }
+    if max_used > max_bands_limit || max_used > 32 {
+        fail .Malformed
+    }
+    st.last_max_band = max_used
+
+    if max_used > 0 {
+        let top = max_used - 1
+        let rl0 = ampc_read_can(data, mut pos, AMPC_SV8_H_RES_1, AMPC_SV8_S_RES_1)?.to_i32()
+        let rr0 = ampc_read_can(data, mut pos, AMPC_SV8_H_RES_1, AMPC_SV8_S_RES_1)?.to_i32()
+        st.res_l[top] = (if rl0 > 15 { rl0 - 17 } else { rl0 }).to_i8()
+        st.res_r[top] = (if rr0 > 15 { rr0 - 17 } else { rr0 }).to_i8()
+        let bi = top
+        while bi > 0 {
+            bi -= 1
+            let pl = st.res_l[bi + 1].to_i32()
+            let dl = if pl > 2 {
+                ampc_read_can(data, mut pos, AMPC_SV8_H_RES_2, AMPC_SV8_S_RES_2)?.to_i32()
+            } else {
+                ampc_read_can(data, mut pos, AMPC_SV8_H_RES_1, AMPC_SV8_S_RES_1)?.to_i32()
+            }
+            let vl = pl + dl
+            st.res_l[bi] = (if vl > 15 { vl - 17 } else { vl }).to_i8()
+
+            let pr = st.res_r[bi + 1].to_i32()
+            let dr = if pr > 2 {
+                ampc_read_can(data, mut pos, AMPC_SV8_H_RES_2, AMPC_SV8_S_RES_2)?.to_i32()
+            } else {
+                ampc_read_can(data, mut pos, AMPC_SV8_H_RES_1, AMPC_SV8_S_RES_1)?.to_i32()
+            }
+            let vr = pr + dr
+            st.res_r[bi] = (if vr > 15 { vr - 17 } else { vr }).to_i8()
+        }
+
+        if hdr.mid_side {
+            let tot: u64 = 0
+            for n in 0u64..max_used {
+                if st.res_l[n] != 0 || st.res_r[n] != 0 {
+                    tot += 1
+                }
+            }
+            let cnt = ampc_read_log(data, mut pos, tot)?
+            let mask: u32 = if cnt != 0 && cnt != tot {
+                let k = if cnt < tot - cnt { cnt } else { tot - cnt }
+                ampc_read_enum(tbl, data, mut pos, k, tot)?
+            } else {
+                0
+            }
+            let bits = if cnt * 2 > tot { mask ^ 0xFFFF_FFFFu32 } else { mask }
+            let n = max_used
+            let cur_bits = bits
+            while n > 0 {
+                n -= 1
+                if st.res_l[n] != 0 || st.res_r[n] != 0 {
+                    st.ms_flag[n] = (cur_bits & 1u32) != 0
+                    cur_bits = cur_bits >> 1
+                }
+            }
+        }
+    }
+
+    for n in max_used..32 {
+        st.res_l[n] = 0
+        st.res_r[n] = 0
+    }
+
+    // SCFI
+    if is_key_frame {
+        for n in 0u64..32 {
+            st.dscf_flag_l[n] = true
+            st.dscf_flag_r[n] = true
+        }
+    }
+    for n in 0u64..max_used {
+        let has_l = st.res_l[n] != 0
+        let has_r = st.res_r[n] != 0
+        if has_l && has_r {
+            let tmp = (ampc_read_can(data, mut pos, AMPC_SV8_H_SCFI_2, AMPC_SV8_S_SCFI_2)?.to_i32() & 0x0F).to_u8()
+            st.scfi_l[n] = (tmp >> 2) & 0x03
+            st.scfi_r[n] = tmp & 0x03
+        } else if has_l {
+            st.scfi_l[n] = (ampc_read_can(data, mut pos, AMPC_SV8_H_SCFI_1, AMPC_SV8_S_SCFI_1)?.to_i32() & 0x03).to_u8()
+        } else if has_r {
+            st.scfi_r[n] = (ampc_read_can(data, mut pos, AMPC_SV8_H_SCFI_1, AMPC_SV8_S_SCFI_1)?.to_i32() & 0x03).to_u8()
+        }
+    }
+
+    // SCF / DSCF
+    for n in 0u64..max_used {
+        if st.res_l[n] != 0 {
+            let df = st.dscf_flag_l[n]
+            ampc_read_sv8_scf_band(data, mut pos, st.scfi_l[n], mut df, mut st.scf_l, n * 3)?
+            st.dscf_flag_l[n] = df
+        }
+        if st.res_r[n] != 0 {
+            let df = st.dscf_flag_r[n]
+            ampc_read_sv8_scf_band(data, mut pos, st.scfi_r[n], mut df, mut st.scf_r, n * 3)?
+            st.dscf_flag_r[n] = df
+        }
+    }
+
+    // Subband samples
+    for n in 0u64..max_used {
+        let rl = st.res_l[n].to_i32()
+        if rl != 0 {
+            let r1 = st.r1
+            let r2 = st.r2
+            ampc_read_sv8_samples(tbl, data, mut pos, rl, mut r1, mut r2, mut q_l, n * 36)?
+            st.r1 = r1
+            st.r2 = r2
+        }
+        let rr = st.res_r[n].to_i32()
+        if rr != 0 {
+            let r1 = st.r1
+            let r2 = st.r2
+            ampc_read_sv8_samples(tbl, data, mut pos, rr, mut r1, mut r2, mut q_r, n * 36)?
+            st.r1 = r1
+            st.r2 = r2
+        }
+    }
+}
+
+priv fn ampc_read_sv8_scf_band(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    scfi: u8,
+    mut dscf_flag: bool,
+    mut scf: Vec<i32>,
+    base: u64,
+) fails { media.core.Error } {
+    if dscf_flag {
+        scf[base] = media.bitstream.read_bits_be(data, mut pos, 7)?.to_i32() - 6
+        dscf_flag = false
+    } else {
+        let tmp = ampc_read_can(data, mut pos, AMPC_SV8_H_DSCF_2, AMPC_SV8_S_DSCF_2)?.to_i32() & 0xFF
+        let val = if tmp == 64 { 64 + media.bitstream.read_bits_be(data, mut pos, 6)?.to_i32() } else { tmp }
+        scf[base] = ((scf[base + 2] - 25 + val) & 127) - 6
+    }
+    for m in 0u64..2 {
+        if ((scfi.to_u64() << m) & 2u64) == 0 {
+            let tmp = ampc_read_can(data, mut pos, AMPC_SV8_H_DSCF_1, AMPC_SV8_S_DSCF_1)?.to_i32() & 0xFF
+            let val = if tmp == 31 { 64 + media.bitstream.read_bits_be(data, mut pos, 6)?.to_i32() } else { tmp }
+            scf[base + m + 1] = ((scf[base + m] - 25 + val) & 127) - 6
+        } else {
+            scf[base + m + 1] = scf[base + m]
+        }
+    }
+}
+
+priv fn ampc_read_sv8_samples(
+    tbl: MpcTables,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    res: i32,
+    mut r1: u32,
+    mut r2: u32,
+    mut q: Vec<i32>,
+    base: u64,
+) fails { media.core.Error } {
+    if res < -1 || res > 17 {
+        fail .Malformed
+    }
+    if res == -1 {
+        for k in 0u64..36 {
+            let rnd = ampc_random_int(mut r1, mut r2)
+            let sum = ((rnd >> 24) & 0xFFu32) + ((rnd >> 16) & 0xFFu32) + ((rnd >> 8) & 0xFFu32) + (rnd & 0xFFu32)
+            q[base + k] = sum.to_i32() - 510
+        }
+        return
+    }
+    if res == 1 {
+        for half in 0u64..2 {
+            let cnt_i = ampc_read_can(data, mut pos, AMPC_SV8_H_Q1, AMPC_SV8_S_Q1)?.to_i32()
+            if cnt_i < 0 || cnt_i > 18 { fail .Malformed }
+            let cnt = cnt_i.to_u64()
+            let idx: u32 = if cnt > 0 && cnt < 18 {
+                let k = if cnt <= 9 { cnt } else { 18 - cnt }
+                ampc_read_enum(tbl, data, mut pos, k, 18)?
+            } else {
+                0
+            }
+            if cnt > 9 {
+                idx = idx ^ 0xFFFF_FFFFu32
+            }
+            for j in 0u64..18 {
+                let val: i32 = if (idx & (1u32 << 17)) != 0 {
+                    (media.bitstream.read_bits_be(data, mut pos, 1)?.to_i32() << 1) - 1
+                } else {
+                    0
+                }
+                q[base + half * 18 + j] = val
+                idx = ampc_wrap_shl1_u32(idx)
+            }
+        }
+        return
+    }
+    if res == 2 {
+        let idx: u32 = 2 * AMPC_SV8_Q_THRES[2]
+        for g in 0u64..12 {
+            let sym = if idx > AMPC_SV8_Q_THRES[2] {
+                ampc_read_can(data, mut pos, AMPC_SV8_H_Q2_2, AMPC_SV8_S_Q2_2)?.to_i32()
+            } else {
+                ampc_read_can(data, mut pos, AMPC_SV8_H_Q2_1, AMPC_SV8_S_Q2_1)?.to_i32()
+            }
+            if sym < 0 || sym >= 125 { fail .Malformed }
+            let s0 = (sym % 5) - 2
+            let s1 = ((sym / 5) % 5) - 2
+            let s2 = (sym / 25) - 2
+            q[base + g * 3] = s0
+            q[base + g * 3 + 1] = s1
+            q[base + g * 3 + 2] = s2
+            idx = (idx >> 1) + (ampc_abs_i32(s0) + ampc_abs_i32(s1) + ampc_abs_i32(s2))
+        }
+        return
+    }
+    if res == 3 || res == 4 {
+        for g in 0u64..18 {
+            let sym = if res == 3 {
+                ampc_read_can(data, mut pos, AMPC_SV8_H_Q3, AMPC_SV8_S_Q3)?.to_i32()
+            } else {
+                ampc_read_can(data, mut pos, AMPC_SV8_H_Q4, AMPC_SV8_S_Q4)?.to_i32()
+            }
+            let u = sym & 0xFF
+            let s1 = if (u & 0x08) != 0 { (u & 0x0F) - 16 } else { u & 0x0F }
+            let hi = (u >> 4) & 0x0F
+            let s2 = if (hi & 0x08) != 0 { hi - 16 } else { hi }
+            q[base + g * 2] = s1
+            q[base + g * 2 + 1] = s2
+        }
+        return
+    }
+    if res <= 8 {
+        let thres = AMPC_SV8_Q_THRES[res.to_u64()]
+        let idx: u32 = 2 * thres
+        for k in 0u64..36 {
+            let hi_sel = idx > thres
+            let v: i32 = match res {
+                5 => if hi_sel { ampc_read_can(data, mut pos, AMPC_SV8_H_Q5_2, AMPC_SV8_S_Q5_2)?.to_i32() } else { ampc_read_can(data, mut pos, AMPC_SV8_H_Q5_1, AMPC_SV8_S_Q5_1)?.to_i32() }
+                6 => if hi_sel { ampc_read_can(data, mut pos, AMPC_SV8_H_Q6_2, AMPC_SV8_S_Q6_2)?.to_i32() } else { ampc_read_can(data, mut pos, AMPC_SV8_H_Q6_1, AMPC_SV8_S_Q6_1)?.to_i32() }
+                7 => if hi_sel { ampc_read_can(data, mut pos, AMPC_SV8_H_Q7_2, AMPC_SV8_S_Q7_2)?.to_i32() } else { ampc_read_can(data, mut pos, AMPC_SV8_H_Q7_1, AMPC_SV8_S_Q7_1)?.to_i32() }
+                _ => if hi_sel { ampc_read_can(data, mut pos, AMPC_SV8_H_Q8_2, AMPC_SV8_S_Q8_2)?.to_i32() } else { ampc_read_can(data, mut pos, AMPC_SV8_H_Q8_1, AMPC_SV8_S_Q8_1)?.to_i32() }
+            }
+            q[base + k] = v
+            idx = (idx >> 1) + ampc_abs_i32(v)
+        }
+        return
+    }
+    let extra = (res - 9).to_u8()
+    let dc = AMPC_DC[(res + 1).to_u64()]
+    for k in 0u64..36 {
+        let hi = ampc_read_can(data, mut pos, AMPC_SV8_H_Q9UP, AMPC_SV8_S_Q9UP)?.to_i32() & 0xFF
+        let val = if extra > 0 {
+            (hi << extra.to_i32()) | media.bitstream.read_bits_be(data, mut pos, extra)?.to_i32()
+        } else {
+            hi
+        }
+        q[base + k] = val - dc
+    }
+}
+
+priv fn ampc_read_sv7_frame(
+    hdr: MpcStreamHeader,
+    mut st: MpcState,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    mut q_l: Vec<i32>,
+    mut q_r: Vec<i32>,
+) fails { media.core.Error } {
+    let last_band = ampc_last_band(hdr)
+    let max_used: u64 = 0
+
+    let rl0 = media.bitstream.read_bits_be(data, mut pos, 4)?.to_i32()
+    let rr0 = media.bitstream.read_bits_be(data, mut pos, 4)?.to_i32()
+    st.res_l[0] = rl0.to_i8()
+    st.res_r[0] = rr0.to_i8()
+    if rl0 != 0 || rr0 != 0 {
+        st.ms_flag[0] = if hdr.mid_side { media.bitstream.read_bits_be(data, mut pos, 1)? != 0 } else { false }
+        max_used = 1
+    } else {
+        st.ms_flag[0] = false
+    }
+
+    for n in 1u64..=last_band {
+        let dl = ampc_read_sv7_huff(data, mut pos, AMPC_SV7_HDR)?.to_i32()
+        let vl = if dl != 4 { st.res_l[n - 1].to_i32() + dl } else { media.bitstream.read_bits_be(data, mut pos, 4)?.to_i32() }
+        if vl < -1 || vl > 17 { fail .Malformed }
+        st.res_l[n] = vl.to_i8()
+
+        let dr = ampc_read_sv7_huff(data, mut pos, AMPC_SV7_HDR)?.to_i32()
+        let vr = if dr != 4 { st.res_r[n - 1].to_i32() + dr } else { media.bitstream.read_bits_be(data, mut pos, 4)?.to_i32() }
+        if vr < -1 || vr > 17 { fail .Malformed }
+        st.res_r[n] = vr.to_i8()
+
+        if vl != 0 || vr != 0 {
+            st.ms_flag[n] = if hdr.mid_side { media.bitstream.read_bits_be(data, mut pos, 1)? != 0 } else { false }
+            max_used = n + 1
+        } else {
+            st.ms_flag[n] = false
+        }
+    }
+    for n in (last_band + 1)..32 {
+        st.res_l[n] = 0
+        st.res_r[n] = 0
+    }
+
+    // SCFI
+    for n in 0u64..max_used {
+        if st.res_l[n] != 0 {
+            st.scfi_l[n] = (ampc_read_sv7_huff(data, mut pos, AMPC_SV7_SCFI)?.to_i32() & 0x03).to_u8()
+        }
+        if st.res_r[n] != 0 {
+            st.scfi_r[n] = (ampc_read_sv7_huff(data, mut pos, AMPC_SV7_SCFI)?.to_i32() & 0x03).to_u8()
+        }
+    }
+
+    // SCF / DSCF
+    for n in 0u64..max_used {
+        if st.res_l[n] != 0 {
+            ampc_read_sv7_scf_band(data, mut pos, st.scfi_l[n], mut st.scf_l, n * 3)?
+        }
+        if st.res_r[n] != 0 {
+            ampc_read_sv7_scf_band(data, mut pos, st.scfi_r[n], mut st.scf_r, n * 3)?
+        }
+    }
+
+    // Samples
+    for n in 0u64..max_used {
+        let rl = st.res_l[n].to_i32()
+        if rl != 0 {
+            let r1 = st.r1
+            let r2 = st.r2
+            ampc_read_sv7_samples(data, mut pos, rl, mut r1, mut r2, mut q_l, n * 36)?
+            st.r1 = r1
+            st.r2 = r2
+        }
+        let rr = st.res_r[n].to_i32()
+        if rr != 0 {
+            let r1 = st.r1
+            let r2 = st.r2
+            ampc_read_sv7_samples(data, mut pos, rr, mut r1, mut r2, mut q_r, n * 36)?
+            st.r1 = r1
+            st.r2 = r2
+        }
+    }
+}
+
+priv fn ampc_read_sv7_dscf_step(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    prev: i32,
+) -> i32 fails { media.core.Error } {
+    let d = ampc_read_sv7_huff(data, mut pos, AMPC_SV7_DSCF)?.to_i32()
+    if d != 8 {
+        ampc_wrap_add_i32(prev, d)
+    } else {
+        media.bitstream.read_bits_be(data, mut pos, 6)?.to_i32()
+    }
+}
+
+priv fn ampc_read_sv7_scf_band(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    scfi: u8,
+    mut scf: Vec<i32>,
+    base: u64,
+) fails { media.core.Error } {
+    let prev = scf[base + 2]
+    match scfi {
+        0 => {
+            scf[base] = ampc_read_sv7_dscf_step(data, mut pos, prev)?
+            scf[base + 1] = ampc_read_sv7_dscf_step(data, mut pos, scf[base])?
+            scf[base + 2] = ampc_read_sv7_dscf_step(data, mut pos, scf[base + 1])?
+        }
+        1 => {
+            scf[base] = ampc_read_sv7_dscf_step(data, mut pos, prev)?
+            scf[base + 1] = ampc_read_sv7_dscf_step(data, mut pos, scf[base])?
+            scf[base + 2] = scf[base + 1]
+        }
+        2 => {
+            scf[base] = ampc_read_sv7_dscf_step(data, mut pos, prev)?
+            scf[base + 1] = scf[base]
+            scf[base + 2] = ampc_read_sv7_dscf_step(data, mut pos, scf[base + 1])?
+        }
+        3 => {
+            scf[base] = ampc_read_sv7_dscf_step(data, mut pos, prev)?
+            scf[base + 1] = scf[base]
+            scf[base + 2] = scf[base]
+        }
+        _ => fail .Malformed
+    }
+    for m in 0u64..3 {
+        if scf[base + m] > 1_024 || scf[base + m] < -1_024 {
+            scf[base + m] = 0x8080
+        }
+    }
+}
+
+priv fn ampc_read_sv7_samples(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    res: i32,
+    mut r1: u32,
+    mut r2: u32,
+    mut q: Vec<i32>,
+    base: u64,
+) fails { media.core.Error } {
+    if res == -1 {
+        for k in 0u64..36 {
+            let rnd = ampc_random_int(mut r1, mut r2)
+            let sum = ((rnd >> 24) & 0xFFu32) + ((rnd >> 16) & 0xFFu32) + ((rnd >> 8) & 0xFFu32) + (rnd & 0xFFu32)
+            q[base + k] = sum.to_i32() - 510
+        }
+        return
+    }
+    if res == 1 {
+        let sel = media.bitstream.read_bits_be(data, mut pos, 1)? != 0
+        for g in 0u64..12 {
+            let sym = if sel { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q1_1)?.to_i32() } else { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q1_0)?.to_i32() }
+            if sym < 0 || sym >= 27 { fail .Malformed }
+            q[base + g * 3] = (sym % 3) - 1
+            q[base + g * 3 + 1] = ((sym / 3) % 3) - 1
+            q[base + g * 3 + 2] = (sym / 9) - 1
+        }
+        return
+    }
+    if res == 2 {
+        let sel = media.bitstream.read_bits_be(data, mut pos, 1)? != 0
+        for g in 0u64..18 {
+            let sym = if sel { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q2_1)?.to_i32() } else { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q2_0)?.to_i32() }
+            if sym < 0 || sym >= 25 { fail .Malformed }
+            q[base + g * 2] = (sym % 5) - 2
+            q[base + g * 2 + 1] = (sym / 5) - 2
+        }
+        return
+    }
+    if res >= 3 && res <= 7 {
+        let sel = media.bitstream.read_bits_be(data, mut pos, 1)? != 0
+        for k in 0u64..36 {
+            let v: i32 = match res {
+                3 => if sel { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q3_1)?.to_i32() } else { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q3_0)?.to_i32() }
+                4 => if sel { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q4_1)?.to_i32() } else { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q4_0)?.to_i32() }
+                5 => if sel { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q5_1)?.to_i32() } else { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q5_0)?.to_i32() }
+                6 => if sel { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q6_1)?.to_i32() } else { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q6_0)?.to_i32() }
+                _ => if sel { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q7_1)?.to_i32() } else { ampc_read_sv7_huff(data, mut pos, AMPC_SV7_Q7_0)?.to_i32() }
+            }
+            q[base + k] = v
+        }
+        return
+    }
+    if res >= 8 && res <= 17 {
+        let bits = (res - 1).to_u8()
+        let dc = AMPC_DC[(res + 1).to_u64()]
+        for k in 0u64..36 {
+            q[base + k] = media.bitstream.read_bits_be(data, mut pos, bits)?.to_i32() - dc
+        }
+        return
+    }
+    fail .Malformed
+}
+
+priv fn ampc_peek16(data: [u8], pos: media.bitstream.BitPos) -> u32 {
+    let total = data.len() * 8
+    if pos.bit_offset >= total {
+        return 0
+    }
+    let avail = total - pos.bit_offset
+    let take = if avail < 16 { avail } else { 16 }
+    let byte_idx = pos.bit_offset >> 3
+    let bit_in = (pos.bit_offset & 7u64).to_u32()
+    let b0 = data[byte_idx].to_u32()
+    let b1: u32 = if byte_idx + 1 < data.len() { data[byte_idx + 1].to_u32() } else { 0 }
+    let b2: u32 = if byte_idx + 2 < data.len() { data[byte_idx + 2].to_u32() } else { 0 }
+    let w = (b0 << 16) | (b1 << 8) | b2
+    let aligned = (w >> (8u32 - bit_in)) & 0xFFFFu32
+    if take < 16 {
+        let mask = 0xFFFFu32 << (16u32 - take.to_u32())
+        aligned & mask & 0xFFFFu32
+    } else {
+        aligned
+    }
+}
+
+priv fn ampc_find_entry(table: [u32], code: u32) -> u32 fails { media.core.Error } {
+    for i in 0u64..table.len() {
+        let e = table[i]
+        if code >= (e >> 16) {
+            return e
+        }
+    }
+    fail .Malformed
+}
+
+priv fn ampc_read_sv7_huff(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    table: [u32],
+) -> i8 fails { media.core.Error } {
+    let code = ampc_peek16(data, pos)
+    let e = ampc_find_entry(table, code)?
+    let len = (e >> 8) & 0xFFu32
+    if len == 0 || len > 16 { fail .Malformed }
+    if pos.remaining_bits(data) < len.to_u64() { fail .Truncated }
+    pos.bit_offset += len.to_u64()
+    (e & 0xFFu32).to_u8().to_i8()
+}
+
+priv fn ampc_read_can(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    table: [u32],
+    sym: [i8],
+) -> i8 fails { media.core.Error } {
+    let code = ampc_peek16(data, pos)
+    let e = ampc_find_entry(table, code)?
+    let len = (e >> 8) & 0xFFu32
+    if len == 0 || len > 16 { fail .Malformed }
+    if pos.remaining_bits(data) < len.to_u64() { fail .Truncated }
+    pos.bit_offset += len.to_u64()
+    let base_v = e & 0xFFu32
+    let prefix = (code >> (16u32 - len)) & 0xFFu32
+    let idx = ((base_v + 256u32) - prefix) & 0xFFu32
+    if idx.to_u64() >= sym.len() { fail .Malformed }
+    sym[idx.to_u64()]
+}
+
+priv fn ampc_bit_len_u64(v: u64) -> u8 {
+    let x = v
+    let b: u8 = 0
+    while x != 0 {
+        x = x >> 1
+        b += 1
+    }
+    b
+}
+
+priv fn ampc_read_log(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    max_val: u64,
+) -> u64 fails { media.core.Error } {
+    if max_val == 0 {
+        return 0
+    }
+    let bl = ampc_bit_len_u64(max_val)
+    let lost = (1u64 << bl.to_u64()) - (max_val + 1)
+    let v: u64 = if bl > 1 { media.bitstream.read_bits_be(data, mut pos, bl - 1)? } else { 0 }
+    if v >= lost {
+        ((v << 1) | media.bitstream.read_bits_be(data, mut pos, 1)?) - lost
+    } else {
+        v
+    }
+}
+
+priv fn ampc_read_enum(
+    tbl: MpcTables,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    k_in: u64,
+    n_in: u64,
+) -> u32 fails { media.core.Error } {
+    if k_in == 0 || k_in > 16 || n_in > 32 || k_in >= n_in {
+        fail .Malformed
+    }
+    let total = tbl.cnk[n_in * 17 + k_in].to_u64()
+    if total <= 1 {
+        fail .Malformed
+    }
+    let bl = ampc_bit_len_u64(total - 1)
+    // Musepack SV8's normative Cnk_lost[15][31] table entry is 0 (flat 30-bit code for C(32, 16)).
+    let lost: u64 = if k_in == 16 && n_in == 32 { 0 } else { (1u64 << bl.to_u64()) - total }
+    let code: u64 = if bl > 1 { media.bitstream.read_bits_be(data, mut pos, bl - 1)? } else { 0 }
+    if code >= lost {
+        code = ((code << 1) | media.bitstream.read_bits_be(data, mut pos, 1)?) - lost
+    }
+    if code >= total {
+        fail .Malformed
+    }
+    let bits: u32 = 0
+    let k = k_in
+    let n = n_in
+    while k > 0 {
+        if n == 0 { fail .Malformed }
+        n -= 1
+        let c = tbl.cnk[n * 17 + k].to_u64()
+        if code >= c {
+            bits = bits | (1u32 << n.to_u32())
+            code -= c
+            k -= 1
+        }
+    }
+    bits
+}
+
+priv fn ampc_parity_u32(v: u32) -> u32 {
+    let x = v ^ (v >> 4)
+    let y = x ^ (x >> 2)
+    (y ^ (y >> 1)) & 1u32
+}
+
+priv fn ampc_random_int(mut r1: u32, mut r2: u32) -> u32 {
+    let t1 = ampc_parity_u32(r1 & 0xF5u32) << 31
+    let t2 = ampc_parity_u32((r2 >> 25) & 0x63u32)
+    let next_r1 = (r1 >> 1) | t1
+    let next_r2 = ampc_wrap_shl1_u32(r2) | t2
+    r1 = next_r1
+    r2 = next_r2
+    next_r1 ^ next_r2
+}
+
+priv fn ampc_build_tables() -> MpcTables {
+    let pi = std.f64.PI
+    let synth_cos_t = Vec.with_capacity<f64>(32 * 32)
+    for k in 0u64..32 {
+        let f = (2 * k + 1).to_f64() * pi / 64.0
+        for j in 0u64..16 {
+            synth_cos_t.push(std.f64.cos((16 + j).to_f64() * f))
+        }
+        for j in 0u64..16 {
+            synth_cos_t.push(std.f64.cos((48 + j).to_f64() * f))
+        }
+    }
+    let synth_win = Vec.with_capacity<f64>(512)
+    for i in 0u64..512 {
+        synth_win.push(AMPG_SYNTH_WINDOW_Q16[i].to_f64() / 65536.0)
+    }
+    let scf_gain = Vec.filled<f64>(256, 0.0)
+    let factor = 1.0 / 32768.0
+    let ratio = 0.83298066476582673961
+    let inv_ratio = 1.0 / ratio
+    scf_gain[1] = factor
+    let f1 = factor * ratio
+    let f2 = factor * inv_ratio
+    for n in 1u64..=128 {
+        let ip = (1u64 + n) & 0xFFu64
+        let im = (257u64 - n) & 0xFFu64
+        scf_gain[ip] = f1
+        scf_gain[im] = f2
+        f1 *= ratio
+        f2 *= inv_ratio
+    }
+    let cnk = Vec.filled<u32>(33 * 17, 0)
+    for n in 0u64..=32 {
+        cnk[n * 17] = 1
+        let kmax = if n < 16 { n } else { 16 }
+        for k in 1u64..=kmax {
+            let a = cnk[(n - 1) * 17 + (k - 1)]
+            let b = cnk[(n - 1) * 17 + k]
+            cnk[n * 17 + k] = a + b
+        }
+    }
+    MpcTables {
+        synth_cos_t: move synth_cos_t
+        synth_win: move synth_win
+        scf_gain: move scf_gain
+        cnk: move cnk
+    }
+}
+
+priv fn ampc_new_state(hdr: MpcStreamHeader, trimming: bool) -> MpcState {
+    let samples_total: u64 = match hdr.version {
+        .Sv8 => hdr.sample_count
+        .Sv7 => {
+            if hdr.frame_count == 0 {
+                0
+            } else if hdr.true_gapless {
+                hdr.frame_count.to_u64() * AMPC_FRAME_SAMPLES
+            } else {
+                let raw = hdr.frame_count.to_u64() * AMPC_FRAME_SAMPLES
+                if raw > AMPC_SYNTH_DELAY { raw - AMPC_SYNTH_DELAY } else { 0 }
+            }
+        }
+    }
+    let skip = if trimming { AMPC_SYNTH_DELAY + hdr.beginning_silence.to_u64() } else { 0 }
+    MpcState {
+        synth_l: Vec.filled<f64>(1024, 0.0)
+        synth_r: Vec.filled<f64>(1024, 0.0)
+        pos_l: 0
+        pos_r: 0
+        scf_l: Vec.filled<i32>(32 * 3, 0)
+        scf_r: Vec.filled<i32>(32 * 3, 0)
+        scfi_l: Vec.filled<u8>(32, 0)
+        scfi_r: Vec.filled<u8>(32, 0)
+        res_l: Vec.filled<i8>(32, 0)
+        res_r: Vec.filled<i8>(32, 0)
+        dscf_flag_l: Vec.filled<bool>(32, false)
+        dscf_flag_r: Vec.filled<bool>(32, false)
+        ms_flag: Vec.filled<bool>(32, false)
+        last_max_band: 0
+        r1: 1
+        r2: 1
+        samples_total
+        decoded_samples: 0
+        samples_to_skip: skip
+        emitted_bytes: 0
+        trimming
+    }
+}
+
+priv fn ampc_clone_state(s: MpcState) -> MpcState {
+    MpcState {
+        synth_l: s.synth_l.clone()
+        synth_r: s.synth_r.clone()
+        pos_l: s.pos_l
+        pos_r: s.pos_r
+        scf_l: s.scf_l.clone()
+        scf_r: s.scf_r.clone()
+        scfi_l: s.scfi_l.clone()
+        scfi_r: s.scfi_r.clone()
+        res_l: s.res_l.clone()
+        res_r: s.res_r.clone()
+        dscf_flag_l: s.dscf_flag_l.clone()
+        dscf_flag_r: s.dscf_flag_r.clone()
+        ms_flag: s.ms_flag.clone()
+        last_max_band: s.last_max_band
+        r1: s.r1
+        r2: s.r2
+        samples_total: s.samples_total
+        decoded_samples: s.decoded_samples
+        samples_to_skip: s.samples_to_skip
+        emitted_bytes: s.emitted_bytes
+        trimming: s.trimming
+    }
+}
+
+priv fn ampc_ensure_init(mut dec: MpcDecoder) fails { media.core.Error } {
+    let hdr = dec.header
+    if hdr.sample_rate == 0 || hdr.channels == 0 || hdr.channels > 2 {
+        fail .Unsupported
+    }
+    if hdr.sample_rate > dec.limits.max_sample_rate || hdr.channels > dec.limits.max_channels {
+        fail .LimitExceeded
+    }
+    if hdr.version == .Sv8 && (hdr.max_band == 0 || hdr.max_band > 31) {
+        fail .Malformed
+    }
+    if hdr.version == .Sv7 && (hdr.max_band == 0 || hdr.max_band > 32) {
+        fail .Malformed
+    }
+    if dec.tables is .None || dec.state is .None {
+        media.core.check_byte_limit(AMPC_STATE_SCRATCH_BYTES, dec.limits.max_output_bytes)?
+    }
+    if dec.tables is .None {
+        dec.tables = .Some(ampc_build_tables())
+    }
+    if dec.state is .None {
+        dec.state = .Some(ampc_new_state(hdr, dec.trimming))
+    }
+}
+
+priv fn ampc_pack_frame(
+    out_l: [f64],
+    out_r: [f64],
+    channels: u64,
+    sample_rate: u32,
+    timing: media.core.Timestamp,
+) -> media.core.AudioFrame {
+    let n = out_l.len()
+    let bl = std.bytes.Bytes.with_capacity(n * 4)
+    for i in 0u64..n {
+        bl.push_u32_le(out_l[i].to_f32().to_bits())
+    }
+    let planes: Vec<Vec<u8>> = if channels > 1 {
+        let br = std.bytes.Bytes.with_capacity(n * 4)
+        for i in 0u64..n {
+            br.push_u32_le(out_r[i].to_f32().to_bits())
+        }
+        [std.bytes.Bytes.into_vec(move bl), std.bytes.Bytes.into_vec(move br)]
+    } else {
+        [std.bytes.Bytes.into_vec(move bl)]
+    }
+    media.core.AudioFrame {
+        sample_rate
+        sample_count: n.to_u32()
+        format: .F32p
+        layout: ampc_layout_for_channels(channels.to_u16())
+        planes: move planes
+        timing
+        side_data: []
+    }
+}
+
+priv fn ampc_layout_for_channels(ch: u16) -> media.core.ChannelLayout {
+    match ch {
+        1 => .Mono
+        2 => .Stereo
+        _ => .Unspecified { channels: ch }
+    }
+}
+
+priv fn ampc_abs_i32(v: i32) -> u32 {
+    if v < 0 { ampc_wrap_neg_i32(v).to_u32() } else { v.to_u32() }
+}
+
+@overflow(wrap)
+priv fn ampc_wrap_add_i32(a: i32, b: i32) -> i32 {
+    // Proof: wrapping 32-bit addition intentionally matches SV7 differential SCF arithmetic; callers clamp outside [-1024, 1024].
+    a + b
+}
+
+@overflow(wrap)
+priv fn ampc_wrap_neg_i32(a: i32) -> i32 {
+    // Proof: wrapping negation only maps `i32::MIN` safely to `0x8000_0000` before `.to_u32()`.
+    0i32 - a
+}
+
+@overflow(wrap)
+priv fn ampc_wrap_shl1_u32(a: u32) -> u32 {
+    // Proof: wrapping 1-bit left shift is the exact Musepack LFSR / bitmask shift operation.
+    a << 1u32
+}
+
+priv fn ampc_add_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a > std.u64.MAX - b { fail .LimitExceeded }
+    a + b
+}
+
+priv fn ampc_mul_u64(a: u64, b: u64) -> u64 fails { media.core.Error } {
+    if a == 0 || b == 0 { return 0 }
+    if a > std.u64.MAX / b { fail .LimitExceeded }
+    a * b
+}
+
+priv fn ampc_measure_side_data(
+    items: [media.core.SideData],
+    limits: media.core.Limits,
+) -> u64 fails { media.core.Error } {
+    if items.len() > limits.max_side_data_items { fail .LimitExceeded }
+    let total: u64 = 0
+    for i in 0u64..items.len() {
+        let entry = ampc_add_u64(items[i].tag.len(), items[i].data.len())?
+        total = ampc_add_u64(total, entry)?
+        if total > limits.max_side_data_bytes { fail .LimitExceeded }
+    }
+    total
+}
+
+priv fn ampc_copy_side_data(items: [media.core.SideData]) -> Vec<media.core.SideData> {
+    let out = Vec.with_capacity<media.core.SideData>(items.len())
+    for i in 0u64..items.len() {
+        out.push(items[i].clone())
+    }
+    out
 }
