@@ -1,0 +1,757 @@
+/// Clean-room Sony ATRAC3 decoder (`LP2` 132 kbps, `105 kbps`, `LP4` 66 kbps, and mono).
+///
+/// Supports:
+/// - 14-byte WAV/AT3/OMA `WAVEFORMATEX` extradata (`wFormatTag == 0x0270`, version `1`) and
+///   10-byte RealMedia `atrc` extradata (version `4`, delay `0x088E`, modes `0x02` single and
+///   `0x12` joint stereo, with 4-byte `[0x53, 0x7F, 0x61, 0x03]` XOR payload descrambling).
+/// - Both `SingleStereo` (1 or 2 independent sound units) and `JointStereo` (`LP4`, byte-reversed
+///   side sound unit, per-subband reverse matrixing with 8-sample transition ramp, and bands 1..3
+///   constant-power channel weighting).
+/// - 4-band QMF subbands (256 MDCT bins each, 1024 samples/frame), gain-control curves
+///   (`0..=7` points per subband), tonal component groups (VLC, CLC, and per-group mode),
+///   32-BFU spectral mantissa decoding (selectors `1..=7`, VLC paired selector 1 & CLC 2-bit
+///   selector 1), 256-bin / 512-sample IMDCT via `media.dsp.MdctPlan`, Hann-derived synthesis
+///   window, 50% overlap-add with gain compensation, and two-stage 48-tap IQMF synthesis.
+/// - Atomic rollback on every decode error, `Limits` validation prior to allocation, and
+///   `SideData` + `Timestamp` preservation. Outputs planar `F32p` PCM normalized to `[-1, 1]`.
+///
+/// Provenance: pure bitstream-defining tables (7 canonical Huffman tables, 32 BFU edges, and
+/// 24-tap QMF half-filter) from public ATRAC3 documentation and MIT-licensed
+/// `bobrost/atrac3_decoder` (Copyright (c) 2025 Bob Rost, MIT License), verified against
+/// `ffmpeg 6.1.1` (`atrac3`) strictly as a black-box oracle.
+namespace media.audio
+
+/// Number of PCM samples per channel decoded from one ATRAC3 frame.
+pub const ATRC3_FRAME_SAMPLES: u32 = 1_024
+
+priv const ATRC3_SU_ID: u32 = 0x28
+priv const ATRC3_JS_ID: u32 = 0x03
+priv const ATRC3_NUM_BANDS: u64 = 4
+priv const ATRC3_SUBBAND_BINS: u64 = 256
+priv const ATRC3_MAX_GAIN_PTS: u64 = 7
+priv const ATRC3_MAX_TONAL_COMPS: u64 = 64
+
+priv const ATRC3_RM_XOR_KEY: [u8; 4] = [0x53u8, 0x7Fu8, 0x61u8, 0x03u8]
+
+priv const ATRC3_BFU_OFFSETS: [u64; 33] = [
+    0, 8, 16, 24, 32, 40, 48, 56,
+    64, 80, 96, 112, 128, 144, 160, 176,
+    192, 224, 256, 288, 320, 352, 384, 416, 448, 480,
+    512, 576, 640, 704,
+    768, 896,
+    1_024,
+]
+
+priv const ATRC3_INV_QUANT: [f64; 8] = [
+    0.0,
+    1.0 / 1.5,
+    1.0 / 2.5,
+    1.0 / 3.5,
+    1.0 / 4.5,
+    1.0 / 7.5,
+    1.0 / 15.5,
+    1.0 / 31.5,
+]
+
+priv const ATRC3_CLC_BITS: [u8; 8] = [0, 2, 3, 3, 4, 4, 5, 6]
+
+priv const ATRC3_VLC1_PAIRS: [i8; 18] = [
+    0, 0, 0, 1, 0, -1, 1, 0, -1, 0, 1, 1, 1, -1, -1, 1, -1, -1,
+]
+
+// Canonical Huffman metadata for ATRAC3 selectors 1..=7 (selector 0 is uncoded).
+priv const ATRC3_HUFF_MIN: [u8; 8] = [0, 1, 1, 1, 1, 2, 3, 3]
+priv const ATRC3_HUFF_MAX: [u8; 8] = [0, 5, 3, 4, 5, 6, 7, 8]
+priv const ATRC3_HUFF_CNT_OFF: [u64; 8] = [0, 0, 5, 8, 12, 17, 22, 27]
+priv const ATRC3_HUFF_SYM_OFF: [u64; 8] = [0, 0, 9, 14, 21, 30, 45, 76]
+
+priv const ATRC3_HUFF_COUNTS: [u16; 33] = [
+    // sel 1 (len 1..=5, 9 syms)
+    1, 0, 2, 2, 4,
+    // sel 2 (len 1..=3, 5 syms)
+    1, 0, 4,
+    // sel 3 (len 1..=4, 7 syms)
+    1, 0, 2, 4,
+    // sel 4 (len 1..=5, 9 syms)
+    1, 0, 2, 2, 4,
+    // sel 5 (len 2..=6, 15 syms)
+    1, 2, 6, 2, 4,
+    // sel 6 (len 3..=7, 31 syms)
+    1, 8, 6, 8, 8,
+    // sel 7 (len 3..=8, 63 syms)
+    1, 2, 10, 16, 14, 20,
+]
+
+priv const ATRC3_HUFF_SYMS: [i16; 139] = [
+    // sel 1 (9)
+    0, 1, 2, 3, 4, 5, 6, 7, 8,
+    // sel 2 (5)
+    0, 1, -1, 2, -2,
+    // sel 3 (7)
+    0, 1, -1, 2, -2, 3, -3,
+    // sel 4 (9)
+    0, 1, -1, 2, -2, 3, -3, 4, -4,
+    // sel 5 (15)
+    0, 1, -1, 2, -2, 3, -3, 7, -7, 4, -4, 5, -5, 6, -6,
+    // sel 6 (31)
+    0, 1, -1, 2, -2, 3, -3, 15, -15, 4, -4, 5, -5, 6, -6,
+    7, -7, 8, -8, 9, -9, 10, -10, 11, -11, 12, -12, 13, -13, 14, -14,
+    // sel 7 (63)
+    0, 31, -31, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5,
+    6, -6, 7, -7, 8, -8, 9, -9, 10, -10, 11, -11, 12, -12, 13, -13,
+    14, -14, 15, -15, 16, -16, 17, -17, 18, -18, 19, -19, 20, -20,
+    21, -21, 22, -22, 23, -23, 24, -24, 25, -25, 26, -26, 27, -27, 28, -28, 29, -29, 30, -30,
+]
+
+// Reverse-matrixing coefficients (L_m, R_m, S_c) for steady state (`i >= 8`) and the 8-sample
+// transition ramp (`i < 8` when `prev != now`), indexed by `mci` (`0..=3`).
+priv const ATRC3_MC_STEADY_L: [f64; 4] = [0.0, 2.0, 1.0, 1.0]
+priv const ATRC3_MC_STEADY_R: [f64; 4] = [2.0, 0.0, 1.0, 1.0]
+priv const ATRC3_MC_STEADY_S: [f64; 4] = [2.0, 2.0, 1.0, 1.0]
+priv const ATRC3_MC_RAMP_L: [f64; 4] = [0.0, 2.0, 0.0, 1.0]
+priv const ATRC3_MC_RAMP_R: [f64; 4] = [2.0, 0.0, 2.0, 1.0]
+priv const ATRC3_MC_RAMP_S: [f64; 4] = [2.0, 2.0, 0.0, 1.0]
+
+@derive(Copy)
+priv struct Atrac3GainBand {
+    priv count: u8 = 0
+    priv levels: [u8; 7]
+    priv locs: [u8; 7]
+}
+
+priv fn atrc3_gain_empty() -> Atrac3GainBand {
+    Atrac3GainBand { count: 0, levels: [0u8; 7], locs: [0u8; 7] }
+}
+
+priv fn atrc3_gain_clone(g: Atrac3GainBand) -> Atrac3GainBand {
+    Atrac3GainBand { count: g.count, levels: g.levels, locs: g.locs }
+}
+
+priv struct Atrac3ChanState {
+    // Second half (256 samples) of previous frame's windowed IMDCT per QMF band.
+    priv overlap: Vec<f64>
+    priv prev_gain: Vec<Atrac3GainBand>
+    priv qmf_d01: [f64; 48]
+    priv qmf_d32: [f64; 48]
+    priv qmf_d0132: [f64; 48]
+}
+
+priv fn atrc3_chan_new() -> Atrac3ChanState {
+    let pg = Vec.with_capacity<Atrac3GainBand>(4)
+    for _ in 0u64..4u64 {
+        pg.push(atrc3_gain_empty())
+    }
+    Atrac3ChanState {
+        overlap: Vec.filled<f64>(1_024, 0.0)
+        prev_gain: move pg
+        qmf_d01: [0.0; 48]
+        qmf_d32: [0.0; 48]
+        qmf_d0132: [0.0; 48]
+    }
+}
+
+priv fn atrc3_chan_clone(c: Atrac3ChanState) -> Atrac3ChanState {
+    let pg = Vec.with_capacity<Atrac3GainBand>(4)
+    for i in 0u64..4u64 {
+        pg.push(atrc3_gain_clone(c.prev_gain[i]))
+    }
+    Atrac3ChanState {
+        overlap: c.overlap.clone()
+        prev_gain: move pg
+        qmf_d01: c.qmf_d01
+        qmf_d32: c.qmf_d32
+        qmf_d0132: c.qmf_d0132
+    }
+}
+
+priv fn atrc3_chan_reset(mut c: Atrac3ChanState) {
+    for v in mut c.overlap { v = 0.0 }
+    for i in 0u64..4u64 { c.prev_gain[i] = atrc3_gain_empty() }
+    c.qmf_d01 = [0.0; 48]
+    c.qmf_d32 = [0.0; 48]
+    c.qmf_d0132 = [0.0; 48]
+}
+
+priv struct Atrac3State {
+    priv ch: Vec<Atrac3ChanState>
+    priv mci_prev: [u8; 4]
+    priv mci_now: [u8; 4]
+    priv weight_prev: u8
+    priv weight_now: u8
+    priv emitted_bytes: u64
+}
+
+priv fn atrc3_state_new(channels: u64) -> Atrac3State {
+    let ch = Vec.with_capacity<Atrac3ChanState>(channels)
+    for _ in 0u64..channels {
+        ch.push(atrc3_chan_new())
+    }
+    Atrac3State {
+        ch: move ch
+        mci_prev: [3u8; 4]
+        mci_now: [3u8; 4]
+        weight_prev: 7u8
+        weight_now: 7u8
+        emitted_bytes: 0
+    }
+}
+
+priv fn atrc3_state_clone(s: Atrac3State) -> Atrac3State {
+    let ch = Vec.with_capacity<Atrac3ChanState>(s.ch.len())
+    for i in 0u64..s.ch.len() {
+        ch.push(atrc3_chan_clone(s.ch[i]))
+    }
+    Atrac3State {
+        ch: move ch
+        mci_prev: s.mci_prev
+        mci_now: s.mci_now
+        weight_prev: s.weight_prev
+        weight_now: s.weight_now
+        emitted_bytes: s.emitted_bytes
+    }
+}
+
+priv fn atrc3_state_reset(mut s: Atrac3State) {
+    for c in mut s.ch {
+        atrc3_chan_reset(mut c)
+    }
+    s.mci_prev = [3u8; 4]
+    s.mci_now = [3u8; 4]
+    s.weight_prev = 7u8
+    s.weight_now = 7u8
+    s.emitted_bytes = 0
+}
+
+/// Stateful pure-Blood Sony ATRAC3 decoder (`LP2`, `105 kbps`, `LP4`, mono).
+pub struct Atrac3Decoder {
+    priv config: AtracConfig
+    priv limits: media.core.Limits
+    priv rm_scrambled: bool
+    priv mdct: media.dsp.MdctPlan
+    priv dec_win: Vec<f64>
+    priv sf_tab: [f64; 64]
+    priv gain_levels: [f64; 16]
+    priv qmf_taps: [f64; 48]
+    priv state: Atrac3State
+}
+
+/// Parses 10-byte RealMedia `atrc` extradata (big-endian version `4`, `1024 * channels` samples
+/// per frame, delay `0x088E`, mode `0x02` single or `0x12` joint stereo).
+/// Sets `AtracConfig.version = 4` so [`Atrac3Decoder`] descrambles RealMedia packets.
+pub fn atrc_parse_atrac3_rm(
+    extradata: [u8],
+    sample_rate: u32,
+    channels: u16,
+    block_align: u32,
+    limits: media.core.Limits,
+) -> AtracConfig fails { media.core.Error } {
+    media.core.check_byte_limit(extradata.len(), limits.max_extradata_bytes)?
+    if extradata.len() < 10 {
+        fail .Truncated
+    }
+    if sample_rate == 0 || channels == 0 || block_align == 0 {
+        fail .InvalidArgument
+    }
+    if sample_rate > limits.max_sample_rate || channels > limits.max_channels {
+        fail .LimitExceeded
+    }
+    if channels > 2 {
+        fail .Unsupported
+    }
+    media.core.check_byte_limit(block_align.to_u64(), limits.max_packet_bytes)?
+    let version = std.bytes.load_u32_be(extradata, 0)
+    if version != 4u32 {
+        fail .Unsupported
+    }
+    let spf = std.bytes.load_u16_be(extradata, 4).to_u32()
+    if spf != 1_024u32 * channels.to_u32() {
+        fail .Unsupported
+    }
+    let delay = std.bytes.load_u16_be(extradata, 6)
+    if delay != 0x088Eu16 {
+        fail .Unsupported
+    }
+    let mode_raw = std.bytes.load_u16_be(extradata, 8)
+    let mode = if mode_raw == 0x0002u16 {
+        Atrac3Mode.SingleStereo
+    } else if mode_raw == 0x0012u16 {
+        if channels != 2 {
+            fail .Malformed
+        }
+        Atrac3Mode.JointStereo
+    } else {
+        fail .Unsupported
+    }
+    AtracConfig {
+        kind: .Atrac3
+        sample_rate
+        channels
+        frame_bytes: block_align
+        subbands: 4
+        mode
+        version: 4u16
+        channel_mask: 0
+        channel_config_index: channels.to_u8()
+        frames_per_superframe: 1
+    }
+}
+
+priv fn atrc3_build_window() -> Vec<f64> {
+    let enc = Vec.with_capacity<f64>(512)
+    for i in 0u64..512u64 {
+        let t = (i.to_f64() + 0.5) / 512.0
+        enc.push(0.5 * (1.0 - std.f64.cos(t * std.f64.TAU)))
+    }
+    let dec = Vec.with_capacity<f64>(512)
+    for i in 0u64..512u64 {
+        let a = enc[i]
+        let b = enc[(i + 256u64) & 511u64]
+        dec.push(a / (a * a + b * b))
+    }
+    dec
+}
+
+/// Creates a stateful [`Atrac3Decoder`] from a parsed [`AtracConfig`] (`kind == .Atrac3`).
+pub fn Atrac3Decoder.new(
+    config: AtracConfig,
+    decode_config: DecodeConfig,
+) -> Atrac3Decoder fails { media.core.Error } {
+    if config.kind != .Atrac3 {
+        fail .InvalidArgument
+    }
+    if config.sample_rate == 0 || config.channels == 0 || config.frame_bytes == 0 {
+        fail .InvalidArgument
+    }
+    if config.channels > 2 {
+        fail .Unsupported
+    }
+    if config.mode == .JointStereo && config.channels != 2 {
+        fail .InvalidArgument
+    }
+    if config.mode == .SingleStereo && (config.frame_bytes % config.channels.to_u32()) != 0 {
+        fail .InvalidArgument
+    }
+    if config.mode == .JointStereo && config.frame_bytes < 2 {
+        fail .InvalidArgument
+    }
+    if config.version != 1 && config.version != 4 && config.version != 0 {
+        fail .Unsupported
+    }
+    let lim = atrc_clone_limits(decode_config.limits)
+    if config.sample_rate > lim.max_sample_rate || config.channels > lim.max_channels {
+        fail .LimitExceeded
+    }
+    media.core.check_byte_limit(config.frame_bytes.to_u64(), lim.max_packet_bytes)?
+    let out_bytes = atrc_mul_u64(atrc_mul_u64(ATRC3_FRAME_SAMPLES.to_u64(), config.channels.to_u64())?, 4u64)?
+    media.core.check_byte_limit(out_bytes, lim.max_frame_bytes)?
+    // Reserve budget for decoder working tables (MDCT plan + overlap buffers ~24 KiB).
+    let work_bytes = atrc_mul_u64(config.channels.to_u64(), 8_192u64)?
+    media.core.check_byte_limit(work_bytes, lim.max_frame_bytes)?
+    let mdct = media.dsp.MdctPlan.new(512, lim)?
+    let dec_win = atrc3_build_window()
+    let ch_u64 = config.channels.to_u64()
+    Atrac3Decoder {
+        config
+        limits: move lim
+        rm_scrambled: config.version == 4
+        mdct: move mdct
+        dec_win: move dec_win
+        sf_tab: atrc_build_sf_table()
+        gain_levels: atrc_build_gain_levels()
+        qmf_taps: atrc_build_qmf_taps()
+        state: atrc3_state_new(ch_u64)
+    }
+}
+
+/// Returns the decoder configuration.
+pub fn Atrac3Decoder.config(dec: Atrac3Decoder) -> AtracConfig { dec.config }
+
+/// Resets overlap-add, gain-control, QMF, and joint-stereo history buffers.
+pub fn Atrac3Decoder.reset(mut dec: Atrac3Decoder) {
+    atrc3_state_reset(mut dec.state)
+}
+
+/// Decodes one raw ATRAC3 frame byte slice into a planar `F32p` `AudioFrame` (`1024` samples/ch).
+pub fn Atrac3Decoder.decode_frame(
+    mut dec: Atrac3Decoder,
+    data: [u8],
+) -> media.core.AudioFrame fails { media.core.Error } {
+    dec.decode_inner(data, media.core.Timestamp {}, [])?
+}
+
+/// Decodes one ATRAC3 [`media.core.Packet`], preserving `timing` and `side_data`.
+pub fn Atrac3Decoder.decode_packet(
+    mut dec: Atrac3Decoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let sd = atrc_validate_side_data(packet.side_data.view_of(), dec.limits)?
+    dec.decode_inner(packet.data.view_of(), packet.timing, move sd)?
+}
+
+priv fn atrc3_read_values(
+    data: [u8],
+    mut p: AtrcBitPos,
+    is_clc: bool,
+    sel: u64,
+    count: u64,
+    scale: f64,
+    mut spec: [f64],
+    start: u64,
+) fails { media.core.Error } {
+    if sel == 0 || sel >= 8 {
+        fail .Malformed
+    }
+    if is_clc {
+        let bits = ATRC3_CLC_BITS[sel]
+        for i in 0u64..count {
+            let v = atrc_bp_read_s(mut p, data, bits)?
+            if start + i < spec.len() {
+                spec[start + i] += v.to_f64() * scale
+            }
+        }
+        return
+    }
+    let min_b = ATRC3_HUFF_MIN[sel]
+    let max_b = ATRC3_HUFF_MAX[sel]
+    let c_off = ATRC3_HUFF_CNT_OFF[sel]
+    let s_off = ATRC3_HUFF_SYM_OFF[sel]
+    if sel == 1 {
+        if (count & 1u64) != 0 {
+            fail .Malformed
+        }
+        let i: u64 = 0
+        while i < count {
+            let pair_idx = atrc_decode_canon_huff(
+                data, mut p, min_b, max_b, ATRC3_HUFF_COUNTS, c_off, ATRC3_HUFF_SYMS, s_off,
+            )?
+            if pair_idx < 0 || pair_idx >= 9 {
+                fail .Malformed
+            }
+            let base = pair_idx.to_u64() * 2u64
+            let v0 = ATRC3_VLC1_PAIRS[base].to_f64()
+            let v1 = ATRC3_VLC1_PAIRS[base + 1u64].to_f64()
+            if start + i < spec.len() { spec[start + i] += v0 * scale }
+            if start + i + 1u64 < spec.len() { spec[start + i + 1u64] += v1 * scale }
+            i += 2u64
+        }
+        return
+    }
+    for i in 0u64..count {
+        let v = atrc_decode_canon_huff(
+            data, mut p, min_b, max_b, ATRC3_HUFF_COUNTS, c_off, ATRC3_HUFF_SYMS, s_off,
+        )?
+        if start + i < spec.len() {
+            spec[start + i] += v.to_f64() * scale
+        }
+    }
+}
+
+priv fn atrc3_decode_sound_unit(
+    sf_tab: [f64],
+    data: [u8],
+    mut p: AtrcBitPos,
+    is_js_side: bool,
+    mut spec: [f64],
+    mut gains: Vec<Atrac3GainBand>,
+) fails { media.core.Error } {
+    for i in 0u64..1_024u64 {
+        spec[i] = 0.0
+    }
+    for b in 0u64..4u64 {
+        gains[b] = atrc3_gain_empty()
+    }
+    if is_js_side {
+        let id = atrc_bp_read(mut p, data, 2)?
+        if id != ATRC3_JS_ID {
+            fail .Malformed
+        }
+    } else {
+        let id = atrc_bp_read(mut p, data, 6)?
+        if id != ATRC3_SU_ID {
+            fail .Malformed
+        }
+    }
+    let num_qmf = atrc_bp_read(mut p, data, 2)?.to_u64() + 1u64
+    // Gain control points per coded QMF subband.
+    for b in 0u64..num_qmf {
+        let cnt = atrc_bp_read(mut p, data, 3)?.to_u64()
+        if cnt > ATRC3_MAX_GAIN_PTS {
+            fail .Malformed
+        }
+        let gb = atrc3_gain_empty()
+        gb.count = cnt.to_u8()
+        let prev_loc: u8 = 0
+        for gi in 0u64..cnt {
+            let lv = atrc_bp_read(mut p, data, 4)?.to_u8()
+            let lc = atrc_bp_read(mut p, data, 5)?.to_u8()
+            if gi > 0 && lc < prev_loc {
+                fail .Malformed
+            }
+            gb.levels[gi] = lv
+            gb.locs[gi] = lc
+            prev_loc = lc
+        }
+        gains[b] = move gb
+    }
+    // Tonal component groups.
+    let num_groups = atrc_bp_read(mut p, data, 5)?.to_u64()
+    if num_groups > 0 {
+        let default_mode = atrc_bp_read(mut p, data, 2)?
+        if default_mode == 2 {
+            fail .Malformed
+        }
+        let total_comps: u64 = 0
+        for _ in 0u64..num_groups {
+            let band_flags: [bool; 4] = [false; 4]
+            for b in 0u64..num_qmf {
+                band_flags[b] = atrc_bp_read1(mut p, data)? != 0
+            }
+            let num_vals = atrc_bp_read(mut p, data, 3)?.to_u64() + 1u64
+            let sel = atrc_bp_read(mut p, data, 3)?.to_u64()
+            if sel <= 1 {
+                fail .Malformed
+            }
+            let mode = if default_mode == 3 { atrc_bp_read1(mut p, data)? } else { default_mode }
+            let is_clc = mode == 1
+            for b in 0u64..num_qmf {
+                if !band_flags[b] {
+                    continue
+                }
+                for tb in 0u64..4u64 {
+                    let ncomp = atrc_bp_read(mut p, data, 3)?.to_u64()
+                    for _ in 0u64..ncomp {
+                        total_comps += 1u64
+                        if total_comps > ATRC3_MAX_TONAL_COMPS {
+                            fail .Malformed
+                        }
+                        let sf_idx = atrc_bp_read(mut p, data, 6)?.to_u64()
+                        let pos_off = atrc_bp_read(mut p, data, 6)?.to_u64()
+                        let start = (b * 4u64 + tb) * 64u64 + pos_off
+                        let scale = sf_tab[sf_idx] * ATRC3_INV_QUANT[sel]
+                        atrc3_read_values(data, mut p, is_clc, sel, num_vals, scale, mut spec, start)?
+                    }
+                }
+            }
+        }
+    }
+    // Spectral BFU subbands (`0` means no coded BFUs; `1..=31` codes `n + 1` BFUs).
+    let num_bfu_raw = atrc_bp_read(mut p, data, 5)?.to_u64()
+    if num_bfu_raw == 0 {
+        return
+    }
+    let num_bfu = num_bfu_raw + 1u64
+    let is_clc = atrc_bp_read1(mut p, data)? == 1
+    let sels: [u8; 32] = [0u8; 32]
+    let sfs: [u8; 32] = [0u8; 32]
+    for i in 0u64..num_bfu {
+        sels[i] = atrc_bp_read(mut p, data, 3)?.to_u8()
+    }
+    for i in 0u64..num_bfu {
+        if sels[i] != 0 {
+            sfs[i] = atrc_bp_read(mut p, data, 6)?.to_u8()
+        }
+    }
+    for i in 0u64..num_bfu {
+        let sel = sels[i].to_u64()
+        if sel != 0 {
+            let start = ATRC3_BFU_OFFSETS[i]
+            let count = ATRC3_BFU_OFFSETS[i + 1u64] - start
+            let scale = sf_tab[sfs[i].to_u64()] * ATRC3_INV_QUANT[sel]
+            atrc3_read_values(data, mut p, is_clc, sel, count, scale, mut spec, start)?
+        }
+    }
+}
+
+priv fn atrc3_weight_pair(idx: u8) -> (f64, f64) {
+    let w0 = (idx & 7u8).to_f64() / 7.0
+    let w1 = std.f64.sqrt(2.0 - w0 * w0)
+    if (idx & 8u8) != 0 { (w1, w0) } else { (w0, w1) }
+}
+
+priv fn Atrac3Decoder.decode_inner(
+    mut dec: Atrac3Decoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), dec.limits.max_packet_bytes)?
+    let fb = dec.config.frame_bytes.to_u64()
+    if data.len() < fb {
+        fail .Truncated
+    }
+    let ch = dec.config.channels.to_u64()
+    let out_bytes = atrc_mul_u64(atrc_mul_u64(ATRC3_FRAME_SAMPLES.to_u64(), ch)?, 4u64)?
+    let next_emitted = atrc_check_frame_budget(dec.state.emitted_bytes, out_bytes, dec.limits)?
+
+    let frame_buf = Vec.with_capacity<u8>(fb)
+    if dec.rm_scrambled {
+        for i in 0u64..fb {
+            frame_buf.push(data[i] ^ ATRC3_RM_XOR_KEY[i & 3u64])
+        }
+    } else {
+        for i in 0u64..fb {
+            frame_buf.push(data[i])
+        }
+    }
+    let frame_slice = frame_buf.view_of()
+
+    let next_state = atrc3_state_clone(dec.state)
+    let specs = Vec.with_capacity<Vec<f64>>(ch)
+    let gains = Vec.with_capacity<Vec<Atrac3GainBand>>(ch)
+    for _ in 0u64..ch {
+        specs.push(Vec.filled<f64>(1_024, 0.0))
+        let gv = Vec.with_capacity<Atrac3GainBand>(4)
+        for _ in 0u64..4u64 { gv.push(atrc3_gain_empty()) }
+        gains.push(move gv)
+    }
+
+    let weight_next: u8 = 7u8
+    let mci_next: [u8; 4] = [3u8; 4]
+
+    match dec.config.mode {
+        .SingleStereo => {
+            let unit_len = fb / ch
+            for ci in 0u64..ch {
+                let slice = frame_slice[ci * unit_len..(ci + 1u64) * unit_len]
+                let bp = atrc_bp_new(unit_len)?
+                let sp = specs[ci].view_of_mut()
+                atrc3_decode_sound_unit(dec.sf_tab, slice, mut bp, false, mut sp, mut gains[ci])?
+            }
+        }
+        .JointStereo => {
+            let bp0 = atrc_bp_new(fb)?
+            let sp0 = specs[0].view_of_mut()
+            atrc3_decode_sound_unit(dec.sf_tab, frame_slice, mut bp0, false, mut sp0, mut gains[0])?
+
+            let rev = Vec.with_capacity<u8>(fb)
+            for i in 0u64..fb {
+                rev.push(frame_slice[fb - 1u64 - i])
+            }
+            let rev_slice = rev.view_of()
+            let bp1 = atrc_bp_new(fb)?
+            weight_next = atrc_bp_read(mut bp1, rev_slice, 4)?.to_u8()
+            for b in 0u64..ATRC3_NUM_BANDS {
+                mci_next[b] = atrc_bp_read(mut bp1, rev_slice, 2)?.to_u8()
+            }
+            let sp1 = specs[1].view_of_mut()
+            atrc3_decode_sound_unit(dec.sf_tab, rev_slice, mut bp1, true, mut sp1, mut gains[1])?
+        }
+    }
+
+    // IMDCT + window + gain compensation + overlap-add per channel and QMF band.
+    let mix = Vec.with_capacity<Vec<f64>>(ch)
+    for _ in 0u64..ch {
+        mix.push(Vec.filled<f64>(1_024, 0.0))
+    }
+    let curve: [f64; 256] = [1.0; 256]
+    let mdct_scale = -128.0
+    for ci in 0u64..ch {
+        let sp_mut = specs[ci].view_of_mut()
+        atrc_reverse_slice_f64(mut sp_mut, 256, 256)
+        atrc_reverse_slice_f64(mut sp_mut, 768, 256)
+        for b in 0u64..ATRC3_NUM_BANDS {
+            let boff = b * ATRC3_SUBBAND_BINS
+            let y = dec.mdct.inverse(specs[ci].view_of()[boff..boff + ATRC3_SUBBAND_BINS])?
+            let prev_g = next_state.ch[ci].prev_gain[b]
+            let curr_g = gains[ci][b]
+            let curr_first: u8 = if curr_g.count > 0 { curr_g.levels[0] } else { 4u8 }
+            let lead_in = atrc_render_gain_curve(
+                dec.gain_levels,
+                prev_g.levels,
+                prev_g.locs,
+                prev_g.count.to_u64(),
+                curr_first,
+                mut curve,
+                ATRC3_SUBBAND_BINS,
+                8u64,
+            )?
+            for i in 0u64..ATRC3_SUBBAND_BINS {
+                let w0 = y[i] * mdct_scale * dec.dec_win[i]
+                let w1 = y[i + ATRC3_SUBBAND_BINS] * mdct_scale * dec.dec_win[i + ATRC3_SUBBAND_BINS]
+                mix[ci][boff + i] = curve[i] * (w0 * lead_in + next_state.ch[ci].overlap[boff + i])
+                next_state.ch[ci].overlap[boff + i] = w1
+            }
+            next_state.ch[ci].prev_gain[b] = atrc3_gain_clone(curr_g)
+        }
+    }
+
+    // Joint-stereo reverse matrixing (all 4 bands) and constant-power channel weighting (bands 1..3).
+    // Uses the 1-frame-delayed state and 8-sample transition ramp matching `ffmpeg 6.1.1`.
+    if dec.config.mode == .JointStereo {
+        let (w_lp, w_rp) = atrc3_weight_pair(next_state.weight_prev)
+        let (w_ln, w_rn) = atrc3_weight_pair(next_state.weight_now)
+        for b in 0u64..ATRC3_NUM_BANDS {
+            let boff = b * ATRC3_SUBBAND_BINS
+            let mp = next_state.mci_prev[b].to_u64()
+            let mn = next_state.mci_now[b].to_u64()
+            let weighted = b >= 1
+            for i in 0u64..ATRC3_SUBBAND_BINS {
+                let m = mix[0][boff + i]
+                let s = mix[1][boff + i]
+                let cl: f64 = 0.0
+                let cr: f64 = 0.0
+                let cs: f64 = 0.0
+                if i < 8 && mp != mn {
+                    let t = i.to_f64() / 8.0
+                    cl = ATRC3_MC_RAMP_L[mp] + (ATRC3_MC_RAMP_L[mn] - ATRC3_MC_RAMP_L[mp]) * t
+                    cr = ATRC3_MC_RAMP_R[mp] + (ATRC3_MC_RAMP_R[mn] - ATRC3_MC_RAMP_R[mp]) * t
+                    cs = ATRC3_MC_RAMP_S[mp] + (ATRC3_MC_RAMP_S[mn] - ATRC3_MC_RAMP_S[mp]) * t
+                } else {
+                    cl = ATRC3_MC_STEADY_L[mn]
+                    cr = ATRC3_MC_STEADY_R[mn]
+                    cs = ATRC3_MC_STEADY_S[mn]
+                }
+                let lv = cl * m + cs * s
+                let rv = cr * m - cs * s
+                if weighted {
+                    let wl: f64 = w_ln
+                    let wr: f64 = w_rn
+                    if i < 8 {
+                        let t = i.to_f64() / 8.0
+                        wl = w_lp + (w_rp - w_lp) * t
+                        wr = w_ln + (w_rn - w_ln) * t
+                    }
+                    mix[0][boff + i] = lv * wl
+                    mix[1][boff + i] = rv * wr
+                } else {
+                    mix[0][boff + i] = lv
+                    mix[1][boff + i] = rv
+                }
+            }
+            next_state.mci_prev[b] = next_state.mci_now[b]
+            next_state.mci_now[b] = mci_next[b]
+        }
+        next_state.weight_prev = next_state.weight_now
+        next_state.weight_now = weight_next
+    }
+
+    // Two-stage 48-tap IQMF synthesis: (0,1)->o01, (3,2)->o32, (o01,o32)->pcm.
+    let pcm = Vec.with_capacity<Vec<f64>>(ch)
+    let o01 = Vec.filled<f64>(512, 0.0)
+    let o32 = Vec.filled<f64>(512, 0.0)
+    for ci in 0u64..ch {
+        let out_ch = Vec.filled<f64>(1_024, 0.0)
+        let mv = mix[ci].view_of()
+        let o01_m = o01.view_of_mut()
+        let o32_m = o32.view_of_mut()
+        let out_m = out_ch.view_of_mut()
+        atrc_iqmf(dec.qmf_taps, mv[0..256], mv[256..512], 256, mut next_state.ch[ci].qmf_d01, mut o01_m)
+        atrc_iqmf(dec.qmf_taps, mv[768..1_024], mv[512..768], 256, mut next_state.ch[ci].qmf_d32, mut o32_m)
+        atrc_iqmf(dec.qmf_taps, o01.view_of(), o32.view_of(), 512, mut next_state.ch[ci].qmf_d0132, mut out_m)
+        pcm.push(move out_ch)
+    }
+
+    next_state.emitted_bytes = next_emitted
+    let layout = atrc_channel_layout(dec.config.channels, 0, false)
+    let frame = atrc_pack_f32p(
+        pcm.view_of(),
+        ATRC3_FRAME_SAMPLES.to_u64(),
+        1.0 / 32_768.0,
+        dec.config.sample_rate,
+        layout,
+        timing,
+        move side_data,
+    )
+    dec.state = move next_state
+    frame
+}

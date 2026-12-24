@@ -1,0 +1,1935 @@
+/// Clean-room Sony ATRAC3plus (`ATRAC-X`) decoder (`2048` samples/channel per frame).
+///
+/// Supports:
+/// - `channel_config_index` `1..=7` (mono, stereo, 3.0, 4.0, 5.1, 6.1, 7.1) with WAVE/FFmpeg
+///   channel-order remapping for 5.1/6.1/7.1, plus 2-bit frame tags (`Mono`, `Stereo`,
+///   `Extension` skip, `Terminator`) and leading zero frame bit verification.
+/// - All coding-unit sections: header (`quant_units` `1..=28` & `32`, rejecting `29..=31`,
+///   `mute_flag`), word-length modes `0..=3` (raw, primary curve, primary VQ shape with pair
+///   grouping, wrapped delta, secondary reference/propagated delta, tail modes `0..=3`),
+///   scale-factor modes `0..=3` (raw, primary range + mode-2 ramp, primary VQ shape + grouped
+///   delta, primary delta, secondary reference/propagated/copy), code-table modes `0..=3`
+///   (fixed, direct, differential, pair, plus 1-bit reuse flag), all 112 canonical Huffman
+///   spectral codebooks (1/2/4-dim, zero-run chunking, sign-magnitude & two's-complement),
+///   spectral power-compensation noise trailer, stereo swap/negate presence maps, per-subband
+///   IMDCT window shape flags (steady/transient), gain-control modes `0..=3` (counts, levels,
+///   locations, and extension repeat), GHA tonal components (all modes, nearest-neighbor
+///   stereo item mapping, stereo joint/swap/polarity flags, and crossfade synthesis), and
+///   broadband post-MDCT subband noise synthesis.
+/// - 128-bin / 256-sample IMDCT per subband via `media.dsp.MdctPlan` (with odd-subband
+///   spectral reversal), 4-shape MDCT windowing, inverse gain envelope, 50% overlap-add,
+///   and 16-band polyphase QMF synthesis (`24`-row delay ring).
+/// - Atomic rollback on error, `Limits` validation prior to allocation, and `SideData` +
+///   `Timestamp` preservation. Outputs planar `F32p` PCM normalized to `[-1, 1]`.
+///
+/// Provenance: written clean-room from MultimediaWiki ATRAC3plus documentation and
+/// ISC-licensed `aynik/carta5` (Copyright (c) 2024 aynik, ISC License), verified against
+/// `ffmpeg 6.1.1` (`atrac3plus`) strictly as a black-box oracle.
+namespace media.audio
+
+/// Number of PCM samples per channel decoded from one ATRAC3plus frame.
+pub const ATRC3P_FRAME_SAMPLES: u32 = 2_048
+
+priv const A3P_WIN_EDGE_1: f64 = 0.14642333984375
+priv const A3P_WIN_EDGE_2: f64 = 0.5
+priv const A3P_WIN_EDGE_3: f64 = 0.85357666015625
+priv const A3P_NOISE_SCALE: f64 = 1.0 / 32_768.0
+
+priv fn a3p_f32_bits(bits: u32) -> f64 {
+    std.f32.from_bits(bits).to_f64()
+}
+
+priv fn a3p_huff(data: [u8], mut bp: AtrcBitPos, id: u64) -> u32 fails { media.core.Error } {
+    if id >= A3P_H_MIN.len() {
+        fail .Malformed
+    }
+    atrc_decode_canon_huff_u8(
+        data,
+        mut bp,
+        A3P_H_MIN[id],
+        A3P_H_MAX[id],
+        A3P_H_COUNTS,
+        A3P_H_COFF[id].to_u64(),
+        A3P_H_SYMS,
+        A3P_H_SOFF[id].to_u64(),
+    )?
+}
+
+priv fn a3p_read_presence(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    count: u64,
+    mut flags: [u8],
+) fails { media.core.Error } {
+    for f in mut flags { f = 0u8 }
+    let enabled = atrc_bp_read1(mut bp, data)?
+    if enabled == 0 { return }
+    let mixed = atrc_bp_read1(mut bp, data)?
+    if mixed == 0 {
+        for i in 0u64..count { flags[i] = 1u8 }
+    } else {
+        for i in 0u64..count { flags[i] = atrc_bp_read1(mut bp, data)?.to_u8() }
+    }
+}
+
+@derive(Copy)
+priv struct A3pGainRec {
+    priv entries: u8 = 0
+    priv levels: [u8; 7]
+    priv locs: [u8; 7]
+}
+
+priv fn a3p_gain_empty() -> A3pGainRec {
+    A3pGainRec { entries: 0, levels: [0u8; 7], locs: [0u8; 7] }
+}
+
+priv fn a3p_gain_clone(g: A3pGainRec) -> A3pGainRec {
+    A3pGainRec { entries: g.entries, levels: g.levels, locs: g.locs }
+}
+
+priv struct A3pToneRec {
+    priv entry_count: u8 = 0
+    priv gate_start_valid: u8 = 0
+    priv gate_start_idx: u8 = 0
+    priv gate_end_valid: u8 = 0
+    priv gate_end_idx: u8 = 0
+    priv has_left_fade: u8 = 0
+    priv has_right_fade: u8 = 0
+    priv left_idx: u16 = 0
+    priv right_idx: u16 = 256
+    priv sf_idx: [u8; 16]
+    priv amp_idx: [u8; 16]
+    priv phase: [u8; 16]
+    priv steps: [u16; 16]
+}
+
+priv fn a3p_tone_empty() -> A3pToneRec {
+    A3pToneRec {
+        sf_idx: [0u8; 16]
+        amp_idx: [0u8; 16]
+        phase: [0u8; 16]
+        steps: [0u16; 16]
+    }
+}
+
+priv fn a3p_tone_clone(t: A3pToneRec) -> A3pToneRec {
+    A3pToneRec {
+        entry_count: t.entry_count
+        gate_start_valid: t.gate_start_valid
+        gate_start_idx: t.gate_start_idx
+        gate_end_valid: t.gate_end_valid
+        gate_end_idx: t.gate_end_idx
+        has_left_fade: t.has_left_fade
+        has_right_fade: t.has_right_fade
+        left_idx: t.left_idx
+        right_idx: t.right_idx
+        sf_idx: t.sf_idx
+        amp_idx: t.amp_idx
+        phase: t.phase
+        steps: t.steps
+    }
+}
+
+priv struct A3pToneSlot {
+    priv active: bool = false
+    priv enabled: u8 = 0
+    priv coding_mode: u8 = 0
+    priv band_count: u8 = 0
+    priv joint: [u8; 16]
+    priv swap: [u8; 16]
+    priv polarity: [u8; 16]
+    priv recs: Vec<A3pToneRec>
+}
+
+priv fn a3p_tone_slot_new() -> A3pToneSlot {
+    let recs = Vec.with_capacity<A3pToneRec>(16)
+    for _ in 0u64..16u64 { recs.push(a3p_tone_empty()) }
+    A3pToneSlot {
+        active: true
+        joint: [0u8; 16]
+        swap: [0u8; 16]
+        polarity: [0u8; 16]
+        recs: move recs
+    }
+}
+
+priv fn a3p_tone_slot_clone(s: A3pToneSlot) -> A3pToneSlot {
+    let recs = Vec.with_capacity<A3pToneRec>(16)
+    for i in 0u64..16u64 { recs.push(a3p_tone_clone(s.recs[i])) }
+    A3pToneSlot {
+        active: s.active
+        enabled: s.enabled
+        coding_mode: s.coding_mode
+        band_count: s.band_count
+        joint: s.joint
+        swap: s.swap
+        polarity: s.polarity
+        recs: move recs
+    }
+}
+
+priv struct A3pChanHist {
+    priv overlap: Vec<f64>
+    priv qmf_delay: Vec<f64>
+    priv qmf_row: u64 = 0
+    priv prev_gain: Vec<A3pGainRec>
+    priv prev_win_flags: [u8; 16]
+    priv prev_tone: A3pToneSlot
+}
+
+priv fn a3p_chan_hist_new() -> A3pChanHist {
+    let pg = Vec.with_capacity<A3pGainRec>(16)
+    for _ in 0u64..16u64 { pg.push(a3p_gain_empty()) }
+    A3pChanHist {
+        overlap: Vec.filled<f64>(2_048, 0.0)
+        qmf_delay: Vec.filled<f64>(384, 0.0)
+        qmf_row: 0
+        prev_gain: move pg
+        prev_win_flags: [0u8; 16]
+        prev_tone: a3p_tone_slot_new()
+    }
+}
+
+priv fn a3p_chan_hist_clone(c: A3pChanHist) -> A3pChanHist {
+    let pg = Vec.with_capacity<A3pGainRec>(16)
+    for i in 0u64..16u64 { pg.push(a3p_gain_clone(c.prev_gain[i])) }
+    A3pChanHist {
+        overlap: c.overlap.clone()
+        qmf_delay: c.qmf_delay.clone()
+        qmf_row: c.qmf_row
+        prev_gain: move pg
+        prev_win_flags: c.prev_win_flags
+        prev_tone: a3p_tone_slot_clone(c.prev_tone)
+    }
+}
+
+priv fn a3p_chan_hist_reset(mut c: A3pChanHist) {
+    for v in mut c.overlap { v = 0.0 }
+    for v in mut c.qmf_delay { v = 0.0 }
+    c.qmf_row = 0
+    for i in 0u64..16u64 { c.prev_gain[i] = a3p_gain_empty() }
+    c.prev_win_flags = [0u8; 16]
+    c.prev_tone = a3p_tone_slot_new()
+}
+
+priv struct A3pState {
+    priv ch: Vec<A3pChanHist>
+    priv emitted_bytes: u64 = 0
+}
+
+priv fn a3p_state_new(channels: u64) -> A3pState {
+    let ch = Vec.with_capacity<A3pChanHist>(channels)
+    for _ in 0u64..channels { ch.push(a3p_chan_hist_new()) }
+    A3pState { ch: move ch, emitted_bytes: 0 }
+}
+
+priv fn a3p_state_clone(s: A3pState) -> A3pState {
+    let ch = Vec.with_capacity<A3pChanHist>(s.ch.len())
+    for i in 0u64..s.ch.len() { ch.push(a3p_chan_hist_clone(s.ch[i])) }
+    A3pState { ch: move ch, emitted_bytes: s.emitted_bytes }
+}
+
+priv fn a3p_state_reset(mut s: A3pState) {
+    for c in mut s.ch { a3p_chan_hist_reset(mut c) }
+    s.emitted_bytes = 0
+}
+
+/// Stateful pure-Blood Sony ATRAC3plus (`ATRAC-X`) decoder.
+pub struct Atrac3pDecoder {
+    priv config: AtracConfig
+    priv limits: media.core.Limits
+    priv mdct: media.dsp.MdctPlan
+    priv win_steady: [f64; 128]
+    priv win_trans: [f64; 128]
+    priv tone_sine: Vec<f64>
+    priv tone_xfade: Vec<f64>
+    priv qmf_filt: Vec<f64>
+    priv qmf_mod: Vec<f64>
+    priv state: A3pState
+}
+
+/// Creates a stateful [`Atrac3pDecoder`] from a parsed [`AtracConfig`] (`kind == .Atrac3p`).
+pub fn Atrac3pDecoder.new(
+    config: AtracConfig,
+    decode_config: DecodeConfig,
+) -> Atrac3pDecoder fails { media.core.Error } {
+    if config.kind != .Atrac3p {
+        fail .InvalidArgument
+    }
+    if config.sample_rate == 0 || config.channels == 0 || config.frame_bytes == 0 {
+        fail .InvalidArgument
+    }
+    let ch_idx = config.channel_config_index.to_u64()
+    if ch_idx == 0 || ch_idx >= 8 {
+        fail .Unsupported
+    }
+    let cu_cnt = A3P_CU_COUNT[ch_idx].to_u64()
+    let sum_ch: u16 = 0
+    for u in 0u64..cu_cnt {
+        sum_ch += A3P_CU_CH[ch_idx * 5u64 + u].to_u16()
+    }
+    if sum_ch != config.channels {
+        fail .InvalidArgument
+    }
+    let lim = atrc_clone_limits(decode_config.limits)
+    if config.sample_rate > lim.max_sample_rate || config.channels > lim.max_channels {
+        fail .LimitExceeded
+    }
+    media.core.check_byte_limit(config.frame_bytes.to_u64(), lim.max_packet_bytes)?
+    let out_bytes = atrc_mul_u64(atrc_mul_u64(ATRC3P_FRAME_SAMPLES.to_u64(), config.channels.to_u64())?, 4u64)?
+    media.core.check_byte_limit(out_bytes, lim.max_frame_bytes)?
+    let mdct = media.dsp.MdctPlan.new(256, lim)?
+
+    let ws: [f64; 128] = [0.0; 128]
+    let wt: [f64; 128] = [0.0; 128]
+    for i in 0u64..128u64 {
+        ws[i] = a3p_f32_bits(A3P_WIN_STEADY_HALF[i])
+        wt[i] = a3p_f32_bits(A3P_WIN_TRANS_HALF[i])
+    }
+    let tone_sine = Vec.with_capacity<f64>(2_048)
+    for i in 0u64..2_048u64 {
+        tone_sine.push(std.f64.sin(std.f64.TAU * i.to_f64() / 2_048.0))
+    }
+    let tone_xfade = Vec.with_capacity<f64>(256)
+    for i in 0u64..256u64 {
+        tone_xfade.push(a3p_f32_bits(A3P_TONE_XFADE[i]))
+    }
+    let qmf_filt = Vec.with_capacity<f64>(384)
+    for i in 0u64..384u64 {
+        qmf_filt.push(a3p_f32_bits(A3P_QMF_FILT[i]))
+    }
+    let qmf_mod = Vec.with_capacity<f64>(256)
+    for i in 0u64..256u64 {
+        qmf_mod.push(a3p_f32_bits(A3P_QMF_MOD[i]))
+    }
+    let st = a3p_state_new(config.channels.to_u64())
+    Atrac3pDecoder {
+        config
+        limits: move lim
+        mdct: move mdct
+        win_steady: ws
+        win_trans: wt
+        tone_sine: move tone_sine
+        tone_xfade: move tone_xfade
+        qmf_filt: move qmf_filt
+        qmf_mod: move qmf_mod
+        state: move st
+    }
+}
+
+/// Returns the decoder configuration.
+pub fn Atrac3pDecoder.config(dec: Atrac3pDecoder) -> AtracConfig { dec.config }
+
+/// Resets overlap-add, 16-band QMF delay, gain-control, window-flag, and tone history.
+pub fn Atrac3pDecoder.reset(mut dec: Atrac3pDecoder) {
+    a3p_state_reset(mut dec.state)
+}
+
+/// Decodes one raw ATRAC3plus frame byte slice into a planar `F32p` `AudioFrame` (`2048` samples/ch).
+pub fn Atrac3pDecoder.decode_frame(
+    mut dec: Atrac3pDecoder,
+    data: [u8],
+) -> media.core.AudioFrame fails { media.core.Error } {
+    dec.decode_inner(data, media.core.Timestamp {}, [])?
+}
+
+/// Decodes one ATRAC3plus [`media.core.Packet`], preserving `timing` and `side_data`.
+pub fn Atrac3pDecoder.decode_packet(
+    mut dec: Atrac3pDecoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let sd = atrc_validate_side_data(packet.side_data.view_of(), dec.limits)?
+    dec.decode_inner(packet.data.view_of(), packet.timing, move sd)?
+}
+
+// ---------------------------------------------------------------------------
+// Syntax decoding helpers (word lengths, scale factors, code tables, spectrum,
+// gain control, tones)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct A3pTail {
+    priv mode: u8
+    priv count: u64
+    priv extra: u64
+}
+
+priv fn a3p_read_tail(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    ch_ord: u64,
+    limit: u64,
+    zero_is_full: bool,
+) -> A3pTail fails { media.core.Error } {
+    let mode = atrc_bp_read(mut bp, data, 2)?.to_u8()
+    if mode == 0 {
+        return A3pTail { mode: 0, count: limit, extra: 0 }
+    }
+    let packed = atrc_bp_read(mut bp, data, 5)?.to_u64()
+    let count = if zero_is_full && packed == 0 { limit } else { packed }
+    if count > limit {
+        fail .Malformed
+    }
+    let extra: u64 = if mode == 3 {
+        atrc_bp_read(mut bp, data, 2)?.to_u64() + (if ch_ord == 0 { 1u64 } else { 3u64 })
+    } else {
+        0u64
+    }
+    A3pTail { mode, count, extra }
+}
+
+priv fn a3p_fill_tail(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    mut vals: [i32],
+    ch_ord: u64,
+    limit: u64,
+    tail: A3pTail,
+) fails { media.core.Error } {
+    let count = tail.count
+    if tail.mode == 1 {
+        for b in count..limit { vals[b] = 0i32 }
+    } else if tail.mode == 2 {
+        if ch_ord == 0 {
+            for b in count..limit { vals[b] = 1i32 }
+        } else {
+            for b in count..limit { vals[b] = atrc_bp_read1(mut bp, data)?.to_i32() }
+        }
+    } else if tail.mode == 3 {
+        let end: u64 = if ch_ord == 0 {
+            if tail.extra > limit { fail .Malformed }
+            limit - tail.extra
+        } else {
+            count + tail.extra
+        }
+        if ch_ord == 0 {
+            if count > end || end >= limit { fail .Malformed }
+        } else {
+            if count >= end || end > limit { fail .Malformed }
+        }
+        for b in count..end { vals[b] = 1i32 }
+        for b in end..limit { vals[b] = 0i32 }
+    }
+}
+
+priv fn a3p_apply_wl_delta_curve(mut vals: [i32], ch_ord: u64, limit: u64, delta: u64) {
+    if delta == 0 { return }
+    let row = (ch_ord * 3u64 + delta - 1u64) * 32u64
+    for b in 0u64..limit {
+        vals[b] += A3P_WL_DELTAS[row + b].to_i32()
+    }
+}
+
+priv fn a3p_decode_wl_channel(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    mut vals: [i32],
+    base_vals: [i32],
+    ch_ord: u64,
+    limit: u64,
+) fails { media.core.Error } {
+    for b in 0u64..32u64 { vals[b] = 0i32 }
+    let mode = atrc_bp_read(mut bp, data, 2)?
+    if mode == 0 {
+        for b in 0u64..limit { vals[b] = atrc_bp_read(mut bp, data, 3)?.to_i32() }
+    } else if mode == 3 {
+        let delta = atrc_bp_read(mut bp, data, 2)?.to_u64()
+        let tail = a3p_read_tail(data, mut bp, ch_ord, limit, false)?
+        if tail.count > 0 {
+            let cb = A3P_H_WL[atrc_bp_read(mut bp, data, 2)?.to_u64()]
+            vals[0] = atrc_bp_read(mut bp, data, 3)?.to_i32()
+            for b in 1u64..tail.count {
+                let sym = a3p_huff(data, mut bp, cb)?.to_i32()
+                vals[b] = (vals[b - 1u64] + sym) & 7i32
+            }
+        }
+        a3p_fill_tail(data, mut bp, mut vals, ch_ord, limit, tail)?
+        a3p_apply_wl_delta_curve(mut vals, ch_ord, limit, delta)
+    } else if ch_ord == 0 && mode == 1 {
+        let delta = atrc_bp_read(mut bp, data, 2)?.to_u64()
+        let tail = a3p_read_tail(data, mut bp, 0, limit, true)?
+        if tail.count > 0 {
+            let lead = atrc_bp_read(mut bp, data, 5)?.to_u64()
+            if lead > tail.count { fail .Malformed }
+            let width = atrc_bp_read(mut bp, data, 2)?.to_u8()
+            let base = atrc_bp_read(mut bp, data, 3)?.to_i32()
+            for b in 0u64..lead { vals[b] = atrc_bp_read(mut bp, data, 3)?.to_i32() }
+            for b in lead..tail.count {
+                vals[b] = if width == 0 { base } else { atrc_bp_read(mut bp, data, width)?.to_i32() + base }
+            }
+        }
+        a3p_fill_tail(data, mut bp, mut vals, 0, limit, tail)?
+        a3p_apply_wl_delta_curve(mut vals, 0, limit, delta)
+    } else if ch_ord == 0 {
+        let tail = a3p_read_tail(data, mut bp, 0, limit, false)?
+        if tail.count > 0 {
+            let pair_flag = atrc_bp_read1(mut bp, data)? != 0
+            let cb = A3P_H_WL[atrc_bp_read1(mut bp, data)?.to_u64()]
+            let base = atrc_bp_read(mut bp, data, 3)?
+            let shift = atrc_bp_read(mut bp, data, 4)?
+            let tbl = base.to_u64() * 144u64 + shift.to_u64() * 9u64
+            for b in 0u64..tail.count {
+                let slot = A3P_SHAPE_BY_QU[b].to_u64()
+                vals[b] = if slot == 0 {
+                    base.to_i32()
+                } else {
+                    base.to_i32() - A3P_WL_SHAPE[tbl + slot - 1u64].to_i32()
+                }
+            }
+            if pair_flag {
+                let pairs = tail.count >> 1u64
+                for pi in 0u64..pairs {
+                    if atrc_bp_read1(mut bp, data)? != 0 { continue }
+                    let b = pi * 2u64
+                    vals[b] = (vals[b] + a3p_huff(data, mut bp, cb)?.to_i32()) & 7i32
+                    vals[b + 1u64] = (vals[b + 1u64] + a3p_huff(data, mut bp, cb)?.to_i32()) & 7i32
+                }
+                for b in (pairs * 2u64)..tail.count {
+                    vals[b] = (vals[b] + a3p_huff(data, mut bp, cb)?.to_i32()) & 7i32
+                }
+            } else {
+                for b in 0u64..tail.count {
+                    vals[b] = (vals[b] + a3p_huff(data, mut bp, cb)?.to_i32()) & 7i32
+                }
+            }
+        }
+        a3p_fill_tail(data, mut bp, mut vals, 0, limit, tail)?
+    } else {
+        let tail = a3p_read_tail(data, mut bp, 1, limit, false)?
+        if tail.count > 0 {
+            let cb = A3P_H_WL[atrc_bp_read(mut bp, data, 2)?.to_u64()]
+            for b in 0u64..tail.count {
+                let ref_v = base_vals[b]
+                if mode == 2 && b != 0 {
+                    let prev_d = (vals[b - 1u64] - base_vals[b - 1u64]) & 7i32
+                    ref_v = (ref_v + prev_d) & 7i32
+                }
+                vals[b] = (ref_v + a3p_huff(data, mut bp, cb)?.to_i32()) & 7i32
+            }
+        }
+        a3p_fill_tail(data, mut bp, mut vals, 1, limit, tail)?
+    }
+    for b in 0u64..limit {
+        if vals[b] < 0 || vals[b] > 7 { fail .Malformed }
+    }
+}
+
+priv fn a3p_init_sf_shape(mut vals: [i32], count: u64, base_val: i32, cb: u64) {
+    let tbl = cb * 9u64
+    for b in 0u64..count {
+        let grp = A3P_SHAPE_BY_QU[b].to_u64()
+        if grp == 0 {
+            vals[b] = base_val
+        } else {
+            let raw = A3P_SF_SHAPE[tbl + grp - 1u64].to_i32()
+            let signed = if raw >= 128 { raw - 256 } else { raw }
+            vals[b] = base_val - signed
+        }
+    }
+}
+
+priv fn a3p_apply_sf_m2_ramp(mut vals: [i32], count: u64, mode2: u32) fails { media.core.Error } {
+    if mode2 != 1 && mode2 != 2 { return }
+    let row = (mode2 - 1u32).to_u64() * 32u64
+    for b in 0u64..count {
+        let v = vals[b] - A3P_SF_M2_DELTAS[row + b].to_i32()
+        if v < 0 || v > 63 { fail .Malformed }
+        vals[b] = v
+    }
+}
+
+@inline
+priv fn a3p_sf_signed_grp(sym: u32) -> i32 {
+    let v = (sym & 15u32).to_i32()
+    if (v & 8i32) != 0 { v - 16i32 } else { v }
+}
+
+priv fn a3p_decode_sf_channel(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    mut vals: [i32],
+    prim_vals: [i32],
+    ch_ord: u64,
+    count: u64,
+) fails { media.core.Error } {
+    for b in 0u64..32u64 { vals[b] = 0i32 }
+    let mode = atrc_bp_read(mut bp, data, 2)?
+    if mode == 0 {
+        for b in 0u64..count { vals[b] = atrc_bp_read(mut bp, data, 6)?.to_i32() }
+    } else if ch_ord == 0 && mode == 1 {
+        let mode2 = atrc_bp_read(mut bp, data, 2)?
+        if mode2 != 3 {
+            let lead = atrc_bp_read(mut bp, data, 5)?.to_u64()
+            let width = atrc_bp_read(mut bp, data, 3)?.to_u8()
+            let base = atrc_bp_read(mut bp, data, 6)?.to_i32()
+            if lead > count || width > 6 { fail .Malformed }
+            for b in 0u64..lead { vals[b] = atrc_bp_read(mut bp, data, 6)?.to_i32() }
+            for b in lead..count { vals[b] = atrc_bp_read(mut bp, data, width)?.to_i32() + base }
+            a3p_apply_sf_m2_ramp(mut vals, count, mode2)?
+        } else {
+            let base_val = atrc_bp_read(mut bp, data, 6)?.to_i32()
+            let cb = atrc_bp_read(mut bp, data, 6)?.to_u64()
+            let lead = atrc_bp_read(mut bp, data, 5)?.to_u64()
+            let width = atrc_bp_read(mut bp, data, 2)?.to_u8()
+            let base = atrc_bp_read(mut bp, data, 4)?.to_i32() - 7i32
+            if lead > count { fail .Malformed }
+            a3p_init_sf_shape(mut vals, count, base_val, cb)
+            for b in 0u64..lead { vals[b] += atrc_bp_read(mut bp, data, 4)?.to_i32() - 7i32 }
+            for b in lead..count { vals[b] += atrc_bp_read(mut bp, data, width)?.to_i32() + base }
+            for b in 0u64..count { vals[b] = vals[b] & 63i32 }
+        }
+    } else if ch_ord == 0 && mode == 2 {
+        let cb = A3P_H_SF_GRP[atrc_bp_read(mut bp, data, 2)?.to_u64()]
+        let base_val = atrc_bp_read(mut bp, data, 6)?.to_i32()
+        let shape_cb = atrc_bp_read(mut bp, data, 6)?.to_u64()
+        a3p_init_sf_shape(mut vals, count, base_val, shape_cb)
+        for b in 0u64..count {
+            let d = a3p_sf_signed_grp(a3p_huff(data, mut bp, cb)?)
+            vals[b] = (vals[b] + d) & 63i32
+        }
+    } else if ch_ord == 0 {
+        let mode2 = atrc_bp_read(mut bp, data, 2)?
+        let cb_idx = atrc_bp_read(mut bp, data, 2)?.to_u64()
+        if mode2 != 3 {
+            let cb = A3P_H_SF_DIR[cb_idx]
+            vals[0] = atrc_bp_read(mut bp, data, 6)?.to_i32()
+            for b in 1u64..count {
+                let sym = a3p_huff(data, mut bp, cb)?.to_i32()
+                vals[b] = (vals[b - 1u64] + sym) & 63i32
+            }
+            a3p_apply_sf_m2_ramp(mut vals, count, mode2)?
+        } else {
+            let cb = A3P_H_SF_GRP[cb_idx]
+            let base_val = atrc_bp_read(mut bp, data, 6)?.to_i32()
+            let shape_cb = atrc_bp_read(mut bp, data, 6)?.to_u64()
+            a3p_init_sf_shape(mut vals, count, base_val, shape_cb)
+            let deltas: [i32; 32] = [0i32; 32]
+            deltas[0] = (atrc_bp_read(mut bp, data, 4)?.to_i32() - 8i32) & 63i32
+            for b in 1u64..count {
+                let d = a3p_sf_signed_grp(a3p_huff(data, mut bp, cb)?)
+                deltas[b] = (deltas[b - 1u64] + d) & 63i32
+            }
+            for b in 0u64..count {
+                vals[b] = (vals[b] + deltas[b]) & 63i32
+            }
+        }
+    } else if mode == 3 {
+        for b in 0u64..count { vals[b] = prim_vals[b] }
+    } else {
+        let cb = A3P_H_SF_DIR[atrc_bp_read(mut bp, data, 2)?.to_u64()]
+        let rel = mode - 1u32
+        for b in 0u64..count {
+            let ref_v = prim_vals[b]
+            if rel == 1 && b != 0 {
+                let prev_d = (vals[b - 1u64] - prim_vals[b - 1u64]) & 63i32
+                ref_v = (ref_v + prev_d) & 63i32
+            }
+            vals[b] = (ref_v + a3p_huff(data, mut bp, cb)?.to_i32()) & 63i32
+        }
+    }
+    for b in 0u64..count {
+        if vals[b] < 0 || vals[b] > 63 { fail .Malformed }
+    }
+}
+
+priv fn a3p_decode_ct_channel(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    wl: [i32],
+    prim_wl: [i32],
+    prim_ct: [u8],
+    has_prim: bool,
+    fix_idx: u64,
+    maximum: u64,
+    mut ct: [u8],
+) fails { media.core.Error } {
+    for b in 0u64..32u64 { ct[b] = 0u8 }
+    let mode = atrc_bp_read(mut bp, data, 2)?
+    if mode == 3 && !has_prim {
+        return
+    }
+    let count = if atrc_bp_read1(mut bp, data)? == 0 {
+        maximum
+    } else {
+        let p = atrc_bp_read(mut bp, data, 5)?.to_u64()
+        if p > maximum { fail .Malformed }
+        p
+    }
+    let fixed_w: u8 = if fix_idx == 0 { 2u8 } else { 3u8 }
+    let dir_cb = A3P_H_CT_DIR[fix_idx]
+    let dif_cb = A3P_H_CT_DIF[fix_idx]
+    let pair_cb = A3P_H_CT_PAIR[fix_idx]
+    let dif_mask = A3P_CT_DIF_MASK[fix_idx]
+    let pair_mask = A3P_CT_PAIR_MASK[fix_idx]
+    let prev: u32 = 0
+    for b in 0u64..count {
+        if wl[b] > 0 {
+            let v: u32 = if mode == 0 {
+                atrc_bp_read(mut bp, data, fixed_w)?
+            } else if mode == 1 {
+                a3p_huff(data, mut bp, dir_cb)?
+            } else if mode == 2 {
+                if b == 0 {
+                    prev = a3p_huff(data, mut bp, dir_cb)?
+                    prev
+                } else {
+                    let s = a3p_huff(data, mut bp, dif_cb)?
+                    prev = (prev + s) & dif_mask
+                    prev
+                }
+            } else {
+                let s = a3p_huff(data, mut bp, pair_cb)?
+                (prim_ct[b].to_u32() + s) & pair_mask
+            }
+            ct[b] = v.to_u8()
+        } else if has_prim && prim_wl[b] > 0 {
+            ct[b] = atrc_bp_read1(mut bp, data)?.to_u8()
+        }
+    }
+    let max_val: u8 = if fix_idx == 0 { 4u8 } else { 8u8 }
+    for b in 0u64..maximum {
+        if ct[b] >= max_val { fail .Malformed }
+    }
+}
+
+priv fn a3p_decode_spectrum_channel(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    wl: [i32],
+    ct: [u8],
+    ct_ctx: u64,
+    gain_mode: u64,
+    sf_count: u64,
+    map_count: u64,
+    mut qspec: [i32],
+    mut noise_lvls: [u8],
+) fails { media.core.Error } {
+    for i in 0u64..2_048u64 { qspec[i] = 0i32 }
+    for i in 0u64..16u64 { noise_lvls[i] = 15u8 }
+    for b in 0u64..sf_count {
+        let w = wl[b].to_u64()
+        if w == 0 { continue }
+        if w > 7 { fail .Malformed }
+        let start = A3P_QU_OFF[b].to_u64()
+        let end = A3P_QU_OFF[b + 1u64].to_u64()
+        let cnt = end - start
+        let ctv = ct[b].to_u64()
+        let bs_ct = if gain_mode != 0 {
+            if ctv >= 8 { fail .Malformed }
+            ctv
+        } else {
+            if ctv >= 4 { fail .Malformed }
+            A3P_SPEC_CT_REMAP[ct_ctx * 28u64 + (w - 1u64) * 4u64 + ctv].to_u64()
+        }
+        let desc_idx = ct_ctx * 56u64 + bs_ct * 7u64 + (w - 1u64)
+        if desc_idx >= 112 { fail .Malformed }
+        let meta = A3P_SPEC_META[desc_idx]
+        let group = (meta & 0xFu32).to_u64()
+        let chunk_raw = ((meta >> 4u32) & 0xFFu32).to_u64()
+        let chunk = if chunk_raw == 0 { 1u64 } else { chunk_raw }
+        let vbits = ((meta >> 12u32) & 0xFu32).to_u8()
+        let vmask = (meta >> 16u32) & 0xFFu32
+        let has_sign = ((meta >> 24u32) & 1u32) != 0
+        if group != 1 && group != 2 && group != 4 { fail .Malformed }
+        let packed_cnt = atrc_min_u64(cnt / group, 128u64)
+        let cs: u64 = 0
+        while cs < packed_cnt {
+            let ce = atrc_min_u64(cs + chunk, packed_cnt)
+            if chunk > 1 && atrc_bp_read1(mut bp, data)? == 0 {
+                cs = ce
+                continue
+            }
+            for pk in cs..ce {
+                let sym = a3p_huff(data, mut bp, desc_idx)?
+                let extra_cnt: u8 = 0
+                if has_sign && sym != 0 {
+                    for lane in 0u64..group {
+                        let sh = vbits.to_u32() * (group - lane - 1u64).to_u32()
+                        if ((sym >> sh) & vmask) != 0 { extra_cnt += 1u8 }
+                    }
+                }
+                let extra_bits: u32 = if extra_cnt == 0 { 0 } else { atrc_bp_read(mut bp, data, extra_cnt)? }
+                let smask: u32 = if extra_cnt == 0 { 0 } else { 1u32 << (extra_cnt - 1u8).to_u32() }
+                for lane in 0u64..group {
+                    let sh = vbits.to_u32() * (group - lane - 1u64).to_u32()
+                    let raw = (sym >> sh) & vmask
+                    let val: i32 = if has_sign {
+                        if raw != 0 {
+                            let neg = (extra_bits & smask) != 0
+                            smask = smask >> 1u32
+                            if neg { -raw.to_i32() } else { raw.to_i32() }
+                        } else {
+                            0i32
+                        }
+                    } else if vbits > 0 {
+                        atrc_sign_extend(raw, vbits)
+                    } else {
+                        raw.to_i32()
+                    }
+                    qspec[start + pk * group + lane] = val
+                }
+            }
+            cs = ce
+        }
+    }
+    if sf_count > 2 && map_count > 0 {
+        let max_slot = A3P_SPEC_BAND_LIM[map_count - 1u64].to_u64()
+        let n_cnt = max_slot + 1u64
+        for s in 0u64..n_cnt {
+            noise_lvls[s] = atrc_bp_read(mut bp, data, 4)?.to_u8()
+        }
+    }
+}
+
+priv fn a3p_gain_asc_bits(prev: u8) -> u8 {
+    if prev <= 14 { return 5u8 }
+    if prev <= 22 { return 4u8 }
+    if prev <= 26 { return 3u8 }
+    if prev <= 28 { return 2u8 }
+    if prev == 29 { return 1u8 }
+    0u8
+}
+
+priv fn a3p_gain_apply_asc(prev: u8, sym: u32) -> u8 {
+    if prev <= 14 { sym.to_u8() } else { (prev.to_u32() + 1u32 + sym).to_u8() }
+}
+
+@inline
+priv fn a3p_gain_is_rel(g: A3pGainRec, entry: u64) -> bool {
+    entry > 0 && g.levels[entry] > g.levels[entry - 1u64]
+}
+
+@inline
+priv fn a3p_gain_lvl_or_def(g: A3pGainRec, entry: u64) -> u8 {
+    if entry < g.entries.to_u64() { g.levels[entry] } else { 7u8 }
+}
+
+priv fn a3p_read_gain_intra_lvl(data: [u8], mut bp: AtrcBitPos, mut g: A3pGainRec) fails { media.core.Error } {
+    for e in 0u64..g.entries.to_u64() {
+        let cb = if e == 0 { A3P_H_GAIN_LVL[0] } else { A3P_H_GAIN_LVL[1] }
+        let s = a3p_huff(data, mut bp, cb)?
+        g.levels[e] = if e == 0 { s.to_u8() } else { ((g.levels[e - 1u64].to_u32() + s) & 15u32).to_u8() }
+    }
+}
+
+priv fn a3p_read_gain_asc(data: [u8], mut bp: AtrcBitPos, mut g: A3pGainRec, start_e: u64) fails { media.core.Error } {
+    for e in start_e..g.entries.to_u64() {
+        if e == 0 {
+            g.locs[0] = atrc_bp_read(mut bp, data, 5)?.to_u8()
+        } else {
+            let p = g.locs[e - 1u64]
+            let s = atrc_bp_read(mut bp, data, a3p_gain_asc_bits(p))?
+            g.locs[e] = a3p_gain_apply_asc(p, s)
+        }
+    }
+}
+
+priv fn a3p_read_gain_a_inc(data: [u8], mut bp: AtrcBitPos, mut g: A3pGainRec) fails { media.core.Error } {
+    let n = g.entries.to_u64()
+    if n == 0 { return }
+    g.locs[0] = atrc_bp_read(mut bp, data, 5)?.to_u8()
+    for e in 1u64..n {
+        let cb = if a3p_gain_is_rel(g, e) { A3P_H_GAIN_LOC[1] } else { A3P_H_GAIN_LOC[0] }
+        let v = g.locs[e - 1u64].to_u32() + a3p_huff(data, mut bp, cb)?
+        g.locs[e] = if v > 255 { 255u8 } else { v.to_u8() }
+    }
+}
+
+priv fn a3p_decode_gain_channel(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    mut recs: Vec<A3pGainRec>,
+    base_recs: [A3pGainRec],
+    secondary: bool,
+) fails { media.core.Error } {
+    for i in 0u64..16u64 { recs[i] = a3p_gain_empty() }
+    if atrc_bp_read1(mut bp, data)? == 0 {
+        return
+    }
+    let tx_cnt = atrc_bp_read(mut bp, data, 4)?.to_u64() + 1u64
+    let has_delta = atrc_bp_read1(mut bp, data)? != 0
+    let eff_cnt = if !has_delta { tx_cnt } else { atrc_bp_read(mut bp, data, 4)?.to_u64() + 1u64 }
+    if eff_cnt < tx_cnt || eff_cnt > 16 { fail .Malformed }
+
+    // Point counts.
+    let cnt_mode = atrc_bp_read(mut bp, data, 2)?
+    if cnt_mode == 0 {
+        for r in 0u64..tx_cnt { recs[r].entries = atrc_bp_read(mut bp, data, 3)?.to_u8() }
+    } else if cnt_mode == 1 {
+        for r in 0u64..tx_cnt { recs[r].entries = a3p_huff(data, mut bp, A3P_H_GAIN_CNT_A)?.to_u8() }
+    } else if !secondary && cnt_mode == 2 {
+        for r in 0u64..tx_cnt {
+            let cb = if r == 0 { A3P_H_GAIN_CNT_A } else { A3P_H_GAIN_CNT_B }
+            let s = a3p_huff(data, mut bp, cb)?
+            recs[r].entries = if r == 0 { s.to_u8() } else { ((recs[r - 1u64].entries.to_u32() + s) & 7u32).to_u8() }
+        }
+    } else if !secondary && cnt_mode == 3 {
+        let w = atrc_bp_read(mut bp, data, 2)?.to_u8()
+        let base = atrc_bp_read(mut bp, data, 3)?
+        for r in 0u64..tx_cnt { recs[r].entries = (atrc_bp_read(mut bp, data, w)? + base).to_u8() }
+    } else if cnt_mode == 2 {
+        for r in 0u64..tx_cnt {
+            let s = a3p_huff(data, mut bp, A3P_H_GAIN_CNT_B)?
+            recs[r].entries = ((base_recs[r].entries.to_u32() + s) & 7u32).to_u8()
+        }
+    } else {
+        for r in 0u64..tx_cnt { recs[r].entries = base_recs[r].entries }
+    }
+    for r in 0u64..tx_cnt {
+        if recs[r].entries > 7 { fail .Malformed }
+    }
+
+    // Levels.
+    let lvl_mode = atrc_bp_read(mut bp, data, 2)?
+    if lvl_mode == 0 {
+        for r in 0u64..tx_cnt {
+            for e in 0u64..recs[r].entries.to_u64() { recs[r].levels[e] = atrc_bp_read(mut bp, data, 4)?.to_u8() }
+        }
+    } else if !secondary && lvl_mode == 1 {
+        for r in 0u64..tx_cnt { a3p_read_gain_intra_lvl(data, mut bp, mut recs[r])? }
+    } else if !secondary && lvl_mode == 2 {
+        if tx_cnt > 0 { a3p_read_gain_intra_lvl(data, mut bp, mut recs[0])? }
+        for r in 1u64..tx_cnt {
+            let prev = a3p_gain_clone(recs[r - 1u64])
+            for e in 0u64..recs[r].entries.to_u64() {
+                let s = a3p_huff(data, mut bp, A3P_H_GAIN_LVL[2])?
+                recs[r].levels[e] = ((a3p_gain_lvl_or_def(prev, e).to_u32() + s) & 15u32).to_u8()
+            }
+        }
+    } else if !secondary && lvl_mode == 3 {
+        let w = atrc_bp_read(mut bp, data, 2)?.to_u8()
+        let base = atrc_bp_read(mut bp, data, 4)?
+        for r in 0u64..tx_cnt {
+            for e in 0u64..recs[r].entries.to_u64() { recs[r].levels[e] = (atrc_bp_read(mut bp, data, w)? + base).to_u8() }
+        }
+    } else if lvl_mode == 1 {
+        for r in 0u64..tx_cnt {
+            for e in 0u64..recs[r].entries.to_u64() {
+                let s = a3p_huff(data, mut bp, A3P_H_GAIN_LVL[3])?
+                recs[r].levels[e] = ((a3p_gain_lvl_or_def(base_recs[r], e).to_u32() + s) & 15u32).to_u8()
+            }
+        }
+    } else if lvl_mode == 2 {
+        for r in 0u64..tx_cnt {
+            if recs[r].entries == 0 { continue }
+            if atrc_bp_read1(mut bp, data)? != 0 {
+                a3p_read_gain_intra_lvl(data, mut bp, mut recs[r])?
+            } else {
+                for e in 0u64..recs[r].entries.to_u64() { recs[r].levels[e] = a3p_gain_lvl_or_def(base_recs[r], e) }
+            }
+        }
+    } else {
+        for r in 0u64..tx_cnt {
+            for e in 0u64..recs[r].entries.to_u64() { recs[r].levels[e] = a3p_gain_lvl_or_def(base_recs[r], e) }
+        }
+    }
+
+    // Locations.
+    let loc_mode = atrc_bp_read(mut bp, data, 2)?
+    if loc_mode == 0 {
+        for r in 0u64..tx_cnt { a3p_read_gain_asc(data, mut bp, mut recs[r], 0)? }
+    } else if !secondary && loc_mode == 1 {
+        for r in 0u64..tx_cnt { a3p_read_gain_a_inc(data, mut bp, mut recs[r])? }
+    } else if !secondary && loc_mode == 2 {
+        if tx_cnt > 0 { a3p_read_gain_asc(data, mut bp, mut recs[0], 0)? }
+        for r in 1u64..tx_cnt {
+            let prev = a3p_gain_clone(recs[r - 1u64])
+            for e in 0u64..recs[r].entries.to_u64() {
+                let is_rel = a3p_gain_is_rel(recs[r], e)
+                if e == 0 {
+                    let s = a3p_huff(data, mut bp, A3P_H_GAIN_LOC[2])?
+                    recs[r].locs[0] = if prev.entries > 0 {
+                        ((prev.locs[0].to_u32() + s) & 31u32).to_u8()
+                    } else {
+                        s.to_u8()
+                    }
+                } else if e >= prev.entries.to_u64() {
+                    let cb = if is_rel { A3P_H_GAIN_LOC[1] } else { A3P_H_GAIN_LOC[0] }
+                    let v = recs[r].locs[e - 1u64].to_u32() + a3p_huff(data, mut bp, cb)?
+                    recs[r].locs[e] = if v > 255 { 255u8 } else { v.to_u8() }
+                } else {
+                    let cb = if is_rel { A3P_H_GAIN_LOC[3] } else { A3P_H_GAIN_LOC[2] }
+                    let s = a3p_huff(data, mut bp, cb)?
+                    recs[r].locs[e] = ((prev.locs[e].to_u32() + s) & 31u32).to_u8()
+                }
+            }
+        }
+    } else if !secondary && loc_mode == 3 {
+        let w = atrc_bp_read(mut bp, data, 2)?.to_u8() + 1u8
+        let base = atrc_bp_read(mut bp, data, 5)?
+        for r in 0u64..tx_cnt {
+            for e in 0u64..recs[r].entries.to_u64() {
+                let v = atrc_bp_read(mut bp, data, w)? + base + e.to_u32()
+                recs[r].locs[e] = if v > 255 { 255u8 } else { v.to_u8() }
+            }
+        }
+    } else if loc_mode == 1 {
+        for r in 0u64..tx_cnt {
+            let pr = a3p_gain_clone(base_recs[r])
+            for e in 0u64..recs[r].entries.to_u64() {
+                let is_rel = a3p_gain_is_rel(recs[r], e)
+                if e == 0 {
+                    let s = a3p_huff(data, mut bp, A3P_H_GAIN_LOC[4])?
+                    recs[r].locs[0] = if pr.entries > 0 { ((pr.locs[0].to_u32() + s) & 31u32).to_u8() } else { s.to_u8() }
+                } else if is_rel && e < pr.entries.to_u64() {
+                    if atrc_bp_read1(mut bp, data)? == 0 {
+                        recs[r].locs[e] = pr.locs[e]
+                    } else {
+                        let p = recs[r].locs[e - 1u64]
+                        recs[r].locs[e] = a3p_gain_apply_asc(p, atrc_bp_read(mut bp, data, a3p_gain_asc_bits(p))?)
+                    }
+                } else if e < pr.entries.to_u64() {
+                    let s = a3p_huff(data, mut bp, A3P_H_GAIN_LOC[4])?
+                    recs[r].locs[e] = ((pr.locs[e].to_u32() + s) & 31u32).to_u8()
+                } else {
+                    let cb = if is_rel { A3P_H_GAIN_LOC[1] } else { A3P_H_GAIN_LOC[0] }
+                    let v = recs[r].locs[e - 1u64].to_u32() + a3p_huff(data, mut bp, cb)?
+                    recs[r].locs[e] = if v > 255 { 255u8 } else { v.to_u8() }
+                }
+            }
+        }
+    } else if loc_mode == 2 {
+        for r in 0u64..tx_cnt {
+            if recs[r].entries == 0 { continue }
+            let recode = if recs[r].entries > base_recs[r].entries {
+                true
+            } else {
+                atrc_bp_read1(mut bp, data)? != 0
+            }
+            if recode {
+                a3p_read_gain_a_inc(data, mut bp, mut recs[r])?
+            } else {
+                for e in 0u64..recs[r].entries.to_u64() { recs[r].locs[e] = base_recs[r].locs[e] }
+            }
+        }
+    } else {
+        for r in 0u64..tx_cnt {
+            let copied = atrc_min_u64(recs[r].entries.to_u64(), base_recs[r].entries.to_u64())
+            for e in 0u64..copied { recs[r].locs[e] = base_recs[r].locs[e] }
+            a3p_read_gain_asc(data, mut bp, mut recs[r], copied)?
+        }
+    }
+
+    // Validate strictly ascending locations and bounded levels.
+    for r in 0u64..tx_cnt {
+        let prev_loc: i32 = -1i32
+        for e in 0u64..recs[r].entries.to_u64() {
+            if recs[r].levels[e] > 15 { fail .Malformed }
+            let lc = recs[r].locs[e].to_i32()
+            if lc > 31 || lc <= prev_loc { fail .Malformed }
+            prev_loc = lc
+        }
+    }
+    if has_delta {
+        let src = a3p_gain_clone(recs[tx_cnt - 1u64])
+        for r in tx_cnt..eff_cnt { recs[r] = a3p_gain_clone(src) }
+    }
+}
+
+priv fn a3p_bounded_w10(val: u32) -> u8 {
+    let bits: u8 = 1
+    while bits < 10 && val >= (1u32 << bits.to_u32()) { bits += 1u8 }
+    bits
+}
+
+priv fn a3p_upward_tone_bits(prev: u32) -> u8 {
+    if prev >= 0x3FEu32 { 1u8 } else { a3p_bounded_w10(0x3FFu32 - prev) }
+}
+
+priv fn a3p_mapped_tone_idx(item: u64, base_cnt: u64, freq: u16, base_steps: [u16]) -> i32 {
+    let nearest: i32 = -1
+    let best_diff: i32 = 1_000_000
+    for bi in 0u64..base_cnt {
+        let d = freq.to_i32() - base_steps[bi].to_i32()
+        let ad = if d < 0 { -d } else { d }
+        if ad < best_diff {
+            best_diff = ad
+            nearest = bi.to_i32()
+        }
+    }
+    if nearest >= 0 && best_diff <= 7 { return nearest }
+    if nearest >= 0 && item < base_cnt { return item.to_i32() }
+    -1
+}
+
+priv fn a3p_decode_tone_section(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    is_stereo: bool,
+    mut slot0: A3pToneSlot,
+    mut slot1: A3pToneSlot,
+) fails { media.core.Error } {
+    slot0 = a3p_tone_slot_new()
+    slot0.active = false
+    slot1 = a3p_tone_slot_new()
+    slot1.active = false
+    let enabled = atrc_bp_read1(mut bp, data)?.to_u8()
+    slot0.enabled = enabled
+    if enabled == 0 { return }
+    slot0.active = true
+    if is_stereo { slot1.active = true }
+    let coding_mode = atrc_bp_read1(mut bp, data)?.to_u8()
+    slot0.coding_mode = coding_mode
+    let count = a3p_huff(data, mut bp, A3P_H_TONE_BAND_CNT)?.to_u64() + 1u64
+    if count > 16 { fail .Malformed }
+    slot0.band_count = count.to_u8()
+    if is_stereo {
+        a3p_read_presence(data, mut bp, count, mut slot0.joint)?
+        a3p_read_presence(data, mut bp, count, mut slot0.swap)?
+        a3p_read_presence(data, mut bp, count, mut slot0.polarity)?
+    }
+    let ch_cnt: u64 = if is_stereo { 2 } else { 1 }
+    let combined: u64 = 0
+    for ord in 0u64..ch_cnt {
+        let present: [u8; 16] = [0u8; 16]
+        for b in 0u64..count {
+            present[b] = if ord == 0 || slot0.joint[b] == 0 { 1u8 } else { 0u8 }
+        }
+        // Locations (gates).
+        let loc_mode = if ord == 0 { 0u32 } else { atrc_bp_read1(mut bp, data)? }
+        for b in 0u64..count {
+            if present[b] == 0 { continue }
+            if loc_mode == 0 {
+                let sv = atrc_bp_read1(mut bp, data)?.to_u8()
+                let si = if sv == 0 { 0u8 } else { atrc_bp_read(mut bp, data, 5)?.to_u8() }
+                let ev = atrc_bp_read1(mut bp, data)?.to_u8()
+                let ei = if ev == 0 { 0u8 } else { atrc_bp_read(mut bp, data, 5)?.to_u8() }
+                if ord == 0 {
+                    slot0.recs[b].gate_start_valid = sv; slot0.recs[b].gate_start_idx = si
+                    slot0.recs[b].gate_end_valid = ev; slot0.recs[b].gate_end_idx = ei
+                } else {
+                    slot1.recs[b].gate_start_valid = sv; slot1.recs[b].gate_start_idx = si
+                    slot1.recs[b].gate_end_valid = ev; slot1.recs[b].gate_end_idx = ei
+                }
+            } else {
+                slot1.recs[b].gate_start_valid = slot0.recs[b].gate_start_valid
+                slot1.recs[b].gate_start_idx = slot0.recs[b].gate_start_idx
+                slot1.recs[b].gate_end_valid = slot0.recs[b].gate_end_valid
+                slot1.recs[b].gate_end_idx = slot0.recs[b].gate_end_idx
+            }
+        }
+        // Entry counts.
+        let cnt_mode = atrc_bp_read(mut bp, data, (1u64 + ord).to_u8())?
+        for b in 0u64..count {
+            if present[b] == 0 { continue }
+            let ec: u8 = if cnt_mode == 0 {
+                atrc_bp_read(mut bp, data, 4)?.to_u8()
+            } else if cnt_mode == 1 {
+                a3p_huff(data, mut bp, A3P_H_GAIN_CNT_A)?.to_u8()
+            } else if cnt_mode == 2 {
+                let d = atrc_sign_extend(a3p_huff(data, mut bp, A3P_H_TONE_CNT_B)?, 3)
+                ((slot0.recs[b].entry_count.to_i32() + d) & 15i32).to_u8()
+            } else {
+                slot0.recs[b].entry_count
+            }
+            if ord == 0 { slot0.recs[b].entry_count = ec } else { slot1.recs[b].entry_count = ec }
+            combined += ec.to_u64()
+        }
+        if combined > 48 { fail .Malformed }
+        // Frequencies.
+        let freq_mode = if ord == 0 { 0u32 } else { atrc_bp_read1(mut bp, data)? }
+        for b in 0u64..count {
+            if present[b] == 0 { continue }
+            let ec = if ord == 0 { slot0.recs[b].entry_count.to_u64() } else { slot1.recs[b].entry_count.to_u64() }
+            if freq_mode == 0 {
+                let rev = ec > 1 && atrc_bp_read1(mut bp, data)? != 0
+                if ec == 0 { continue }
+                let steps: [u16; 16] = [0u16; 16]
+                if !rev {
+                    steps[0] = atrc_bp_read(mut bp, data, 10)?.to_u16()
+                    for it in 1u64..ec {
+                        let pv = steps[it - 1u64].to_u32()
+                        let wb = a3p_upward_tone_bits(pv)
+                        let add = (0x400u32 - (1u32 << wb.to_u32())) & 0x3FFu32
+                        let v = atrc_bp_read(mut bp, data, wb)? + add
+                        if v > 0x3FFu32 { fail .Malformed }
+                        steps[it] = v.to_u16()
+                    }
+                } else {
+                    steps[ec - 1u64] = atrc_bp_read(mut bp, data, 10)?.to_u16()
+                    let it = ec - 1u64
+                    while it > 0 {
+                        it -= 1u64
+                        let nv = steps[it + 1u64].to_u32()
+                        let wb = if nv <= 1 { 1u8 } else { a3p_bounded_w10(nv) }
+                        steps[it] = atrc_bp_read(mut bp, data, wb)?.to_u16()
+                    }
+                }
+                if ord == 0 { slot0.recs[b].steps = steps } else { slot1.recs[b].steps = steps }
+            } else {
+                let bc = slot0.recs[b].entry_count.to_u64()
+                for it in 0u64..ec {
+                    let d = atrc_sign_extend(a3p_huff(data, mut bp, A3P_H_TONE_FREQ_A)?, 8)
+                    let rf: i32 = if it < bc {
+                        slot0.recs[b].steps[it].to_i32()
+                    } else if bc == 0 {
+                        0i32
+                    } else {
+                        slot0.recs[b].steps[bc - 1u64].to_i32()
+                    }
+                    slot1.recs[b].steps[it] = ((rf + d) & 0x3FFi32).to_u16()
+                }
+            }
+        }
+        // Build secondary-to-primary tone item map.
+        let item_map: [i32; 48] = [-1i32; 48]
+        if ord == 1 {
+            let mi: u64 = 0
+            for b in 0u64..count {
+                if present[b] == 0 { continue }
+                let ec = slot1.recs[b].entry_count.to_u64()
+                let bc = slot0.recs[b].entry_count.to_u64()
+                for it in 0u64..ec {
+                    if mi + it < 48 {
+                        item_map[mi + it] = a3p_mapped_tone_idx(it, bc, slot1.recs[b].steps[it], slot0.recs[b].steps)
+                    }
+                }
+                mi += ec
+            }
+        }
+        // Scale factors.
+        let sf_mode = atrc_bp_read(mut bp, data, (1u64 + ord).to_u8())?
+        let shared = coding_mode == 0
+        let mi: u64 = 0
+        for b in 0u64..count {
+            if present[b] == 0 { continue }
+            let ec = if ord == 0 { slot0.recs[b].entry_count.to_u64() } else { slot1.recs[b].entry_count.to_u64() }
+            let bc = slot0.recs[b].entry_count.to_u64()
+            let iters = if shared && ec > 0 { 1u64 } else { ec }
+            for it in 0u64..iters {
+                let v: u32 = if sf_mode == 0 {
+                    atrc_bp_read(mut bp, data, 6)?
+                } else if sf_mode == 1 {
+                    let cb = if shared { A3P_H_TONE_SF_AA } else { A3P_H_TONE_SF_AB }
+                    a3p_huff(data, mut bp, cb)? + (if shared { 0x18u32 } else { 0x14u32 })
+                } else {
+                    let mapped: i32 = if shared { 0 } else if mi + it < 48 { item_map[mi + it] } else { -1 }
+                    let rf: i32 = if shared {
+                        if bc > 0 { slot0.recs[b].sf_idx[0].to_i32() } else { 0x2Ci32 }
+                    } else if mapped < 0 {
+                        if sf_mode == 2 { 0x22i32 } else { 0x20i32 }
+                    } else if mapped.to_u64() < bc {
+                        slot0.recs[b].sf_idx[mapped.to_u64()].to_i32()
+                    } else {
+                        0i32
+                    }
+                    if sf_mode == 2 {
+                        let d = atrc_sign_extend(a3p_huff(data, mut bp, A3P_H_TONE_SF_B)?, 5)
+                        ((rf + d) & 63i32).to_u32()
+                    } else {
+                        rf.to_u32()
+                    }
+                }
+                if v >= 64 { fail .Malformed }
+                if shared {
+                    for k in 0u64..ec {
+                        if ord == 0 { slot0.recs[b].sf_idx[k] = v.to_u8() } else { slot1.recs[b].sf_idx[k] = v.to_u8() }
+                    }
+                } else if ord == 0 {
+                    slot0.recs[b].sf_idx[it] = v.to_u8()
+                } else {
+                    slot1.recs[b].sf_idx[it] = v.to_u8()
+                }
+            }
+            mi += ec
+        }
+        // Amplitudes (only when coding_mode == 0).
+        if shared {
+            let amp_mode = atrc_bp_read(mut bp, data, (1u64 + ord).to_u8())?
+            let ma: u64 = 0
+            for b in 0u64..count {
+                if present[b] == 0 { continue }
+                let ec = if ord == 0 { slot0.recs[b].entry_count.to_u64() } else { slot1.recs[b].entry_count.to_u64() }
+                let bc = slot0.recs[b].entry_count.to_u64()
+                for it in 0u64..ec {
+                    let v: u32 = if amp_mode == 0 {
+                        atrc_bp_read(mut bp, data, 4)?
+                    } else if amp_mode == 1 {
+                        let cb = if ec == 1 { A3P_H_TONE_AMP_AA } else { A3P_H_TONE_AMP_AB }
+                        a3p_huff(data, mut bp, cb)?
+                    } else {
+                        let mapped = if ma + it < 48 { item_map[ma + it] } else { -1 }
+                        let rf: i32 = if mapped >= 0 && mapped.to_u64() < bc {
+                            slot0.recs[b].amp_idx[mapped.to_u64()].to_i32()
+                        } else if amp_mode == 2 {
+                            0x0Ci32
+                        } else {
+                            0x0Ei32
+                        }
+                        if amp_mode == 2 {
+                            let d = atrc_sign_extend(a3p_huff(data, mut bp, A3P_H_TONE_AMP_C)?, 3)
+                            ((rf + d) & 15i32).to_u32()
+                        } else {
+                            rf.to_u32()
+                        }
+                    }
+                    if v >= 16 { fail .Malformed }
+                    if ord == 0 { slot0.recs[b].amp_idx[it] = v.to_u8() } else { slot1.recs[b].amp_idx[it] = v.to_u8() }
+                }
+                ma += ec
+            }
+        }
+        // Phases (5 bits each).
+        for b in 0u64..count {
+            if present[b] == 0 { continue }
+            let ec = if ord == 0 { slot0.recs[b].entry_count.to_u64() } else { slot1.recs[b].entry_count.to_u64() }
+            for it in 0u64..ec {
+                let ph = atrc_bp_read(mut bp, data, 5)?.to_u8()
+                if ord == 0 { slot0.recs[b].phase[it] = ph } else { slot1.recs[b].phase[it] = ph }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DSP reconstruction helpers (gain envelope, power comp, tone synth, PQMF)
+// ---------------------------------------------------------------------------
+
+priv fn a3p_gain_pow_inv(gain: i32) -> f64 {
+    if gain == 0 { return 1.0 }
+    if gain > 0 { 1.0 / (1u32 << (gain & 31i32).to_u32()).to_f64() }
+    else { (1u32 << ((-gain) & 31i32).to_u32()).to_f64() }
+}
+
+priv fn a3p_apply_inv_gain(prev: A3pGainRec, curr: A3pGainRec, mut samples: [f64]) fails { media.core.Error } {
+    if prev.entries == 0 && curr.entries == 0 { return }
+    let steps: [i32; 64] = [0i32; 64]
+    // Apply current (bias 32), then add previous (bias 0).
+    let cur_p: u64 = 0
+    for e in 0u64..curr.entries.to_u64() {
+        let lv = curr.levels[e]
+        if lv > 15 { fail .Malformed }
+        let g = -6i32 + lv.to_i32()
+        let end = curr.locs[e].to_u64() + 32u64
+        while cur_p <= end && cur_p < 64 {
+            steps[cur_p] = g
+            cur_p += 1u64
+        }
+    }
+    let cur_q: u64 = 0
+    for e in 0u64..prev.entries.to_u64() {
+        let lv = prev.levels[e]
+        if lv > 15 { fail .Malformed }
+        let g = -6i32 + lv.to_i32()
+        let end = prev.locs[e].to_u64()
+        while cur_q <= end && cur_q < 64 {
+            steps[cur_q] += g
+            cur_q += 1u64
+        }
+    }
+    let env: [f64; 256] = [1.0; 256]
+    let prev_g: i32 = 0
+    let out_pos: u64 = 255
+    let first_chg: u64 = 256
+    let step: u64 = 64
+    while step > 0 {
+        step -= 1u64
+        let g = steps[step]
+        if g != prev_g && first_chg == 256 { first_chg = out_pos }
+        if g == prev_g {
+            let v = a3p_gain_pow_inv(g)
+            env[out_pos - 3u64] = v
+            env[out_pos - 2u64] = v
+            env[out_pos - 1u64] = v
+            env[out_pos] = v
+        } else {
+            let d = g - prev_g
+            let ad = if d < 0 { -d } else { d }
+            let ti = (ad - 1i32).to_u64() * 3u64
+            if ti + 2u64 >= A3P_GAIN_SCALE_VALS.len() { fail .Malformed }
+            let cur_b = a3p_gain_pow_inv(g)
+            if d < 0 {
+                env[out_pos - 3u64] = cur_b
+                env[out_pos - 2u64] = cur_b * A3P_GAIN_SCALE_VALS[ti + 2u64]
+                env[out_pos - 1u64] = cur_b * A3P_GAIN_SCALE_VALS[ti + 1u64]
+                env[out_pos] = cur_b * A3P_GAIN_SCALE_VALS[ti]
+            } else {
+                let pb = a3p_gain_pow_inv(prev_g)
+                env[out_pos - 3u64] = cur_b
+                env[out_pos - 2u64] = pb * A3P_GAIN_SCALE_VALS[ti]
+                env[out_pos - 1u64] = pb * A3P_GAIN_SCALE_VALS[ti + 1u64]
+                env[out_pos] = pb * A3P_GAIN_SCALE_VALS[ti + 2u64]
+            }
+        }
+        prev_g = g
+        if step > 0 { out_pos -= 4u64 }
+    }
+    let last = if first_chg > 127 { first_chg } else { 127u64 }
+    let end = atrc_min_u64(last, 255u64)
+    for i in 0u64..=end { samples[i] *= env[i] }
+}
+
+priv fn a3p_best_gain_shift(curr: A3pGainRec, prev: A3pGainRec) -> i32 {
+    let init_lv: i32 = if curr.entries > 0 { curr.levels[0].to_i32() } else { 6i32 }
+    let base = 6i32 - init_lv
+    let best: i32 = 0
+    for i in 0u64..prev.entries.to_u64() {
+        let v = 6i32 - prev.levels[i].to_i32() + base
+        if v > best { best = v }
+    }
+    for i in 0u64..curr.entries.to_u64() {
+        let v = 6i32 - curr.levels[i].to_i32()
+        if v > best { best = v }
+    }
+    best
+}
+
+priv fn a3p_synth_tone_rec(
+    tone_sine: [f64],
+    rec: A3pToneRec,
+    offset: i32,
+    amp_mode: u8,
+    pol_flip: u8,
+    pol_mode: u64,
+    mut out: [f64],
+) {
+    for i in 0u64..128u64 { out[i] = 0.0 }
+    let base_off = offset - 128i32
+    for e in 0u64..rec.entry_count.to_u64() {
+        let sc = A3P_TONE_SF_VALS[rec.sf_idx[e].to_u64()]
+        let amp = if amp_mode == 0 { A3P_TONE_AMP_MULT[rec.amp_idx[e].to_u64()] * sc } else { sc }
+        let step = rec.steps[e].to_i32()
+        let phase = (((rec.phase[e].to_i32() & 31i32) << 6i32) + base_off * step) & 2_047i32
+        for i in 0u64..128u64 {
+            out[i] += amp * tone_sine[phase.to_u64()]
+            phase = (phase + step) & 2_047i32
+        }
+    }
+    if pol_flip != 0 && pol_mode == 1 {
+        for i in 0u64..128u64 { out[i] = -out[i] }
+    }
+    let win: [f64; 256] = [1.0; 256]
+    if rec.has_left_fade != 0 {
+        let li = rec.left_idx.to_u64()
+        if li <= 252 {
+            for i in 0u64..=li { win[i] = 0.0 }
+            win[li + 1u64] = A3P_WIN_EDGE_1
+            win[li + 2u64] = A3P_WIN_EDGE_2
+            win[li + 3u64] = A3P_WIN_EDGE_3
+        }
+    }
+    if rec.has_right_fade != 0 {
+        let ri = rec.right_idx.to_u64()
+        if ri >= 4 && ri <= 256 {
+            win[ri - 4u64] = A3P_WIN_EDGE_3
+            win[ri - 3u64] = A3P_WIN_EDGE_2
+            win[ri - 2u64] = A3P_WIN_EDGE_1
+            win[ri - 1u64] = 0.0
+            for i in ri..256u64 { win[i] = 0.0 }
+        }
+    }
+    let off_u = offset.to_u64()
+    for i in 0u64..128u64 { out[i] *= win[off_u + i] }
+}
+
+priv fn a3p_add_tones(
+    dec: Atrac3pDecoder,
+    prev_slot: A3pToneSlot,
+    mut curr_slot: A3pToneSlot,
+    prev_hdr: A3pToneSlot,
+    curr_hdr: A3pToneSlot,
+    ord: u64,
+    mut subbands: [f64],
+) {
+    let prev_en = prev_slot.active && prev_hdr.enabled != 0
+    let curr_en = curr_slot.active && curr_hdr.enabled != 0
+    if !prev_en && !curr_en { return }
+    let prev_buf: [f64; 128] = [0.0; 128]
+    let curr_buf: [f64; 128] = [0.0; 128]
+    for b in 0u64..16u64 {
+        let pr = a3p_tone_clone(prev_slot.recs[b])
+        let cr = a3p_tone_clone(curr_slot.recs[b])
+        if cr.gate_start_valid == 0 || (cr.gate_end_valid != 0 && cr.gate_end_idx <= cr.gate_start_idx) {
+            if pr.gate_start_valid == 0 {
+                cr.left_idx = 0u16
+                cr.has_left_fade = 0u8
+            } else {
+                cr.left_idx = pr.gate_start_idx.to_u16() << 2u16
+                cr.has_left_fade = 1u8
+            }
+        } else {
+            cr.has_left_fade = 1u8
+            cr.left_idx = cr.gate_start_idx.to_u16() * 4u16 + 128u16
+        }
+        if pr.gate_end_valid == 0 || (pr.gate_end_idx.to_u16() * 4u16) < cr.left_idx {
+            if cr.gate_end_valid == 0 {
+                cr.right_idx = 256u16
+                cr.has_right_fade = 0u8
+            } else {
+                cr.has_right_fade = 1u8
+                cr.right_idx = cr.gate_end_idx.to_u16() * 4u16 + 128u16
+            }
+        } else {
+            cr.right_idx = pr.gate_end_idx.to_u16() * 4u16
+            cr.has_right_fade = 1u8
+        }
+        cr.right_idx = if cr.right_idx + 4u16 < 257u16 { cr.right_idx + 4u16 } else { 256u16 }
+        curr_slot.recs[b].left_idx = cr.left_idx
+        curr_slot.recs[b].right_idx = cr.right_idx
+        curr_slot.recs[b].has_left_fade = cr.has_left_fade
+        curr_slot.recs[b].has_right_fade = cr.has_right_fade
+        if pr.entry_count == 0 && cr.entry_count == 0 { continue }
+        a3p_synth_tone_rec(dec.tone_sine.view_of(), pr, 128, prev_hdr.coding_mode, prev_hdr.polarity[b], ord, mut prev_buf)
+        a3p_synth_tone_rec(dec.tone_sine.view_of(), cr, 0, curr_hdr.coding_mode, curr_hdr.polarity[b], ord, mut curr_buf)
+        let sep = pr.entry_count == 0 || cr.entry_count == 0 || (pr.right_idx.to_i32() - 32i32) < cr.left_idx.to_i32()
+        let app_p = !sep || (pr.entry_count > 0 && pr.has_right_fade == 0)
+        let app_c = !sep || (cr.entry_count > 0 && cr.has_left_fade == 0)
+        if app_p {
+            for i in 0u64..128u64 { prev_buf[i] *= dec.tone_xfade[128u64 + i] }
+        }
+        if app_c {
+            for i in 0u64..128u64 { curr_buf[i] *= dec.tone_xfade[i] }
+        }
+        let off = b * 128u64
+        for i in 0u64..128u64 { subbands[off + i] += prev_buf[i] + curr_buf[i] }
+    }
+}
+
+priv fn a3p_synth_qmf(
+    dec: Atrac3pDecoder,
+    subbands: [f64],
+    mut delay: [f64],
+    delay_row: u64,
+    mut out: [f64],
+) -> u64 {
+    let row = delay_row
+    let qm = dec.qmf_mod.view_of()
+    let qf = dec.qmf_filt.view_of()
+    let bands: [f64; 16] = [0.0; 16]
+    for s in 0u64..128u64 {
+        for b in 0u64..16u64 { bands[b] = subbands[b * 128u64 + s] }
+        let doff = row * 16u64
+        for c in 0u64..16u64 {
+            let coff = c * 16u64
+            let sum = 0.0
+            for b in 0u64..16u64 { sum += qm[coff + b] * bands[b] }
+            delay[doff + c] = sum
+        }
+        let ooff = s * 16u64
+        for k in 0u64..8u64 {
+            let foff = k * 24u64
+            let moff = (15u64 - k) * 24u64
+            let s0 = 0.0
+            let s1 = 0.0
+            let t: u64 = 0
+            while t < 24u64 {
+                let r0_raw = row + t
+                let r0 = if r0_raw < 24u64 { r0_raw } else { r0_raw - 24u64 }
+                let r1_raw = r0_raw + 1u64
+                let r1 = if r1_raw < 24u64 { r1_raw } else { r1_raw - 24u64 }
+                let v0 = delay[r0 * 16u64 + k]
+                let v1 = delay[r1 * 16u64 + 8u64 + k]
+                s0 += v0 * qf[foff + t] + v1 * qf[foff + t + 1u64]
+                s1 += v0 * qf[moff + t] + v1 * qf[moff + t + 1u64]
+                t += 2u64
+            }
+            out[ooff + k] = s0
+            out[ooff + 15u64 - k] = s1
+        }
+        row = if row == 0 { 23u64 } else { row - 1u64 }
+    }
+    row
+}
+
+priv struct A3pCuData {
+    priv ch_cnt: u64
+    priv qu_count: u64
+    priv sf_count: u64
+    priv map_count: u64
+    priv coded_sb: u64
+    priv mute: bool
+    priv swap_flags: [u8; 16]
+    priv neg_flags: [u8; 16]
+    priv noise_present: u8
+    priv noise_lvl_idx: u8
+    priv noise_tbl_idx: u64
+    priv wl: Vec<[i32; 32]>
+    priv sf: Vec<[i32; 32]>
+    priv ct: Vec<[u8; 32]>
+    priv qspec: Vec<Vec<i32>>
+    priv spec_noise: Vec<[u8; 16]>
+    priv win_flags: Vec<[u8; 16]>
+    priv gain: Vec<Vec<A3pGainRec>>
+    priv tone: Vec<A3pToneSlot>
+}
+
+priv fn a3p_unpack_cu(data: [u8], mut bp: AtrcBitPos, ch_cnt: u64) -> A3pCuData fails { media.core.Error } {
+    let qu_count = atrc_bp_read(mut bp, data, 5)?.to_u64() + 1u64
+    let mute = atrc_bp_read1(mut bp, data)? != 0
+    if qu_count >= 29 && qu_count <= 31 { fail .Malformed }
+
+    let wl0: [i32; 32] = [0i32; 32]
+    let wl1: [i32; 32] = [0i32; 32]
+    let zero_i32: [i32; 32] = [0i32; 32]
+    a3p_decode_wl_channel(data, mut bp, mut wl0, zero_i32, 0, qu_count)?
+    if ch_cnt == 2 {
+        a3p_decode_wl_channel(data, mut bp, mut wl1, wl0, 1, qu_count)?
+    }
+
+    let sf_count: u64 = 0
+    let b = qu_count
+    while b > 0 {
+        b -= 1u64
+        if wl0[b] != 0 || (ch_cnt == 2 && wl1[b] != 0) {
+            sf_count = b + 1u64
+            break
+        }
+    }
+    let map_count = A3P_BAND_BY_QU[sf_count].to_u64() + 1u64
+    let coded_sb = A3P_BAND_BY_QU[qu_count].to_u64() + 1u64
+
+    let sf0: [i32; 32] = [0i32; 32]
+    let sf1: [i32; 32] = [0i32; 32]
+    let ct0: [u8; 32] = [0u8; 32]
+    let ct1: [u8; 32] = [0u8; 32]
+    let zero_u8: [u8; 32] = [0u8; 32]
+    let ctx0: u64 = 0
+    let ctx1: u64 = 0
+    let gain_mode: u64 = 0
+    if sf_count > 0 {
+        a3p_decode_sf_channel(data, mut bp, mut sf0, zero_i32, 0, sf_count)?
+        if ch_cnt == 2 {
+            a3p_decode_sf_channel(data, mut bp, mut sf1, sf0, 1, sf_count)?
+        }
+        gain_mode = atrc_bp_read1(mut bp, data)?.to_u64()
+        ctx0 = atrc_bp_read1(mut bp, data)?.to_u64()
+        a3p_decode_ct_channel(data, mut bp, wl0, zero_i32, zero_u8, false, gain_mode, sf_count, mut ct0)?
+        if ch_cnt == 2 {
+            ctx1 = atrc_bp_read1(mut bp, data)?.to_u64()
+            a3p_decode_ct_channel(data, mut bp, wl1, wl0, ct0, true, gain_mode, sf_count, mut ct1)?
+        }
+    }
+
+    let qspec0 = Vec.filled<i32>(2_048, 0i32)
+    let sn0: [u8; 16] = [15u8; 16]
+    let qs0_m = qspec0.view_of_mut()
+    a3p_decode_spectrum_channel(data, mut bp, wl0, ct0, ctx0, gain_mode, sf_count, map_count, mut qs0_m, mut sn0)?
+    let qspec = Vec.with_capacity<Vec<i32>>(ch_cnt)
+    qspec.push(move qspec0)
+    let sn1: [u8; 16] = [15u8; 16]
+    if ch_cnt == 2 {
+        let qspec1 = Vec.filled<i32>(2_048, 0i32)
+        let qs1_m = qspec1.view_of_mut()
+        a3p_decode_spectrum_channel(data, mut bp, wl1, ct1, ctx1, gain_mode, sf_count, map_count, mut qs1_m, mut sn1)?
+        qspec.push(move qspec1)
+    }
+
+    let swap_flags: [u8; 16] = [0u8; 16]
+    let neg_flags: [u8; 16] = [0u8; 16]
+    if ch_cnt == 2 {
+        a3p_read_presence(data, mut bp, map_count, mut swap_flags)?
+        a3p_read_presence(data, mut bp, map_count, mut neg_flags)?
+    }
+
+    let wf0: [u8; 16] = [0u8; 16]
+    let wf1: [u8; 16] = [0u8; 16]
+    a3p_read_presence(data, mut bp, coded_sb, mut wf0)?
+    if ch_cnt == 2 {
+        a3p_read_presence(data, mut bp, coded_sb, mut wf1)?
+    }
+
+    let g0 = Vec.with_capacity<A3pGainRec>(16)
+    let empty_g = Vec.with_capacity<A3pGainRec>(16)
+    for _ in 0u64..16u64 { g0.push(a3p_gain_empty()); empty_g.push(a3p_gain_empty()) }
+    a3p_decode_gain_channel(data, mut bp, mut g0, empty_g.view_of(), false)?
+    let g1 = Vec.with_capacity<A3pGainRec>(16)
+    if ch_cnt == 2 {
+        for _ in 0u64..16u64 { g1.push(a3p_gain_empty()) }
+        a3p_decode_gain_channel(data, mut bp, mut g1, g0.view_of(), true)?
+    }
+
+    let t0 = a3p_tone_slot_new()
+    let t1 = a3p_tone_slot_new()
+    a3p_decode_tone_section(data, mut bp, ch_cnt == 2, mut t0, mut t1)?
+
+    let noise_present = atrc_bp_read1(mut bp, data)?.to_u8()
+    let noise_lvl_idx: u8 = 0
+    let noise_tbl_idx: u64 = 0
+    if noise_present != 0 {
+        noise_lvl_idx = atrc_bp_read(mut bp, data, 4)?.to_u8()
+        noise_tbl_idx = atrc_bp_read(mut bp, data, 4)?.to_u64()
+    }
+
+    let wl = Vec.with_capacity<[i32; 32]>(ch_cnt)
+    wl.push(wl0)
+    let sf = Vec.with_capacity<[i32; 32]>(ch_cnt)
+    sf.push(sf0)
+    let ct = Vec.with_capacity<[u8; 32]>(ch_cnt)
+    ct.push(ct0)
+    let spec_noise = Vec.with_capacity<[u8; 16]>(ch_cnt)
+    spec_noise.push(sn0)
+    let win_flags = Vec.with_capacity<[u8; 16]>(ch_cnt)
+    win_flags.push(wf0)
+    let gain = Vec.with_capacity<Vec<A3pGainRec>>(ch_cnt)
+    gain.push(move g0)
+    let tone = Vec.with_capacity<A3pToneSlot>(ch_cnt)
+    tone.push(move t0)
+    if ch_cnt == 2 {
+        wl.push(wl1); sf.push(sf1); ct.push(ct1); spec_noise.push(sn1); win_flags.push(wf1)
+        gain.push(move g1); tone.push(move t1)
+    }
+    A3pCuData {
+        ch_cnt, qu_count, sf_count, map_count, coded_sb, mute
+        swap_flags, neg_flags, noise_present, noise_lvl_idx, noise_tbl_idx
+        wl: move wl, sf: move sf, ct: move ct, qspec: move qspec
+        spec_noise: move spec_noise, win_flags: move win_flags
+        gain: move gain, tone: move tone
+    }
+}
+
+priv fn Atrac3pDecoder.decode_inner(
+    mut dec: Atrac3pDecoder,
+    data: [u8],
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), dec.limits.max_packet_bytes)?
+    let fb = dec.config.frame_bytes.to_u64()
+    if data.len() < fb { fail .Truncated }
+    let ch_total = dec.config.channels.to_u64()
+    let ch_idx = dec.config.channel_config_index.to_u64()
+    let cu_cnt = A3P_CU_COUNT[ch_idx].to_u64()
+    let out_bytes = atrc_mul_u64(atrc_mul_u64(ATRC3P_FRAME_SAMPLES.to_u64(), ch_total)?, 4u64)?
+    let next_emitted = atrc_check_frame_budget(dec.state.emitted_bytes, out_bytes, dec.limits)?
+
+    let frame_slice = data[0..fb]
+    if (frame_slice[0] & 0x80u8) != 0 { fail .Malformed }
+    let bp = atrc_bp_new(fb)?
+    bp.bit = 1u64
+
+    let units = Vec.with_capacity<A3pCuData>(cu_cnt)
+    let next_cu: u64 = 0
+    while true {
+        let tag = atrc_bp_read(mut bp, frame_slice, 2)?
+        if tag == 3u32 {
+            if next_cu != cu_cnt { fail .Malformed }
+            break
+        }
+        if bp.bit > 0x1_0000u64 { fail .Malformed }
+        if tag == 2u32 {
+            atrc_bp_skip(mut bp, 5u64)?
+            let ext_len = atrc_bp_read(mut bp, frame_slice, 11)?.to_u64()
+            if ext_len >= 2_047u64 { fail .Malformed }
+            atrc_bp_skip(mut bp, ext_len * 8u64)?
+            continue
+        }
+        if next_cu >= cu_cnt { fail .Malformed }
+        let tag_ch: u64 = if tag == 0 { 1 } else { 2 }
+        let exp_ch = A3P_CU_CH[ch_idx * 5u64 + next_cu].to_u64()
+        if tag_ch != exp_ch { fail .Malformed }
+        units.push(a3p_unpack_cu(frame_slice, mut bp, exp_ch)?)
+        next_cu += 1u64
+    }
+
+    let next_state = a3p_state_clone(dec.state)
+    let out_planes = Vec.with_capacity<Vec<f64>>(ch_total)
+    for _ in 0u64..ch_total { out_planes.push(Vec.filled<f64>(2_048, 0.0)) }
+
+    let stream_ch: u64 = 0
+    let noise_buf: [f64; 128] = [0.0; 128]
+    for u in 0u64..cu_cnt {
+        let cc = units[u].ch_cnt
+        let c0 = stream_ch
+        let c1 = stream_ch + 1u64
+        // Apply stereo tone joint-copy and swap fixes before synthesis.
+        if cc == 2 {
+            let bc = units[u].tone[0].band_count.to_u64()
+            for b in 0u64..bc {
+                if units[u].tone[0].joint[b] != 0 {
+                    units[u].tone[1].recs[b] = a3p_tone_clone(units[u].tone[0].recs[b])
+                    next_state.ch[c1].prev_tone.recs[b].gate_start_valid = next_state.ch[c0].prev_tone.recs[b].gate_start_valid
+                    next_state.ch[c1].prev_tone.recs[b].gate_start_idx = next_state.ch[c0].prev_tone.recs[b].gate_start_idx
+                    next_state.ch[c1].prev_tone.recs[b].gate_end_valid = next_state.ch[c0].prev_tone.recs[b].gate_end_valid
+                    next_state.ch[c1].prev_tone.recs[b].gate_end_idx = next_state.ch[c0].prev_tone.recs[b].gate_end_idx
+                }
+                if units[u].tone[0].swap[b] != 0 {
+                    let tmp = a3p_tone_clone(units[u].tone[0].recs[b])
+                    units[u].tone[0].recs[b] = a3p_tone_clone(units[u].tone[1].recs[b])
+                    units[u].tone[1].recs[b] = move tmp
+                }
+            }
+        }
+
+        // Compute spectral-noise seeds before primary-band reuse.
+        let sf_cnt = units[u].sf_count
+        let map_cnt = units[u].map_count
+        let sf_sum: u32 = 0
+        for ord in 0u64..cc {
+            for b in 0u64..sf_cnt { sf_sum += units[u].sf[ord][b].to_u32() }
+        }
+        let seeds: [u32; 16] = [0u32; 16]
+        let sd_cur = sf_sum & 1_020u32
+        for m in 0u64..map_cnt {
+            seeds[m] = sd_cur
+            sd_cur = (sd_cur + 128u32) & 1_020u32
+        }
+
+        // Reuse primary-channel quantized spectrum for secondary when wl==0 && ct==0.
+        if cc == 2 {
+            for b in 0u64..sf_cnt {
+                let lw = units[u].wl[0][b]
+                if units[u].wl[1][b] == 0 && lw > 0 && units[u].ct[1][b] == 0 {
+                    let s0 = A3P_QU_OFF[b].to_u64()
+                    let s1 = A3P_QU_OFF[b + 1u64].to_u64()
+                    for k in s0..s1 { units[u].qspec[1][k] = units[u].qspec[0][k] }
+                    units[u].wl[1][b] = lw
+                }
+            }
+        }
+
+        // Dequantize + spectral power compensation.
+        let spec0 = Vec.filled<f64>(2_048, 0.0)
+        let spec1 = Vec.filled<f64>(2_048, 0.0)
+        for ord in 0u64..cc {
+            let sp = if ord == 0 { spec0.view_of_mut() } else { spec1.view_of_mut() }
+            for b in 0u64..sf_cnt {
+                let w = units[u].wl[ord][b].to_u64()
+                if w == 0 { continue }
+                let sfv = A3P_SF_VALS[units[u].sf[ord][b].to_u64()]
+                let iqv = A3P_INV_QUANT[w]
+                let s0 = A3P_QU_OFF[b].to_u64()
+                let s1 = A3P_QU_OFF[b + 1u64].to_u64()
+                for k in s0..s1 {
+                    sp[k] = (units[u].qspec[ord][k].to_f64() * sfv) * iqv
+                }
+            }
+            for m in 0u64..map_cnt {
+                let src_ord = if cc == 2 && units[u].swap_flags[m] != 0 { 1u64 - ord } else { ord }
+                let src_ch = stream_ch + src_ord
+                let slot = A3P_SPEC_BAND_LIM[m].to_u64()
+                let lvl = A3P_NOISE_LVL_SCALES[units[u].spec_noise[src_ord][slot].to_u64()]
+                if lvl <= 0.0 { continue }
+                let seed = seeds[m].to_u64()
+                for i in 0u64..128u64 {
+                    noise_buf[i] = A3P_NOISE_VALS[(seed + i) & 1_023u64].to_f64() * A3P_NOISE_SCALE
+                }
+                let gshift = a3p_best_gain_shift(units[u].gain[src_ord][m], next_state.ch[src_ch].prev_gain[m])
+                let gden = (1u32 << (gshift & 31i32).to_u32()).to_f64()
+                let sb_start = A3P_NOISE_START_BAND[m].to_u64()
+                let sb_end = A3P_QU_BOUND[m + 1u64].to_u64()
+                for b in sb_start..sb_end {
+                    let w = units[u].wl[ord][b].to_u64()
+                    if w == 0 { continue }
+                    let s0 = A3P_QU_OFF[b].to_u64()
+                    let s1 = A3P_QU_OFF[b + 1u64].to_u64()
+                    let wden = (1u32 << w.to_u32()).to_f64()
+                    let sc = (lvl / gden) * A3P_SF_VALS[units[u].sf[ord][b].to_u64()] * A3P_INV_QUANT[w] / wden
+                    for k in s0..s1 {
+                        sp[k] += sc * noise_buf[k - s0]
+                    }
+                }
+            }
+        }
+
+        // Stereo swap & negate maps, plus mute.
+        if cc == 2 {
+            for m in 0u64..map_cnt {
+                if units[u].swap_flags[m] != 0 {
+                    let off = m * 128u64
+                    for i in 0u64..128u64 {
+                        let tmp = spec0[off + i]
+                        spec0[off + i] = spec1[off + i]
+                        spec1[off + i] = tmp
+                    }
+                }
+                if units[u].neg_flags[m] != 0 {
+                    let s0 = A3P_QU_OFF[A3P_QU_BOUND[m].to_u64()].to_u64()
+                    let s1 = A3P_QU_OFF[A3P_QU_BOUND[m + 1u64].to_u64()].to_u64()
+                    for k in s0..s1 { spec1[k] = -spec1[k] }
+                }
+            }
+        }
+        if units[u].mute {
+            for k in 0u64..2_048u64 { spec0[k] = 0.0 }
+            if cc == 2 { for k in 0u64..2_048u64 { spec1[k] = 0.0 } }
+        }
+
+        // IMDCT + window + inverse gain + overlap-add + tones + subband noise + 16-band PQMF.
+        let coded_sb = units[u].coded_sb
+        let prev_prim_tone = a3p_tone_slot_clone(next_state.ch[c0].prev_tone)
+        let curr_prim_tone_hdr = a3p_tone_slot_clone(units[u].tone[0])
+        let noise_ti = units[u].noise_tbl_idx
+        let mdct_in: [f64; 128] = [0.0; 128]
+        for ord in 0u64..cc {
+            let ci = stream_ch + ord
+            let sb = Vec.filled<f64>(2_048, 0.0)
+            let sp_v = if ord == 0 { spec0.view_of() } else { spec1.view_of() }
+            for b in 0u64..coded_sb {
+                let off = b * 128u64
+                let rev = (b & 1u64) != 0
+                for k in 0u64..128u64 {
+                    mdct_in[k] = sp_v[off + (if rev { 127u64 - k } else { k })]
+                }
+                let y = dec.mdct.inverse(mdct_in)?
+                let pt = next_state.ch[ci].prev_win_flags[b] != 0
+                let ct_f = units[u].win_flags[ord][b] != 0
+                let ym = y.view_of_mut()
+                for i in 0u64..128u64 {
+                    let wl_v = if pt { dec.win_trans[i] } else { dec.win_steady[i] }
+                    let wr_v = if ct_f { dec.win_trans[127u64 - i] } else { dec.win_steady[127u64 - i] }
+                    ym[i] = ym[i] * 64.0 * wl_v
+                    ym[128u64 + i] = ym[128u64 + i] * 64.0 * wr_v
+                }
+                a3p_apply_inv_gain(next_state.ch[ci].prev_gain[b], units[u].gain[ord][b], mut ym)?
+                for i in 0u64..128u64 {
+                    sb[off + i] = ym[i] + next_state.ch[ci].overlap[off + i]
+                    next_state.ch[ci].overlap[off + i] = ym[128u64 + i]
+                }
+            }
+            for k in (coded_sb * 128u64)..2_048u64 {
+                next_state.ch[ci].overlap[k] = 0.0
+            }
+
+            let sb_m = sb.view_of_mut()
+            a3p_add_tones(
+                dec,
+                next_state.ch[ci].prev_tone,
+                mut units[u].tone[ord],
+                prev_prim_tone,
+                curr_prim_tone_hdr,
+                ord,
+                mut sb_m,
+            )
+
+            if units[u].noise_present != 0 {
+                if noise_ti + 16u64 > A3P_NOISE_OFF.len() { fail .Malformed }
+                let nscale = (1u32 << (units[u].noise_lvl_idx & 31u8).to_u32()).to_f64() * A3P_NOISE_SCALE
+                for b in 0u64..16u64 {
+                    let pos = A3P_NOISE_OFF[noise_ti].to_u64()
+                    noise_ti += 1u64
+                    let off = b * 128u64
+                    for i in 0u64..128u64 {
+                        sb[off + i] += A3P_NOISE_VALS[pos + i].to_f64() * nscale
+                    }
+                }
+            }
+
+            let out_ci = A3P_CH_MAP[ch_idx * 8u64 + ci].to_u64()
+            let dm = next_state.ch[ci].qmf_delay.view_of_mut()
+            let om = out_planes[out_ci].view_of_mut()
+            next_state.ch[ci].qmf_row = a3p_synth_qmf(dec, sb.view_of(), mut dm, next_state.ch[ci].qmf_row, mut om)
+
+            // Rotate per-channel gain, window-flag, and tone history for next frame.
+            for b in 0u64..16u64 {
+                next_state.ch[ci].prev_gain[b] = a3p_gain_clone(units[u].gain[ord][b])
+                next_state.ch[ci].prev_win_flags[b] = units[u].win_flags[ord][b]
+            }
+            next_state.ch[ci].prev_tone = a3p_tone_slot_clone(units[u].tone[ord])
+        }
+        stream_ch += cc
+    }
+
+    next_state.emitted_bytes = next_emitted
+    let layout = atrc_channel_layout(dec.config.channels, dec.config.channel_mask, false)
+    let frame = atrc_pack_f32p(
+        out_planes.view_of(),
+        ATRC3P_FRAME_SAMPLES.to_u64(),
+        1.0 / 32_768.0,
+        dec.config.sample_rate,
+        layout,
+        timing,
+        move side_data,
+    )
+    dec.state = move next_state
+    frame
+}

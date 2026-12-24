@@ -1,0 +1,1137 @@
+/// Clean-room Sony ATRAC9 decoder (`config_data` `0xFE` & `WAVEFORMATEXTENSIBLE` wrapper).
+///
+/// Supports:
+/// - Exact 4-byte `config_data` (`0xFE` sync byte, `sample_rate_index` `0..=15` [11.025..192 kHz],
+///   `channel_config_index` `0..=5` [mono, dual mono, stereo, 5.1, 7.1, quad], `validation_bit == 0`,
+///   `frame_bytes` `1..=2048`, `superframe_index` `0` or `2` [1 or 4 frames/superframe]) as well as
+///   the 34-byte `WAVEFORMATEXTENSIBLE` subformat GUID `47E142D2-36BA-4D8D-88FC-61654F8C836C`.
+/// - All block types (`Mono`, `Stereo`, `LFE` with spec signed two's-complement coefficients),
+///   `first_in_superframe` & `reuse_band_params`, gradient curves (modes `0..=3`, including
+///   `ffmpeg 6.1.1` oracle-verified `value_count == 0` behavior), masking, coarse & fine precision
+///   allocation, scale-factor modes `0..=3`, codebook sets A/B with 1/2/4-dim Huffman groups,
+///   band extension (`BEX` modes `0..=4` with Sony's deterministic 16-bit xorshift RNG seeded
+///   from `543 * (sf[8] + sf[12] + sf[15] + 1)`), intensity stereo, inverse quantization, and
+///   64/128/256-sample IMDCT with overlap-add via `media.dsp.MdctPlan`.
+/// - Note on `ffmpeg 6.1.1` oracle parity: `ffmpeg 6.1.1` reads LFE samples unsigned and uses a
+///   fixed-seed PRNG for BEX modes 0/1 comfort noise; this decoder follows Sony's ATRAC9 spec
+///   (`LibAtrac9`) for both while matching `ffmpeg 6.1.1` on all non-negative LFE, deterministic
+///   BEX bins, and all other blocks/modes.
+/// - Single-frame (`decode_frame`) and full-superframe (`decode_superframe` / `decode_packet`,
+///   back-to-back byte-aligned framing) decoding, outputting planar `F32p` PCM normalized to
+///   `[-1, 1]`, with atomic rollback on error, `Limits` checks prior to allocation, and
+///   `SideData` + `Timestamp` preservation.
+///
+/// Provenance: written clean-room from public ATRAC9 format documentation and MIT-licensed
+/// `Thealexbarney/LibAtrac9` (Copyright (c) 2018 Alex Barney, MIT License), verified against
+/// `ffmpeg 6.1.1` (`atrac9`) and `LibAtrac9` strictly as black-box oracles.
+namespace media.audio
+
+/// Sony ATRAC9 `WAVEFORMATEXTENSIBLE` subformat GUID (`47E142D2-36BA-4D8D-88FC-61654F8C836C`).
+priv const ATRC9_WAV_GUID: [u8; 16] = [
+    0xD2u8, 0x42u8, 0xE1u8, 0x47u8, 0xBAu8, 0x36u8, 0x8Du8, 0x4Du8,
+    0x88u8, 0xFCu8, 0x61u8, 0x65u8, 0x4Fu8, 0x8Cu8, 0x83u8, 0x6Cu8,
+]
+
+priv const ATRC9_BLK_MONO: u8 = 0
+priv const ATRC9_BLK_STEREO: u8 = 1
+priv const ATRC9_BLK_LFE: u8 = 2
+
+/// Spec-compliant parsed Sony ATRAC9 stream configuration (`<= 64` bytes).
+@derive(Copy, Eq, Show)
+pub struct Atrac9Config {
+    pub sample_rate_index: u8
+    pub high_sample_rate: bool
+    pub channel_config_index: u8
+    pub sample_rate: u32
+    pub channels: u16
+    pub block_count: u8
+    pub frame_bytes: u32
+    pub superframe_index: u8
+    pub frames_per_superframe: u8
+    pub superframe_bytes: u32
+    pub frame_samples: u16
+    pub superframe_samples: u32
+    pub channel_mask: u32
+}
+
+/// Parses an ATRAC9 4-byte `config_data` record (`0xFE`, 4-bit `sr_idx`, 3-bit `ch_idx`,
+/// 1-bit `validation_bit == 0`, 11-bit `frame_bytes - 1`, 2-bit `superframe_idx`, 3-bit reserved)
+/// or a 30+ byte `WAVEFORMATEXTENSIBLE` extradata chunk containing the ATRAC9 GUID.
+pub fn atrc9_parse_config(
+    data: [u8],
+    limits: media.core.Limits,
+) -> Atrac9Config fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_extradata_bytes)?
+    if data.len() < 4 {
+        fail .Truncated
+    }
+    let off: u64 = 0
+    let channel_mask: u32 = 0
+    if data[0] != ATRC_ATRAC9_SYNC {
+        if data.len() < 30 {
+            fail .Truncated
+        }
+        for i in 0u64..16u64 {
+            if data[6u64 + i] != ATRC9_WAV_GUID[i] {
+                fail .Malformed
+            }
+        }
+        channel_mask = std.bytes.load_u32_le(data, 2)
+        off = 26u64
+        if data[off] != ATRC_ATRAC9_SYNC {
+            fail .Malformed
+        }
+    }
+    let b1 = data[off + 1u64]
+    let b2 = data[off + 2u64]
+    let b3 = data[off + 3u64]
+    let sr_idx = (b1 >> 4u8) & 0x0Fu8
+    let ch_idx = (b1 >> 1u8) & 0x07u8
+    let validation_bit = b1 & 0x01u8
+    if validation_bit != 0 || ch_idx >= 6 {
+        fail .Malformed
+    }
+    let fb_m1 = (b2.to_u32() << 3u32) | ((b3 >> 5u8).to_u32() & 0x07u32)
+    let frame_bytes = fb_m1 + 1u32
+    let sf_idx = (b3 >> 3u8) & 0x03u8
+    if sf_idx != 0 && sf_idx != 2 {
+        fail .Malformed
+    }
+    let frames_per_sf = (1u32 << sf_idx.to_u32()).to_u8()
+    let sf_bytes = frame_bytes * frames_per_sf.to_u32()
+    let sr = ATRC9_SR_TABLE[sr_idx.to_u64()]
+    let ch = ATRC9_CH_COUNT[ch_idx.to_u64()]
+    let blk_cnt = ATRC9_BLOCK_COUNT[ch_idx.to_u64()]
+    let fpow = ATRC9_FRAME_SAMPLES_POW[sr_idx.to_u64()]
+    let frame_samples = (1u32 << fpow.to_u32()).to_u16()
+    let sf_samples = frame_samples.to_u32() * frames_per_sf.to_u32()
+    if sr > limits.max_sample_rate || ch > limits.max_channels {
+        fail .LimitExceeded
+    }
+    media.core.check_byte_limit(sf_bytes.to_u64(), limits.max_packet_bytes)?
+    Atrac9Config {
+        sample_rate_index: sr_idx
+        high_sample_rate: sr_idx > 7
+        channel_config_index: ch_idx
+        sample_rate: sr
+        channels: ch
+        block_count: blk_cnt
+        frame_bytes
+        superframe_index: sf_idx
+        frames_per_superframe: frames_per_sf
+        superframe_bytes: sf_bytes
+        frame_samples
+        superframe_samples: sf_samples
+        channel_mask
+    }
+}
+
+/// Converts a spec-compliant [`Atrac9Config`] to a generic [`AtracConfig`] summary.
+pub fn Atrac9Config.to_atrac_config(config: Atrac9Config) -> AtracConfig {
+    AtracConfig {
+        kind: .Atrac9
+        sample_rate: config.sample_rate
+        channels: config.channels
+        frame_bytes: config.frame_bytes
+        subbands: 0
+        mode: .SingleStereo
+        version: 0
+        channel_mask: config.channel_mask
+        channel_config_index: config.channel_config_index
+        frames_per_superframe: config.frames_per_superframe
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Atrac9Rng {
+    priv a: u16 = 0
+    priv b: u16 = 0
+    priv c: u16 = 0
+    priv d: u16 = 0
+    priv init: bool = false
+}
+
+// Proof: `u16` arithmetic intentionally wraps modulo `2^16` per ATRAC9 16-bit xorshift RNG.
+@overflow(wrap)
+priv fn atrc9_rng_init(mut rng: Atrac9Rng, seed: u16) {
+    let start = (0x4D93u32 * (seed ^ (seed >> 14u16)).to_u32()) & 0xFFFFu32
+    let s16 = start.to_u16()
+    rng.a = 3u16 - s16
+    rng.b = 2u16 - s16
+    rng.c = 1u16 - s16
+    rng.d = 0u16 - s16
+    rng.init = true
+}
+
+// Proof: `u16` shifts stay in `0..16` and xor/assign match the 16-bit ATRAC9 xorshift state.
+@overflow(wrap)
+priv fn atrc9_rng_next(mut rng: Atrac9Rng) -> u16 {
+    let t = (rng.d ^ (rng.d << 5u16))
+    rng.d = rng.c
+    rng.c = rng.b
+    rng.b = rng.a
+    rng.a = t ^ rng.a ^ ((t ^ (rng.a >> 5u16)) >> 4u16)
+    rng.a
+}
+
+priv struct Atrac9ChanState {
+    priv prev_sf: [i32; 32]
+    priv overlap: Vec<f64>
+    priv rng: Atrac9Rng
+}
+
+priv fn atrc9_chan_new(frame_samples: u64) -> Atrac9ChanState {
+    Atrac9ChanState {
+        prev_sf: [0i32; 32]
+        overlap: Vec.filled<f64>(frame_samples, 0.0)
+        rng: Atrac9Rng {}
+    }
+}
+
+priv fn atrc9_chan_clone(c: Atrac9ChanState) -> Atrac9ChanState {
+    Atrac9ChanState {
+        prev_sf: c.prev_sf
+        overlap: c.overlap.clone()
+        rng: c.rng
+    }
+}
+
+priv fn atrc9_chan_reset(mut c: Atrac9ChanState) {
+    c.prev_sf = [0i32; 32]
+    for v in mut c.overlap { v = 0.0 }
+    c.rng = Atrac9Rng {}
+}
+
+priv struct Atrac9BlockState {
+    priv has_band_params: bool = false
+    priv band_count: u8 = 0
+    priv qu_count: u8 = 0
+    priv qu_prev: u8 = 0
+    priv stereo_band: u8 = 0
+    priv stereo_qu: u8 = 0
+    priv bex_enabled: bool = false
+    priv ext_band: u8 = 0
+    priv ext_unit: u8 = 0
+    priv ch: Vec<Atrac9ChanState>
+}
+
+priv fn atrc9_block_new(ch_count: u64, frame_samples: u64) -> Atrac9BlockState {
+    let ch = Vec.with_capacity<Atrac9ChanState>(ch_count)
+    for _ in 0u64..ch_count {
+        ch.push(atrc9_chan_new(frame_samples))
+    }
+    Atrac9BlockState { ch: move ch }
+}
+
+priv fn atrc9_block_clone(b: Atrac9BlockState) -> Atrac9BlockState {
+    let ch = Vec.with_capacity<Atrac9ChanState>(b.ch.len())
+    for i in 0u64..b.ch.len() {
+        ch.push(atrc9_chan_clone(b.ch[i]))
+    }
+    Atrac9BlockState {
+        has_band_params: b.has_band_params
+        band_count: b.band_count
+        qu_count: b.qu_count
+        qu_prev: b.qu_prev
+        stereo_band: b.stereo_band
+        stereo_qu: b.stereo_qu
+        bex_enabled: b.bex_enabled
+        ext_band: b.ext_band
+        ext_unit: b.ext_unit
+        ch: move ch
+    }
+}
+
+priv fn atrc9_block_reset(mut b: Atrac9BlockState) {
+    b.has_band_params = false
+    b.band_count = 0
+    b.qu_count = 0
+    b.qu_prev = 0
+    b.stereo_band = 0
+    b.stereo_qu = 0
+    b.bex_enabled = false
+    b.ext_band = 0
+    b.ext_unit = 0
+    for c in mut b.ch {
+        atrc9_chan_reset(mut c)
+    }
+}
+
+priv struct Atrac9State {
+    priv index_in_sf: u8 = 0
+    priv blocks: Vec<Atrac9BlockState>
+    priv emitted_bytes: u64 = 0
+}
+
+priv fn atrc9_state_new(cfg: Atrac9Config) -> Atrac9State {
+    let bc = cfg.block_count.to_u64()
+    let blocks = Vec.with_capacity<Atrac9BlockState>(bc)
+    let base = cfg.channel_config_index.to_u64() * 5u64
+    for i in 0u64..bc {
+        let bt = ATRC9_BLOCK_TYPES[base + i]
+        let cc: u64 = if bt == ATRC9_BLK_STEREO { 2 } else { 1 }
+        blocks.push(atrc9_block_new(cc, cfg.frame_samples.to_u64()))
+    }
+    Atrac9State { blocks: move blocks }
+}
+
+priv fn atrc9_state_clone(s: Atrac9State) -> Atrac9State {
+    let blocks = Vec.with_capacity<Atrac9BlockState>(s.blocks.len())
+    for i in 0u64..s.blocks.len() {
+        blocks.push(atrc9_block_clone(s.blocks[i]))
+    }
+    Atrac9State {
+        index_in_sf: s.index_in_sf
+        blocks: move blocks
+        emitted_bytes: s.emitted_bytes
+    }
+}
+
+priv fn atrc9_state_reset(mut s: Atrac9State) {
+    s.index_in_sf = 0
+    s.emitted_bytes = 0
+    for b in mut s.blocks {
+        atrc9_block_reset(mut b)
+    }
+}
+
+/// Stateful pure-Blood Sony ATRAC9 decoder.
+pub struct Atrac9Decoder {
+    priv config: Atrac9Config
+    priv limits: media.core.Limits
+    priv mdct: media.dsp.MdctPlan
+    priv win_full: Vec<f64>
+    priv q_step: [f64; 16]
+    priv q_fine_step: [f64; 16]
+    priv spec_scale: [f64; 32]
+    priv state: Atrac9State
+}
+
+priv fn atrc9_build_window(m: u64) -> Vec<f64> {
+    let mf = m.to_f64()
+    let mdct_w = Vec.with_capacity<f64>(m)
+    for i in 0u64..m {
+        let v = (std.f64.sin(((i.to_f64() + 0.5) / mf - 0.5) * std.f64.PI) + 1.0) * 0.5
+        mdct_w.push(v)
+    }
+    let full = Vec.with_capacity<f64>(m * 2u64)
+    for i in 0u64..m {
+        let a = mdct_w[i]
+        let b = mdct_w[m - 1u64 - i]
+        full.push(a / (a * a + b * b))
+    }
+    for i in 0u64..m {
+        full.push(full[m - 1u64 - i])
+    }
+    full
+}
+
+/// Creates a stateful [`Atrac9Decoder`] from a parsed [`Atrac9Config`].
+pub fn Atrac9Decoder.new(
+    config: Atrac9Config,
+    decode_config: DecodeConfig,
+) -> Atrac9Decoder fails { media.core.Error } {
+    if config.sample_rate_index >= 16 || config.channel_config_index >= 6 || (config.superframe_index != 0 && config.superframe_index != 2) {
+        fail .InvalidArgument
+    }
+    if config.frame_bytes == 0 || config.frame_bytes > 2_048 || config.channels == 0 || config.frame_samples == 0 {
+        fail .InvalidArgument
+    }
+    let expected_ch = ATRC9_CH_COUNT[config.channel_config_index.to_u64()]
+    let expected_fps = (1u32 << config.superframe_index.to_u32()).to_u8()
+    let expected_fs = (1u32 << ATRC9_FRAME_SAMPLES_POW[config.sample_rate_index.to_u64()].to_u32()).to_u16()
+    if config.channels != expected_ch || config.frames_per_superframe != expected_fps || config.frame_samples != expected_fs {
+        fail .InvalidArgument
+    }
+    let lim = atrc_clone_limits(decode_config.limits)
+    if config.sample_rate > lim.max_sample_rate || config.channels > lim.max_channels {
+        fail .LimitExceeded
+    }
+    media.core.check_byte_limit(config.superframe_bytes.to_u64(), lim.max_packet_bytes)?
+    let out_bytes = atrc_mul_u64(atrc_mul_u64(config.superframe_samples.to_u64(), config.channels.to_u64())?, 4u64)?
+    media.core.check_byte_limit(out_bytes, lim.max_frame_bytes)?
+    let m = config.frame_samples.to_u64()
+    let mdct = media.dsp.MdctPlan.new(m * 2u64, lim)?
+    let win_full = atrc9_build_window(m)
+    let q_step: [f64; 16] = [0.0; 16]
+    let q_fine_step: [f64; 16] = [0.0; 16]
+    for p in 0u64..16u64 {
+        let inv = (1u32 << p.to_u32()).to_f64() - 0.5
+        q_step[p] = 1.0 / inv
+        let fine_div = ((1u32 << (p + 1u64).to_u32()) - 1u32).to_f64()
+        q_fine_step[p] = 1.0 / (32_767.5 * fine_div)
+    }
+    let spec_scale: [f64; 32] = [0.0; 32]
+    for i in 0u64..32u64 {
+        spec_scale[i] = std.f64.exp2(i.to_f64() - 15.0)
+    }
+    let st = atrc9_state_new(config)
+    Atrac9Decoder {
+        config
+        limits: move lim
+        mdct: move mdct
+        win_full: move win_full
+        q_step
+        q_fine_step
+        spec_scale
+        state: move st
+    }
+}
+
+/// Parses 4-byte `config_data` (or 30+ byte `WAVEFORMATEXTENSIBLE` extradata) and creates an
+/// [`Atrac9Decoder`].
+pub fn Atrac9Decoder.from_config_data(
+    config_data: [u8],
+    decode_config: DecodeConfig,
+) -> Atrac9Decoder fails { media.core.Error } {
+    let cfg = atrc9_parse_config(config_data, decode_config.limits)?
+    Atrac9Decoder.new(cfg, decode_config)?
+}
+
+/// Returns the parsed ATRAC9 configuration.
+pub fn Atrac9Decoder.config(dec: Atrac9Decoder) -> Atrac9Config { dec.config }
+
+/// Resets overlap-add buffers, previous scale factors, band state, and BEX RNG state.
+pub fn Atrac9Decoder.reset(mut dec: Atrac9Decoder) {
+    atrc9_state_reset(mut dec.state)
+}
+
+/// Decodes a single ATRAC9 frame (`config.frame_bytes` bytes) into a planar `F32p` `AudioFrame`
+/// (`config.frame_samples` samples per channel).
+pub fn Atrac9Decoder.decode_frame(
+    mut dec: Atrac9Decoder,
+    data: [u8],
+) -> media.core.AudioFrame fails { media.core.Error } {
+    dec.decode_frames_inner(data, 1u64, media.core.Timestamp {}, [])?
+}
+
+/// Decodes one full ATRAC9 superframe (`config.superframe_bytes` bytes) into a planar `F32p`
+/// `AudioFrame` (`config.superframe_samples` samples per channel).
+pub fn Atrac9Decoder.decode_superframe(
+    mut dec: Atrac9Decoder,
+    data: [u8],
+) -> media.core.AudioFrame fails { media.core.Error } {
+    dec.decode_frames_inner(data, dec.config.frames_per_superframe.to_u64(), media.core.Timestamp {}, [])?
+}
+
+/// Decodes one ATRAC9 superframe packet (`config.superframe_bytes` bytes), preserving `timing`
+/// and `side_data`.
+pub fn Atrac9Decoder.decode_packet(
+    mut dec: Atrac9Decoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let sd = atrc_validate_side_data(packet.side_data.view_of(), dec.limits)?
+    dec.decode_frames_inner(
+        packet.data.view_of(),
+        dec.config.frames_per_superframe.to_u64(),
+        packet.timing,
+        move sd,
+    )?
+}
+
+priv fn atrc9_read_sf_u(data: [u8], mut bp: AtrcBitPos, bit_len: u64) -> i32 fails { media.core.Error } {
+    if bit_len == 0 || bit_len >= 7 {
+        fail .Malformed
+    }
+    let base = ATRC9_SF_U_BASE[bit_len]
+    if base < 0 {
+        fail .Malformed
+    }
+    atrc_decode_trie_huff(data, mut bp, ATRC9_HUFF_TRIE, base.to_u64())?.to_i32()
+}
+
+priv fn atrc9_read_sf_s(data: [u8], mut bp: AtrcBitPos, bit_len: u64) -> i32 fails { media.core.Error } {
+    if bit_len < 2 || bit_len >= 6 {
+        fail .Malformed
+    }
+    let base = ATRC9_SF_S_BASE[bit_len]
+    if base < 0 {
+        fail .Malformed
+    }
+    let raw = atrc_decode_trie_huff(data, mut bp, ATRC9_HUFF_TRIE, base.to_u64())?
+    atrc_sign_extend(raw, bit_len.to_u8())
+}
+
+priv fn atrc9_read_sf_clc(data: [u8], mut bp: AtrcBitPos, ext_unit: u64, mut sf: [i32]) fails { media.core.Error } {
+    let bit_len = atrc_bp_read(mut bp, data, 2)?.to_u8() + 2u8
+    let base_val: i32 = if bit_len < 5 { atrc_bp_read(mut bp, data, 5)?.to_i32() } else { 0i32 }
+    for i in 0u64..ext_unit {
+        sf[i] = atrc_bp_read(mut bp, data, bit_len)?.to_i32() + base_val
+    }
+}
+
+priv fn atrc9_read_sf_vlc_delta(data: [u8], mut bp: AtrcBitPos, ext_unit: u64, mut sf: [i32]) fails { media.core.Error } {
+    let weight_idx = atrc_bp_read(mut bp, data, 3)?.to_u64()
+    let base_val = atrc_bp_read(mut bp, data, 5)?.to_i32()
+    let bit_len = atrc_bp_read(mut bp, data, 2)?.to_u8() + 3u8
+    let mask = (1i32 << bit_len.to_i32()) - 1i32
+    if ext_unit > 0 {
+        sf[0] = atrc_bp_read(mut bp, data, bit_len)?.to_i32()
+        for i in 1u64..ext_unit {
+            let delta = atrc9_read_sf_u(data, mut bp, bit_len.to_u64())?
+            sf[i] = (sf[i - 1u64] + delta) & mask
+        }
+        let woff = weight_idx * 32u64
+        for i in 0u64..ext_unit {
+            sf[i] = sf[i] + base_val - ATRC9_SF_WEIGHTS[woff + i].to_i32()
+        }
+    }
+}
+
+priv fn atrc9_read_sf_dist(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    ext_unit: u64,
+    baseline: [i32],
+    base_len: u64,
+    mut sf: [i32],
+) fails { media.core.Error } {
+    let bit_len = atrc_bp_read(mut bp, data, 2)?.to_u64() + 2u64
+    let cnt = atrc_min_u64(ext_unit, base_len)
+    for i in 0u64..cnt {
+        let dist = atrc9_read_sf_s(data, mut bp, bit_len)?
+        sf[i] = (baseline[i] + dist) & 31i32
+    }
+    for i in cnt..ext_unit {
+        sf[i] = atrc_bp_read(mut bp, data, 5)?.to_i32()
+    }
+}
+
+priv fn atrc9_read_sf_delta_base(
+    data: [u8],
+    mut bp: AtrcBitPos,
+    ext_unit: u64,
+    baseline: [i32],
+    base_len: u64,
+    mut sf: [i32],
+) fails { media.core.Error } {
+    let base_val = atrc_bp_read_off(mut bp, data, 5)?
+    let bit_len = atrc_bp_read(mut bp, data, 2)?.to_u8() + 1u8
+    let mask = (1i32 << bit_len.to_i32()) - 1i32
+    let cnt = atrc_min_u64(ext_unit, base_len)
+    if cnt > 0 {
+        sf[0] = atrc_bp_read(mut bp, data, bit_len)?.to_i32()
+        for i in 1u64..cnt {
+            let delta = atrc9_read_sf_u(data, mut bp, bit_len.to_u64())?
+            sf[i] = (sf[i - 1u64] + delta) & mask
+        }
+        for i in 0u64..cnt {
+            sf[i] = sf[i] + base_val + baseline[i]
+        }
+    }
+    for i in cnt..ext_unit {
+        sf[i] = atrc_bp_read(mut bp, data, 5)?.to_i32()
+    }
+}
+
+priv fn atrc9_apply_bex(
+    spec_scale: [f64],
+    qu_count: u64,
+    bex_mode: u8,
+    bex_vals: [u32],
+    sf: [i32],
+    mut rng: Atrac9Rng,
+    mut spectra: [f64],
+) fails { media.core.Error } {
+    if qu_count < 13 || qu_count > 20 {
+        fail .Malformed
+    }
+    let gi = qu_count - 13u64
+    let band_cnt = ATRC9_BEX_GROUP_BAND[gi]
+    let grp_b_u = ATRC9_BEX_GROUP_B[gi].to_u64()
+    let grp_c_u = ATRC9_BEX_GROUP_C[gi].to_u64()
+    let total_u = if grp_c_u > 22u64 { grp_c_u } else { 22u64 }
+    let bex_qus = total_u - qu_count
+    if total_u > 30 || bex_qus == 0 || bex_qus > 10 {
+        fail .Malformed
+    }
+    let a_bin = ATRC9_QU_TO_COEFF_IDX[qu_count].to_u64()
+    let b_bin = ATRC9_QU_TO_COEFF_IDX[grp_b_u].to_u64()
+    let c_bin = ATRC9_QU_TO_COEFF_IDX[grp_c_u].to_u64()
+    let t_bin = ATRC9_QU_TO_COEFF_IDX[total_u].to_u64()
+    // Mirror-fill high frequencies across groups A->B->C->total.
+    if b_bin > a_bin {
+        let len = b_bin - a_bin
+        for i in 0u64..len {
+            if a_bin > i { spectra[a_bin + i] = spectra[a_bin - i - 1u64] }
+        }
+    }
+    if c_bin > b_bin {
+        let len = c_bin - b_bin
+        for i in 0u64..len {
+            if b_bin > i { spectra[b_bin + i] = spectra[b_bin - i - 1u64] }
+        }
+    }
+    if t_bin > c_bin {
+        let len = t_bin - c_bin
+        for i in 0u64..len {
+            if c_bin > i { spectra[c_bin + i] = spectra[c_bin - i - 1u64] }
+        }
+    }
+    if bex_mode == 0 {
+        if bex_qus > 8 { fail .Malformed }
+        let scales: [f64; 8] = [0.0; 8]
+        if band_cnt == 3 {
+            scales[0] = ATRC9_BEX_M0_B3[0u64 * 32u64 + (bex_vals[0] & 31u32).to_u64()]
+            scales[1] = ATRC9_BEX_M0_B3[1u64 * 32u64 + (bex_vals[0] & 31u32).to_u64()]
+            scales[2] = ATRC9_BEX_M0_B3[2u64 * 32u64 + (bex_vals[1] & 15u32).to_u64()]
+            scales[3] = ATRC9_BEX_M0_B3[3u64 * 32u64 + (bex_vals[2] & 7u32).to_u64()]
+            scales[4] = ATRC9_BEX_M0_B3[4u64 * 32u64 + (bex_vals[3] & 7u32).to_u64()]
+        } else if band_cnt == 4 {
+            scales[0] = ATRC9_BEX_M0_B4[0u64 * 16u64 + (bex_vals[0] & 15u32).to_u64()]
+            scales[1] = ATRC9_BEX_M0_B4[1u64 * 16u64 + (bex_vals[0] & 15u32).to_u64()]
+            scales[2] = ATRC9_BEX_M0_B4[2u64 * 16u64 + (bex_vals[1] & 15u32).to_u64()]
+            scales[3] = ATRC9_BEX_M0_B4[3u64 * 16u64 + (bex_vals[2] & 7u32).to_u64()]
+            scales[4] = ATRC9_BEX_M0_B4[4u64 * 16u64 + (bex_vals[3] & 15u32).to_u64()]
+        } else if band_cnt == 5 {
+            scales[0] = ATRC9_BEX_M0_B5[0u64 * 32u64 + (bex_vals[0] & 15u32).to_u64()]
+            scales[1] = ATRC9_BEX_M0_B5[1u64 * 32u64 + (bex_vals[1] & 31u32).to_u64()]
+            scales[2] = ATRC9_BEX_M0_B5[2u64 * 32u64 + (bex_vals[1] & 31u32).to_u64()]
+        }
+        let sfa = sf[qu_count]
+        if sfa < 0 || sfa > 31 { fail .Malformed }
+        scales[bex_qus - 1u64] = spec_scale[sfa.to_u64()]
+        if !rng.init {
+            let sum = (sf[8] + sf[12] + sf[15] + 1i32) & 0xFFFFi32
+            let seed = ((543i32 * sum) & 0xFFFFi32).to_u16()
+            atrc9_rng_init(mut rng, seed)
+        }
+        let last_u = total_u - 1u64
+        let ns = ATRC9_QU_TO_COEFF_IDX[last_u].to_u64()
+        let nc = ATRC9_QU_TO_COEFF_CNT[last_u].to_u64()
+        for i in 0u64..nc {
+            spectra[ns + i] = atrc9_rng_next(mut rng).to_f64() / 65_535.0 * 2.0 - 1.0
+        }
+        for u in qu_count..total_u {
+            let sc = scales[u - qu_count]
+            let s0 = ATRC9_QU_TO_COEFF_IDX[u].to_u64()
+            let s1 = ATRC9_QU_TO_COEFF_IDX[u + 1u64].to_u64()
+            for k in s0..s1 { spectra[k] *= sc }
+        }
+    } else if bex_mode == 1 {
+        if !rng.init {
+            let sum = (sf[8] + sf[12] + sf[15] + 1i32) & 0xFFFFi32
+            let seed = ((543i32 * sum) & 0xFFFFi32).to_u16()
+            atrc9_rng_init(mut rng, seed)
+        }
+        for k in a_bin..t_bin {
+            spectra[k] = atrc9_rng_next(mut rng).to_f64() / 65_535.0 * 2.0 - 1.0
+        }
+        for u in qu_count..total_u {
+            let sfu = sf[u]
+            if sfu < 0 || sfu > 31 { fail .Malformed }
+            let sc = spec_scale[sfu.to_u64()]
+            let s0 = ATRC9_QU_TO_COEFF_IDX[u].to_u64()
+            let s1 = ATRC9_QU_TO_COEFF_IDX[u + 1u64].to_u64()
+            for k in s0..s1 { spectra[k] *= sc }
+        }
+    } else if bex_mode == 2 {
+        let sa = ATRC9_BEX_M2_SCALE[(bex_vals[0] & 63u32).to_u64()]
+        let sb = ATRC9_BEX_M2_SCALE[(bex_vals[1] & 63u32).to_u64()]
+        for k in a_bin..b_bin { spectra[k] *= sa }
+        for k in b_bin..c_bin { spectra[k] *= sb }
+    } else if bex_mode == 3 {
+        let rate = std.f64.exp2(ATRC9_BEX_M3_RATE[(bex_vals[1] & 15u32).to_u64()])
+        let sc = ATRC9_BEX_M3_INIT[(bex_vals[0] & 15u32).to_u64()]
+        for k in a_bin..t_bin {
+            sc *= rate
+            spectra[k] *= sc
+        }
+    } else if bex_mode == 4 {
+        let mult = ATRC9_BEX_M4_MULT[(bex_vals[0] & 7u32).to_u64()]
+        let sa = 0.7079468 * mult
+        let sb = 0.5011902 * mult
+        let sc = 0.3548279 * mult
+        for k in a_bin..b_bin { spectra[k] *= sa }
+        for k in b_bin..c_bin { spectra[k] *= sb }
+        for k in c_bin..t_bin { spectra[k] *= sc }
+    }
+}
+
+priv fn atrc9_decode_single_frame(
+    dec: Atrac9Decoder,
+    frame_data: [u8],
+    mut bp: AtrcBitPos,
+    mut st: Atrac9State,
+    mut out_planes: Vec<Vec<f64>>,
+    sample_off: u64,
+) fails { media.core.Error } {
+    let cfg = dec.config
+    let hr_idx: u64 = if cfg.high_sample_rate { 1 } else { 0 }
+    let min_band = ATRC9_MIN_BAND[hr_idx]
+    let max_ext_band = ATRC9_MAX_EXT_BAND[hr_idx]
+    let max_band = ATRC9_MAX_BAND[cfg.sample_rate_index.to_u64()]
+    let max_huff_prec = ATRC9_MAX_HUFF_PREC[hr_idx]
+    let blk_base = cfg.channel_config_index.to_u64() * 5u64
+    let m = cfg.frame_samples.to_u64()
+    let mdct_scale = -(m.to_f64() * 0.5)
+
+    let out_ch_cursor: u64 = 0
+    for bi in 0u64..cfg.block_count.to_u64() {
+        let bt = ATRC9_BLOCK_TYPES[blk_base + bi]
+        let first_in_sf = atrc_bp_read1(mut bp, frame_data)? == 0
+        let reuse_band = atrc_bp_read1(mut bp, frame_data)? != 0
+        if first_in_sf && st.index_in_sf != 0 {
+            fail .Malformed
+        }
+        if !first_in_sf && st.index_in_sf == 0 {
+            fail .Malformed
+        }
+        if bt == ATRC9_BLK_LFE {
+            let sf0 = atrc_bp_read(mut bp, frame_data, 5)?
+            let sf1 = atrc_bp_read(mut bp, frame_data, 5)?
+            let prec: u64 = if reuse_band { 8 } else { 4 }
+            let bits = (prec + 1u64).to_u8()
+            let spec = Vec.filled<f64>(m, 0.0)
+            let sc0 = dec.q_step[prec] * dec.spec_scale[sf0.to_u64()]
+            let sc1 = dec.q_step[prec] * dec.spec_scale[sf1.to_u64()]
+            spec[0] = atrc_bp_read_s(mut bp, frame_data, bits)?.to_f64() * sc0
+            spec[1] = atrc_bp_read_s(mut bp, frame_data, bits)?.to_f64() * sc0
+            spec[2] = atrc_bp_read_s(mut bp, frame_data, bits)?.to_f64() * sc1
+            spec[3] = atrc_bp_read_s(mut bp, frame_data, bits)?.to_f64() * sc1
+            let y = dec.mdct.inverse(spec.view_of())?
+            for i in 0u64..m {
+                let s0 = dec.win_full[i] * y[i] * mdct_scale
+                let s1 = dec.win_full[m + i] * y[m + i] * mdct_scale
+                out_planes[out_ch_cursor][sample_off + i] = s0 + st.blocks[bi].ch[0].overlap[i]
+                st.blocks[bi].ch[0].overlap[i] = s1
+            }
+            out_ch_cursor += 1u64
+            atrc_bp_align(mut bp)
+            continue
+        }
+        if first_in_sf && reuse_band {
+            fail .Malformed
+        }
+        let is_stereo = bt == ATRC9_BLK_STEREO
+        let ch_cnt: u64 = if is_stereo { 2 } else { 1 }
+        if !reuse_band {
+            let bc_val = atrc_bp_read(mut bp, frame_data, 4)?.to_u8() + min_band
+            if bc_val > max_band || bc_val > 18 {
+                fail .Malformed
+            }
+            let qu_cnt = ATRC9_BAND_TO_QU[bc_val.to_u64()]
+            let st_band = if is_stereo {
+                atrc_bp_read(mut bp, frame_data, 4)?.to_u8() + min_band
+            } else {
+                bc_val
+            }
+            if st_band > bc_val || st_band > 18 {
+                fail .Malformed
+            }
+            let st_qu = if is_stereo { ATRC9_BAND_TO_QU[st_band.to_u64()] } else { 0u8 }
+            let bex_en = atrc_bp_read1(mut bp, frame_data)? != 0
+            let ext_band = bc_val
+            let ext_unit = qu_cnt
+            if bex_en {
+                let eb = atrc_bp_read(mut bp, frame_data, 4)?.to_u8() + min_band
+                if eb < bc_val || eb > max_ext_band || eb > 18 {
+                    fail .Malformed
+                }
+                if qu_cnt < 13 || qu_cnt > 20 {
+                    fail .Malformed
+                }
+                ext_band = eb
+                ext_unit = ATRC9_BAND_TO_QU[eb.to_u64()]
+            }
+            st.blocks[bi].band_count = bc_val
+            st.blocks[bi].qu_count = qu_cnt
+            st.blocks[bi].stereo_band = st_band
+            st.blocks[bi].stereo_qu = st_qu
+            st.blocks[bi].bex_enabled = bex_en
+            st.blocks[bi].ext_band = ext_band
+            st.blocks[bi].ext_unit = ext_unit
+            st.blocks[bi].has_band_params = true
+        } else if !st.blocks[bi].has_band_params {
+            fail .Malformed
+        }
+
+        let qu_count = st.blocks[bi].qu_count.to_u64()
+        let stereo_qu = st.blocks[bi].stereo_qu.to_u64()
+        let bex_enabled = st.blocks[bi].bex_enabled
+        let ext_unit = st.blocks[bi].ext_unit.to_u64()
+
+        // Gradient parameters.
+        let grad_mode = atrc_bp_read(mut bp, frame_data, 2)?.to_u8()
+        let grad_start_u: u64 = 0
+        let grad_end_u: u64 = 0
+        let grad_start_v: i32 = 0
+        let grad_end_v: i32 = 0
+        if grad_mode > 0 {
+            grad_end_u = 31u64
+            grad_end_v = 31i32
+            grad_start_u = atrc_bp_read(mut bp, frame_data, 5)?.to_u64()
+            grad_start_v = atrc_bp_read(mut bp, frame_data, 5)?.to_i32()
+        } else {
+            grad_start_u = atrc_bp_read(mut bp, frame_data, 6)?.to_u64()
+            grad_end_u = atrc_bp_read(mut bp, frame_data, 6)?.to_u64() + 1u64
+            grad_start_v = atrc_bp_read(mut bp, frame_data, 5)?.to_i32()
+            grad_end_v = atrc_bp_read(mut bp, frame_data, 5)?.to_i32()
+        }
+        let grad_boundary = atrc_bp_read(mut bp, frame_data, 4)?.to_u64()
+        if grad_boundary > qu_count || grad_start_u >= 48 || grad_end_u >= 48 || grad_start_u >= grad_end_u {
+            fail .Malformed
+        }
+        let gradient: [i32; 48] = [0i32; 48]
+        for i in 0u64..grad_end_u {
+            gradient[i] = grad_start_v
+        }
+        for i in grad_end_u..=qu_count {
+            gradient[i] = grad_end_v
+        }
+        let unit_cnt = grad_end_u - grad_start_u
+        let val_cnt = grad_end_v - grad_start_v
+        if val_cnt < 0 {
+            let scale = (-val_cnt - 1i32).to_f64() / 31.0
+            let base_v = grad_start_v - 1i32
+            for i in grad_start_u..grad_end_u {
+                let cv = ATRC9_BASE_CURVE[((i - grad_start_u) * 48u64) / unit_cnt].to_f64()
+                gradient[i] = base_v - std.f64.trunc(cv * scale).to_i32()
+            }
+        } else {
+            // Note: matches `ffmpeg 6.1.1` (`val_cnt == 0` with `unit_cnt > 0` yields `start_v + 1`).
+            let scale = (val_cnt - 1i32).to_f64() / 31.0
+            let base_v = grad_start_v + 1i32
+            for i in grad_start_u..grad_end_u {
+                let cv = ATRC9_BASE_CURVE[((i - grad_start_u) * 48u64) / unit_cnt].to_f64()
+                gradient[i] = base_v + std.f64.trunc(cv * scale).to_i32()
+            }
+        }
+
+        // Stereo parameters.
+        let primary_ch: u64 = 0
+        let js_signs: [u8; 30] = [0u8; 30]
+        if is_stereo {
+            primary_ch = atrc_bp_read1(mut bp, frame_data)?.to_u64()
+            let has_signs = atrc_bp_read1(mut bp, frame_data)? != 0
+            if has_signs {
+                for i in stereo_qu..qu_count {
+                    js_signs[i] = atrc_bp_read1(mut bp, frame_data)?.to_u8()
+                }
+            }
+        }
+
+        // Band-extension parameters.
+        let bex_band: u64 = 0
+        let bex_mode: [u8; 2] = [0u8; 2]
+        let bex_vcnt: [u8; 2] = [0u8; 2]
+        let bex_vals: [u32; 8] = [0u32; 8]
+        if bex_enabled {
+            bex_band = ATRC9_BEX_GROUP_BAND[qu_count - 13u64].to_u64()
+            if is_stereo {
+                let raw_m = atrc_bp_read(mut bp, frame_data, 2)?.to_u8()
+                let bm = if bex_band > 2 { raw_m } else { 4u8 }
+                bex_mode[1] = bm
+                bex_vcnt[1] = ATRC9_BEX_VAL_CNT[bm.to_u64() * 6u64 + bex_band]
+            } else {
+                atrc_bp_skip(mut bp, 1u64)?
+            }
+        }
+        let has_ext_data = atrc_bp_read1(mut bp, frame_data)? != 0
+        if has_ext_data {
+            if !bex_enabled {
+                let _unused_mode = atrc_bp_read(mut bp, frame_data, 2)?
+                let skip_len = atrc_bp_read(mut bp, frame_data, 5)?.to_u64()
+                atrc_bp_skip(mut bp, skip_len)?
+            } else {
+                let raw_m = atrc_bp_read(mut bp, frame_data, 2)?.to_u8()
+                let bm0 = if bex_band > 2 { raw_m } else { 4u8 }
+                bex_mode[0] = bm0
+                bex_vcnt[0] = ATRC9_BEX_VAL_CNT[bm0.to_u64() * 6u64 + bex_band]
+                let data_len = atrc_bp_read(mut bp, frame_data, 5)?.to_u64()
+                if data_len > 0 {
+                    let end_bit = atrc_add_u64(bp.bit, data_len)?
+                    if end_bit > bp.total_bits {
+                        fail .Truncated
+                    }
+                    for ci in 0u64..ch_cnt {
+                        let bm = bex_mode[ci].to_u64()
+                        let vc = bex_vcnt[ci].to_u64()
+                        let dbase = (bm * 6u64 + bex_band) * 4u64
+                        for k in 0u64..vc {
+                            let dl = ATRC9_BEX_DATA_LEN[dbase + k]
+                            bex_vals[ci * 4u64 + k] = atrc_bp_read(mut bp, frame_data, dl)?
+                        }
+                    }
+                    if bp.bit != end_bit {
+                        fail .Malformed
+                    }
+                }
+            }
+        }
+
+        // Per-channel scale factors, precision allocation, Huffman/direct spectra, and dequant.
+        let sf0: [i32; 32] = [0i32; 32]
+        let sf1: [i32; 32] = [0i32; 32]
+        let spec0 = Vec.filled<f64>(256, 0.0)
+        let spec1 = Vec.filled<f64>(256, 0.0)
+        let qu_prev = st.blocks[bi].qu_prev.to_u64()
+        for ci in 0u64..ch_cnt {
+            let coded_qus = if primary_ch == ci { qu_count } else { stereo_qu }
+            let sf: [i32; 32] = [0i32; 32]
+            let sf_mode = atrc_bp_read(mut bp, frame_data, 2)?
+            if ci == 0 {
+                if sf_mode == 0 {
+                    atrc9_read_sf_vlc_delta(frame_data, mut bp, ext_unit, mut sf)?
+                } else if sf_mode == 1 {
+                    atrc9_read_sf_clc(frame_data, mut bp, ext_unit, mut sf)?
+                } else if sf_mode == 2 {
+                    if first_in_sf { fail .Malformed }
+                    atrc9_read_sf_dist(frame_data, mut bp, ext_unit, st.blocks[bi].ch[0].prev_sf, qu_prev, mut sf)?
+                } else {
+                    if first_in_sf { fail .Malformed }
+                    atrc9_read_sf_delta_base(frame_data, mut bp, ext_unit, st.blocks[bi].ch[0].prev_sf, qu_prev, mut sf)?
+                }
+            } else {
+                if sf_mode == 0 {
+                    atrc9_read_sf_vlc_delta(frame_data, mut bp, ext_unit, mut sf)?
+                } else if sf_mode == 1 {
+                    atrc9_read_sf_dist(frame_data, mut bp, ext_unit, sf0, ext_unit, mut sf)?
+                } else if sf_mode == 2 {
+                    atrc9_read_sf_delta_base(frame_data, mut bp, ext_unit, sf0, ext_unit, mut sf)?
+                } else {
+                    if first_in_sf { fail .Malformed }
+                    atrc9_read_sf_dist(frame_data, mut bp, ext_unit, st.blocks[bi].ch[1].prev_sf, qu_prev, mut sf)?
+                }
+            }
+            for i in 0u64..ext_unit {
+                if sf[i] < 0 || sf[i] > 31 {
+                    fail .Malformed
+                }
+            }
+            st.blocks[bi].ch[ci].prev_sf = sf
+            if ci == 0 { sf0 = sf } else { sf1 = sf }
+
+            // Precision mask & coarse/fine precisions.
+            let pmask: [i32; 30] = [0i32; 30]
+            for i in 1u64..qu_count {
+                let d = sf[i] - sf[i - 1u64]
+                if d > 1 {
+                    let add = d - 1i32
+                    pmask[i] += if add < 5 { add } else { 5 }
+                } else if d < -1 {
+                    let add = -d - 1i32
+                    pmask[i - 1u64] += if add < 5 { add } else { 5 }
+                }
+            }
+            let prec: [i32; 30] = [1i32; 30]
+            let prec_fine: [i32; 30] = [0i32; 30]
+            for i in 0u64..qu_count {
+                let pv = if grad_mode != 0 {
+                    let raw = sf[i] + pmask[i] - gradient[i]
+                    if raw > 0 {
+                        if grad_mode == 1 {
+                            raw / 2i32
+                        } else if grad_mode == 2 {
+                            (3i32 * raw) / 8i32
+                        } else {
+                            raw / 4i32
+                        }
+                    } else {
+                        raw
+                    }
+                } else {
+                    sf[i] - gradient[i]
+                }
+                prec[i] = if pv < 1 { 1 } else { pv }
+            }
+            for i in 0u64..grad_boundary {
+                prec[i] += 1i32
+            }
+            for i in 0u64..qu_count {
+                if prec[i] > 15 {
+                    let pf = prec[i] - 15i32
+                    if pf > 15 { fail .Malformed }
+                    prec_fine[i] = pf
+                    prec[i] = 15i32
+                }
+            }
+
+            // Codebook set selection (A = 0, B = 1).
+            let cb_set: [u8; 30] = [0u8; 30]
+            if coded_qus > 1 && !cfg.high_sample_rate {
+                let sf_tmp = sf[coded_qus]
+                sf[coded_qus] = sf[coded_qus - 1u64]
+                let avg: i32 = 0
+                if coded_qus > 12 {
+                    for i in 0u64..12u64 { avg += sf[i] }
+                    avg = (avg + 6i32) / 12i32
+                }
+                if coded_qus > 8 {
+                    for i in 8u64..coded_qus {
+                        let ps = sf[i - 1u64]
+                        let ns = sf[i + 1u64]
+                        let ms = if ps < ns { ps } else { ns }
+                        if sf[i] - ms >= 3 || (sf[i] - ps) + (sf[i] - ns) >= 3 {
+                            cb_set[i] = 1u8
+                        }
+                    }
+                }
+                if coded_qus > 12 {
+                    for i in 12u64..coded_qus {
+                        if cb_set[i] == 0 {
+                            let ps = sf[i - 1u64]
+                            let ns = sf[i + 1u64]
+                            let ms = if ps < ns { ps } else { ns }
+                            let bias: i32 = if ATRC9_QU_TO_COEFF_CNT[i] == 16 { 1 } else { 0 }
+                            if sf[i] - ms >= 2 && sf[i] >= avg - bias {
+                                cb_set[i] = 1u8
+                            }
+                        }
+                    }
+                }
+                sf[coded_qus] = sf_tmp
+            }
+
+            // Read quantized coarse & fine spectra and dequantize.
+            let sp = if ci == 0 { spec0.view_of_mut() } else { spec1.view_of_mut() }
+            for u in 0u64..coded_qus {
+                let cnt = ATRC9_QU_TO_COEFF_CNT[u].to_u64()
+                let s0 = ATRC9_QU_TO_COEFF_IDX[u].to_u64()
+                let p_u64 = prec[u].to_u64()
+                let step = dec.q_step[p_u64]
+                let bits = (p_u64 + 1u64).to_u8()
+                if bits <= max_huff_prec {
+                    let hidx = (cb_set[u].to_u64() * 8u64 + bits.to_u64()) * 4u64 + ATRC9_QU_TO_CB_IDX[u].to_u64()
+                    let hbase = ATRC9_SPEC_BASE[hidx]
+                    if hbase < 0 { fail .Malformed }
+                    let vc = ATRC9_SPEC_VAL_CNT[hidx].to_u64()
+                    let vpow = ATRC9_SPEC_VAL_POW[hidx].to_u64()
+                    let vbits = ATRC9_SPEC_VAL_BITS[hidx]
+                    let vmask = (1u32 << vbits.to_u32()) - 1u32
+                    let groups = cnt >> vpow
+                    let dst = s0
+                    for _ in 0u64..groups {
+                        let code = atrc_decode_trie_huff(frame_data, mut bp, ATRC9_HUFF_TRIE, hbase.to_u64())?
+                        let v = code
+                        for _ in 0u64..vc {
+                            sp[dst] = atrc_sign_extend(v & vmask, vbits).to_f64() * step
+                            v = v >> vbits.to_u32()
+                            dst += 1u64
+                        }
+                    }
+                } else {
+                    for k in 0u64..cnt {
+                        sp[s0 + k] = atrc_bp_read_s(mut bp, frame_data, bits)?.to_f64() * step
+                    }
+                }
+            }
+            for u in 0u64..coded_qus {
+                let pf = prec_fine[u].to_u64()
+                if pf > 0 {
+                    let fstep = dec.q_fine_step[pf]
+                    let fbits = (pf + 1u64).to_u8()
+                    let s0 = ATRC9_QU_TO_COEFF_IDX[u].to_u64()
+                    let s1 = ATRC9_QU_TO_COEFF_IDX[u + 1u64].to_u64()
+                    for k in s0..s1 {
+                        sp[k] += atrc_bp_read_s(mut bp, frame_data, fbits)?.to_f64() * fstep
+                    }
+                }
+            }
+        }
+        st.blocks[bi].qu_prev = if bex_enabled { ext_unit.to_u8() } else { qu_count.to_u8() }
+
+        // Intensity stereo (before scale factors).
+        if is_stereo && stereo_qu < qu_count {
+            for u in stereo_qu..qu_count {
+                let neg = js_signs[u] != 0
+                let s0 = ATRC9_QU_TO_COEFF_IDX[u].to_u64()
+                let s1 = ATRC9_QU_TO_COEFF_IDX[u + 1u64].to_u64()
+                for k in s0..s1 {
+                    if primary_ch == 0 {
+                        spec1[k] = if neg { -spec0[k] } else { spec0[k] }
+                    } else {
+                        spec0[k] = if neg { -spec1[k] } else { spec1[k] }
+                    }
+                }
+            }
+        }
+
+        // Apply scale factors, band extension, and IMDCT + overlap-add.
+        for ci in 0u64..ch_cnt {
+            let sp = if ci == 0 { spec0.view_of_mut() } else { spec1.view_of_mut() }
+            let sf = if ci == 0 { sf0 } else { sf1 }
+            for u in 0u64..qu_count {
+                let sc = dec.spec_scale[sf[u].to_u64()]
+                let s0 = ATRC9_QU_TO_COEFF_IDX[u].to_u64()
+                let s1 = ATRC9_QU_TO_COEFF_IDX[u + 1u64].to_u64()
+                for k in s0..s1 { sp[k] *= sc }
+            }
+            if bex_enabled && has_ext_data {
+                let bv: [u32; 4] = [
+                    bex_vals[ci * 4u64],
+                    bex_vals[ci * 4u64 + 1u64],
+                    bex_vals[ci * 4u64 + 2u64],
+                    bex_vals[ci * 4u64 + 3u64],
+                ]
+                atrc9_apply_bex(dec.spec_scale, qu_count, bex_mode[ci], bv, sf, mut st.blocks[bi].ch[ci].rng, mut sp)?
+            }
+            let y = if ci == 0 {
+                dec.mdct.inverse(spec0.view_of()[0..m])?
+            } else {
+                dec.mdct.inverse(spec1.view_of()[0..m])?
+            }
+            for i in 0u64..m {
+                let s0 = dec.win_full[i] * y[i] * mdct_scale
+                let s1 = dec.win_full[m + i] * y[m + i] * mdct_scale
+                out_planes[out_ch_cursor + ci][sample_off + i] = s0 + st.blocks[bi].ch[ci].overlap[i]
+                st.blocks[bi].ch[ci].overlap[i] = s1
+            }
+        }
+        out_ch_cursor += ch_cnt
+        atrc_bp_align(mut bp)
+    }
+    if bp.bit > bp.total_bits {
+        fail .Malformed
+    }
+    let nxt_idx = st.index_in_sf + 1u8
+    st.index_in_sf = if nxt_idx >= cfg.frames_per_superframe { 0u8 } else { nxt_idx }
+}
+
+priv fn Atrac9Decoder.decode_frames_inner(
+    mut dec: Atrac9Decoder,
+    data: [u8],
+    frame_count: u64,
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), dec.limits.max_packet_bytes)?
+    let fb = dec.config.frame_bytes.to_u64()
+    let need_bytes = atrc_mul_u64(fb, frame_count)?
+    if data.len() < need_bytes {
+        fail .Truncated
+    }
+    let ch = dec.config.channels.to_u64()
+    let fs = dec.config.frame_samples.to_u64()
+    let total_samples = atrc_mul_u64(fs, frame_count)?
+    let out_bytes = atrc_mul_u64(atrc_mul_u64(total_samples, ch)?, 4u64)?
+    let next_emitted = atrc_check_frame_budget(dec.state.emitted_bytes, out_bytes, dec.limits)?
+
+    let next_state = atrc9_state_clone(dec.state)
+    let out_planes = Vec.with_capacity<Vec<f64>>(ch)
+    for _ in 0u64..ch {
+        out_planes.push(Vec.filled<f64>(total_samples, 0.0))
+    }
+    let pkt_slice = data[0..need_bytes]
+    let bp = atrc_bp_new(need_bytes)?
+    for fi in 0u64..frame_count {
+        atrc9_decode_single_frame(dec, pkt_slice, mut bp, mut next_state, mut out_planes, fi * fs)?
+    }
+    next_state.emitted_bytes = next_emitted
+    let layout = if dec.config.channels == 6 {
+        media.core.ChannelLayout.Surround51Side
+    } else {
+        atrc_channel_layout(dec.config.channels, dec.config.channel_mask, true)
+    }
+    let frame = atrc_pack_f32p(
+        out_planes.view_of(),
+        total_samples,
+        1.0 / 32_768.0,
+        dec.config.sample_rate,
+        layout,
+        timing,
+        move side_data,
+    )
+    dec.state = move next_state
+    frame
+}
