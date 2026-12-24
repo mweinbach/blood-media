@@ -1,0 +1,2459 @@
+/// Normative Bluetooth SIG LC3 v1.0.1 single-channel encoder and decoder core.
+///
+/// Implements the exact split-plane bitstream (forward 24-bit arithmetic coder + backward
+/// plain-bit accumulator), low-delay MDCT/IMDCT via `media.dsp.MdctPlan`, band energy estimation,
+/// bandwidth detector, time-domain attack detector, 2-stage SNS (LF/HF VQ + 4-shape DCT-16 MPVQ
+/// + 38-bit multiplexed side encoding + linear/log gain shaping), TNS (autocorrelation + Levinson-
+/// Durbin + optional LPC weighting + lattice forward/inverse filtering + AC coding), global gain
+/// estimation/adjustment, 16-state high-rate/normal spectral arithmetic coding (with LSB mode and
+/// residual refinement + noise-fill estimation/synthesis), LTPF analysis (12.8 kHz resampling +
+/// 50 Hz HPF + 6.4 kHz pitch detection + quarter-sample refinement + hysteresis) and synthesis
+/// (fractional-delay comb filter with 2.5 ms fade-in/fade-out transitions), and Annex B.1 PLC.
+namespace media.audio
+
+// ----------------------------------------------------------------------------
+// Geometry helpers
+// ----------------------------------------------------------------------------
+
+priv fn lc3_dt_idx(d: Lc3FrameDuration) -> u64 {
+    match d {
+        .Ms75 => 0
+        .Ms10 => 1
+    }
+}
+
+priv fn lc3_sr_khz(sr: u64) -> u64 {
+    let extra: u64 = if sr == 4 { 1 } else { 0 }
+    (1 + sr + extra) * 8
+}
+
+priv fn lc3_ns(dt: u64, sr: u64) -> u64 {
+    let extra: u64 = if sr == 4 { 1 } else { 0 }
+    20 * (3 + dt) * (1 + sr + extra)
+}
+
+priv fn lc3_nd(dt: u64, sr: u64) -> u64 {
+    let ns = lc3_ns(dt, sr)
+    if dt == 0 { (23 * ns) / 30 } else { (5 * ns) / 8 }
+}
+
+priv fn lc3_ne(dt: u64, sr: u64) -> u64 {
+    20 * (3 + dt) * (1 + sr)
+}
+
+priv fn lc3_nt_enc(sr: u64) -> u64 {
+    (5 * lc3_sr_khz(sr)) / 4
+}
+
+priv fn lc3_nh_dec(dt: u64, sr: u64) -> u64 {
+    ((3 - dt) + 1) * lc3_ns(dt, sr)
+}
+
+priv fn lc3_bw_nbits(sr: u64) -> u32 {
+    let a: u32 = if sr > 0 { 1 } else { 0 }
+    let b: u32 = if sr > 1 { 1 } else { 0 }
+    let c: u32 = if sr > 3 { 1 } else { 0 }
+    a + b + c
+}
+
+priv fn lc3_min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+priv fn lc3_max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+priv fn lc3_min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn lc3_max_f64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+priv fn lc3_min_f64(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+priv fn lc3_f64_to_i32_clamp(x: f64, lo: i32, hi: i32) -> i32 {
+    let lof = lo.to_f64()
+    let hif = hi.to_f64()
+    if !(x >= lof) { lo } else if x >= hif { hi } else { x.to_i32() }
+}
+
+priv fn lc3_mask32(n: u32) -> u32 {
+    if n == 0 { 0u32 } else if n >= 32 { 0xFFFF_FFFFu32 } else { (1u32 << n) - 1u32 }
+}
+
+priv fn lc3_round_clamp_i24_u32(v: f64) -> u32 {
+    if std.f64.is_nan(v) { return 0 }
+    let scaled = v * 256.0
+    let r = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+    let s = lc3_f64_to_i32_clamp(r, -8_388_608, 8_388_607)
+    s.cast_unsigned() & 0x00FF_FFFFu32
+}
+
+priv fn lc3_load_s24_le(data: [u8], off: u64) -> i32 {
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1].to_u32() << 8
+    let b2 = data[off + 2].to_u32() << 16
+    let u = b0 | b1 | b2
+    (u & 0x7F_FFFFu32).to_i32() - (u & 0x80_0000u32).to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Split-plane bitstream (forward AC + backward plain bits)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Lc3Bits {
+    priv is_read: bool
+    priv len: i32
+    priv p_fw: i32
+    priv p_bw: i32
+    priv acc_v: u32
+    priv acc_n: i32
+    priv acc_nover: i32
+    priv ac_low: u32
+    priv ac_range: u32
+    priv ac_cache: i32
+    priv ac_carry: u32
+    priv ac_carry_cnt: i32
+    priv ac_error: bool
+}
+
+priv fn lc3_bits_ac_range_bits(range: u32) -> i32 {
+    let r = range
+    let nb: i32 = 0
+    while r > 0 {
+        r >>= 1
+        nb += 1
+    }
+    nb
+}
+
+priv fn lc3_bits_ac_pending(b: Lc3Bits) -> i32 {
+    let has_cache: i32 = if b.ac_cache >= 0 { 1 } else { 0 }
+    26 - lc3_bits_ac_range_bits(b.ac_range) + (has_cache + b.ac_carry_cnt) * 8
+}
+
+priv fn lc3_bits_left_raw(b: Lc3Bits) -> i32 {
+    let end = b.p_bw + (if b.is_read { 4 } else { 0 })
+    let start = b.p_fw - (if b.is_read { 3 } else { 0 })
+    8 * (end - start) - (b.acc_n + b.acc_nover + lc3_bits_ac_pending(b))
+}
+
+priv fn lc3_bits_left(b: Lc3Bits) -> i32 {
+    let v = lc3_bits_left_raw(b)
+    if v < 0 { 0 } else { v }
+}
+
+priv fn lc3_bits_ok(b: Lc3Bits) -> bool {
+    lc3_bits_left_raw(b) >= 0 && !b.ac_error
+}
+
+priv fn lc3_bits_ac_get(mut b: Lc3Bits, data: [u8]) -> u32 {
+    if b.p_fw < b.len {
+        let v = data[b.p_fw.to_u64()].to_u32()
+        b.p_fw += 1
+        v
+    } else {
+        0u32
+    }
+}
+
+priv fn lc3_bits_accu_load(mut b: Lc3Bits, data: [u8]) {
+    let nb = lc3_min_i32(b.acc_n >> 3, b.p_bw)
+    b.acc_n -= 8 * nb
+    for _ in 0i32..nb {
+        b.p_bw -= 1
+        b.acc_v = (b.acc_v >> 8) | (data[b.p_bw.to_u64()].to_u32() << 24)
+    }
+    if b.acc_n >= 8 {
+        b.acc_nover = lc3_min_i32(b.acc_nover + b.acc_n, 32)
+        if b.acc_n >= 32 { b.acc_v = 0 } else { b.acc_v >>= b.acc_n.to_u32() }
+        b.acc_n = 0
+    }
+}
+
+priv fn lc3_bits_new_read(data: [u8]) -> Lc3Bits {
+    let b = Lc3Bits {
+        is_read: true
+        len: data.len().to_i32()
+        p_fw: 0
+        p_bw: data.len().to_i32()
+        acc_v: 0
+        acc_n: 32
+        acc_nover: 0
+        ac_low: 0
+        ac_range: 0xFF_FFFFu32
+        ac_cache: -1
+        ac_carry: 0
+        ac_carry_cnt: 0
+        ac_error: false
+    }
+    let b0 = lc3_bits_ac_get(mut b, data)
+    let b1 = lc3_bits_ac_get(mut b, data)
+    let b2 = lc3_bits_ac_get(mut b, data)
+    b.ac_low = (b0 << 16) | (b1 << 8) | b2
+    lc3_bits_accu_load(mut b, data)
+    b
+}
+
+priv fn lc3_bits_new_write(len: u64) -> Lc3Bits {
+    Lc3Bits {
+        is_read: false
+        len: len.to_i32()
+        p_fw: 0
+        p_bw: len.to_i32()
+        acc_v: 0
+        acc_n: 0
+        acc_nover: 0
+        ac_low: 0
+        ac_range: 0xFF_FFFFu32
+        ac_cache: -1
+        ac_carry: 0
+        ac_carry_cnt: 0
+        ac_error: false
+    }
+}
+
+priv fn lc3_bits_get(mut b: Lc3Bits, data: [u8], n: i32) -> u32 {
+    if n <= 0 { return 0 }
+    if b.acc_n + n <= 32 {
+        let v = (b.acc_v >> b.acc_n.to_u32()) & lc3_mask32(n.to_u32())
+        b.acc_n += n
+        return v
+    }
+    lc3_bits_accu_load(mut b, data)
+    let n1 = lc3_min_i32(32 - b.acc_n, n)
+    let v: u32 = if n1 > 0 {
+        let part = (b.acc_v >> b.acc_n.to_u32()) & lc3_mask32(n1.to_u32())
+        b.acc_n += n1
+        part
+    } else {
+        0u32
+    }
+    let n2 = n - n1
+    if n2 > 0 {
+        lc3_bits_accu_load(mut b, data)
+        let part2 = (b.acc_v >> b.acc_n.to_u32()) & lc3_mask32(n2.to_u32())
+        v |= part2 << n1.to_u32()
+        b.acc_n += n2
+    }
+    v
+}
+
+priv fn lc3_bits_get_sym(mut b: Lc3Bits, data: [u8], raw_tbl: [u8], model_byte_off: u64) -> u32 {
+    let range = (b.ac_range >> 10) & 0xFFFFu32
+    if b.ac_low >= (range << 10) {
+        b.ac_error = true
+        b.ac_low = 0
+    }
+    let s: u64 = 16
+    let lo16 = std.bytes.load_u16_le(raw_tbl, model_byte_off + s * 4).to_u32()
+    if b.ac_low < range * lo16 {
+        s = 8
+        let lo8 = std.bytes.load_u16_le(raw_tbl, model_byte_off + s * 4).to_u32()
+        s = if b.ac_low < range * lo8 { s - 4 } else { s + 4 }
+        let lo4 = std.bytes.load_u16_le(raw_tbl, model_byte_off + s * 4).to_u32()
+        s = if b.ac_low < range * lo4 { s - 2 } else { s + 2 }
+        let lo2 = std.bytes.load_u16_le(raw_tbl, model_byte_off + s * 4).to_u32()
+        s = if b.ac_low < range * lo2 { s - 1 } else { s + 1 }
+        let lo1 = std.bytes.load_u16_le(raw_tbl, model_byte_off + s * 4).to_u32()
+        if b.ac_low < range * lo1 { s -= 1 }
+    }
+    let sym_lo = std.bytes.load_u16_le(raw_tbl, model_byte_off + s * 4).to_u32()
+    let sym_rg = std.bytes.load_u16_le(raw_tbl, model_byte_off + s * 4 + 2).to_u32()
+    if sym_rg == 0 {
+        b.ac_error = true
+        return 0
+    }
+    b.ac_low -= range * sym_lo
+    b.ac_range = range * sym_rg
+    while b.ac_range < 0x1_0000u32 {
+        b.ac_low = ((b.ac_low << 8) | lc3_bits_ac_get(mut b, data)) & 0xFF_FFFFu32
+        b.ac_range <<= 8
+    }
+    s.to_u32()
+}
+
+priv fn lc3_bits_accu_flush(mut b: Lc3Bits, mut buf: [u8]) {
+    let avail = lc3_max_i32(b.p_bw - b.p_fw, 0)
+    let nb = lc3_min_i32(b.acc_n >> 3, avail)
+    b.acc_n -= 8 * nb
+    for _ in 0i32..nb {
+        b.p_bw -= 1
+        buf[b.p_bw.to_u64()] = (b.acc_v & 0xFFu32).to_u8()
+        b.acc_v >>= 8
+    }
+    if b.acc_n >= 8 {
+        b.acc_n = 0
+    }
+}
+
+priv fn lc3_bits_put(mut b: Lc3Bits, mut buf: [u8], v_in: u32, n: i32) {
+    if n <= 0 { return }
+    let v = v_in & lc3_mask32(n.to_u32())
+    if b.acc_n + n <= 32 {
+        if b.acc_n < 32 {
+            b.acc_v |= v << b.acc_n.to_u32()
+        }
+        b.acc_n += n
+        return
+    }
+    let n1 = lc3_min_i32(32 - b.acc_n, n)
+    if n1 > 0 {
+        b.acc_v |= v << b.acc_n.to_u32()
+        b.acc_n = 32
+    }
+    lc3_bits_accu_flush(mut b, mut buf)
+    b.acc_v = if n1 >= 32 { 0u32 } else { v >> n1.to_u32() }
+    b.acc_n = n - n1
+}
+
+priv fn lc3_bits_ac_put(mut b: Lc3Bits, mut buf: [u8], byte: u32) {
+    if b.p_fw < b.len {
+        buf[b.p_fw.to_u64()] = (byte & 0xFFu32).to_u8()
+        b.p_fw += 1
+    }
+}
+
+priv fn lc3_bits_ac_shift(mut b: Lc3Bits, mut buf: [u8]) {
+    if b.ac_low < 0xFF_0000u32 || b.ac_carry != 0 {
+        if b.ac_cache >= 0 {
+            lc3_bits_ac_put(mut b, mut buf, b.ac_cache.to_u32() + b.ac_carry)
+        }
+        let fill: u32 = if b.ac_carry != 0 { 0x00u32 } else { 0xFFu32 }
+        while b.ac_carry_cnt > 0 {
+            lc3_bits_ac_put(mut b, mut buf, fill)
+            b.ac_carry_cnt -= 1
+        }
+        b.ac_cache = (b.ac_low >> 16).to_i32()
+        b.ac_carry = 0
+    } else {
+        b.ac_carry_cnt += 1
+    }
+    b.ac_low = (b.ac_low << 8) & 0xFF_FFFFu32
+}
+
+priv fn lc3_bits_put_sym(mut b: Lc3Bits, mut buf: [u8], raw_tbl: [u8], model_byte_off: u64, s: u64) {
+    let range = b.ac_range >> 10
+    let sym_lo = std.bytes.load_u16_le(raw_tbl, model_byte_off + s * 4).to_u32()
+    let sym_rg = std.bytes.load_u16_le(raw_tbl, model_byte_off + s * 4 + 2).to_u32()
+    b.ac_low += range * sym_lo
+    b.ac_range = range * sym_rg
+    b.ac_carry |= b.ac_low >> 24
+    b.ac_low &= 0xFF_FFFFu32
+    while b.ac_range < 0x1_0000u32 {
+        lc3_bits_ac_shift(mut b, mut buf)
+        b.ac_range <<= 8
+    }
+}
+
+priv fn lc3_bits_flush(mut b: Lc3Bits, mut buf: [u8]) {
+    let nleft = b.p_bw - b.p_fw
+    let rem = 8 * nleft - b.acc_n
+    while rem > 0 {
+        let step = lc3_min_i32(rem, 32)
+        lc3_bits_put(mut b, mut buf, 0, step)
+        rem -= step
+    }
+    lc3_bits_accu_flush(mut b, mut buf)
+
+    let nbits = 25 - lc3_bits_ac_range_bits(b.ac_range)
+    let mask: u32 = if nbits >= 24 { 0u32 } else { 0xFF_FFFFu32 >> nbits.to_u32() }
+    let val_sum = b.ac_low + mask
+    let high_sum = b.ac_low + b.ac_range
+    let over_val = (val_sum >> 24) != 0
+    let over_high = (high_sum >> 24) != 0
+    let val = (val_sum & 0xFF_FFFFu32) & (~mask)
+    let high = high_sum & 0xFF_FFFFu32
+    if over_val == over_high {
+        if val + mask >= high {
+            nbits += 1
+            mask >>= 1
+            val = ((b.ac_low + mask) & 0xFF_FFFFu32) & (~mask)
+        }
+        if val < b.ac_low {
+            b.ac_carry = 1
+        }
+    }
+    b.ac_low = val
+    while nbits > 8 {
+        lc3_bits_ac_shift(mut b, mut buf)
+        nbits -= 8
+    }
+    lc3_bits_ac_shift(mut b, mut buf)
+    let cache_u = lc3_max_i32(b.ac_cache, 0).to_u32()
+    let sh_dn: u32 = if nbits >= 8 { 0u32 } else { (8 - nbits).to_u32() }
+    let end_val = cache_u >> sh_dn
+    if b.ac_carry_cnt > 0 {
+        lc3_bits_ac_put(mut b, mut buf, cache_u)
+        while b.ac_carry_cnt > 1 {
+            lc3_bits_ac_put(mut b, mut buf, 0xFFu32)
+            b.ac_carry_cnt -= 1
+        }
+        end_val = if nbits < 8 { 0u32 } else { 0xFFu32 }
+    }
+    if b.p_fw < b.len {
+        let keep_mask: u32 = if nbits >= 8 { 0u32 } else { 0xFFu32 >> nbits.to_u32() }
+        let cur = buf[b.p_fw.to_u64()].to_u32()
+        buf[b.p_fw.to_u64()] = ((cur & keep_mask) | ((end_val << sh_dn) & 0xFFu32)).to_u8()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Attack detector, energy, bandwidth detector
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Lc3AttdetState {
+    priv en1: i32
+    priv an1: i32
+    priv p_att: i32
+}
+
+priv fn lc3_attdet_run(dt: u64, sr: u64, nbytes: u64, mut st: Lc3AttdetState, xt: [i16], x_off: u64) -> bool {
+    if sr < 3 { return false }
+    let lo: u64 = if dt == 0 {
+        if sr == 3 { 61 } else { 75 }
+    } else {
+        if sr == 3 { 81 } else { 100 }
+    }
+    let hi: u64 = if dt == 0 { 149 } else { 10_000 }
+    if nbytes < lo || nbytes > hi { return false }
+
+    let nblk: u64 = if dt == 0 { 3 } else { 4 }
+    let e: [i32; 4] = [0; 4]
+    let p = x_off
+    for i in 0u64..nblk {
+        let acc: i64 = 0
+        if sr == 3 {
+            let xn2 = (xt[p - 4].to_i32() + xt[p - 3].to_i32()) >> 1
+            let xn1 = (xt[p - 2].to_i32() + xt[p - 1].to_i32()) >> 1
+            for _ in 0u64..40 {
+                let xn = (xt[p].to_i32() + xt[p + 1].to_i32()) >> 1
+                let xf = (3 * xn - 4 * xn1 + xn2) >> 3
+                acc += (xf.to_i64() * xf.to_i64()) >> 5
+                p += 2
+                xn2 = xn1
+                xn1 = xn
+            }
+        } else {
+            let xn2 = (xt[p - 6].to_i32() + xt[p - 5].to_i32() + xt[p - 4].to_i32()) >> 2
+            let xn1 = (xt[p - 3].to_i32() + xt[p - 2].to_i32() + xt[p - 1].to_i32()) >> 2
+            for _ in 0u64..40 {
+                let xn = (xt[p].to_i32() + xt[p + 1].to_i32() + xt[p + 2].to_i32()) >> 2
+                let xf = (3 * xn - 4 * xn1 + xn2) >> 3
+                acc += (xf.to_i64() * xf.to_i64()) >> 5
+                p += 3
+                xn2 = xn1
+                xn1 = xn
+            }
+        }
+        e[i] = acc.to_i32()
+    }
+    let p_att: i32 = 0
+    for i in 0u64..nblk {
+        let a = lc3_max_i32(st.an1 >> 2, st.en1)
+        st.en1 = e[i]
+        st.an1 = a
+        if (e[i] >> 3) > a + (a >> 4) {
+            p_att = (i + 1).to_i32()
+        }
+    }
+    let att = st.p_att >= 1 + (nblk >> 1).to_i32() || p_att > 0
+    st.p_att = p_att
+    att
+}
+
+priv fn lc3_energy_compute(dt: u64, sr: u64, x: [f64], band_lim: [u64], mut e: [f64]) -> bool {
+    let n1_tbl: [u64; 10] = [56, 34, 27, 24, 22, 49, 28, 23, 20, 18]
+    let n1 = n1_tbl[dt * 5 + sr]
+    let e_sum0: f64 = 0.0
+    let e_sum1: f64 = 0.0
+    for ib in 0u64..n1 {
+        let v = x[ib] * x[ib]
+        e[ib] = v
+        e_sum0 += v
+    }
+    let nb = lc3_min_u64(64, lc3_ns(dt, sr))
+    let ib_h = nb - 2 * (2 - dt)
+    for ib in n1..nb {
+        let i0 = band_lim[ib]
+        let ie = band_lim[ib + 1]
+        let n = (ie - i0).to_f64()
+        let sx2: f64 = 0.0
+        for i in i0..ie { sx2 += x[i] * x[i] }
+        let v = if n > 0.0 { sx2 / n } else { 0.0 }
+        e[ib] = v
+        if ib >= ib_h { e_sum1 += v } else { e_sum0 += v }
+    }
+    for ib in nb..64 { e[ib] = 0.0 }
+    e_sum1 > 30.0 * e_sum0
+}
+
+priv fn lc3_bwdet_region(dt: u64, sr: u64, bw: u64) -> (u64, u64) {
+    // Returns `(is, ie)` matching LC3 v1.0.1 Table 3.6.
+    if dt == 0 {
+        match sr {
+            1 => (51, 64)
+            2 => if bw == 0 { (45, 56) } else { (58, 64) }
+            3 => match bw {
+                0 => (42, 52)
+                1 => (53, 59)
+                _ => (60, 64)
+            }
+            _ => match bw {
+                0 => (40, 49)
+                1 => (51, 56)
+                2 => (57, 61)
+                _ => (61, 64)
+            }
+        }
+    } else {
+        match sr {
+            1 => (53, 64)
+            2 => if bw == 0 { (47, 57) } else { (59, 64) }
+            3 => match bw {
+                0 => (44, 53)
+                1 => (54, 60)
+                _ => (60, 64)
+            }
+            _ => match bw {
+                0 => (41, 50)
+                1 => (51, 56)
+                2 => (57, 61)
+                _ => (61, 64)
+            }
+        }
+    }
+}
+
+priv fn lc3_bwdet_run(dt: u64, sr: u64, e: [f64]) -> u64 {
+    if sr == 0 { return 0 }
+    let bw0: u64 = 0
+    for bw in 0u64..sr {
+        let (i0, ie) = lc3_bwdet_region(dt, sr, bw)
+        let n = (ie - i0).to_f64()
+        let se: f64 = 0.0
+        for i in i0..ie { se += e[i] }
+        let thr: f64 = if bw == 0 { 20.0 } else { 10.0 }
+        if se >= thr * n {
+            bw0 = bw + 1
+        }
+    }
+    if bw0 >= sr { return sr }
+    let (i0, _) = lc3_bwdet_region(dt, sr, bw0)
+    let l_tbl: [u64; 8] = [4, 4, 3, 2, 4, 4, 3, 1]
+    let l = l_tbl[dt * 4 + bw0]
+    let tc_tbl: [f64; 4] = [31.622776601683793, 199.52623149688798, 100.0, 100.0]
+    let tc = tc_tbl[bw0]
+    let hold = false
+    let i = i0 - l + 1
+    while !hold && i <= i0 + 1 {
+        if e[i - l] > tc * e[i] { hold = true }
+        i += 1
+    }
+    if hold { bw0 } else { sr }
+}
+
+// ----------------------------------------------------------------------------
+// SNS (Spectral Noise Shaping)
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Lc3SnsSide {
+    priv lfcb: u64
+    priv hfcb: u64
+    priv shape: u64
+    priv gain: u64
+    priv idx_a: u32
+    priv idx_b: u32
+    priv ls_a: bool
+    priv ls_b: bool
+}
+
+priv fn lc3_dct16_fwd(m: [f64], x: [f64], mut y: [f64]) {
+    for i in 0u64..16 {
+        let s: f64 = 0.0
+        for j in 0u64..16 { s += x[j] * m[j * 16 + i] }
+        y[i] = s
+    }
+}
+
+priv fn lc3_dct16_inv(m: [f64], x: [f64], mut y: [f64]) {
+    for i in 0u64..16 {
+        let s: f64 = 0.0
+        for j in 0u64..16 { s += x[j] * m[i * 16 + j] }
+        y[i] = s
+    }
+}
+
+priv fn lc3_sns_compute_scf(dt: u64, sd: Lc3SpecData, eb: [f64], att: bool, mut scf: [f64]) {
+    let e: [f64; 64] = [0.0; 64]
+    let nb = lc3_min_u64(sd.band_lim[64], 64)
+    let n2 = 64 - nb
+    for i2 in 0u64..n2 {
+        e[2 * i2] = eb[i2]
+        e[2 * i2 + 1] = eb[i2]
+    }
+    for i in n2..nb {
+        e[n2 + i] = eb[i]
+    }
+    let sm: [f64; 64] = [0.0; 64]
+    let e_sum: f64 = 0.0
+    sm[0] = (0.75 * e[0] + 0.25 * e[1]) * sd.ge[0]
+    e_sum += sm[0]
+    for i in 1u64..63 {
+        let v = (0.25 * e[i - 1] + 0.5 * e[i] + 0.25 * e[i + 1]) * sd.ge[i]
+        sm[i] = v
+        e_sum += v
+    }
+    sm[63] = (0.25 * e[62] + 0.75 * e[63]) * sd.ge[63]
+    e_sum += sm[63]
+    let nf = lc3_max_f64(e_sum * (1.0e-4 / 64.0), 1.0 / 4_294_967_296.0)
+    let nf_safe = if std.f64.is_finite(nf) { nf } else { 1.0 }
+    for i in 0u64..64 {
+        let clamped = lc3_max_f64(sm[i], nf_safe)
+        let fin = if std.f64.is_finite(clamped) { clamped } else { 1.0e100 }
+        e[i] = std.f64.log2(fin) * 0.5
+    }
+    let scf_sum: f64 = 0.0
+    scf[0] = ((e[0] + e[4]) + 2.0 * (e[0] + e[3]) + 3.0 * (e[1] + e[2])) / 12.0
+    scf_sum += scf[0]
+    for i in 1u64..15 {
+        let v = ((e[4 * i - 1] + e[4 * i + 4]) + 2.0 * (e[4 * i] + e[4 * i + 3]) + 3.0 * (e[4 * i + 1] + e[4 * i + 2])) / 12.0
+        scf[i] = v
+        scf_sum += v
+    }
+    scf[15] = ((e[59] + e[63]) + 2.0 * (e[60] + e[63]) + 3.0 * (e[61] + e[62])) / 12.0
+    scf_sum += scf[15]
+    let mean = scf_sum / 16.0
+    for i in 0u64..16 { scf[i] = 0.85 * (scf[i] - mean) }
+    if !att { return }
+    let orig: [f64; 16] = [0.0; 16]
+    for i in 0u64..16 { orig[i] = scf[i] }
+    scf[0] = (orig[0] + orig[1] + orig[2]) / 3.0
+    scf[1] = (orig[0] + orig[1] + orig[2] + orig[3]) / 4.0
+    for i in 2u64..14 {
+        scf[i] = (orig[i - 2] + orig[i - 1] + orig[i] + orig[i + 1] + orig[i + 2]) / 5.0
+    }
+    scf[14] = (orig[12] + orig[13] + orig[14] + orig[15]) / 4.0
+    scf[15] = (orig[13] + orig[14] + orig[15]) / 3.0
+    let ssum: f64 = 0.0
+    for i in 0u64..16 { ssum += scf[i] }
+    let smean = ssum / 16.0
+    let fac: f64 = if dt == 0 { 0.3 } else { 0.5 }
+    for i in 0u64..16 { scf[i] = fac * (scf[i] - smean) }
+}
+
+priv fn lc3_sns_add_pulse(
+    x: [f64],
+    x_off: u64,
+    mut y: [i32],
+    y_off: u64,
+    n: u64,
+    start: i32,
+    end: i32,
+    corr_in: f64,
+    energy_in: f64,
+) -> (f64, f64) {
+    let corr = corr_in
+    let energy = energy_in
+    for _ in start..end {
+        let c0 = corr + x[x_off]
+        let best_c2 = c0 * c0
+        let best_e = energy + (2 * y[y_off] + 1).to_f64()
+        let nbest: u64 = 0
+        for i in 1u64..n {
+            let ci = corr + x[x_off + i]
+            let c2 = ci * ci
+            let ei = energy + (2 * y[y_off + i] + 1).to_f64()
+            if c2 * best_e > ei * best_c2 {
+                best_c2 = c2
+                best_e = ei
+                nbest = i
+            }
+        }
+        corr += x[x_off + nbest]
+        energy += (2 * y[y_off + nbest] + 1).to_f64()
+        y[y_off + nbest] += 1
+    }
+    (corr, energy)
+}
+
+priv fn lc3_sns_normalize(c: [i32], off: u64, mut cn: [f64], cn_off: u64) {
+    let s2: i64 = 0
+    for i in 0u64..16 {
+        let v = c[off + i].to_i64()
+        s2 += v * v
+    }
+    if s2 == 0 {
+        for i in 0u64..16 { cn[cn_off + i] = 0.0 }
+        return
+    }
+    let inv = 1.0 / std.f64.sqrt(s2.to_f64())
+    for i in 0u64..16 { cn[cn_off + i] = c[off + i].to_f64() * inv }
+}
+
+priv fn lc3_sns_unquantize(sd: Lc3SpecData, lfcb: u64, hfcb: u64, cn: [f64], cn_off: u64, shape: u64, gain: u64, mut scf: [f64]) {
+    let rv = sd.raw.view_of()
+    let g = lc3_tbl_f32(rv, LC3_OFF_SNS_VQ_GAINS, LC3_SNS_GAIN_OFF[shape] + gain)
+    lc3_dct16_inv(sd.dct16, cn[cn_off..(cn_off + 16)], mut scf)
+    for i in 0u64..8 {
+        scf[i] = lc3_tbl_f32(rv, LC3_OFF_SNS_LFCB, lfcb * 8 + i) + g * scf[i]
+        scf[8 + i] = lc3_tbl_f32(rv, LC3_OFF_SNS_HFCB, hfcb * 8 + i) + g * scf[8 + i]
+    }
+}
+
+priv fn lc3_sns_enum_mpvq(mpvq: [i32], c: [i32], off: u64, n: u64) -> (u32, bool) {
+    let i: u64 = 0
+    while i < n && c[off + n - 1 - i] == 0 { i += 1 }
+    if i >= n { return (0, false) }
+    let first = c[off + n - 1 - i]
+    let idx: i64 = 0
+    let ls = first < 0
+    let j: u64 = if first < 0 { (-first).to_u64() } else { first.to_u64() }
+    i += 1
+    while i < n {
+        let ci = c[off + n - 1 - i]
+        if ci != 0 {
+            idx = (idx << 1) | (if ls { 1 } else { 0 })
+            ls = ci < 0
+        }
+        if j <= 10 {
+            idx += mpvq[i * 11 + j].to_i64()
+        }
+        j += if ci < 0 { (-ci).to_u64() } else { ci.to_u64() }
+        i += 1
+    }
+    (idx.to_u32(), ls)
+}
+
+priv fn lc3_sns_deenum_mpvq(mpvq: [i32], idx_in: u32, ls_in: bool, np_in: u64, mut c: [i32], off: u64, n: u64) {
+    let idx = idx_in.to_i32()
+    let ls = ls_in
+    let np = np_in
+    let pos: u64 = 0
+    let i = n.to_i32() - 1
+    while i >= 0 && idx > 0 {
+        let ci: u64 = 0
+        while ci < np && idx < mpvq[i.to_u64() * 11 + (np - ci)] { ci += 1 }
+        idx -= mpvq[i.to_u64() * 11 + (np - ci)]
+        c[off + pos] = if ls { -(ci.to_i32()) } else { ci.to_i32() }
+        pos += 1
+        np -= ci
+        if ci > 0 {
+            ls = (idx & 1) != 0
+            idx >>= 1
+        }
+        i -= 1
+    }
+    if i >= 0 {
+        c[off + pos] = if ls { -(np.to_i32()) } else { np.to_i32() }
+        pos += 1
+        i -= 1
+    }
+    while i >= 0 {
+        c[off + pos] = 0
+        pos += 1
+        i -= 1
+    }
+}
+
+priv fn lc3_sns_shape(sd: Lc3SpecData, scf_q: [f64], inv: bool, x: [f64], mut y: [f64]) {
+    let scf: [f64; 64] = [0.0; 64]
+    let s1 = if inv { -scf_q[0] } else { scf_q[0] }
+    let s0 = s1
+    scf[0] = s1
+    scf[1] = s1
+    for i in 0u64..15 {
+        s0 = s1
+        s1 = if inv { -scf_q[i + 1] } else { scf_q[i + 1] }
+        let d = s1 - s0
+        scf[4 * i + 2] = s0 + 0.125 * d
+        scf[4 * i + 3] = s0 + 0.375 * d
+        scf[4 * i + 4] = s0 + 0.625 * d
+        scf[4 * i + 5] = s0 + 0.875 * d
+    }
+    scf[62] = s1 + 0.125 * (s1 - s0)
+    scf[63] = s1 + 0.375 * (s1 - s0)
+    let nb = lc3_min_u64(sd.band_lim[64], 64)
+    let n2 = 64 - nb
+    if n2 > 0 {
+        for i2 in 0u64..n2 {
+            scf[i2] = 0.5 * (scf[2 * i2] + scf[2 * i2 + 1])
+        }
+        for i in n2..nb {
+            scf[i] = scf[i + n2]
+        }
+    }
+    for ib in 0u64..nb {
+        let ex = lc3_min_f64(lc3_max_f64(-scf[ib], -64.0), 64.0)
+        let g = std.f64.pow(2.0, ex)
+        let i0 = sd.band_lim[ib]
+        let ie = sd.band_lim[ib + 1]
+        for i in i0..ie { y[i] = x[i] * g }
+    }
+}
+
+priv fn lc3_sns_analyze(dt: u64, sd: Lc3SpecData, eb: [f64], att: bool, mut x: [f64]) -> Lc3SnsSide {
+    let rv = sd.raw.view_of()
+    let scf: [f64; 16] = [0.0; 16]
+    lc3_sns_compute_scf(dt, sd, eb, att, mut scf)
+    let lfcb: u64 = 0
+    let hfcb: u64 = 0
+    let dl_best: f64 = 1.0e300
+    let dh_best: f64 = 1.0e300
+    for icb in 0u64..32 {
+        let dl: f64 = 0.0
+        let dh: f64 = 0.0
+        for i in 0u64..8 {
+            let a = scf[i] - lc3_tbl_f32(rv, LC3_OFF_SNS_LFCB, icb * 8 + i)
+            let b = scf[8 + i] - lc3_tbl_f32(rv, LC3_OFF_SNS_HFCB, icb * 8 + i)
+            dl += a * a
+            dh += b * b
+        }
+        if icb == 0 || dl < dl_best { lfcb = icb; dl_best = dl }
+        if icb == 0 || dh < dh_best { hfcb = icb; dh_best = dh }
+    }
+    let res: [f64; 16] = [0.0; 16]
+    for i in 0u64..8 {
+        res[i] = scf[i] - lc3_tbl_f32(rv, LC3_OFF_SNS_LFCB, lfcb * 8 + i)
+        res[8 + i] = scf[8 + i] - lc3_tbl_f32(rv, LC3_OFF_SNS_HFCB, hfcb * 8 + i)
+    }
+    let xd: [f64; 16] = [0.0; 16]
+    lc3_dct16_fwd(sd.dct16, res, mut xd)
+    let xm: [f64; 16] = [0.0; 16]
+    let xm_sum: f64 = 0.0
+    for i in 0u64..16 {
+        let a = std.f64.abs(xd[i])
+        xm[i] = if std.f64.is_finite(a) { a } else { 0.0 }
+        xm_sum += xm[i]
+    }
+    let cands: [i32; 64] = [0; 64]
+    let proj = 5.0 / lc3_max_f64(xm_sum, 1.0e-31)
+    let np: i32 = 0
+    let corr: f64 = 0.0
+    let energy: f64 = 0.0
+    for i in 0u64..16 {
+        let ci = lc3_f64_to_i32_clamp(std.f64.floor(xm[i] * proj), 0, 5)
+        cands[48 + i] = ci
+        np += ci
+        corr += ci.to_f64() * xm[i]
+        energy += (ci * ci).to_f64()
+    }
+    let (c3, e3) = lc3_sns_add_pulse(xm, 0, mut cands, 48, 16, np, 6, corr, energy)
+    for i in 0u64..16 { cands[32 + i] = cands[48 + i] }
+    let (c2, e2) = lc3_sns_add_pulse(xm, 0, mut cands, 32, 16, 6, 8, c3, e3)
+    for i in 0u64..10 { cands[16 + i] = cands[32 + i] }
+    let np1: i32 = 8
+    let corr1 = c2
+    let en1 = e2
+    for i in 10u64..16 {
+        let v = cands[32 + i]
+        np1 -= v
+        corr1 -= v.to_f64() * xm[i]
+        en1 -= (v * v).to_f64()
+    }
+    let (c1, e1) = lc3_sns_add_pulse(xm, 0, mut cands, 16, 10, np1, 10, corr1, en1)
+    for i in 0u64..16 { cands[i] = cands[16 + i] }
+    let _ = lc3_sns_add_pulse(xm, 10, mut cands, 10, 6, 0, 1, c1, e1)
+    for j in 0u64..16 {
+        if xd[j] < 0.0 {
+            for s in 0u64..4 { cands[s * 16 + j] = -cands[s * 16 + j] }
+        }
+    }
+    let cn: [f64; 64] = [0.0; 64]
+    for s in 0u64..4 { lc3_sns_normalize(cands, s * 16, mut cn, s * 16) }
+    let shape: u64 = 0
+    let gain: u64 = 0
+    let mse_min: f64 = 1.0e300
+    let have_best = false
+    for ic in 0u64..4 {
+        let goff = LC3_SNS_GAIN_OFF[ic]
+        let gcnt = LC3_SNS_GAIN_CNT[ic]
+        for ig in 0u64..gcnt {
+            let g = lc3_tbl_f32(rv, LC3_OFF_SNS_VQ_GAINS, goff + ig)
+            let mse: f64 = 0.0
+            for i in 0u64..16 {
+                let d = xd[i] - g * cn[ic * 16 + i]
+                mse += d * d
+            }
+            if !have_best || mse < mse_min {
+                have_best = true
+                mse_min = mse
+                shape = ic
+                gain = ig
+            }
+        }
+    }
+    let scf_q: [f64; 16] = [0.0; 16]
+    lc3_sns_unquantize(sd, lfcb, hfcb, cn, shape * 16, shape, gain, mut scf_q)
+    let len_a: u64 = if shape < 2 { 10 } else { 16 }
+    let (idx_a, ls_a) = lc3_sns_enum_mpvq(sd.mpvq, cands, shape * 16, len_a)
+    let idx_b: u32 = 0
+    let ls_b = false
+    if shape == 0 {
+        let (ib, lb) = lc3_sns_enum_mpvq(sd.mpvq, cands, 10, 6)
+        idx_b = ib
+        ls_b = lb
+    }
+    let y: [f64; 480] = [0.0; 480]
+    lc3_sns_shape(sd, scf_q, false, x, mut y)
+    let ne = sd.band_lim[64]
+    for i in 0u64..ne { x[i] = y[i] }
+    Lc3SnsSide { lfcb, hfcb, shape, gain, idx_a, idx_b, ls_a, ls_b }
+}
+
+priv fn lc3_sns_synthesize(sd: Lc3SpecData, side: Lc3SnsSide, x: [f64], mut y: [f64]) {
+    let c: [i32; 16] = [0; 16]
+    let np_tbl: [u64; 4] = [10, 10, 8, 6]
+    let len_a: u64 = if side.shape < 2 { 10 } else { 16 }
+    lc3_sns_deenum_mpvq(sd.mpvq, side.idx_a, side.ls_a, np_tbl[side.shape], mut c, 0, len_a)
+    if side.shape == 0 {
+        lc3_sns_deenum_mpvq(sd.mpvq, side.idx_b, side.ls_b, 1, mut c, 10, 6)
+    }
+    let cn: [f64; 16] = [0.0; 16]
+    lc3_sns_normalize(c, 0, mut cn, 0)
+    let scf_q: [f64; 16] = [0.0; 16]
+    lc3_sns_unquantize(sd, side.lfcb, side.hfcb, cn, 0, side.shape, side.gain, mut scf_q)
+    lc3_sns_shape(sd, scf_q, true, x, mut y)
+}
+
+priv fn lc3_sns_put(mut b: Lc3Bits, mut buf: [u8], side: Lc3SnsSide) {
+    lc3_bits_put(mut b, mut buf, side.lfcb.to_u32(), 5)
+    lc3_bits_put(mut b, mut buf, side.hfcb.to_u32(), 5)
+    let shape_msb = (side.shape >> 1).to_u32()
+    lc3_bits_put(mut b, mut buf, shape_msb, 1)
+    let submode = (side.shape & 1).to_u32()
+    let lsa: u32 = if side.ls_a { 1 } else { 0 }
+    if shape_msb == 0 {
+        let size_a: u32 = 2_390_004
+        let lsb: u32 = if side.ls_b { 1 } else { 0 }
+        let mux_hi: u32 = if submode == 0 { 2 * (side.idx_b + 1) + lsb } else { (side.gain & 1).to_u32() }
+        let mux = mux_hi * size_a + side.idx_a
+        lc3_bits_put(mut b, mut buf, (side.gain >> submode.to_u64()).to_u32(), 1)
+        lc3_bits_put(mut b, mut buf, lsa, 1)
+        lc3_bits_put(mut b, mut buf, mux, 25)
+    } else {
+        let size_a: u32 = 15_158_272
+        let mux: u32 = if submode == 0 { side.idx_a } else { size_a + 2 * side.idx_a + (side.gain & 1).to_u32() }
+        lc3_bits_put(mut b, mut buf, (side.gain >> submode.to_u64()).to_u32(), 2)
+        lc3_bits_put(mut b, mut buf, lsa, 1)
+        lc3_bits_put(mut b, mut buf, mux, 24)
+    }
+}
+
+priv fn lc3_sns_get(mut b: Lc3Bits, data: [u8]) -> Option<Lc3SnsSide> {
+    let lfcb = lc3_bits_get(mut b, data, 5).to_u64()
+    let hfcb = lc3_bits_get(mut b, data, 5).to_u64()
+    let shape_msb = lc3_bits_get(mut b, data, 1)
+    let gain = lc3_bits_get(mut b, data, 1 + shape_msb.to_i32()).to_u64()
+    let ls_a = lc3_bits_get(mut b, data, 1) != 0
+    let mux = lc3_bits_get(mut b, data, 25 - shape_msb.to_i32())
+    if shape_msb == 0 {
+        let size_a: u32 = 2_390_004
+        if mux >= size_a * 14 { return .None }
+        let idx_a = mux % size_a
+        let hi = mux / size_a
+        if hi >= 2 {
+            let idx_b = (hi - 2) / 2
+            let ls_b = ((hi - 2) & 1) != 0
+            .Some(Lc3SnsSide { lfcb, hfcb, shape: 0, gain, idx_a, idx_b, ls_a, ls_b })
+        } else {
+            .Some(Lc3SnsSide { lfcb, hfcb, shape: 1, gain: (gain << 1) | hi.to_u64(), idx_a, idx_b: 0, ls_a, ls_b: false })
+        }
+    } else {
+        let size_a: u32 = 15_158_272
+        if mux >= size_a + 1_549_824 { return .None }
+        if mux < size_a {
+            .Some(Lc3SnsSide { lfcb, hfcb, shape: 2, gain, idx_a: mux, idx_b: 0, ls_a, ls_b: false })
+        } else {
+            let rem = mux - size_a
+            .Some(Lc3SnsSide { lfcb, hfcb, shape: 3, gain: (gain << 1) | (rem & 1).to_u64(), idx_a: rem / 2, idx_b: 0, ls_a, ls_b: false })
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// TNS (Temporal Noise Shaping)
+// ----------------------------------------------------------------------------
+
+priv struct Lc3TnsSide {
+    priv nfilters: u64
+    priv lpc_weighting: bool
+    priv rc_order: [u64; 2]
+    priv rc: [i32; 16]
+}
+
+priv fn lc3_tns_lpc_weighting(dt: u64, nbytes: u64) -> bool {
+    nbytes < (if dt == 0 { 45 } else { 60 })
+}
+
+priv fn lc3_tns_sub(dt: u64, bw: u64, idx: u64) -> u64 {
+    if dt == 0 {
+        match bw {
+            0 => [9u64, 26, 43, 60, 0, 0, 0][idx]
+            1 => [9u64, 46, 83, 120, 0, 0, 0][idx]
+            2 => [9u64, 66, 123, 180, 0, 0, 0][idx]
+            3 => [9u64, 46, 82, 120, 159, 200, 240][idx]
+            _ => [9u64, 56, 103, 150, 200, 250, 300][idx]
+        }
+    } else {
+        match bw {
+            0 => [12u64, 34, 57, 80, 0, 0, 0][idx]
+            1 => [12u64, 61, 110, 160, 0, 0, 0][idx]
+            2 => [12u64, 88, 164, 240, 0, 0, 0][idx]
+            3 => [12u64, 61, 110, 160, 213, 266, 320][idx]
+            _ => [12u64, 74, 137, 200, 266, 333, 400][idx]
+        }
+    }
+}
+
+priv const LC3_TNS_LAG_WIN: [f64; 9] = [
+    1.0, 0.998028026, 0.992135406, 0.982391584,
+    0.968910791, 0.951849807, 0.931404933, 0.907808230, 0.881323137,
+]
+
+priv const LC3_TNS_Q_THR: [f64; 8] = [
+    9.22683595e-2, 2.73662990e-1, 4.45738356e-1, 6.02634636e-1,
+    7.39008917e-1, 8.50217136e-1, 9.32472229e-1, 9.82973100e-1,
+]
+
+priv const LC3_TNS_Q_INV: [f64; 9] = [
+    0.0, 1.83749517e-1, 3.61241664e-1, 5.26432173e-1,
+    6.73695641e-1, 7.98017215e-1, 8.95163302e-1, 9.61825645e-1, 9.95734176e-1,
+]
+
+priv fn lc3_tns_analyze(dt: u64, bw: u64, nn_flag: bool, nbytes: u64, mut x: [f64]) -> Lc3TnsSide {
+    let nfilters: u64 = if bw >= 3 { 2 } else { 1 }
+    let wgt = lc3_tns_lpc_weighting(dt, nbytes)
+    let rc_order: [u64; 2] = [0, 0]
+    let rc_q: [i32; 16] = [0; 16]
+    let rc_f: [f64; 16] = [0.0; 16]
+
+    let sub_idx: u64 = 0
+    for f in 0u64..nfilters {
+        let c: [f64; 27] = [0.0; 27]
+        for s in 0u64..3 {
+            let xs = lc3_tns_sub(dt, bw, sub_idx)
+            let xe = lc3_tns_sub(dt, bw, sub_idx + 1)
+            sub_idx += 1
+            let n = xe - xs
+            for k in 0u64..9 {
+                if k < n {
+                    let dot: f64 = 0.0
+                    for i in 0u64..(n - k) { dot += x[xs + i] * x[xs + i + k] }
+                    c[k * 3 + s] = dot
+                }
+            }
+        }
+        let e0 = c[0]
+        let e1 = c[1]
+        let e2 = c[2]
+        let r: [f64; 9] = [0.0; 9]
+        r[0] = 3.0
+        if e0 > 0.0 && e1 > 0.0 && e2 > 0.0 && std.f64.is_finite(e0) && std.f64.is_finite(e1) && std.f64.is_finite(e2) {
+            for k in 1u64..9 {
+                r[k] = (c[k * 3] / e0 + c[k * 3 + 1] / e1 + c[k * 3 + 2] / e2) * LC3_TNS_LAG_WIN[k]
+            }
+        }
+        let a: [f64; 9] = [0.0; 9]
+        let err: f64 = 3.0
+        a[0] = 1.0
+        for k in 1u64..9 {
+            let rc = -r[k]
+            for i in 1u64..k { rc -= a[i] * r[k - i] }
+            if err <= 1.0e-12 { break }
+            rc /= err
+            err *= 1.0 - rc * rc
+            let an: [f64; 9] = [0.0; 9]
+            for i in 1u64..k { an[i] = a[i] + rc * a[k - i] }
+            for i in 1u64..k { a[i] = an[i] }
+            a[k] = rc
+        }
+        let gain = if err > 1.0e-12 { 3.0 / err } else { 0.0 }
+        if nn_flag || !(gain > 1.5) || !std.f64.is_finite(gain) {
+            continue
+        }
+        if wgt && gain < 2.0 {
+            let gamma = 1.0 - 0.15 * (2.0 - gain) / 0.5
+            let g: f64 = 1.0
+            for i in 1u64..9 {
+                g *= gamma
+                a[i] *= g
+            }
+        }
+        // Step-down LPC to reflection coefficients
+        let cur: [f64; 8] = [0.0; 8]
+        for i in 0u64..8 { cur[i] = a[i + 1] }
+        let rcv: [f64; 8] = [0.0; 8]
+        let k = 7i32
+        while k > 0 {
+            let ku = k.to_u64()
+            rcv[ku] = cur[ku]
+            let ev = 1.0 - rcv[ku] * rcv[ku]
+            if ev <= 1.0e-12 { break }
+            let nxt: [f64; 8] = [0.0; 8]
+            for i in 0u64..ku { nxt[i] = (cur[i] - rcv[ku] * cur[ku - 1 - i]) / ev }
+            for i in 0u64..ku { cur[i] = nxt[i] }
+            k -= 1
+        }
+        rcv[0] = cur[0]
+        let ord: u64 = 0
+        for i in 0u64..8 {
+            let m = std.f64.abs(rcv[i])
+            let qi: i32 = 0
+            while qi < 8 && m >= LC3_TNS_Q_THR[qi.to_u64()] { qi += 1 }
+            let qs: i32 = if rcv[i] < 0.0 { -qi } else { qi }
+            rc_q[f * 8 + i] = qs
+            if qs != 0 { ord = i + 1 }
+        }
+        rc_order[f] = ord
+        for i in 0u64..ord {
+            let qs = rc_q[f * 8 + i]
+            let mag = LC3_TNS_Q_INV[(if qs < 0 { -qs } else { qs }).to_u64()]
+            rc_f[f * 8 + i] = if qs < 0 { -mag } else { mag }
+        }
+    }
+
+    // Forward lattice filtering
+    let nf = lc3_ne(dt, bw) >> (nfilters - 1)
+    let ie = 3 * (3 + dt)
+    let st: [f64; 8] = [0.0; 8]
+    for f in 0u64..nfilters {
+        let i0 = ie
+        ie = nf * (1 + f)
+        let ord = rc_order[f]
+        if ord == 0 { continue }
+        for i in i0..ie {
+            let xi = x[i]
+            let s1 = xi
+            for k in 0u64..ord {
+                let s0 = st[k]
+                st[k] = s1
+                let rk = rc_f[f * 8 + k]
+                s1 = rk * xi + s0
+                xi += rk * s0
+            }
+            x[i] = xi
+        }
+    }
+    Lc3TnsSide { nfilters, lpc_weighting: wgt, rc_order, rc: rc_q }
+}
+
+priv fn lc3_tns_synthesize(dt: u64, bw: u64, side: Lc3TnsSide, mut x: [f64]) {
+    let rc_f: [f64; 16] = [0.0; 16]
+    for f in 0u64..side.nfilters {
+        for i in 0u64..side.rc_order[f] {
+            let qs = side.rc[f * 8 + i]
+            let mag = LC3_TNS_Q_INV[(if qs < 0 { -qs } else { qs }).to_u64()]
+            rc_f[f * 8 + i] = if qs < 0 { -mag } else { mag }
+        }
+    }
+    let nf = lc3_ne(dt, bw) >> (side.nfilters - 1)
+    let ie = 3 * (3 + dt)
+    let st: [f64; 8] = [0.0; 8]
+    for f in 0u64..side.nfilters {
+        let i0 = ie
+        ie = nf * (1 + f)
+        let ord = side.rc_order[f]
+        if ord == 0 { continue }
+        for i in i0..ie {
+            let xi = x[i] - st[7] * rc_f[f * 8 + 7]
+            let k = 6i32
+            while k >= 0 {
+                let ku = k.to_u64()
+                let rk = rc_f[f * 8 + ku]
+                xi -= st[ku] * rk
+                st[ku + 1] = st[ku] + rk * xi
+                k -= 1
+            }
+            st[0] = xi
+            x[i] = xi
+        }
+        let k = 7i32
+        while k.to_u64() >= ord {
+            st[k.to_u64()] = 0.0
+            if k == 0 { break }
+            k -= 1
+        }
+    }
+}
+
+priv fn lc3_tns_nbits(raw_tbl: [u8], side: Lc3TnsSide) -> i32 {
+    let nbits: i32 = 0
+    let wi: u64 = if side.lpc_weighting { 1 } else { 0 }
+    for f in 0u64..side.nfilters {
+        let acc: i32 = 2048
+        let ord = side.rc_order[f]
+        if ord > 0 {
+            acc += lc3_tbl_u16(raw_tbl, LC3_OFF_TNS_ORD_BITS, wi * 8 + (ord - 1)).to_i32()
+            for i in 0u64..ord {
+                let sym = (8 + side.rc[f * 8 + i]).to_u64()
+                acc += lc3_tbl_u16(raw_tbl, LC3_OFF_TNS_COEFF_BITS, i * 17 + sym).to_i32()
+            }
+        }
+        nbits += (acc + 2047) >> 11
+    }
+    nbits
+}
+
+priv fn lc3_tns_put(mut b: Lc3Bits, mut buf: [u8], raw_tbl: [u8], side: Lc3TnsSide) {
+    let wi: u64 = if side.lpc_weighting { 1 } else { 0 }
+    for f in 0u64..side.nfilters {
+        let ord = side.rc_order[f]
+        lc3_bits_put(mut b, mut buf, if ord > 0 { 1 } else { 0 }, 1)
+        if ord == 0 { continue }
+        lc3_bits_put_sym(mut b, mut buf, raw_tbl, LC3_OFF_TNS_ORD_MOD + wi * 68, ord - 1)
+        for i in 0u64..ord {
+            let sym = (8 + side.rc[f * 8 + i]).to_u64()
+            lc3_bits_put_sym(mut b, mut buf, raw_tbl, LC3_OFF_TNS_COEFF_MOD + i * 68, sym)
+        }
+    }
+}
+
+priv fn lc3_tns_get(mut b: Lc3Bits, data: [u8], raw_tbl: [u8], dt: u64, bw: u64, nbytes: u64) -> Option<Lc3TnsSide> {
+    let nfilters: u64 = if bw >= 3 { 2 } else { 1 }
+    let wgt = lc3_tns_lpc_weighting(dt, nbytes)
+    let wi: u64 = if wgt { 1 } else { 0 }
+    let rc_order: [u64; 2] = [0, 0]
+    let rc: [i32; 16] = [0; 16]
+    for f in 0u64..nfilters {
+        let flag = lc3_bits_get(mut b, data, 1)
+        if flag == 0 { continue }
+        let ord_m1 = lc3_bits_get_sym(mut b, data, raw_tbl, LC3_OFF_TNS_ORD_MOD + wi * 68)
+        if ord_m1 >= 8 || b.ac_error { return .None }
+        let ord = (ord_m1 + 1).to_u64()
+        rc_order[f] = ord
+        for i in 0u64..ord {
+            let s = lc3_bits_get_sym(mut b, data, raw_tbl, LC3_OFF_TNS_COEFF_MOD + i * 68)
+            if s >= 17 || b.ac_error { return .None }
+            rc[f * 8 + i] = s.to_i32() - 8
+        }
+    }
+    .Some(Lc3TnsSide { nfilters, lpc_weighting: wgt, rc_order, rc })
+}
+
+// ----------------------------------------------------------------------------
+// Spectrum quantization & coding
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Lc3SpecEncState {
+    priv nbits_off: f64
+    priv nbits_spare: i32
+}
+
+@derive(Copy)
+priv struct Lc3SpecSide {
+    priv g_idx: i32
+    priv nq: u64
+    priv lsb_mode: bool
+}
+
+priv fn lc3_spec_gain_offset(sr: u64, nbytes: u64) -> i32 {
+    let go = (nbytes * 8) / (10 * (1 + sr))
+    let capped = if go > 115 { 115 } else { go }
+    (105 + 5 * (1 + sr) + capped).to_i32()
+}
+
+priv fn lc3_spec_unquant_gain(iq_gain: [f64], g_int: i32) -> f64 {
+    let mag: i32 = if g_int < 0 { -g_int } else { g_int }
+    let g = iq_gain[(mag & 63).to_u64()]
+    let n64 = mag >> 6
+    for _ in 0i32..n64 { g *= iq_gain[64] }
+    if g_int >= 0 { g } else { 1.0 / g }
+}
+
+priv fn lc3_spec_nbits_nq(dt: u64, sr: u64) -> i32 {
+    let ne = lc3_ne(dt, sr)
+    let b: i32 = 4
+    if ne > 32 { b += 1 }
+    if ne > 64 { b += 1 }
+    if ne > 128 { b += 1 }
+    if ne > 256 { b += 1 }
+    b
+}
+
+priv fn lc3_spec_nbits_ac(dt: u64, sr: u64, nbytes: u64) -> i32 {
+    let extra = lc3_min_u64((nbytes - 1) / 160, 2).to_i32()
+    lc3_spec_nbits_nq(dt, sr) + 3 + extra
+}
+
+priv fn lc3_spec_high_rate(sr: u64, nbytes: u64) -> bool {
+    nbytes > 20 * (1 + sr)
+}
+
+priv fn lc3_spec_lut(raw_tbl: [u8], hr: bool, h: u64, state: u64, k: u64) -> u64 {
+    let hri: u64 = if hr { 1 } else { 0 }
+    raw_tbl[LC3_OFF_SPEC_LOOKUP + ((hri * 2 + h) * 256 + state) * 4 + k].to_u64()
+}
+
+priv fn lc3_spec_estimate_gain(
+    dt: u64,
+    sr: u64,
+    x: [f64],
+    nbits_budget: i32,
+    nbits_off: f64,
+    g_off: i32,
+) -> (i32, bool, i32) {
+    let ne4 = lc3_ne(dt, sr) >> 2
+    let e: [i64; 100] = [0; 100]
+    let x2_max: f64 = 0.0
+    for i in 0u64..ne4 {
+        let base = i * 4
+        let s: f64 = 0.0
+        for k in 0u64..4 {
+            let v = x[base + k]
+            let v2 = v * v
+            if std.f64.is_finite(v2) && v2 > x2_max { x2_max = v2 }
+            if std.f64.is_finite(v2) { s += v2 } else { s = 1.0e19; x2_max = 1.0e19 }
+        }
+        let sc = lc3_min_f64(lc3_max_f64(s, 1.0e-10), 1.0e19)
+        let db = 10.0 * std.f64.log10(sc) * 65_536.0
+        let r = if db >= 0.0 { db + 0.5 } else { db - 0.5 }
+        e[i] = lc3_f64_to_i32_clamp(r, -20_000_000, 20_000_000).to_i64()
+    }
+    let nbits = lc3_f64_to_i32_clamp(nbits_budget.to_f64() + nbits_off + 0.5, -10_000, 100_000).to_i64()
+    let g_int: i64 = (255 - g_off).to_i64()
+    let k_20_28: i64 = 46_811
+    let k_2u7: i64 = 176_947
+    let k_1u4: i64 = 91_750
+    let j0 = ne4.to_i32() - 1
+    let step: i64 = 128
+    while step > 0 {
+        let gn = (g_int - step) * k_20_28
+        let v: i64 = 0
+        let j = j0
+        while j >= 0 && e[j.to_u64()] < gn { j -= 1 }
+        let j1 = j
+        while j >= 0 {
+            let ed = e[j.to_u64()] - gn
+            if ed < 0 { v += k_2u7 }
+            else if ed < (43i64 << 16) { v += ed + (7i64 << 16) }
+            else { v += 2 * ed - (36i64 << 16) }
+            j -= 1
+        }
+        if v > nbits * k_1u4 { j0 = j1 } else { g_int -= step }
+        step >>= 1
+    }
+    let g_min: i32 = if !(x2_max > 0.0) {
+        -g_off
+    } else {
+        let arg = std.f64.sqrt(x2_max) / (32_768.0 - 0.375)
+        let gm = std.f64.ceil(28.0 * std.f64.log10(lc3_max_f64(arg, 1.0e-30)))
+        lc3_f64_to_i32_clamp(gm, -g_off, 255 - g_off)
+    }
+    let reset_off = g_int.to_i32() < g_min || !(x2_max > 0.0)
+    let out_g: i32 = if reset_off { g_min } else { lc3_min_i32(lc3_max_i32(g_int.to_i32(), -g_off), 255 - g_off) }
+    (out_g, reset_off, g_min)
+}
+
+priv fn lc3_spec_adjust_gain(sr: u64, g_idx: i32, nbits: i32, budget: i32, g_idx_min: i32) -> i32 {
+    let t0_tbl: [i32; 5] = [80, 230, 380, 530, 680]
+    let t1_tbl: [i32; 5] = [500, 1025, 1550, 2075, 2600]
+    let t2_tbl: [i32; 5] = [850, 1700, 2550, 3400, 4250]
+    let t0 = t0_tbl[sr].to_i64()
+    let t1 = t1_tbl[sr].to_i64()
+    let t2 = t2_tbl[sr].to_i64()
+    let nb = nbits.to_i64()
+    let den: i64 = 48
+    let delta: i64 = if nb < t0 {
+        3 * (nb + 48)
+    } else if nb < t1 {
+        let n0 = 3 * (t0 + 48)
+        let rg = t1 - t0
+        den *= rg
+        n0 * rg + (nb - t0) * (t1 - n0)
+    } else {
+        if nb < t2 { nb } else { t2 }
+    }
+    let d = ((delta + den / 2) / den).to_i32()
+    if nbits < budget - (d + 2) {
+        if g_idx > g_idx_min { -1 } else { 0 }
+    } else if nbits > budget {
+        let a: i32 = if g_idx < 255 { 1 } else { 0 }
+        let b: i32 = if g_idx < 254 && nbits >= budget + d { 1 } else { 0 }
+        a + b
+    } else {
+        0
+    }
+}
+
+priv fn lc3_spec_quantize(iq_gain: [f64], ne: u64, g_int: i32, mut x: [f64], mut xq: [u16]) -> u64 {
+    let g_inv = 1.0 / lc3_spec_unquant_gain(iq_gain, g_int)
+    let nq: u64 = 0
+    let i: u64 = 0
+    while i < ne {
+        let v0 = x[i] * g_inv
+        let v1 = x[i + 1] * g_inv
+        x[i] = v0
+        x[i + 1] = v1
+        let a0 = lc3_f64_to_i32_clamp(std.f64.abs(v0) + 0.375, 0, 32_767).to_u16()
+        let a1 = lc3_f64_to_i32_clamp(std.f64.abs(v1) + 0.375, 0, 32_767).to_u16()
+        let s0: u16 = if a0 > 0 && v0 < 0.0 { 1 } else { 0 }
+        let s1: u16 = if a1 > 0 && v1 < 0.0 { 1 } else { 0 }
+        xq[i] = (a0 << 1) | s0
+        xq[i + 1] = (a1 << 1) | s1
+        if a0 > 0 || a1 > 0 { nq = i + 2 }
+        i += 2
+    }
+    nq
+}
+
+priv fn lc3_spec_compute_nbits(
+    raw_tbl: [u8],
+    dt: u64,
+    sr: u64,
+    nbytes: u64,
+    xq: [u16],
+    n_in: u64,
+    budget_in: i32,
+) -> (i32, u64, bool) {
+    let ne = lc3_ne(dt, sr)
+    let lsb_mode = nbytes >= 20 * (3 + sr)
+    let hr = lc3_spec_high_rate(sr, nbytes)
+    let nbits: i32 = 0
+    let nbits_lsb: i32 = 0
+    let state: u64 = 0
+    let nbits_end: i32 = 0
+    let n_end: u64 = 0
+    let budget: i32 = if budget_in > 0 { budget_in * 2048 } else { 1_000_000_000 }
+    let i: u64 = 0
+    for h in 0u64..2 {
+        let lim = lc3_min_u64(n_in, (ne + 2) >> (1 - h))
+        while i < lim && nbits <= budget {
+            let a = (xq[i] >> 1).to_u32()
+            let b = (xq[i + 1] >> 1).to_u32()
+            let s: i32 = (if a > 0 { 1 } else { 0 }) + (if b > 0 { 1 } else { 0 })
+            nbits += s * 2048
+            let k: u64 = 0
+            let m = (a | b) >> 2
+            if m != 0 {
+                if lsb_mode {
+                    let mod_idx = lc3_spec_lut(raw_tbl, hr, h, state, k)
+                    nbits += lc3_tbl_u16(raw_tbl, LC3_OFF_SPEC_BITS, mod_idx * 17 + 16).to_i32() - 4096
+                    nbits_lsb += 2 + (if a == 1 { 1 } else { 0 }) + (if b == 1 { 1 } else { 0 })
+                    k += 1
+                    m >>= 1
+                }
+                while m != 0 {
+                    let kc = lc3_min_u64(k, 3)
+                    let mod_idx = lc3_spec_lut(raw_tbl, hr, h, state, kc)
+                    nbits += lc3_tbl_u16(raw_tbl, LC3_OFF_SPEC_BITS, mod_idx * 17 + 16).to_i32()
+                    m >>= 1
+                    k += 1
+                }
+                nbits += k.to_i32() * 4096
+                a >>= k.to_u32()
+                b >>= k.to_u32()
+                k = lc3_min_u64(k, 3)
+            }
+            let mod_idx = lc3_spec_lut(raw_tbl, hr, h, state, k)
+            nbits += lc3_tbl_u16(raw_tbl, LC3_OFF_SPEC_BITS, mod_idx * 17 + (a + 4 * b).to_u64()).to_i32()
+            if s > 0 && nbits <= budget {
+                n_end = i + 2
+                nbits_end = nbits
+            }
+            let st_add: u64 = if k > 1 { 12 + k } else { 1 + (a + b).to_u64() * (k + 1) }
+            state = ((state << 4) + st_add) & 0xFF
+            i += 2
+        }
+    }
+    let use_lsb = lsb_mode && nbits_end + nbits_lsb * 2048 > budget
+    if budget_in <= 0 { nbits_end += nbits_lsb * 2048 }
+    ((nbits_end + 2047) / 2048, n_end, use_lsb)
+}
+
+priv fn lc3_spec_analyze(
+    dt: u64,
+    sr: u64,
+    nbytes: u64,
+    sd: Lc3SpecData,
+    pitch: bool,
+    tns: Lc3TnsSide,
+    mut st: Lc3SpecEncState,
+    mut x: [f64],
+    mut xq: [u16],
+) -> Lc3SpecSide {
+    let rv = sd.raw.view_of()
+    let ltpf_bits: i32 = if pitch { 11 } else { 1 }
+    let budget = (nbytes * 8).to_i32() - lc3_spec_nbits_ac(dt, sr, nbytes)
+        - lc3_bw_nbits(sr).to_i32() - ltpf_bits - 38 - lc3_tns_nbits(rv, tns) - 11
+    let noff = lc3_min_f64(lc3_max_f64(st.nbits_off + st.nbits_spare.to_f64(), -40.0), 40.0)
+    noff = 0.8 * st.nbits_off + 0.2 * noff
+    let g_off = lc3_spec_gain_offset(sr, nbytes)
+    let (g_int, reset_off, g_min) = lc3_spec_estimate_gain(dt, sr, x, budget, noff, g_off)
+    let ne = lc3_ne(dt, sr)
+    let nq = lc3_spec_quantize(sd.iq_gain, ne, g_int, mut x, mut xq)
+    let (nbits, nq_c, _) = lc3_spec_compute_nbits(rv, dt, sr, nbytes, xq, nq, 0)
+    nq = nq_c
+    if reset_off {
+        st.nbits_off = 0.0
+        st.nbits_spare = 0
+    } else {
+        st.nbits_off = noff
+        st.nbits_spare = budget - nbits
+    }
+    let g_adj = lc3_spec_adjust_gain(sr, g_off + g_int, nbits, budget, g_off + g_min)
+    if g_adj != 0 {
+        nq = lc3_spec_quantize(sd.iq_gain, ne, g_adj, mut x, mut xq)
+    }
+    let g_idx = lc3_min_i32(lc3_max_i32(g_int + g_adj + g_off, 0), 255)
+    let (_, nq_fin, lsb_mode) = lc3_spec_compute_nbits(rv, dt, sr, nbytes, xq, nq, lc3_max_i32(budget, 1))
+    Lc3SpecSide { g_idx, nq: nq_fin, lsb_mode }
+}
+
+priv fn lc3_spec_estimate_noise(dt: u64, bw: u64, xq: [u16], nq: u64, x: [f64]) -> u32 {
+    let bw_stop = (if dt == 0 { 60u64 } else { 80u64 }) * (1 + bw)
+    let w: u64 = 2 + dt
+    let start = 6 * (3 + dt) - w
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    let z: u64 = 0
+    let lim = lc3_min_u64(nq, bw_stop)
+    for i in start..lim {
+        z = if xq[i] != 0 { 0 } else { z + 1 }
+        if z > 2 * w {
+            let a = std.f64.abs(x[i - w])
+            if std.f64.is_finite(a) { sum += a }
+            n += 1
+        }
+    }
+    for i in lim..(bw_stop + w) {
+        z += 1
+        if z > 2 * w {
+            let a = std.f64.abs(x[i - w])
+            if std.f64.is_finite(a) { sum += a }
+            n += 1
+        }
+    }
+    let nf: i32 = if n > 0 { 8 - lc3_f64_to_i32_clamp((16.0 * sum) / n.to_f64() + 0.5, 0, 8) } else { 0 }
+    lc3_min_i32(lc3_max_i32(nf, 0), 7).to_u32()
+}
+
+priv fn lc3_spec_encode(
+    mut b: Lc3Bits,
+    mut buf: [u8],
+    raw_tbl: [u8],
+    dt: u64,
+    sr: u64,
+    bw: u64,
+    nbytes: u64,
+    xq: [u16],
+    side: Lc3SpecSide,
+    x: [f64],
+) {
+    let nf = lc3_spec_estimate_noise(dt, bw, xq, side.nq, x)
+    lc3_bits_put(mut b, mut buf, nf, 3)
+    let ne = lc3_ne(dt, sr)
+    let hr = lc3_spec_high_rate(sr, nbytes)
+    let state: u64 = 0
+    let i: u64 = 0
+    for h in 0u64..2 {
+        let lim = lc3_min_u64(side.nq, (ne + 2) >> (1 - h))
+        while i < lim {
+            let a = (xq[i] >> 1).to_u32()
+            let bv = (xq[i + 1] >> 1).to_u32()
+            let m = (a | bv) >> 2
+            let k: u64 = 0
+            let shr: u32 = 0
+            if m != 0 {
+                if side.lsb_mode {
+                    let mi = lc3_spec_lut(raw_tbl, hr, h, state, k)
+                    lc3_bits_put_sym(mut b, mut buf, raw_tbl, LC3_OFF_SPEC_MODELS + mi * 68, 16)
+                    k += 1
+                    m >>= 1
+                }
+                while m != 0 {
+                    lc3_bits_put(mut b, mut buf, (a >> k.to_u32()) & 1u32, 1)
+                    lc3_bits_put(mut b, mut buf, (bv >> k.to_u32()) & 1u32, 1)
+                    let mi = lc3_spec_lut(raw_tbl, hr, h, state, lc3_min_u64(k, 3))
+                    lc3_bits_put_sym(mut b, mut buf, raw_tbl, LC3_OFF_SPEC_MODELS + mi * 68, 16)
+                    m >>= 1
+                    k += 1
+                }
+                if side.lsb_mode {
+                    a >>= 1
+                    bv >>= 1
+                    shr = (k - 1).to_u32()
+                } else {
+                    shr = k.to_u32()
+                }
+                k = lc3_min_u64(k, 3)
+            }
+            if a != 0 { lc3_bits_put(mut b, mut buf, (xq[i] & 1).to_u32(), 1) }
+            if bv != 0 { lc3_bits_put(mut b, mut buf, (xq[i + 1] & 1).to_u32(), 1) }
+            a >>= shr
+            bv >>= shr
+            let mi = lc3_spec_lut(raw_tbl, hr, h, state, k)
+            lc3_bits_put_sym(mut b, mut buf, raw_tbl, LC3_OFF_SPEC_MODELS + mi * 68, (a + 4 * bv).to_u64())
+            let st_add: u64 = if k > 1 { 12 + k } else { 1 + (a + bv).to_u64() * (k + 1) }
+            state = ((state << 4) + st_add) & 0xFF
+            i += 2
+        }
+    }
+    let left = lc3_bits_left(b)
+    if side.lsb_mode {
+        let j: u64 = 0
+        while j < side.nq && left > 0 {
+            let a = (xq[j] >> 1).to_u32()
+            let bv = (xq[j + 1] >> 1).to_u32()
+            if ((a | bv) >> 2) != 0 {
+                if left > 0 { lc3_bits_put(mut b, mut buf, a & 1u32, 1); left -= 1 }
+                if a == 1 && left > 0 { lc3_bits_put(mut b, mut buf, (xq[j] & 1).to_u32(), 1); left -= 1 }
+                if left > 0 { lc3_bits_put(mut b, mut buf, bv & 1u32, 1); left -= 1 }
+                if bv == 1 && left > 0 { lc3_bits_put(mut b, mut buf, (xq[j + 1] & 1).to_u32(), 1); left -= 1 }
+            }
+            j += 2
+        }
+    } else {
+        let j: u64 = 0
+        while j < side.nq && left > 0 {
+            if xq[j] != 0 {
+                let mag = (xq[j] >> 1).to_f64()
+                let qv = if (xq[j] & 1) != 0 { -mag } else { mag }
+                lc3_bits_put(mut b, mut buf, if x[j] >= qv { 1 } else { 0 }, 1)
+                left -= 1
+            }
+            j += 1
+        }
+    }
+}
+
+priv fn lc3_spec_decode(
+    mut b: Lc3Bits,
+    data: [u8],
+    sd: Lc3SpecData,
+    dt: u64,
+    sr: u64,
+    bw: u64,
+    nbytes: u64,
+    side: Lc3SpecSide,
+    mut x: [f64],
+) -> bool {
+    let rv = sd.raw.view_of()
+    let nf = lc3_bits_get(mut b, data, 3).to_i32()
+    let ne = lc3_ne(dt, sr)
+    let hr = lc3_spec_high_rate(sr, nbytes)
+    let nf_seed: u32 = 0
+    let state: u64 = 0
+    let i: u64 = 0
+    for h in 0u64..2 {
+        let lim = lc3_min_u64(side.nq, (ne + 2) >> (1 - h))
+        while i < lim {
+            let u: i32 = 0
+            let v: i32 = 0
+            let k: u64 = 0
+            let shl: u32 = 0
+            let mi0 = lc3_spec_lut(rv, hr, h, state, k)
+            let s = lc3_bits_get_sym(mut b, data, rv, LC3_OFF_SPEC_MODELS + mi0 * 68)
+            if side.lsb_mode && s >= 16 {
+                k += 1
+                let mi1 = lc3_spec_lut(rv, hr, h, state, k)
+                s = lc3_bits_get_sym(mut b, data, rv, LC3_OFF_SPEC_MODELS + mi1 * 68)
+                shl += 1
+            }
+            while s >= 16 && shl < 14 {
+                u |= (lc3_bits_get(mut b, data, 1) << shl).to_i32()
+                v |= (lc3_bits_get(mut b, data, 1) << shl).to_i32()
+                if k < 3 { k += 1 }
+                let mik = lc3_spec_lut(rv, hr, h, state, k)
+                s = lc3_bits_get_sym(mut b, data, rv, LC3_OFF_SPEC_MODELS + mik * 68)
+                shl += 1
+            }
+            if s >= 16 || b.ac_error { return false }
+            let a = (s & 3u32).to_i32()
+            let bv = (s >> 2).to_i32()
+            u |= a << shl.to_i32()
+            v |= bv << shl.to_i32()
+            let su: f64 = if u != 0 && lc3_bits_get(mut b, data, 1) != 0 { (-u).to_f64() } else { u.to_f64() }
+            let sv: f64 = if v != 0 && lc3_bits_get(mut b, data, 1) != 0 { (-v).to_f64() } else { v.to_f64() }
+            x[i] = su
+            x[i + 1] = sv
+            nf_seed = (nf_seed + u.to_u32() * i.to_u32() + v.to_u32() * (i + 1).to_u32()) & 0xFFFFu32
+            let st_add: u64 = if k > 1 { 12 + k } else { 1 + (a + bv).to_u64() * (k + 1) }
+            state = ((state << 4) + st_add) & 0xFF
+            i += 2
+        }
+    }
+    let left = lc3_bits_left(b)
+    if side.lsb_mode {
+        let j: u64 = 0
+        while j < side.nq && left > 0 {
+            let a = std.f64.abs(x[j])
+            let bv = std.f64.abs(x[j + 1])
+            if lc3_max_f64(a, bv) >= 4.0 {
+                if left > 0 {
+                    let bit = lc3_bits_get(mut b, data, 1)
+                    left -= 1
+                    if bit != 0 {
+                        if a != 0.0 {
+                            x[j] += if x[j] < 0.0 { -1.0 } else { 1.0 }
+                            nf_seed = (nf_seed + j.to_u32()) & 0xFFFFu32
+                        } else if left > 0 {
+                            let sb = lc3_bits_get(mut b, data, 1)
+                            left -= 1
+                            x[j] = if sb != 0 { -1.0 } else { 1.0 }
+                            nf_seed = (nf_seed + j.to_u32()) & 0xFFFFu32
+                        }
+                    }
+                }
+                if left > 0 {
+                    let bit = lc3_bits_get(mut b, data, 1)
+                    left -= 1
+                    if bit != 0 {
+                        if bv != 0.0 {
+                            x[j + 1] += if x[j + 1] < 0.0 { -1.0 } else { 1.0 }
+                            nf_seed = (nf_seed + (j + 1).to_u32()) & 0xFFFFu32
+                        } else if left > 0 {
+                            let sb = lc3_bits_get(mut b, data, 1)
+                            left -= 1
+                            x[j + 1] = if sb != 0 { -1.0 } else { 1.0 }
+                            nf_seed = (nf_seed + (j + 1).to_u32()) & 0xFFFFu32
+                        }
+                    }
+                }
+            }
+            j += 2
+        }
+    } else {
+        let j: u64 = 0
+        while j < side.nq && left > 0 {
+            if x[j] != 0.0 {
+                let bit = lc3_bits_get(mut b, data, 1)
+                left -= 1
+                if bit == 0 {
+                    x[j] -= if x[j] < 0.0 { 5.0 / 16.0 } else { 3.0 / 16.0 }
+                } else {
+                    x[j] += if x[j] > 0.0 { 5.0 / 16.0 } else { 3.0 / 16.0 }
+                }
+            }
+            j += 1
+        }
+    }
+    let g_int = side.g_idx - lc3_spec_gain_offset(sr, nbytes)
+    let g = lc3_spec_unquant_gain(sd.iq_gain, g_int)
+    for k in 0u64..side.nq { x[k] *= g }
+    for k in side.nq..ne { x[k] = 0.0 }
+    if side.nq > 2 || x[0] != 0.0 || x[1] != 0.0 || side.g_idx > 0 || nf < 7 {
+        let bw_stop = (if dt == 0 { 60u64 } else { 80u64 }) * (1 + bw)
+        let w: u64 = 2 + dt
+        let start = 6 * (3 + dt) - w
+        let sv = g * (8 - nf).to_f64() / 16.0
+        let z: u64 = 0
+        let lim = lc3_min_u64(side.nq, bw_stop)
+        let seed = nf_seed
+        for k in start..lim {
+            z = if x[k] != 0.0 { 0 } else { z + 1 }
+            if z > 2 * w {
+                seed = (13_849u32 + seed * 31_821u32) & 0xFFFFu32
+                x[k - w] = if (seed & 0x8000u32) != 0 { -sv } else { sv }
+            }
+        }
+        for k in lim..(bw_stop + w) {
+            z += 1
+            if z > 2 * w {
+                seed = (13_849u32 + seed * 31_821u32) & 0xFFFFu32
+                x[k - w] = if (seed & 0x8000u32) != 0 { -sv } else { sv }
+            }
+        }
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// LTPF (Long-Term Postfilter) analysis & synthesis
+// ----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Lc3LtpfSide {
+    priv present: bool
+    priv active: bool
+    priv pitch_index: u32
+}
+
+priv struct Lc3LtpfEncState {
+    priv active: bool
+    priv pitch: i32
+    priv nc0: f64
+    priv nc1: f64
+    priv hp_s1: i64
+    priv hp_s2: i64
+    priv x_12k8: Vec<i16>
+    priv x_6k4: Vec<i16>
+    priv tc: i32
+}
+
+priv fn lc3_ltpf_enc_new() -> Lc3LtpfEncState {
+    Lc3LtpfEncState {
+        active: false
+        pitch: 0
+        nc0: 0.0
+        nc1: 0.0
+        hp_s1: 0
+        hp_s2: 0
+        x_12k8: Vec.filled(384, 0)
+        x_6k4: Vec.filled(178, 0)
+        tc: 0
+    }
+}
+
+priv fn lc3_ltpf_enc_clone(s: Lc3LtpfEncState) -> Lc3LtpfEncState {
+    let a: Vec<i16> = Vec.with_capacity(384)
+    for i in 0u64..384 { a.push(s.x_12k8[i]) }
+    let b: Vec<i16> = Vec.with_capacity(178)
+    for i in 0u64..178 { b.push(s.x_6k4[i]) }
+    Lc3LtpfEncState {
+        active: s.active
+        pitch: s.pitch
+        nc0: s.nc0
+        nc1: s.nc1
+        hp_s1: s.hp_s1
+        hp_s2: s.hp_s2
+        x_12k8: move a
+        x_6k4: move b
+        tc: s.tc
+    }
+}
+
+priv fn lc3_ltpf_hp50(mut s: Lc3LtpfEncState, xn: i64) -> i64 {
+    let a1: i64 = -2_110_217_691
+    let a2: i64 = 1_037_111_617
+    let b1: i64 = -2_110_535_566
+    let b2: i64 = 1_055_267_782
+    let yn = (s.hp_s1 + xn * b2) >> 30
+    s.hp_s1 = s.hp_s2 + xn * b1 - yn * a1
+    s.hp_s2 = xn * b2 - yn * a2
+    yn
+}
+
+priv fn lc3_ltpf_clamp_i16(v: i64) -> i16 {
+    if v < -32_768 { -32_768 } else if v > 32_767 { 32_767 } else { v.to_i16() }
+}
+
+priv fn lc3_ltpf_resample_12k8(
+    raw_tbl: [u8],
+    sr: u64,
+    mut st: Lc3LtpfEncState,
+    xt: [i16],
+    x_off: u64,
+    y_off: u64,
+    n: u64,
+) {
+    let p_tbl: [u64; 5] = [8, 4, 8, 2, 4]
+    let w_tbl: [u64; 5] = [10, 20, 30, 40, 60]
+    let step_tbl: [u64; 5] = [5, 5, 15, 5, 15]
+    let p = p_tbl[sr]
+    let w = w_tbl[sr]
+    let step = step_tbl[sr]
+    let h_base = LC3_LTPF_RS_OFF[sr]
+    let base_x = x_off - (w - 1)
+    let i: u64 = 0
+    for oi in 0u64..n {
+        let ph = i % p
+        let xn_off = base_x + i / p
+        let un: i64 = 0
+        let ho = h_base + ph * w
+        for k in 0u64..w {
+            un += xt[xn_off + k].to_i64() * lc3_tbl_i16(raw_tbl, LC3_OFF_LTPF_RESAMP, ho + k).to_i64()
+        }
+        let yn = lc3_ltpf_hp50(mut st, un)
+        st.x_12k8[y_off + oi] = lc3_ltpf_clamp_i16((yn + 32_768) >> 16)
+        i += step
+    }
+}
+
+priv fn lc3_ltpf_dot(a: [i16], ao: u64, b: [i16], bo: u64, n: u64) -> f64 {
+    let v: i64 = 0
+    for i in 0u64..n { v += a[ao + i].to_i64() * b[bo + i].to_i64() }
+    ((v + 32) >> 6).to_f64()
+}
+
+priv fn lc3_ltpf_interp4(x: [i16], x_off: u64, n: u64, d: u64, mut y: [i16]) {
+    let h: [i64; 16] = [
+        6877, 19121, 6877, 0,
+        3506, 18025, 11000, 220,
+        1300, 15048, 15048, 1300,
+        220, 11000, 18025, 3506,
+    ]
+    let ho = d * 4
+    let h0 = h[ho]
+    let h1 = h[ho + 1]
+    let h2 = h[ho + 2]
+    let h3 = h[ho + 3]
+    for i in 0u64..n {
+        let p = x_off + i
+        let yn = x[p + 1].to_i64() * h0 + x[p].to_i64() * h1 + x[p - 1].to_i64() * h2 + x[p - 2].to_i64() * h3
+        y[i] = lc3_ltpf_clamp_i16(yn >> 15)
+    }
+}
+
+priv fn lc3_ltpf_interp_corr(r: [f64], ro: u64, d: i32) -> f64 {
+    let h4: [f64; 32] = [
+        1.53572770e-2, -4.72963246e-2, 8.35788573e-2, 8.98638285e-1,
+        8.35788573e-2, -4.72963246e-2, 1.53572770e-2, 0.0,
+        2.74547165e-3, 4.59833449e-3, -7.54404636e-2, 8.17488686e-1,
+        3.30182571e-1, -1.05835916e-1, 2.86823405e-2, -2.87456116e-3,
+        -3.00125103e-3, 2.95038503e-2, -1.30305021e-1, 6.03297008e-1,
+        6.03297008e-1, -1.30305021e-1, 2.95038503e-2, -3.00125103e-3,
+        -2.87456116e-3, 2.86823405e-2, -1.05835916e-1, 3.30182571e-1,
+        8.17488686e-1, -7.54404636e-2, 4.59833449e-3, 2.74547165e-3,
+    ]
+    let ph = ((4 + d) % 4).to_u64()
+    let ho = ph * 8
+    let y: f64 = 0.0
+    if d < 0 {
+        y += r[ro - 4] * h4[ho]
+        for k in 0u64..7 { y += r[ro - 3 + k] * h4[ho + 1 + k] }
+    } else {
+        if d > 0 { y += r[ro + 4] * h4[ho + 7] }
+        for k in 0u64..7 { y += r[ro - 3 + k] * h4[ho + k] }
+    }
+    y
+}
+
+priv fn lc3_ltpf_analyze(dt: u64, sr: u64, raw_tbl: [u8], mut st: Lc3LtpfEncState, xt: [i16], x_off: u64) -> Lc3LtpfSide {
+    let n128: u64 = if dt == 0 { 96 } else { 128 }
+    let keep128 = 384 - n128
+    for i in 0u64..keep128 { st.x_12k8[i] = st.x_12k8[i + n128] }
+    lc3_ltpf_resample_12k8(raw_tbl, sr, mut st, xt, x_off, keep128, n128)
+    let off128 = keep128 - (if dt == 0 { 44u64 } else { 24u64 })
+
+    let n64 = n128 >> 1
+    let keep64 = 178 - n64
+    for i in 0u64..keep64 { st.x_6k4[i] = st.x_6k4[i + n64] }
+    for oi in 0u64..n64 {
+        let p = off128 - 1 + oi * 2
+        let v = st.x_12k8[p].to_i64() * 18_477
+            + (st.x_12k8[p - 1].to_i64() + st.x_12k8[p + 1].to_i64()) * 15_424
+            + (st.x_12k8[p - 2].to_i64() + st.x_12k8[p + 2].to_i64()) * 8_105
+        st.x_6k4[keep64 + oi] = lc3_ltpf_clamp_i16(v >> 16)
+    }
+
+    // Coarse pitch detection on 6.4 kHz
+    let x64 = st.x_6k4.view_of()
+    let r: [f64; 98] = [0.0; 98]
+    for k in 0u64..98 {
+        r[k] = lc3_ltpf_dot(x64, keep64, x64, keep64 - (17 + k), n64)
+    }
+    let t1: u64 = 0
+    let rm1 = r[0]
+    let xw_max = r[0]
+    let w_incr = -0.5 / 97.0
+    let w = 1.0 + w_incr
+    for i in 1u64..98 {
+        if r[i] * w > xw_max { xw_max = r[i] * w; rm1 = r[i]; t1 = i }
+        w += w_incr
+    }
+    let k0 = lc3_max_i32(0, st.tc - 4).to_u64()
+    let k1 = lc3_min_i32(97, st.tc + 4).to_u64()
+    let t2 = k0
+    let rm2 = r[k0]
+    for i in (k0 + 1)..=k1 {
+        if r[i] > rm2 { rm2 = r[i]; t2 = i }
+    }
+    let exx = lc3_ltpf_dot(x64, keep64, x64, keep64, n64)
+    let e1 = lc3_ltpf_dot(x64, keep64 - (17 + t1), x64, keep64 - (17 + t1), n64)
+    let e2 = lc3_ltpf_dot(x64, keep64 - (17 + t2), x64, keep64 - (17 + t2), n64)
+    let nc1: f64 = if rm1 > 0.0 && exx * e1 > 0.0 { rm1 / std.f64.sqrt(exx * e1) } else { 0.0 }
+    let nc2: f64 = if rm2 > 0.0 && exx * e2 > 0.0 { rm2 / std.f64.sqrt(exx * e2) } else { 0.0 }
+    let t1sel = nc2 <= 0.85 * nc1
+    let sel_t = if t1sel { t1 } else { t2 }
+    st.tc = sel_t.to_i32()
+    let tc = 17 + sel_t.to_i32()
+    let present = (if t1sel { nc1 } else { nc2 }) > 0.6
+
+    let pitch: i32 = 0
+    let pitch_idx: u32 = 0
+    let nc: f64 = 0.0
+    if present {
+        let x128 = st.x_12k8.view_of()
+        let r0 = lc3_max_i32(32, 2 * tc - 4)
+        let r1 = lc3_min_i32(228, 2 * tc + 4)
+        let nr = (r1 - r0 + 1).to_u64()
+        let rc: [f64; 17] = [0.0; 17]
+        for k in 0u64..(nr + 8) {
+            rc[k] = lc3_ltpf_dot(x128, off128, x128, off128 - (r0 - 4).to_u64() - k, n128)
+        }
+        let best_k: u64 = 0
+        let best_r = rc[4]
+        for k in 1u64..nr {
+            if rc[4 + k] > best_r { best_r = rc[4 + k]; best_k = k }
+        }
+        let ev = r0 + best_k.to_i32()
+        let ro = 4 + best_k
+        let fv: i32 = 0
+        let dm = lc3_ltpf_interp_corr(rc, ro, 0)
+        for i in 1i32..=3 {
+            if ev >= 127 && ((i & 1) != 0 || ev >= 157) { continue }
+            let dp = lc3_ltpf_interp_corr(rc, ro, i)
+            if dp > dm { dm = dp; fv = i }
+            if ev > 32 {
+                let dn = lc3_ltpf_interp_corr(rc, ro, -i)
+                if dn > dm { dm = dn; fv = -i }
+            }
+        }
+        if fv < 0 { ev -= 1; fv += 4 }
+        pitch = 4 * ev + fv
+        pitch_idx = (if ev < 127 {
+            4 * ev + fv - 128
+        } else if ev < 157 {
+            2 * ev + (fv >> 1) + 126
+        } else {
+            ev + 283
+        }).to_u32()
+        let u: [i16; 128] = [0; 128]
+        let v: [i16; 128] = [0; 128]
+        lc3_ltpf_interp4(x128, off128, n128, 0, mut u)
+        lc3_ltpf_interp4(x128, off128 - (pitch >> 2).to_u64(), n128, (pitch & 3).to_u64(), mut v)
+        let duu = lc3_ltpf_dot(u, 0, u, 0, n128)
+        let dvv = lc3_ltpf_dot(v, 0, v, 0, n128)
+        if duu * dvv > 0.0 {
+            nc = lc3_ltpf_dot(u, 0, v, 0, n128) / std.f64.sqrt(duu * dvv)
+        }
+    }
+    let active = if st.active {
+        let pd = if pitch > st.pitch { pitch - st.pitch } else { st.pitch - pitch }
+        present && (nc > 0.9 || (nc > 0.84 && pd < 8 && (nc - st.nc0) > -0.1))
+    } else {
+        present && (dt == 1 || st.nc1 > 0.94) && st.nc0 > 0.94 && nc > 0.94
+    }
+    st.active = active
+    st.pitch = pitch
+    st.nc1 = st.nc0
+    st.nc0 = nc
+    Lc3LtpfSide { present, active, pitch_index: pitch_idx }
+}
+
+priv struct Lc3LtpfDecState {
+    priv active: bool
+    priv pitch: i32
+    priv c: [f64; 24]
+    priv x_prev: [f64; 12]
+}
+
+priv fn lc3_ltpf_dec_new() -> Lc3LtpfDecState {
+    Lc3LtpfDecState {
+        active: false
+        pitch: 0
+        c: [0.0; 24]
+        x_prev: [0.0; 12]
+    }
+}
+
+priv fn lc3_ltpf_dec_clone(s: Lc3LtpfDecState) -> Lc3LtpfDecState {
+    let c: [f64; 24] = [0.0; 24]
+    for i in 0u64..24 { c[i] = s.c[i] }
+    let x_prev: [f64; 12] = [0.0; 12]
+    for i in 0u64..12 { x_prev[i] = s.x_prev[i] }
+    Lc3LtpfDecState { active: s.active, pitch: s.pitch, c, x_prev }
+}
+
+priv fn lc3_ltpf_synth_run(
+    mut xh: [f64],
+    nh: u64,
+    x_off: u64,
+    lag_in: u64,
+    x0: [f64],
+    n: u64,
+    c: [f64],
+    w: u64,
+    fade: i32,
+) {
+    let g: f64 = if fade <= 0 { 1.0 } else { 0.0 }
+    let g_incr: f64 = (if fade > 0 { 1.0 } else if fade < 0 { -1.0 } else { 0.0 }) / n.to_f64()
+    let u: [f64; 12] = [0.0; 12]
+    let lag = lag_in + (w >> 1)
+    let y_idx: u64 = if x_off < lag { x_off + nh - lag } else { x_off - lag }
+    for j in 0u64..(w - 1) {
+        let yi = xh[y_idx]
+        let xi = x0[j]
+        y_idx = if y_idx + 1 < nh { y_idx + 1 } else { 0 }
+        for k in 0u64..=j {
+            u[j - k] -= yi * c[k]
+            u[j - k] += xi * c[w + k]
+        }
+    }
+    let pos = x_off
+    let i: u64 = 0
+    while i < n {
+        for j in 0u64..w {
+            let yi = xh[y_idx]
+            let xi = xh[pos]
+            y_idx = if y_idx + 1 < nh { y_idx + 1 } else { 0 }
+            for k in 0u64..w {
+                let ui = (j + (w - 1) - k) % w
+                u[ui] += xi * c[w + k] - yi * c[k]
+            }
+            xh[pos] = xi - g * u[j]
+            u[j] = 0.0
+            pos += 1
+            g += g_incr
+        }
+        i += w
+    }
+}
+
+priv fn lc3_ltpf_synthesize(
+    dt: u64,
+    sr: u64,
+    nbytes: u64,
+    raw_tbl: [u8],
+    mut st: Lc3LtpfDecState,
+    side: Lc3LtpfSide,
+    mut xh: [f64],
+    nh: u64,
+    xs_off: u64,
+) {
+    let dt_us: i64 = if dt == 0 { 7_500 } else { 10_000 }
+    let p_idx: i32 = if side.present { side.pitch_index.to_i32() } else { 0 }
+    let pitch_raw: i32 = if p_idx >= 440 {
+        (p_idx - 283) << 2
+    } else if p_idx >= 380 {
+        (((p_idx >> 1) - 63) << 2) + ((p_idx & 1) << 1)
+    } else {
+        (((p_idx >> 2) + 32) << 2) + (p_idx & 3)
+    }
+    let pitch = ((pitch_raw.to_i64() * lc3_sr_khz(sr).to_i64() * 10 + 64) / 128).to_i32()
+    let nbits = ((nbytes.to_i64() * 8 * 10_000 + dt_us / 2) / dt_us).to_i32()
+    let base_g = (3 + sr).to_i32()
+    let g_idx = lc3_max_i32(nbits / 80, base_g) - base_g
+    let active = side.present && side.active && g_idx < 4
+
+    let w = LC3_LTPF_W[sr]
+    let sr_off = LC3_LTPF_SR_OFF[sr]
+    let c: [f64; 24] = [0.0; 24]
+    if active {
+        let g = 0.4 - 0.05 * g_idx.to_f64()
+        let ph = (pitch & 3).to_u64()
+        let gi = lc3_min_i32(g_idx, 3).to_u64()
+        for i in 0u64..w {
+            let ri = (w - 1) - i
+            c[i] = g * lc3_tbl_f32(raw_tbl, LC3_OFF_LTPF_CDEN, sr_off + ph * w + ri)
+            c[w + i] = 0.85 * g * lc3_tbl_f32(raw_tbl, LC3_OFF_LTPF_CNUM, sr_off + gi * w + ri)
+        }
+    }
+
+    let ns = lc3_ns(dt, sr)
+    let nt = ns / (3 + dt)
+    let x0: [f64; 12] = [0.0; 12]
+    if active {
+        for i in 0u64..(w - 1) { x0[i] = xh[xs_off + nt - (w - 1) + i] }
+    }
+    if !st.active && active {
+        lc3_ltpf_synth_run(mut xh, nh, xs_off, (pitch / 4).to_u64(), st.x_prev, nt, c, w, 1)
+    } else if st.active && !active {
+        lc3_ltpf_synth_run(mut xh, nh, xs_off, (st.pitch / 4).to_u64(), st.x_prev, nt, st.c, w, -1)
+    } else if st.active && active && st.pitch == pitch {
+        lc3_ltpf_synth_run(mut xh, nh, xs_off, (pitch / 4).to_u64(), st.x_prev, nt, c, w, 0)
+    } else if st.active && active {
+        lc3_ltpf_synth_run(mut xh, nh, xs_off, (st.pitch / 4).to_u64(), st.x_prev, nt, st.c, w, -1)
+        let xp2: [f64; 12] = [0.0; 12]
+        let prev_base: u64 = if xs_off == 0 { nh - (w - 1) } else { xs_off - (w - 1) }
+        for i in 0u64..(w - 1) { xp2[i] = xh[prev_base + i] }
+        lc3_ltpf_synth_run(mut xh, nh, xs_off, (pitch / 4).to_u64(), xp2, nt, c, w, 1)
+    }
+    for i in 0u64..(w - 1) { st.x_prev[i] = xh[xs_off + ns - (w - 1) + i] }
+    if active {
+        lc3_ltpf_synth_run(mut xh, nh, xs_off + nt, (pitch / 4).to_u64(), x0, ns - nt, c, w, 0)
+    }
+    st.active = active
+    st.pitch = pitch
+    for i in 0u64..(2 * w) { st.c[i] = c[i] }
+}
+
+// ----------------------------------------------------------------------------
+// Per-channel state and full frame encode / decode / PLC
+// ----------------------------------------------------------------------------
+
+priv struct Lc3RealDecCh {
+    priv xh: Vec<f64>
+    priv xs_off: u64
+    priv xd: Vec<f64>
+    priv xg: Vec<f64>
+    priv ltpf: Lc3LtpfDecState
+    priv plc_seed: u32
+    priv plc_count: u32
+    priv plc_alpha: f64
+}
+
+priv fn lc3_real_dec_ch_new(dt: u64, sr: u64) -> Lc3RealDecCh {
+    let ns = lc3_ns(dt, sr)
+    let nd = lc3_nd(dt, sr)
+    let nh = lc3_nh_dec(dt, sr)
+    Lc3RealDecCh {
+        xh: Vec.filled(nh, 0.0)
+        xs_off: nh - ns
+        xd: Vec.filled(nd, 0.0)
+        xg: Vec.filled(ns, 0.0)
+        ltpf: lc3_ltpf_dec_new()
+        plc_seed: 24_607
+        plc_count: 1
+        plc_alpha: 1.0
+    }
+}
+
+priv fn lc3_real_dec_ch_clone(s: Lc3RealDecCh) -> Lc3RealDecCh {
+    let xh: Vec<f64> = Vec.with_capacity(s.xh.len())
+    for i in 0u64..s.xh.len() { xh.push(s.xh[i]) }
+    let xd: Vec<f64> = Vec.with_capacity(s.xd.len())
+    for i in 0u64..s.xd.len() { xd.push(s.xd[i]) }
+    let xg: Vec<f64> = Vec.with_capacity(s.xg.len())
+    for i in 0u64..s.xg.len() { xg.push(s.xg[i]) }
+    Lc3RealDecCh {
+        xh: move xh
+        xs_off: s.xs_off
+        xd: move xd
+        xg: move xg
+        ltpf: lc3_ltpf_dec_clone(s.ltpf)
+        plc_seed: s.plc_seed
+        plc_count: s.plc_count
+        plc_alpha: s.plc_alpha
+    }
+}
+
+priv struct Lc3RealEncCh {
+    priv xt: Vec<i16>
+    priv xd: Vec<f64>
+    priv attdet: Lc3AttdetState
+    priv ltpf: Lc3LtpfEncState
+    priv spec: Lc3SpecEncState
+}
+
+priv fn lc3_real_enc_ch_new(dt: u64, sr: u64) -> Lc3RealEncCh {
+    let nt = lc3_nt_enc(sr)
+    let ns = lc3_ns(dt, sr)
+    let nd = lc3_nd(dt, sr)
+    Lc3RealEncCh {
+        xt: Vec.filled(nt + ns, 0)
+        xd: Vec.filled(nd, 0.0)
+        attdet: Lc3AttdetState { en1: 0, an1: 0, p_att: 0 }
+        ltpf: lc3_ltpf_enc_new()
+        spec: Lc3SpecEncState { nbits_off: 0.0, nbits_spare: 0 }
+    }
+}
+
+priv fn lc3_real_enc_ch_clone(s: Lc3RealEncCh) -> Lc3RealEncCh {
+    let xt: Vec<i16> = Vec.with_capacity(s.xt.len())
+    for i in 0u64..s.xt.len() { xt.push(s.xt[i]) }
+    let xd: Vec<f64> = Vec.with_capacity(s.xd.len())
+    for i in 0u64..s.xd.len() { xd.push(s.xd[i]) }
+    Lc3RealEncCh {
+        xt: move xt
+        xd: move xd
+        attdet: s.attdet
+        ltpf: lc3_ltpf_enc_clone(s.ltpf)
+        spec: s.spec
+    }
+}
+
+priv fn lc3_real_encode_ch(
+    dt: u64,
+    sr: u64,
+    sd: Lc3SpecData,
+    mdct: media.dsp.MdctPlan,
+    mut st: Lc3RealEncCh,
+    xs: [f64],
+    mut out_buf: [u8],
+) fails { media.core.Error } {
+    let ns = lc3_ns(dt, sr)
+    let nd = lc3_nd(dt, sr)
+    let nt = lc3_nt_enc(sr)
+    let nbytes = out_buf.len()
+    let rv = sd.raw.view_of()
+
+    for i in 0u64..ns {
+        st.xt[nt + i] = lc3_f64_to_i32_clamp(std.f64.floor(xs[i]), -32_768, 32_767).to_i16()
+    }
+    let att = lc3_attdet_run(dt, sr, nbytes, mut st.attdet, st.xt.view_of(), nt)
+    let ltpf_side = lc3_ltpf_analyze(dt, sr, rv, mut st.ltpf, st.xt.view_of(), nt)
+    for i in 0u64..nt { st.xt[i] = st.xt[ns + i] }
+
+    let win_in: [f64; 960] = [0.0; 960]
+    let win = sd.win.view_of()
+    for i in 0u64..nd { win_in[i] = st.xd[i] * win[i] }
+    for i in 0u64..ns { win_in[nd + i] = xs[i] * win[nd + i] }
+    for i in 0u64..nd { st.xd[i] = xs[ns - nd + i] }
+    let raw_spec = mdct.forward(win_in[0..(2 * ns)])?
+    let fwd_sc = std.f64.sqrt(2.0 / ns.to_f64())
+    let xf: [f64; 480] = [0.0; 480]
+    for i in 0u64..ns {
+        let v = raw_spec[i] * fwd_sc
+        xf[i] = if std.f64.is_finite(v) { v } else { 0.0 }
+    }
+
+    let eb: [f64; 64] = [0.0; 64]
+    let nn_flag = lc3_energy_compute(dt, sr, xf, sd.band_lim, mut eb)
+    if nn_flag { ltpf_side.active = false }
+    let bw = lc3_bwdet_run(dt, sr, eb)
+    let sns_side = lc3_sns_analyze(dt, sd, eb, att, mut xf)
+    let tns_side = lc3_tns_analyze(dt, bw, nn_flag, nbytes, mut xf)
+    let xq: [u16; 400] = [0; 400]
+    let spec_side = lc3_spec_analyze(dt, sr, nbytes, sd, ltpf_side.present, tns_side, mut st.spec, mut xf, mut xq)
+
+    for i in 0u64..nbytes { out_buf[i] = 0 }
+    let bits = lc3_bits_new_write(nbytes)
+    let bw_nb = lc3_bw_nbits(sr)
+    if bw_nb > 0 { lc3_bits_put(mut bits, mut out_buf, bw.to_u32(), bw_nb.to_i32()) }
+    let nq_pair: u64 = if (spec_side.nq >> 1) > 1 { spec_side.nq >> 1 } else { 1 }
+    lc3_bits_put(mut bits, mut out_buf, (nq_pair - 1).to_u32(), lc3_spec_nbits_nq(dt, sr))
+    lc3_bits_put(mut bits, mut out_buf, if spec_side.lsb_mode { 1 } else { 0 }, 1)
+    lc3_bits_put(mut bits, mut out_buf, spec_side.g_idx.to_u32(), 8)
+    lc3_tns_put(mut bits, mut out_buf, rv, tns_side)
+    lc3_bits_put(mut bits, mut out_buf, if ltpf_side.present { 1 } else { 0 }, 1)
+    lc3_sns_put(mut bits, mut out_buf, sns_side)
+    if ltpf_side.present {
+        lc3_bits_put(mut bits, mut out_buf, if ltpf_side.active { 1 } else { 0 }, 1)
+        lc3_bits_put(mut bits, mut out_buf, ltpf_side.pitch_index, 9)
+    }
+    lc3_spec_encode(mut bits, mut out_buf, rv, dt, sr, bw, nbytes, xq, spec_side, xf)
+    lc3_bits_flush(mut bits, mut out_buf)
+}
+
+priv fn lc3_real_imdct_and_ltpf(
+    dt: u64,
+    sr: u64,
+    nbytes: u64,
+    sd: Lc3SpecData,
+    mdct: media.dsp.MdctPlan,
+    mut st: Lc3RealDecCh,
+    spec_in: [f64],
+    ltpf_side: Lc3LtpfSide,
+    mut pcm_out: [f64],
+) fails { media.core.Error } {
+    let ns = lc3_ns(dt, sr)
+    let nd = lc3_nd(dt, sr)
+    let nh = lc3_nh_dec(dt, sr)
+    let inv_sc = std.f64.sqrt(ns.to_f64() / 2.0)
+    let td = mdct.inverse(spec_in[0..ns])?
+    let win = sd.win.view_of()
+    let z = ns - nd
+    let xs_off = st.xs_off
+    let xh_slice = st.xh.items.slice_mut(0, nh)
+    for i in 0u64..nd {
+        let wi = win[2 * ns - 1 - (z + i)]
+        xh_slice[xs_off + i] = td[z + i] * inv_sc * wi + st.xd[i]
+    }
+    for i in nd..ns {
+        let ti = ns + (i - nd)
+        let wi = win[2 * ns - 1 - ti]
+        xh_slice[xs_off + i] = td[ti] * inv_sc * wi
+    }
+    for i in 0u64..nd {
+        let ti = 2 * ns - nd + i
+        let wi = win[2 * ns - 1 - ti]
+        st.xd[i] = td[ti] * inv_sc * wi
+    }
+    if nbytes > 0 {
+        lc3_ltpf_synthesize(dt, sr, nbytes, sd.raw.view_of(), mut st.ltpf, ltpf_side, mut xh_slice, nh, xs_off)
+    } else {
+        lc3_ltpf_synthesize(dt, sr, 0, sd.raw.view_of(), mut st.ltpf, Lc3LtpfSide { present: false, active: false, pitch_index: 0 }, mut xh_slice, nh, xs_off)
+    }
+    for i in 0u64..ns { pcm_out[i] = xh_slice[xs_off + i] }
+    st.xs_off = if xs_off + ns < nh { xs_off + ns } else { 0 }
+}
+
+priv fn lc3_real_conceal_ch(
+    dt: u64,
+    sr: u64,
+    sd: Lc3SpecData,
+    mdct: media.dsp.MdctPlan,
+    mut st: Lc3RealDecCh,
+    mut pcm_out: [f64],
+) fails { media.core.Error } {
+    let ne = lc3_ne(dt, sr)
+    let fac: f64 = if st.plc_count < 4 { 1.0 } else if st.plc_count < 8 { 0.9 } else { 0.85 }
+    st.plc_alpha *= fac
+    let xf: [f64; 480] = [0.0; 480]
+    let seed = st.plc_seed
+    for i in 0u64..ne {
+        seed = (16_831u32 + seed * 12_821u32) & 0xFFFFu32
+        let v = st.xg[i] * st.plc_alpha
+        xf[i] = if (seed & 0x8000u32) != 0 { -v } else { v }
+    }
+    st.plc_seed = seed
+    if st.plc_count < 10_000 { st.plc_count += 1 }
+    lc3_real_imdct_and_ltpf(dt, sr, 0, sd, mdct, mut st, xf, Lc3LtpfSide { present: false, active: false, pitch_index: 0 }, mut pcm_out)?
+}
+
+priv fn lc3_real_decode_ch(
+    dt: u64,
+    sr: u64,
+    sd: Lc3SpecData,
+    mdct: media.dsp.MdctPlan,
+    mut st: Lc3RealDecCh,
+    data: [u8],
+    conceal_on_bec: bool,
+    mut pcm_out: [f64],
+) -> bool fails { media.core.Error } {
+    let ns = lc3_ns(dt, sr)
+    let ne = lc3_ne(dt, sr)
+    let nbytes = data.len()
+    let rv = sd.raw.view_of()
+    let bits = lc3_bits_new_read(data)
+    let bec = false
+
+    let bw_nb = lc3_bw_nbits(sr)
+    let bw: u64 = if bw_nb > 0 { lc3_bits_get(mut bits, data, bw_nb.to_i32()).to_u64() } else { 0 }
+    if bw > sr { bec = true; bw = sr }
+
+    let nq: u64 = 0
+    let lsb_mode = false
+    let g_idx: i32 = 0
+    if !bec {
+        nq = ((lc3_bits_get(mut bits, data, lc3_spec_nbits_nq(dt, sr)) + 1) << 1).to_u64()
+        lsb_mode = lc3_bits_get(mut bits, data, 1) != 0
+        g_idx = lc3_bits_get(mut bits, data, 8).to_i32()
+        if nq > ne { bec = true }
+    }
+
+    let tns_side = Lc3TnsSide { nfilters: 0, lpc_weighting: false, rc_order: [0, 0], rc: [0; 16] }
+    if !bec {
+        match lc3_tns_get(mut bits, data, rv, dt, bw, nbytes) {
+            .Some(ts) => { tns_side = move ts }
+            .None => { bec = true }
+        }
+    }
+
+    let pitch_present = false
+    if !bec {
+        pitch_present = lc3_bits_get(mut bits, data, 1) != 0
+    }
+
+    let sns_side = Lc3SnsSide { lfcb: 0, hfcb: 0, shape: 0, gain: 0, idx_a: 0, idx_b: 0, ls_a: false, ls_b: false }
+    if !bec {
+        match lc3_sns_get(mut bits, data) {
+            .Some(ss) => { sns_side = ss }
+            .None => { bec = true }
+        }
+    }
+
+    let ltpf_side = Lc3LtpfSide { present: false, active: false, pitch_index: 0 }
+    if !bec && pitch_present {
+        let act = lc3_bits_get(mut bits, data, 1) != 0
+        let pidx = lc3_bits_get(mut bits, data, 9)
+        ltpf_side = Lc3LtpfSide { present: true, active: act, pitch_index: pidx }
+    }
+
+    let xf: [f64; 480] = [0.0; 480]
+    if !bec {
+        let spec_side = Lc3SpecSide { g_idx, nq, lsb_mode }
+        if !lc3_spec_decode(mut bits, data, sd, dt, sr, bw, nbytes, spec_side, mut xf) {
+            bec = true
+        }
+    }
+    if !bec && !lc3_bits_ok(bits) {
+        bec = true
+    }
+
+    if bec {
+        if conceal_on_bec {
+            lc3_real_conceal_ch(dt, sr, sd, mdct, mut st, mut pcm_out)?
+            return true
+        }
+        fail .Malformed
+    }
+
+    for i in ne..ns { xf[i] = 0.0 }
+    st.plc_count = 1
+    st.plc_alpha = 1.0
+    lc3_tns_synthesize(dt, bw, tns_side, mut xf)
+    let xg: [f64; 480] = [0.0; 480]
+    lc3_sns_synthesize(sd, sns_side, xf, mut xg)
+    for i in 0u64..ne { st.xg[i] = xg[i] }
+    for i in ne..ns { st.xg[i] = 0.0; xg[i] = 0.0 }
+    lc3_real_imdct_and_ltpf(dt, sr, nbytes, sd, mdct, mut st, xg, ltpf_side, mut pcm_out)?
+    false
+}
