@@ -1,0 +1,2301 @@
+/// Pure-Blood ISO/IEC 23003-3 Linear Prediction Domain (LPD) decoder, Forward Aliasing
+/// Cancellation (FAC), unified unwindowed-overlap IMDCT, and bass post-filter for USAC / xHE-AAC.
+///
+/// Implements:
+/// - RE8 Gosset lattice / AVQ decoding (including Voronoi extensions) and 16th-order LSF/LSP
+///   prediction (`LPC4, LPC0, LPC2, LPC1, LPC3`: `abs`, `relR`, `mid0`, `mid`, `relL`, `relR`),
+/// - TCX20 / TCX40 / TCX80 (for both `ccfl = 1024` and `ccfl = 768`): arithmetic spectral decode,
+///   8-bin-block noise filling, ALFD, RMS + global-gain scaling, and FDNS interpolated shaping,
+/// - ACELP (`acelp_core_mode` `0..=7`: 12/16/20/28/36/44/52/64-bit 4-track algebraic codebooks),
+///   quarter-pel adaptive codebook `Pred_lt4` + 3-tap postfilter, code tilt & pitch sharpening,
+///   7-bit gain VQ, periodicity factor, noise enhancer, LP synthesis, and de-emphasis,
+/// - FAC (`MDCT -> ACELP` and `ACELP -> MDCT` for both TCX and FD long/short boundaries),
+/// - Unified `UsacImdct` supporting seamless FD <-> TCX <-> ACELP window-slope adaptation,
+/// - 1-subframe-delay bass post-filter (`bass_pf_1sf_delay`).
+namespace media.audio.aac
+
+priv const USAC_LPC_ORDER: u64 = 16
+priv const USAC_NB_DIV: u64 = 4
+priv const USAC_L_SUBFR: u64 = 64
+priv const USAC_BPF_FILT_LEN: u64 = 12
+priv const USAC_PIT_MIN_12K8: i32 = 34
+priv const USAC_PIT_FR2_12K8: i32 = 128
+priv const USAC_PIT_FR1_12K8: i32 = 160
+priv const USAC_PIT_MAX_12K8: i32 = 231
+priv const USAC_FSCALE_DENOM: i64 = 12_800
+priv const USAC_PIT_MAX_MAX: u64 = 411
+priv const USAC_L_INTERPOL: u64 = 17
+priv const USAC_EXC_MEM_LEN: u64 = USAC_PIT_MAX_MAX + USAC_L_INTERPOL
+priv const USAC_OLD_SYNTH_LEN: u64 = USAC_PIT_MAX_MAX - USAC_L_SUBFR
+priv const USAC_RE8_NQ_MAX: i32 = 36
+priv const USAC_LPD_GAMMA: f64 = 0.92
+priv const USAC_PREEMPH: f64 = 0.68
+priv const USAC_TILT_CODE: f64 = 0.3
+priv const USAC_PIT_SHARP: f64 = 0.85
+
+priv const USAC_CM_FD_LONG: u8 = 0
+priv const USAC_CM_FD_SHORT: u8 = 1
+priv const USAC_CM_LPD: u8 = 2
+priv const USAC_LPD_NONE: u8 = 255
+
+priv const USAC_RE8_FACT: [u64; 8] = [5_040, 720, 120, 24, 6, 2, 1, 1]
+priv const USAC_ACELP_NBITS: [u8; 8] = [20, 28, 36, 44, 52, 64, 12, 16]
+priv const USAC_POW10_MEAN_ENER: [f64; 4] = [
+    7.943282347242815,
+    31.622776601683793,
+    125.89254117941672,
+    501.1872336272722,
+]
+priv const USAC_FAC_GAIN_TAB: [f64; 4] = [
+    0.5,
+    0.3535533905932738,
+    0.25,
+    0.1767766952966369,
+]
+priv const USAC_LSP_INT_4: [f64; 4] = [0.125, 0.375, 0.625, 0.875]
+priv const USAC_LSP_INT_3: [f64; 3] = [0.16666666666666666, 0.5, 0.8333333333333334]
+
+/// Lazily initialized MDCT plans and tables required for LPD + FAC synthesis.
+priv struct UsacLpdPlans {
+    priv half_long: u64
+    priv l_div: u64
+    priv fac_long: u64
+    priv fac_short: u64
+    priv tcx20_plan: media.dsp.MdctPlan
+    priv tcx40_plan: media.dsp.MdctPlan
+    priv fac_short_plan: media.dsp.MdctPlan
+    priv tbl: UsacLpdTables
+}
+
+priv fn usac_lpd_plans_new(
+    core_frame_len: u64,
+    limits: media.core.Limits,
+) -> UsacLpdPlans fails { media.core.Error } {
+    if core_frame_len != 768 && core_frame_len != 1024 {
+        fail .InvalidArgument
+    }
+    let l_div = core_frame_len / 4u64
+    let fac_long = l_div / 2u64
+    let fac_short = fac_long / 2u64
+    let tcx20_plan = media.dsp.MdctPlan.new(l_div * 2u64, limits)?
+    let tcx40_plan = media.dsp.MdctPlan.new(l_div * 4u64, limits)?
+    let fac_short_plan = media.dsp.MdctPlan.new(fac_short * 2u64, limits)?
+    media.core.check_byte_limit(USAC_LPD_RAW_LEN, limits.max_output_bytes)?
+    let tbl = usac_lpd_tables_load()?
+    UsacLpdPlans {
+        half_long: core_frame_len
+        l_div
+        fac_long
+        fac_short
+        tcx20_plan: move tcx20_plan
+        tcx40_plan: move tcx40_plan
+        fac_short_plan: move fac_short_plan
+        tbl: move tbl
+    }
+}
+
+priv fn usac_lpd_read_unary_n(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    max_ones: i32,
+) -> i32 fails { media.core.Error } {
+    let cnt: i32 = 0
+    while cnt < max_ones {
+        let b = read_bits_bounded(data, mut pos, end_bit, 1)?
+        if b == 0 {
+            break
+        }
+        cnt += 1
+    }
+    cnt
+}
+
+priv fn usac_re8_table_lookup(tbl: UsacLpdTables, base: u64, len: u64, val: u16) -> u64 {
+    let i: u64 = 0
+    while i + 1u64 < len && usac_lpd_u16(tbl, base, i + 1u64) <= val {
+        i += 1
+    }
+    i
+}
+
+priv fn usac_re8_decode_rank(rank: u64, xs: [i32; 8]) -> [i32; 8] {
+    let w: [u64; 8] = [0; 8]
+    let a: [i32; 8] = [0; 8]
+    let j: u64 = 0
+    w[0] = 1
+    a[0] = xs[0]
+    let b_den: u64 = 1
+    for i in 1u64..8u64 {
+        if xs[i] != xs[i - 1u64] {
+            j += 1
+            w[j] = 1
+            a[j] = xs[i]
+        } else {
+            w[j] += 1
+            b_den *= w[j]
+        }
+    }
+    let out: [i32; 8] = [0; 8]
+    if w[0] == 8 {
+        for i in 0u64..8u64 { out[i] = a[0] }
+        return out
+    }
+    let target: i64 = (rank * b_den).to_i64()
+    let fac_b: u64 = 1
+    for i in 0u64..8u64 {
+        let fac: i64 = (fac_b * USAC_RE8_FACT[i]).to_i64()
+        let k: u64 = 0
+        loop {
+            target -= w[k].to_i64() * fac
+            if target < 0 || k == 7 { break }
+            k += 1
+        }
+        out[i] = a[k]
+        target += w[k].to_i64() * fac
+        if w[k] > 0 {
+            fac_b *= w[k]
+            w[k] -= 1
+        }
+    }
+    out
+}
+
+priv fn usac_re8_decode_base(tbl: UsacLpdTables, n: i32, index: u32) -> [i32; 8] {
+    if n < 2 || index > 65_535u32 {
+        return [0; 8]
+    }
+    let idx16 = index.to_u16()
+    let ka: u64 = if n == 4 {
+        let li = usac_re8_table_lookup(tbl, USAC_LPD_OFF_I4, 28u64, idx16)
+        usac_lpd_u8(tbl, USAC_LPD_OFF_A4, li).to_u64()
+    } else {
+        let li = usac_re8_table_lookup(tbl, USAC_LPD_OFF_I3, 9u64, idx16)
+        usac_lpd_u8(tbl, USAC_LPD_OFF_A3, li).to_u64()
+    }
+    let leader: [i32; 8] = [0; 8]
+    for i in 0u64..8u64 {
+        leader[i] = usac_lpd_u8(tbl, USAC_LPD_OFF_DA, ka * 8u64 + i).to_i32()
+    }
+    let t = usac_lpd_u8(tbl, USAC_LPD_OFF_IA, ka).to_u64()
+    let im = usac_lpd_u8(tbl, USAC_LPD_OFF_NS, ka).to_u64()
+    let ks = usac_re8_table_lookup(tbl, USAC_LPD_OFF_IS + t * 2u64, im, idx16)
+    let sign_code = usac_lpd_u8(tbl, USAC_LPD_OFF_DS, t + ks).to_i32() * 2
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        leader[i] *= 1 - (sign_code & 2)
+        sign_code = sign_code >> 1
+    }
+    let card = usac_lpd_u16(tbl, USAC_LPD_OFF_IS, t + ks)
+    let rank = (idx16 - card).to_u64()
+    usac_re8_decode_rank(rank, leader)
+}
+
+priv fn usac_re8_nn_2d8(x: [f64; 8]) -> [i32; 8] {
+    let y: [i32; 8] = [0; 8]
+    let sum: i32 = 0
+    for i in 0u64..8u64 {
+        let q: i32 = if x[i] < 0.0 {
+            -2 * ((1.0 - x[i]).to_i32() >> 1)
+        } else {
+            2 * ((1.0 + x[i]).to_i32() >> 1)
+        }
+        y[i] = q
+        sum += q
+    }
+    if (sum & 3) != 0 {
+        let best_e = -1.0
+        let best_j: u64 = 0
+        for i in 0u64..8u64 {
+            let ae = std.f64.abs(x[i] - y[i].to_f64())
+            if ae > best_e {
+                best_e = ae
+                best_j = i
+            }
+        }
+        if x[best_j] < y[best_j].to_f64() {
+            y[best_j] -= 2
+        } else {
+            y[best_j] += 2
+        }
+    }
+    y
+}
+
+priv fn usac_re8_k2y(kv: [i32; 8], r: u32) -> [i32; 8] {
+    let y: [i32; 8] = [kv[7]; 8]
+    let sum: i32 = 0
+    let i: u64 = 6
+    while i >= 1 {
+        let tmp = 2 * kv[i]
+        sum += tmp
+        y[i] += tmp
+        i -= 1
+    }
+    y[0] += 4 * kv[0] + sum
+    let m = (1i64 << r.to_i64()).to_i32()
+    let inv_m = 1.0 / m.to_f64()
+    let z: [f64; 8] = [0.0; 8]
+    let z1: [f64; 8] = [0.0; 8]
+    for k in 0u64..8u64 {
+        let num = if k == 0 { (y[0] - 2).to_f64() } else { y[k].to_f64() }
+        z[k] = num * inv_m
+        z1[k] = z[k] - 1.0
+    }
+    let y0 = usac_re8_nn_2d8(z)
+    let y1 = usac_re8_nn_2d8(z1)
+    for k in 0u64..8u64 { y1[k] += 1 }
+    let e0 = 0.0
+    let e1 = 0.0
+    for k in 0u64..8u64 {
+        let d0 = z[k] - y0[k].to_f64()
+        let d1 = z[k] - y1[k].to_f64()
+        e0 += d0 * d0
+        e1 += d1 * d1
+    }
+    for k in 0u64..8u64 {
+        let vk = if e0 < e1 { y0[k] } else { y1[k] }
+        y[k] -= vk * m
+    }
+    y
+}
+
+priv fn usac_re8_decode(
+    tbl: UsacLpdTables,
+    n_in: i32,
+    index: u32,
+    kv: [i32; 8],
+) -> [i32; 8] fails { media.core.Error } {
+    if n_in < 0 || n_in > USAC_RE8_NQ_MAX {
+        fail .Malformed
+    }
+    if n_in <= 4 {
+        return usac_re8_decode_base(tbl, n_in, index)
+    }
+    let r = ((n_in - 3) >> 1).to_u32()
+    let nb = n_in - (r.to_i32() * 2)
+    let c = usac_re8_decode_base(tbl, nb, index)
+    let v = usac_re8_k2y(kv, r)
+    let out: [i32; 8] = [0; 8]
+    for i in 0u64..8u64 {
+        out[i] = (c[i] << r.to_i32()) + v[i]
+    }
+    out
+}
+
+priv fn usac_avq_decode(
+    tbl: UsacLpdTables,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    nk_mode: u8,
+    no_qn: u64,
+    length: u64,
+    mut out: [f64],
+) fails { media.core.Error } {
+    let i: u64 = 0
+    while i < length {
+        let qn: [i32; 2] = [0, 0]
+        if nk_mode == 1 {
+            for l in 0..no_qn {
+                let u = usac_lpd_read_unary_n(data, mut pos, end_bit, USAC_RE8_NQ_MAX)?
+                qn[l] = if u > 0 { u + 1 } else { 0 }
+            }
+        } else {
+            for l in 0..no_qn {
+                qn[l] = 2 + read_bits_bounded(data, mut pos, end_bit, 2)?.to_i32()
+            }
+            for l in 0..no_qn {
+                if qn[l] > 4 {
+                    let u = usac_lpd_read_unary_n(data, mut pos, end_bit, USAC_RE8_NQ_MAX)?
+                    if nk_mode == 2 {
+                        qn[l] = if u > 0 { u + 4 } else { 0 }
+                    } else {
+                        qn[l] = match u {
+                            0 => 5
+                            1 => 6
+                            2 => 0
+                            _ => u + 4
+                        }
+                    }
+                }
+            }
+        }
+        for l in 0..no_qn {
+            if qn[l] > USAC_RE8_NQ_MAX { fail .Malformed }
+            let nk: u8 = 0
+            let n = qn[l]
+            if n > 4 {
+                nk = ((n - 3) >> 1).to_u8()
+                n -= nk.to_i32() * 2
+            }
+            let idx = if n > 0 { read_bits_bounded(data, mut pos, end_bit, (4 * n).to_u8())?.to_u32() } else { 0u32 }
+            let kv: [i32; 8] = [0; 8]
+            if nk > 0 {
+                if nk > 20 { fail .Malformed }
+                for j in 0u64..8u64 {
+                    kv[j] = read_bits_bounded(data, mut pos, end_bit, nk)?.to_i32()
+                }
+            }
+            let y = usac_re8_decode(tbl, qn[l], idx, kv)?
+            for j in 0u64..8u64 {
+                out[i + l * 8u64 + j] = y[j].to_f64()
+            }
+        }
+        i += 8u64 * no_qn
+    }
+}
+
+priv fn usac_vlpc_1st(
+    tbl: UsacLpdTables,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    mut lsf: [f64],
+    off: u64,
+) fails { media.core.Error } {
+    let idx = read_bits_bounded(data, mut pos, end_bit, 8)?
+    let base = idx * USAC_LPC_ORDER
+    for i in 0u64..USAC_LPC_ORDER {
+        lsf[off + i] = usac_lpd_u32(tbl, USAC_LPD_OFF_DICO, base + i).to_f64() / 262_144.0
+    }
+}
+
+priv fn usac_reorder_lsf(mut lsf: [f64], off: u64) {
+    let gap = 50.0
+    let fmax = 6400.0
+    let lo = gap
+    for i in 0u64..USAC_LPC_ORDER {
+        if lsf[off + i] < lo { lsf[off + i] = lo }
+        lo = lsf[off + i] + gap
+    }
+    let hi = fmax - gap
+    let i = USAC_LPC_ORDER
+    while i > 0 {
+        i -= 1
+        if lsf[off + i] > hi { lsf[off + i] = hi }
+        hi = lsf[off + i] - gap
+    }
+}
+
+priv fn usac_vlpc_2st(
+    tbl: UsacLpdTables,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    nk_mode: u8,
+    mut lsf: [f64],
+    off: u64,
+) fails { media.core.Error } {
+    let xqv = zeros_f64(16)
+    let xqm = xqv.slice_mut(0, 16)
+    usac_avq_decode(tbl, data, mut pos, end_bit, nk_mode, 2u64, 8u64, mut xqm)?
+    let d: [f64; 17] = [0.0; 17]
+    d[0] = lsf[off]
+    for i in 1u64..USAC_LPC_ORDER {
+        d[i] = lsf[off + i] - lsf[off + i - 1u64]
+    }
+    d[16] = 6400.0 - lsf[off + 15u64]
+    let fac: f64 = match nk_mode {
+        0 => 60.0 / 400.0
+        1 => 65.0 / 400.0
+        2 => 64.0 / 400.0
+        _ => 63.0 / 400.0
+    }
+    for i in 0u64..USAC_LPC_ORDER {
+        let prod = std.f64.max(0.0, d[i] * d[i + 1u64])
+        lsf[off + i] += fac * std.f64.sqrt(prod) * xqv[i]
+    }
+    usac_reorder_lsf(mut lsf, off)
+}
+
+/// Converts cosine-domain LSP `lsp[0..16]` to direct-form LPC `a[0..16]` (implicit `a_0 = 1.0`).
+priv fn usac_lsp_to_a(lsp: [f64], off: u64) -> [f64; 16] {
+    let f1: [f64; 9] = [0.0; 9]
+    let f2: [f64; 9] = [0.0; 9]
+    f1[0] = 1.0; f2[0] = 1.0
+    f1[1] = -2.0 * lsp[off]
+    f2[1] = -2.0 * lsp[off + 1u64]
+    for i in 2u64..9u64 {
+        let b1 = -2.0 * lsp[off + 2u64 * (i - 1u64)]
+        let b2 = -2.0 * lsp[off + 2u64 * (i - 1u64) + 1u64]
+        f1[i] = b1 * f1[i - 1u64] + 2.0 * f1[i - 2u64]
+        f2[i] = b2 * f2[i - 1u64] + 2.0 * f2[i - 2u64]
+        let j = i - 1u64
+        while j > 1 {
+            f1[j] += b1 * f1[j - 1u64] + f1[j - 2u64]
+            f2[j] += b2 * f2[j - 1u64] + f2[j - 2u64]
+            j -= 1
+        }
+        f1[1] += b1
+        f2[1] += b2
+    }
+    let a: [f64; 16] = [0.0; 16]
+    let j: u64 = 15
+    for i in 1u64..9u64 {
+        let p = f1[i] + f1[i - 1u64]
+        let q = f2[i] - f2[i - 1u64]
+        a[i - 1u64] = 0.5 * (p + q)
+        a[j] = 0.5 * (p - q)
+        if j > 0 { j -= 1 }
+    }
+    a
+}
+
+priv fn usac_a_weight(a: [f64; 16]) -> [f64; 16] {
+    let w: [f64; 16] = [0.0; 16]
+    let g = USAC_LPD_GAMMA
+    for i in 0u64..16u64 {
+        w[i] = a[i] * g
+        g *= USAC_LPD_GAMMA
+    }
+    w
+}
+
+/// Computes `scale * (2 / tl) * DCT_IV(inp)` from `MdctPlan.inverse` (length `2 * tl`).
+priv fn usac_dct_iv(
+    plan: media.dsp.MdctPlan,
+    inp: [f64],
+    tl: u64,
+    scale: f64,
+) -> Vec<f64> fails { media.core.Error } {
+    let td = plan.inverse(inp)?
+    let out = zeros_f64(tl)
+    let h = tl >> 1
+    let t3 = h * 3u64
+    for i in 0..h {
+        out[i] = -td[t3 + i] * scale
+        out[h + i] = td[i] * scale
+    }
+    out
+}
+
+priv fn usac_dct_iv_lp(
+    fb: UsacFilterbank,
+    p: UsacLpdPlans,
+    inp: [f64],
+    tl: u64,
+    scale: f64,
+) -> Vec<f64> fails { media.core.Error } {
+    if tl == fb.half_long { return usac_dct_iv(fb.long_plan, inp, tl, scale)? }
+    if tl == fb.half_short { return usac_dct_iv(fb.short_plan, inp, tl, scale)? }
+    if tl == p.l_div { return usac_dct_iv(p.tcx20_plan, inp, tl, scale)? }
+    if tl == p.l_div * 2u64 { return usac_dct_iv(p.tcx40_plan, inp, tl, scale)? }
+    if tl == p.fac_short { return usac_dct_iv(p.fac_short_plan, inp, tl, scale)? }
+    fail .InvalidArgument
+}
+
+priv fn usac_dct_iv_for(
+    fb: UsacFilterbank,
+    lp: Option<UsacLpdPlans>,
+    inp: [f64],
+    tl: u64,
+    scale: f64,
+) -> Vec<f64> fails { media.core.Error } {
+    if tl == fb.half_long { return usac_dct_iv(fb.long_plan, inp, tl, scale)? }
+    if tl == fb.half_short { return usac_dct_iv(fb.short_plan, inp, tl, scale)? }
+    let .Some(p) = lp else { fail .InvalidArgument }
+    usac_dct_iv_lp(fb, p, inp, tl, scale)?
+}
+
+priv fn usac_win_pair(fb: UsacFilterbank, fl: u64, shape: WindowShape, i: u64) -> (f64, f64) {
+    if (shape is .Kbd) && fl == fb.half_long {
+        return (fb.long_kbd[fl - 1u64 - i], fb.long_kbd[i])
+    }
+    if (shape is .Kbd) && fl == fb.half_short {
+        return (fb.short_kbd[fl - 1u64 - i], fb.short_kbd[i])
+    }
+    let ang = std.f64.PI * (i.to_f64() + 0.5) / (2.0 * fl.to_f64())
+    (std.f64.cos(ang), std.f64.sin(ang))
+}
+
+/// Unified unwindowed-overlap IMDCT state for ISO/IEC 23003-3 §7.9 / §7.16 overlap-add and FAC.
+/// Samples are stored in the raw `32768.0` PCM domain (scaled by `IMDCT_PCM_SCALE` on output).
+priv struct UsacImdct {
+    priv ov_size: u64
+    priv ov_freq: Vec<f64>
+    priv ov_time: Vec<f64>
+    priv ov_offset: u64
+    priv prev_nr: u64
+    priv prev_fr: u64
+    priv prev_tl: u64
+    priv prev_shape: WindowShape
+    priv fac_zir: Vec<f64>
+    priv has_fac_zir: bool
+}
+
+priv fn usac_imdct_new(half_long: u64) -> UsacImdct {
+    UsacImdct {
+        ov_size: half_long
+        ov_freq: zeros_f64(half_long)
+        ov_time: zeros_f64(half_long)
+        ov_offset: 0
+        prev_nr: 0
+        prev_fr: 0
+        prev_tl: 0
+        prev_shape: .Sine
+        fac_zir: zeros_f64(128)
+        has_fac_zir: false
+    }
+}
+
+priv fn usac_imdct_reset(mut m: UsacImdct) {
+    for v in mut m.ov_freq { v = 0.0 }
+    for v in mut m.ov_time { v = 0.0 }
+    m.ov_offset = 0
+    m.prev_nr = 0
+    m.prev_fr = 0
+    m.prev_tl = 0
+    m.prev_shape = .Sine
+    for v in mut m.fac_zir { v = 0.0 }
+    m.has_fac_zir = false
+}
+
+priv fn usac_imdct_adapt(
+    mut m: UsacImdct,
+    mut fl: u64,
+    mut nl: u64,
+    wls_shape: WindowShape,
+    no_out: u64,
+) fails { media.core.Error } {
+    let use_cur = false
+    let use_prev = false
+    if m.prev_tl == 0 {
+        if no_out < fl { fail .Malformed }
+        m.prev_shape = wls_shape
+        m.prev_fr = fl
+        m.prev_nr = (no_out - fl) >> 1
+        m.prev_tl = no_out
+        m.ov_offset = 0
+        use_cur = true
+    }
+    let wdiff: i64 = (m.prev_fr.to_i64() - fl.to_i64()) / 2
+    if m.prev_nr.to_i64() + wdiff > 0 { use_cur = true }
+    if nl.to_i64() - wdiff > 0 { use_prev = true }
+    if use_cur && use_prev && fl < m.prev_fr { use_cur = false }
+    if use_cur {
+        let next_nr = m.prev_nr.to_i64() + wdiff
+        if next_nr < 0 || next_nr.to_u64() > m.ov_size { fail .Malformed }
+        m.prev_nr = next_nr.to_u64()
+        m.prev_fr = fl
+        m.prev_shape = wls_shape
+    } else {
+        let next_nl = nl.to_i64() - wdiff
+        if next_nl < 0 { fail .Malformed }
+        nl = next_nl.to_u64()
+        fl = m.prev_fr
+    }
+}
+
+priv fn usac_imdct_write(mut out: [f64], out_off: u64, mut ov_time: [f64], use_ov: bool, idx: u64, v: f64) {
+    if use_ov {
+        if idx < ov_time.len() { ov_time[idx] = v }
+    } else if out_off + idx < out.len() {
+        out[out_off + idx] = v
+    }
+}
+
+priv fn usac_imdct_block(
+    mut m: UsacImdct,
+    fb: UsacFilterbank,
+    lp: Option<UsacLpdPlans>,
+    mut out: [f64],
+    out_off: u64,
+    spec: [f64],
+    spec_off: u64,
+    n_spec: u64,
+    no_out: u64,
+    tl: u64,
+    wls_shape: WindowShape,
+    fl_in: u64,
+    wrs_shape: WindowShape,
+    fr: u64,
+    scale: f64,
+) -> u64 fails { media.core.Error } {
+    if tl == 0 || fl_in == 0 || fr == 0 || tl < fl_in || tl < fr
+        || (tl & 1u64) != 0 || (fl_in & 1u64) != 0 || (fr & 1u64) != 0
+        || (tl >> 1) > m.ov_size || out_off > out.len() || no_out > out.len() - out_off
+        || m.ov_offset > m.ov_time.len() {
+        fail .Malformed
+    }
+    let fl = fl_in
+    let nl = (tl - fl) >> 1
+    let nr = (tl - fr) >> 1
+    if m.prev_fr != fl {
+        usac_imdct_adapt(mut m, mut fl, mut nl, wls_shape, no_out)?
+    }
+    let nr_samples: u64 = 0
+    if no_out > 0 && m.ov_offset > 0 {
+        if m.ov_offset > out.len() - out_off { fail .Malformed }
+        for i in 0..m.ov_offset {
+            out[out_off + i] = m.ov_time[i]
+        }
+        nr_samples = m.ov_offset
+        m.ov_offset = 0
+    }
+    let ovl_buf = usac_copy_f64(m.ov_freq)
+    let ovl_top = m.ov_size - 1u64
+    let last_dct = zeros_f64(tl)
+
+    for w in 0..n_spec {
+        if m.prev_fr != fl {
+            usac_imdct_adapt(mut m, mut fl, mut nl, wls_shape, no_out)?
+        }
+        let hf = fl >> 1
+        if hf == 0 || hf > tl || m.prev_nr > ovl_top + 1u64 || hf > ovl_top + 1u64 - m.prev_nr || nl > tl - hf {
+            fail .Malformed
+        }
+        if spec_off + w * tl + tl > spec.len() { fail .Malformed }
+        let s0 = spec_off + w * tl
+        let dct = usac_dct_iv_for(fb, lp, spec[s0..(s0 + tl)], tl, scale)?
+        let use_ov0 = no_out <= nr_samples
+        let p0: u64 = if use_ov0 {
+            let b = m.ov_offset
+            if m.prev_nr + hf > m.ov_time.len() - b { fail .Malformed }
+            m.ov_offset += m.prev_nr + hf
+            b
+        } else {
+            let b = nr_samples
+            if b > out.len() - out_off || m.prev_nr + hf > out.len() - out_off - b { fail .Malformed }
+            nr_samples += m.prev_nr + hf
+            b
+        }
+        if m.has_fac_zir && m.prev_nr == hf {
+            if m.prev_nr > m.fac_zir.len() { fail .Malformed }
+            for i in 0..m.prev_nr {
+                let x = -ovl_buf[ovl_top - i] + m.fac_zir[i]
+                usac_imdct_write(mut out, out_off, mut m.ov_time, use_ov0, p0 + i, x)
+            }
+            m.has_fac_zir = false
+        } else {
+            for i in 0..m.prev_nr {
+                let x = -ovl_buf[ovl_top - i]
+                usac_imdct_write(mut out, out_off, mut m.ov_time, use_ov0, p0 + i, x)
+            }
+        }
+        let ovl_mid = ovl_top - m.prev_nr
+        let p0_ovl = p0 + m.prev_nr
+
+        let use_ov1 = no_out <= nr_samples
+        let p1_start: u64 = if use_ov1 {
+            let b = m.ov_offset
+            if hf + nl > m.ov_time.len() - b { fail .Malformed }
+            m.ov_offset += hf + nl
+            b
+        } else {
+            let b = nr_samples
+            if b > out.len() - out_off || hf + nl > out.len() - out_off - b { fail .Malformed }
+            nr_samples += hf + nl
+            b
+        }
+        let p1_hi = p1_start + hf - 1u64
+        let curr_base = tl - hf
+        for i in 0..hf {
+            let wp = usac_win_pair(fb, fl, m.prev_shape, i)
+            let c = dct[curr_base + i]
+            let o = ovl_buf[ovl_mid - i]
+            let x0 = c * wp.1 - o * wp.0
+            let x1 = -(c * wp.0 + o * wp.1)
+            usac_imdct_write(mut out, out_off, mut m.ov_time, use_ov0, p0_ovl + i, x0)
+            usac_imdct_write(mut out, out_off, mut m.ov_time, use_ov1, p1_hi - i, x1)
+        }
+        if m.has_fac_zir && hf <= 128 {
+            if hf > m.fac_zir.len() { fail .Malformed }
+            for i in 0..hf {
+                if use_ov0 { m.ov_time[p0_ovl + i] += m.fac_zir[i] }
+                else { out[out_off + p0_ovl + i] += m.fac_zir[i] }
+            }
+            m.has_fac_zir = false
+        }
+        let p1_nl = p1_start + hf
+        for i in 0..nl {
+            let x = -dct[curr_base - 1u64 - i]
+            usac_imdct_write(mut out, out_off, mut m.ov_time, use_ov1, p1_nl + i, x)
+        }
+        ovl_buf = usac_copy_f64(dct)
+        ovl_top = (tl >> 1) - 1u64
+        last_dct = move dct
+        m.prev_nr = nr
+        m.prev_fr = fr
+        m.prev_tl = tl
+        m.prev_shape = wrs_shape
+        fl = fr
+        nl = nr
+    }
+    let ht = tl >> 1
+    let dst = m.ov_size - ht
+    for i in 0..ht { m.ov_freq[dst + i] = last_dct[i] }
+    nr_samples
+}
+
+priv fn usac_imdct_drain(mut m: UsacImdct, mut out: [f64], out_off: u64, room: u64) -> u64 {
+    if room == 0 || m.ov_offset == 0 || out_off >= out.len() { return 0 }
+    let cap = std.num.min(room, out.len() - out_off)
+    let n = std.num.min(std.num.min(m.ov_offset, m.ov_time.len()), cap)
+    for i in 0..n { out[out_off + i] = m.ov_time[i] }
+    let rem = if m.ov_offset > n { m.ov_offset - n } else { 0u64 }
+    for i in 0..rem {
+        if n + i < m.ov_time.len() { m.ov_time[i] = m.ov_time[n + i] }
+    }
+    m.ov_offset = rem
+    n
+}
+
+priv fn usac_imdct_copy_ov_and_nr(m: UsacImdct, mut out: [f64], out_off: u64, want: u64) -> u64 {
+    if out_off >= out.len() { return 0 }
+    let lim = std.num.min(want, out.len() - out_off)
+    let nt = std.num.min(std.num.min(m.ov_offset, m.ov_time.len()), lim)
+    for i in 0..nt { out[out_off + i] = m.ov_time[i] }
+    let rem = lim - nt
+    let nf = std.num.min(std.num.min(m.prev_nr, m.ov_size), rem)
+    let top = m.ov_size - 1u64
+    for i in 0..nf { out[out_off + nt + i] = -m.ov_freq[top - i] }
+    nt + nf
+}
+
+priv fn usac_syn_filt_zero(a: [f64; 16], mut x: [f64], len: u64) {
+    for i in 0..len {
+        let s = 0.0
+        let lim = std.num.min(i, USAC_LPC_ORDER)
+        for j in 0..lim {
+            s -= a[j] * x[i - j - 1u64]
+        }
+        x[i] = usac_sanitize_f64(x[i] + s, USAC_MAX_SPEC_MAG)
+    }
+}
+
+priv fn usac_calc_fac_signal(
+    fb: UsacFilterbank,
+    lp: UsacLpdPlans,
+    fac_in: [f64],
+    fac_off: u64,
+    fac_len: u64,
+    a: [f64; 16],
+    is_fd_fac: bool,
+) -> Vec<f64> fails { media.core.Error } {
+    let scale: f64 = if is_fd_fac { fac_len.to_f64() } else { 1.0 }
+    let td = usac_dct_iv_lp(fb, lp, fac_in[fac_off..(fac_off + fac_len)], fac_len, scale)?
+    let out = zeros_f64(fac_len * 2u64)
+    for i in 0..fac_len { out[i] = td[i] }
+    let wa = usac_a_weight(a)
+    let om = out.slice_mut(0, fac_len * 2u64)
+    usac_syn_filt_zero(wa, mut om, fac_len * 2u64)
+    out
+}
+
+/// Persistent ACELP excitation, LP synthesis, de-emphasis, and gain-smoothing memory.
+priv struct UsacAcelpState {
+    priv old_exc: Vec<f64>
+    priv old_syn: [f64; 16]
+    priv deemph_mem: f64
+    priv gc_threshold: f64
+}
+
+priv fn usac_acelp_state_new() -> UsacAcelpState {
+    UsacAcelpState {
+        old_exc: zeros_f64(USAC_EXC_MEM_LEN)
+        old_syn: [0.0; 16]
+        deemph_mem: 0.0
+        gc_threshold: 0.0
+    }
+}
+
+priv fn usac_acelp_state_reset(mut st: UsacAcelpState) {
+    for v in mut st.old_exc { v = 0.0 }
+    st.old_syn = [0.0; 16]
+    st.deemph_mem = 0.0
+    st.gc_threshold = 0.0
+}
+
+priv fn usac_acelp_zir(a: [f64; 16], mut st: UsacAcelpState, len: u64) -> Vec<f64> {
+    let tmp = zeros_f64(USAC_LPC_ORDER + len)
+    for i in 0u64..USAC_LPC_ORDER { tmp[i] = st.old_syn[i] }
+    for i in 0..len {
+        let s = 0.0
+        for j in 0u64..USAC_LPC_ORDER {
+            s -= a[j] * tmp[USAC_LPC_ORDER + i - j - 1u64]
+        }
+        tmp[USAC_LPC_ORDER + i] = usac_sanitize_f64(s, USAC_MAX_SPEC_MAG)
+    }
+    let zir = zeros_f64(len)
+    let mem = st.deemph_mem
+    for i in 0..len {
+        mem = usac_sanitize_f64(tmp[USAC_LPC_ORDER + i] + USAC_PREEMPH * mem, USAC_MAX_SPEC_MAG)
+        zir[i] = mem
+    }
+    st.deemph_mem = mem
+    zir
+}
+
+priv fn usac_residu(a: [f64; 16], x: [f64], x_off: u64, mut y: [f64], y_off: u64, len: u64) {
+    for i in 0..len {
+        let s = x[x_off + i]
+        for j in 0u64..USAC_LPC_ORDER {
+            s += a[j] * x[x_off + i - j - 1u64]
+        }
+        y[y_off + i] = usac_sanitize_f64(s, USAC_MAX_SPEC_MAG)
+    }
+}
+
+priv fn usac_acelp_prepare_mem(
+    synth: [f64],
+    anchor: u64,
+    last_lpd_mode: u8,
+    last_last_lpd_mode: u8,
+    a_new: [f64; 16],
+    a_old: [f64; 16],
+    mut st: UsacAcelpState,
+    l_frame: u64,
+) {
+    let l_div = l_frame / 4u64
+    let need = USAC_EXC_MEM_LEN + USAC_LPC_ORDER
+    let pre = zeros_f64(need)
+    let base = anchor - need
+    for i in 0..need {
+        let prev = if base + i > 0 { synth[base + i - 1u64] } else { 0.0 }
+        pre[i] = usac_sanitize_f64(synth[base + i] - USAC_PREEMPH * prev, USAC_MAX_SPEC_MAG)
+    }
+    st.deemph_mem = if anchor > 0 { synth[anchor - 1u64] } else { 0.0 }
+    for i in 0u64..USAC_LPC_ORDER {
+        st.old_syn[i] = pre[need - USAC_LPC_ORDER + i]
+    }
+    let exc_m = st.old_exc.slice_mut(0, USAC_EXC_MEM_LEN)
+    if last_lpd_mode == 1 {
+        let partial = USAC_EXC_MEM_LEN - l_div
+        if last_last_lpd_mode == 0 {
+            for i in 0..partial { exc_m[i] = exc_m[i + l_div] }
+        } else if last_last_lpd_mode > 0 {
+            usac_residu(a_old, pre, USAC_LPC_ORDER, mut exc_m, 0u64, partial)
+        }
+        usac_residu(a_new, pre, USAC_LPC_ORDER + partial, mut exc_m, partial, l_div)
+    } else {
+        let new_len = std.num.min(l_frame / 2u64, USAC_EXC_MEM_LEN)
+        let old_len = USAC_EXC_MEM_LEN - new_len
+        if old_len > 0 {
+            usac_residu(a_old, pre, USAC_LPC_ORDER, mut exc_m, 0u64, old_len)
+        }
+        usac_residu(a_new, pre, USAC_LPC_ORDER + old_len, mut exc_m, old_len, new_len)
+    }
+}
+
+priv fn usac_fac_mdct2acelp(
+    mut m: UsacImdct,
+    fb: UsacFilterbank,
+    lp: UsacLpdPlans,
+    mut out: [f64],
+    out_off: u64,
+    has_fac: bool,
+    fac_in: [f64],
+    fac_off: u64,
+    a: [f64; 16],
+    nr_out: u64,
+    fac_len: u64,
+    is_fd_fac: bool,
+) -> u64 fails { media.core.Error } {
+    if fac_len == 0 || m.ov_size == 0 || out_off > out.len() || m.ov_offset > m.ov_time.len() {
+        fail .Malformed
+    }
+    let fl = fac_len * 2u64
+    if m.prev_fr != fl {
+        let nl: u64 = 0
+        usac_imdct_adapt(mut m, mut fl, mut nl, .Sine, nr_out)?
+    }
+    let nr_samples: u64 = 0
+    if nr_out > 0 && m.ov_offset > 0 {
+        if m.ov_offset > out.len() - out_off { fail .Malformed }
+        for i in 0..m.ov_offset { out[out_off + i] = m.ov_time[i] }
+        nr_samples = m.ov_offset
+        m.ov_offset = 0
+    }
+    let hf = fl >> 1
+    if m.prev_nr > m.ov_size || hf > m.ov_size - m.prev_nr { fail .Malformed }
+    let use_ov = nr_samples >= nr_out
+    let p0: u64 = if use_ov {
+        let b = m.ov_offset
+        if m.prev_nr + hf > m.ov_time.len() - b { fail .Malformed }
+        m.ov_offset += m.prev_nr + hf
+        b
+    } else {
+        let b = nr_samples
+        if b > out.len() - out_off || m.prev_nr + hf > out.len() - out_off - b { fail .Malformed }
+        nr_samples += m.prev_nr + hf
+        b
+    }
+    let ovl_top = m.ov_size - 1u64
+    for i in 0..m.prev_nr {
+        usac_imdct_write(mut out, out_off, mut m.ov_time, use_ov, p0 + i, -m.ov_freq[ovl_top - i])
+    }
+    let ovl_mid = ovl_top - m.prev_nr
+    let pf = p0 + m.prev_nr
+    let fac_sig = if has_fac {
+        usac_calc_fac_signal(fb, lp, fac_in, fac_off, fac_len, a, is_fd_fac)?
+    } else {
+        zeros_f64(fac_len * 2u64)
+    }
+    if hf > fac_sig.len() { fail .Malformed }
+    for i in 0..hf {
+        let wp = usac_win_pair(fb, fl, .Sine, i)
+        let x = fac_sig[i] - m.ov_freq[ovl_mid - i] * wp.0
+        usac_imdct_write(mut out, out_off, mut m.ov_time, use_ov, pf + i, x)
+    }
+    if m.has_fac_zir {
+        if hf > m.fac_zir.len() { fail .Malformed }
+        for i in 0..hf {
+            if use_ov { m.ov_time[pf + i] += m.fac_zir[i] }
+            else { out[out_off + pf + i] += m.fac_zir[i] }
+        }
+        m.has_fac_zir = false
+    }
+    m.prev_nr = 0
+    m.prev_fr = 0
+    m.prev_tl = 0
+    nr_samples
+}
+
+priv fn usac_fac_acelp2mdct(
+    mut m: UsacImdct,
+    fb: UsacFilterbank,
+    lp: UsacLpdPlans,
+    mut acelp: UsacAcelpState,
+    mut out: [f64],
+    out_off: u64,
+    spec: [f64],
+    spec_off: u64,
+    n_spec: u64,
+    has_fac: bool,
+    fac_in: [f64],
+    fac_off: u64,
+    fac_len: u64,
+    no_out: u64,
+    tl: u64,
+    wrs_shape: WindowShape,
+    fr: u64,
+    a: [f64; 16],
+    scale: f64,
+    is_fd_fac: bool,
+) -> u64 fails { media.core.Error } {
+    let fl = fac_len * 2u64
+    if fac_len == 0 || fac_len > m.fac_zir.len() || tl < fl || tl < fr || (tl >> 1) > m.ov_size
+        || out_off > out.len() || m.ov_offset > m.ov_time.len() || spec_off + tl > spec.len() {
+        fail .Malformed
+    }
+    let nl = (tl - fl) >> 1
+    let nr = (tl - fr) >> 1
+    let nr_samples: u64 = 0
+    if no_out > 0 && m.ov_offset > 0 {
+        if m.ov_offset > out.len() - out_off { fail .Malformed }
+        for i in 0..m.ov_offset { out[out_off + i] = m.ov_time[i] }
+        nr_samples = m.ov_offset
+        m.ov_offset = 0
+    }
+    let use_ov = nr_samples >= no_out
+    let p1: u64 = if use_ov {
+        let b = m.ov_offset
+        if fac_len + nl > m.ov_time.len() - b { fail .Malformed }
+        m.ov_offset += fac_len + nl
+        b
+    } else {
+        if nr_samples > out.len() - out_off || fac_len + nl > out.len() - out_off - nr_samples { fail .Malformed }
+        nr_samples
+    }
+    let need_past: u64 = if use_ov {
+        if fac_len > p1 { fac_len - p1 } else { 0u64 }
+    } else {
+        fac_len
+    }
+    if out_off + nr_samples < need_past { fail .Malformed }
+    let fac_sig = if has_fac {
+        usac_calc_fac_signal(fb, lp, fac_in, fac_off, fac_len, a, is_fd_fac)?
+    } else {
+        zeros_f64(fac_len * 2u64)
+    }
+    let zir = usac_acelp_zir(a, mut acelp, fac_len)
+    let denom = 2.0 * fac_len.to_f64()
+    for i in 0..fac_len {
+        let ang = std.f64.PI * (i.to_f64() + 0.5) / denom
+        let wz = 1.0 - std.f64.sin(ang)
+        let ws = std.f64.cos(ang)
+        let past = if use_ov && p1 >= i + 1u64 {
+            m.ov_time[p1 - i - 1u64]
+        } else {
+            let back = if use_ov { i + 1u64 - p1 } else { i + 1u64 }
+            out[out_off + nr_samples - back]
+        }
+        let v = 0.5 * (zir[i] * wz + past * ws) + fac_sig[i]
+        usac_imdct_write(mut out, out_off, mut m.ov_time, use_ov, p1 + i, v)
+    }
+    if !use_ov { nr_samples += fac_len + nl }
+
+    let dct0 = usac_dct_iv_lp(fb, lp, spec[spec_off..(spec_off + tl)], tl, scale)?
+    let curr_base = tl - fac_len
+    if nl > curr_base { fail .Malformed }
+    for i in 0..fac_len {
+        let wp = usac_win_pair(fb, fl, .Sine, i)
+        let add = -(dct0[curr_base + i] * wp.0)
+        let idx = p1 + fac_len - 1u64 - i
+        if use_ov { m.ov_time[idx] += add } else { out[out_off + idx] += add }
+    }
+    if nl == 0 {
+        for i in 0..fac_len { m.fac_zir[i] = fac_sig[fac_len + i] }
+        m.has_fac_zir = true
+    } else {
+        m.has_fac_zir = false
+    }
+    for i in 0..nl {
+        let x = -dct0[curr_base - 1u64 - i] + (if i < fac_len { fac_sig[fac_len + i] } else { 0.0 })
+        usac_imdct_write(mut out, out_off, mut m.ov_time, use_ov, p1 + fac_len + i, x)
+    }
+    let ht = tl >> 1
+    let dst = m.ov_size - ht
+    for i in 0..ht { m.ov_freq[dst + i] = dct0[i] }
+    m.prev_nr = nr
+    m.prev_fr = fr
+    m.prev_tl = tl
+    m.prev_shape = wrs_shape
+    if n_spec > 1 {
+        let rem_out = if no_out > nr_samples { no_out - nr_samples } else { 0u64 }
+        nr_samples += usac_imdct_block(
+            mut m, fb, .None, mut out, out_off + nr_samples,
+            spec, spec_off + tl, n_spec - 1u64, rem_out,
+            tl, wrs_shape, fr, wrs_shape, fr, scale,
+        )?
+    }
+    nr_samples
+}
+
+priv fn usac_acelp_add_pulse(pos: [i32], nb: u64, track: u64, mut code: [f64]) {
+    for k in 0..nb {
+        let pk = pos[k]
+        let idx = ((pk & 15).to_u64() << 2) + track
+        code[idx] += if (pk & 16) == 0 { 1.0 } else { -1.0 }
+    }
+}
+
+priv fn usac_acelp_1p(idx: u32, n: u32, off: i32) -> i32 {
+    let mask = (1u32 << n) - 1u32
+    let p = (idx & mask).to_i32() + off
+    if ((idx >> n) & 1u32) == 1u32 { p + 16 } else { p }
+}
+
+priv fn usac_acelp_2p(idx: u32, n: u32, off: i32) -> (i32, i32) {
+    let mask = (1u32 << n) - 1u32
+    let p1 = ((idx >> n) & mask).to_i32() + off
+    let s = (idx >> (2u32 * n)) & 1u32
+    let p2 = (idx & mask).to_i32() + off
+    if p2 < p1 {
+        if s == 1 { (p1 + 16, p2) } else { (p1, p2 + 16) }
+    } else if s == 1 {
+        (p1 + 16, p2 + 16)
+    } else {
+        (p1, p2)
+    }
+}
+
+priv fn usac_acelp_3p(idx: u32, n: u32, off: i32) -> (i32, i32, i32) {
+    let m2 = (1u32 << (2u32 * n - 1u32)) - 1u32
+    let j = off + (if ((idx >> (2u32 * n - 1u32)) & 1u32) == 1u32 { 1i32 << (n - 1u32).to_i32() } else { 0 })
+    let ab = usac_acelp_2p(idx & m2, n - 1u32, j)
+    let m1 = (1u32 << (n + 1u32)) - 1u32
+    let c = usac_acelp_1p((idx >> (2u32 * n)) & m1, n, off)
+    (ab.0, ab.1, c)
+}
+
+priv fn usac_acelp_4p1(idx: u32, n: u32, off: i32) -> [i32; 4] {
+    let m2 = (1u32 << (2u32 * n - 1u32)) - 1u32
+    let j = off + (if ((idx >> (2u32 * n - 1u32)) & 1u32) == 1u32 { 1i32 << (n - 1u32).to_i32() } else { 0 })
+    let ab = usac_acelp_2p(idx & m2, n - 1u32, j)
+    let m1 = (1u32 << (2u32 * n + 1u32)) - 1u32
+    let cd = usac_acelp_2p((idx >> (2u32 * n)) & m1, n, off)
+    [ab.0, ab.1, cd.0, cd.1]
+}
+
+priv fn usac_acelp_4p(idx: u32, n: u32, off: i32) -> [i32; 4] {
+    let n1 = n - 1u32
+    let j = off + (1i32 << n1.to_i32())
+    match (idx >> (4u32 * n - 2u32)) & 3u32 {
+        0 => if ((idx >> (4u32 * n1 + 1u32)) & 1u32) == 0u32 { usac_acelp_4p1(idx, n1, off) } else { usac_acelp_4p1(idx, n1, j) }
+        1 => {
+            let a = usac_acelp_1p(idx >> (3u32 * n1 + 1u32), n1, off)
+            let bcd = usac_acelp_3p(idx, n1, j)
+            [a, bcd.0, bcd.1, bcd.2]
+        }
+        2 => {
+            let ab = usac_acelp_2p(idx >> (2u32 * n1 + 1u32), n1, off)
+            let cd = usac_acelp_2p(idx, n1, j)
+            [ab.0, ab.1, cd.0, cd.1]
+        }
+        _ => {
+            let abc = usac_acelp_3p(idx >> (n1 + 1u32), n1, off)
+            let d = usac_acelp_1p(idx, n1, j)
+            [abc.0, abc.1, abc.2, d]
+        }
+    }
+}
+
+priv fn usac_acelp_decode_4t64(idx: [u16; 8], nbits: u8) -> Vec<f64> {
+    let code = zeros_f64(USAC_L_SUBFR)
+    let cm = code.slice_mut(0, USAC_L_SUBFR)
+    match nbits {
+        12 => {
+            for k in 0u64..2u64 {
+                let p = [usac_acelp_1p(idx[2u64 * k + 1u64].to_u32(), 4, 0)]
+                usac_acelp_add_pulse(p, 1, 2u64 * idx[2u64 * k].to_u64() + k, mut cm)
+            }
+        }
+        16 => {
+            let skip: u64 = if idx[0] == 0 { 1u64 } else { 3u64 }
+            let ii: u64 = 1
+            for k in 0u64..4u64 {
+                if k != skip {
+                    let p = [usac_acelp_1p(idx[ii].to_u32(), 4, 0)]
+                    usac_acelp_add_pulse(p, 1, k, mut cm)
+                    ii += 1
+                }
+            }
+        }
+        20 => {
+            for k in 0u64..4u64 {
+                let p = [usac_acelp_1p(idx[k].to_u32(), 4, 0)]
+                usac_acelp_add_pulse(p, 1, k, mut cm)
+            }
+        }
+        28 => {
+            for k in 0u64..2u64 {
+                let ab = usac_acelp_2p(idx[k].to_u32(), 4, 0)
+                usac_acelp_add_pulse([ab.0, ab.1], 2, k, mut cm)
+            }
+            for k in 2u64..4u64 {
+                let p = [usac_acelp_1p(idx[k].to_u32(), 4, 0)]
+                usac_acelp_add_pulse(p, 1, k, mut cm)
+            }
+        }
+        36 => {
+            for k in 0u64..4u64 {
+                let ab = usac_acelp_2p(idx[k].to_u32(), 4, 0)
+                usac_acelp_add_pulse([ab.0, ab.1], 2, k, mut cm)
+            }
+        }
+        44 => {
+            for k in 0u64..2u64 {
+                let abc = usac_acelp_3p(idx[k].to_u32(), 4, 0)
+                usac_acelp_add_pulse([abc.0, abc.1, abc.2], 3, k, mut cm)
+            }
+            for k in 2u64..4u64 {
+                let ab = usac_acelp_2p(idx[k].to_u32(), 4, 0)
+                usac_acelp_add_pulse([ab.0, ab.1], 2, k, mut cm)
+            }
+        }
+        52 => {
+            for k in 0u64..4u64 {
+                let abc = usac_acelp_3p(idx[k].to_u32(), 4, 0)
+                usac_acelp_add_pulse([abc.0, abc.1, abc.2], 3, k, mut cm)
+            }
+        }
+        _ => {
+            for k in 0u64..4u64 {
+                let comb = (idx[k].to_u32() << 14) | idx[k + 4u64].to_u32()
+                let p4 = usac_acelp_4p(comb, 4, 0)
+                usac_acelp_add_pulse(p4, 4, k, mut cm)
+            }
+        }
+    }
+    code
+}
+
+priv struct UsacAcelpDiv {
+    priv core_mode: u8 = 0
+    priv mean_energy: u8 = 0
+    priv t0: [i32; 4] = [0; 4]
+    priv t0_frac: [i32; 4] = [0; 4]
+    priv ltp_filt: [bool; 4] = [false; 4]
+    priv icb: [[u16; 8]; 4] = [[0; 8]; 4]
+    priv gains: [u8; 4] = [0; 4]
+}
+
+priv fn usac_acelp_read(
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    core_mode: u8,
+    ccfl: u64,
+    i_offset: i32,
+) -> UsacAcelpDiv fails { media.core.Error } {
+    let nb_subfr: u64 = ccfl / 256u64
+    let pit_min = USAC_PIT_MIN_12K8 + i_offset
+    let pit_fr2 = USAC_PIT_FR2_12K8 - i_offset
+    let pit_fr1 = USAC_PIT_FR1_12K8
+    let pit_max = USAC_PIT_MAX_12K8 + 6 * i_offset
+    if pit_max > USAC_PIT_MAX_MAX.to_i32() || pit_min < 1 || core_mode > 7 {
+        fail .Malformed
+    }
+    let nbits = USAC_ACELP_NBITS[core_mode.to_u64()]
+    let div = UsacAcelpDiv { core_mode, mean_energy: read_bits_bounded(data, mut pos, end_bit, 2)?.to_u8() }
+    let t0_min: i32 = pit_min
+    for sfr in 0..nb_subfr {
+        let acb_bits: u8 = if sfr == 0 || (nb_subfr == 4 && sfr == 2) { 9 } else { 6 }
+        let idx = read_bits_bounded(data, mut pos, end_bit, acb_bits)?.to_i32()
+        let t0: i32 = 0
+        let frac: i32 = 0
+        if acb_bits == 6 {
+            t0 = t0_min + (idx / 4)
+            frac = idx & 3
+        } else {
+            let n1 = (pit_fr2 - pit_min) * 4
+            let n2 = n1 + (pit_fr1 - pit_fr2) * 2
+            if idx < n1 {
+                t0 = pit_min + (idx / 4)
+                frac = idx & 3
+            } else if idx < n2 {
+                let r = idx - n1
+                t0 = pit_fr2 + (r / 2)
+                frac = (r & 1) * 2
+            } else {
+                t0 = idx + pit_fr1 - n2
+                frac = 0
+            }
+            t0_min = t0 - 8
+            if t0_min < pit_min { t0_min = pit_min }
+            if t0_min + 15 > pit_max { t0_min = pit_max - 15 }
+        }
+        if t0 < 1 || t0 > USAC_PIT_MAX_MAX.to_i32() { fail .Malformed }
+        div.t0[sfr] = t0
+        div.t0_frac[sfr] = frac
+        div.ltp_filt[sfr] = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        let row: [u16; 8] = [0; 8]
+        match nbits {
+            12 => {
+                row[0] = read_bits_bounded(data, mut pos, end_bit, 1)?.to_u16()
+                row[1] = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u16()
+                row[2] = read_bits_bounded(data, mut pos, end_bit, 1)?.to_u16()
+                row[3] = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u16()
+            }
+            16 => {
+                row[0] = read_bits_bounded(data, mut pos, end_bit, 1)?.to_u16()
+                row[1] = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u16()
+                row[2] = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u16()
+                row[3] = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u16()
+            }
+            20 => { for k in 0u64..4u64 { row[k] = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u16() } }
+            28 => {
+                row[0] = read_bits_bounded(data, mut pos, end_bit, 9)?.to_u16()
+                row[1] = read_bits_bounded(data, mut pos, end_bit, 9)?.to_u16()
+                row[2] = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u16()
+                row[3] = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u16()
+            }
+            36 => { for k in 0u64..4u64 { row[k] = read_bits_bounded(data, mut pos, end_bit, 9)?.to_u16() } }
+            44 => {
+                row[0] = read_bits_bounded(data, mut pos, end_bit, 13)?.to_u16()
+                row[1] = read_bits_bounded(data, mut pos, end_bit, 13)?.to_u16()
+                row[2] = read_bits_bounded(data, mut pos, end_bit, 9)?.to_u16()
+                row[3] = read_bits_bounded(data, mut pos, end_bit, 9)?.to_u16()
+            }
+            52 => { for k in 0u64..4u64 { row[k] = read_bits_bounded(data, mut pos, end_bit, 13)?.to_u16() } }
+            _ => {
+                for k in 0u64..4u64 { row[k] = read_bits_bounded(data, mut pos, end_bit, 2)?.to_u16() }
+                for k in 4u64..8u64 { row[k] = read_bits_bounded(data, mut pos, end_bit, 14)?.to_u16() }
+            }
+        }
+        div.icb[sfr] = row
+        div.gains[sfr] = read_bits_bounded(data, mut pos, end_bit, 7)?.to_u8()
+    }
+    div
+}
+
+priv fn usac_acelp_decode_div(
+    tbl: UsacLpdTables,
+    mut st: UsacAcelpState,
+    i_offset: i32,
+    lsp_old: [f64],
+    lsp_old_off: u64,
+    lsp_new: [f64],
+    lsp_new_off: u64,
+    stab_fac: f64,
+    div: UsacAcelpDiv,
+    ccfl: u64,
+    mut out_pitch: [i32],
+    mut out_pgain: [f64],
+    pf_off: u64,
+) -> Vec<f64> {
+    let l_div = ccfl / 4u64
+    let nb_subfr = l_div / USAC_L_SUBFR
+    let pit_max = USAC_PIT_MAX_12K8 + 6 * i_offset
+    let exc_buf = zeros_f64(USAC_EXC_MEM_LEN + l_div + 1u64)
+    for i in 0..USAC_EXC_MEM_LEN { exc_buf[i] = st.old_exc[i] }
+    let syn_buf = zeros_f64(USAC_LPC_ORDER + l_div)
+    for i in 0..USAC_LPC_ORDER { syn_buf[i] = st.old_syn[i] }
+    let nbits = USAC_ACELP_NBITS[div.core_mode.to_u64()]
+    let lsp_i = zeros_f64(USAC_LPC_ORDER)
+
+    for sfr in 0..nb_subfr {
+        let i_sf = sfr * USAC_L_SUBFR
+        let eb = USAC_EXC_MEM_LEN + i_sf
+        let t0 = div.t0[sfr]
+        let frac = div.t0_frac[sfr]
+        // Pred_lt4 (quarter-pel interpolation with 32-tap Pred_lt4_inter4_2).
+        let x_start: i64 = eb.to_i64() - t0.to_i64() - 16 + 1
+        let f_idx: i32 = frac - 1
+        if f_idx < 0 { f_idx += 4 } else { x_start -= 1 }
+        let ltp_row = f_idx.to_u64() * 32u64
+        for j in 0..(USAC_L_SUBFR + 1u64) {
+            let s = 0.0
+            let xb = x_start + j.to_i64()
+            for k in 0u64..32u64 {
+                let xi = xb + k.to_i64()
+                if xi >= 0 && xi.to_u64() < exc_buf.len() {
+                    let c = usac_lpd_i16(tbl, USAC_LPD_OFF_LTP, ltp_row + k).to_f64() / 32_768.0
+                    s += exc_buf[xi.to_u64()] * c
+                }
+            }
+            exc_buf[eb + j] = s
+        }
+        if !div.ltp_filt[sfr] {
+            let prev = exc_buf[eb - 1u64]
+            for j in 0..USAC_L_SUBFR {
+                let cur = exc_buf[eb + j]
+                let nxt = exc_buf[eb + j + 1u64]
+                exc_buf[eb + j] = 0.18 * prev + 0.64 * cur + 0.18 * nxt
+                prev = cur
+            }
+        }
+        let code = usac_acelp_decode_4t64(div.icb[sfr], nbits)
+        let i_rev = USAC_L_SUBFR - 1u64
+        while i_rev > 0 {
+            code[i_rev] -= USAC_TILT_CODE * code[i_rev - 1u64]
+            i_rev -= 1
+        }
+        let t_lag = if frac > 2 { t0 + 1 } else { t0 }
+        let tu = t_lag.to_u64()
+        if tu > 0 {
+            for j in tu..USAC_L_SUBFR {
+                code[j] += USAC_PIT_SHARP * code[j - tu]
+            }
+        }
+        out_pitch[pf_off + sfr] = if t_lag > pit_max { pit_max } else { t_lag }
+        let ener_c = 0.0
+        for j in 0..USAC_L_SUBFR { ener_c += code[j] * code[j] }
+        let gcode0 = USAC_POW10_MEAN_ENER[div.mean_energy.to_u64()] / std.f64.sqrt((ener_c + 0.01) / 64.0)
+        let gi = div.gains[sfr].to_u64() * 2u64
+        let gp = usac_lpd_u16(tbl, USAC_LPD_OFF_GAIN7, gi).to_f64() * (2.0 / 32_768.0)
+        // Factor 2.0 aligns ACELP (1/32768) with the 65536-scaled (2/N IMDCT) synth buffer.
+        let gc = usac_lpd_u16(tbl, USAC_LPD_OFF_GAIN7, gi + 1u64).to_f64() * (32.0 / 32_768.0) * gcode0
+        out_pgain[pf_off + sfr] = gp
+
+        let ener_v = 0.0
+        for j in 0..USAC_L_SUBFR { ener_v += exc_buf[eb + j] * exc_buf[eb + j] }
+        let ev = gp * gp * ener_v
+        let ec = gc * gc * ener_c
+        let rv_raw = if std.f64.is_finite(ev + ec) && ev + ec > 0.0 { (ev - ec) / (ev + ec) } else { 0.0 }
+        let rv = usac_sanitize_f64(rv_raw, 1.0)
+
+        let l_tmp = gc
+        if l_tmp < st.gc_threshold {
+            l_tmp = std.f64.min(gc * 1.19, st.gc_threshold)
+        } else {
+            l_tmp = std.f64.max(gc / 1.19, st.gc_threshold)
+        }
+        st.gc_threshold = l_tmp
+        let sm = 0.5 * (1.0 - rv) * stab_fac
+        let gc_smooth = sm * l_tmp + (1.0 - sm) * gc
+        let cpe = 0.125 * (1.0 + rv)
+
+        let exc2 = zeros_f64(USAC_L_SUBFR)
+        for j in 0..USAC_L_SUBFR {
+            let v_gp = exc_buf[eb + j] * gp
+            exc_buf[eb + j] = usac_sanitize_f64(v_gp + code[j] * gc, USAC_MAX_SPEC_MAG)
+            let cs = code[j] * gc_smooth
+            let cp = if j > 0 { code[j - 1u64] * gc_smooth } else { 0.0 }
+            let cn = if j + 1u64 < USAC_L_SUBFR { code[j + 1u64] * gc_smooth } else { 0.0 }
+            exc2[j] = usac_sanitize_f64(v_gp + cs - cpe * (cp + cn), USAC_MAX_SPEC_MAG)
+        }
+        let fn_new = if nb_subfr == 4 { USAC_LSP_INT_4[sfr] } else { USAC_LSP_INT_3[sfr] }
+        let fn_old = if nb_subfr == 4 { USAC_LSP_INT_4[3u64 - sfr] } else { USAC_LSP_INT_3[2u64 - sfr] }
+        for i in 0..USAC_LPC_ORDER {
+            lsp_i[i] = lsp_old[lsp_old_off + i] * fn_old + lsp_new[lsp_new_off + i] * fn_new
+        }
+        let a = usac_lsp_to_a(lsp_i, 0u64)
+        let sb = USAC_LPC_ORDER + i_sf
+        for j in 0..USAC_L_SUBFR {
+            let s = exc2[j]
+            for k in 0..USAC_LPC_ORDER { s -= a[k] * syn_buf[sb + j - k - 1u64] }
+            syn_buf[sb + j] = usac_sanitize_f64(s, USAC_MAX_SPEC_MAG)
+        }
+    }
+    for i in 0..USAC_EXC_MEM_LEN { st.old_exc[i] = exc_buf[l_div + i] }
+    for i in 0..USAC_LPC_ORDER { st.old_syn[i] = syn_buf[l_div + i] }
+    let out = zeros_f64(l_div)
+    let mem = st.deemph_mem
+    for i in 0..l_div {
+        mem = usac_sanitize_f64(syn_buf[USAC_LPC_ORDER + i] + USAC_PREEMPH * mem, USAC_MAX_SPEC_MAG)
+        out[i] = mem
+    }
+    st.deemph_mem = mem
+    out
+}
+
+priv fn usac_lpd_get_gain(syn: [f64], x_off: u64, y_off: u64, n: u64) -> f64 {
+    let corr = 0.0
+    let ener = 0.0
+    for i in 0..n {
+        let xv = syn[x_off + i]
+        let yv = syn[y_off + i]
+        corr += xv * yv
+        ener += yv * yv
+    }
+    if !std.f64.is_finite(corr) || !std.f64.is_finite(ener) || ener <= 0.0 {
+        0.0
+    } else {
+        usac_sanitize_f64(corr / ener, USAC_MAX_SPEC_MAG)
+    }
+}
+
+/// 1-subframe-delay bass post-filter (ISO/IEC 23003-3 §7.14.2), operating on `32768.0`-scaled `syn`
+/// anchored at `syn_off` (`syn_off >= PIT_MAX_MAX`). Writes `frame_len` raw samples to `out`.
+priv fn usac_bass_pf(
+    syn: [f64],
+    syn_off: u64,
+    pitch: [i32],
+    pit_gain: [f64],
+    frame_len: u64,
+    l_frame: u64,
+    l_next: u64,
+    mut mem_bpf: [f64],
+) -> Vec<f64> {
+    let out = zeros_f64(frame_len)
+    let nbuf = zeros_f64(USAC_BPF_FILT_LEN + 2u64 * USAC_L_SUBFR)
+    let n_off = USAC_BPF_FILT_LEN
+    let ni_off = USAC_BPF_FILT_LEN + USAC_L_SUBFR
+    let l_extra: u64 = 96
+    let sf: u64 = 0
+    let i_sf: u64 = 0
+    while i_sf < l_frame {
+        let t: u64 = if pitch[sf] > 0 { pitch[sf].to_u64() } else { 0u64 }
+        let gain = if std.f64.is_finite(pit_gain[sf]) { std.f64.clamp(pit_gain[sf], 0.0, 1.0) } else { 0.0 }
+        if gain > 0.0 && t > 1 && t <= syn_off + i_sf {
+            let t2 = t >> 1
+            if t2 > 0 && syn_off + i_sf >= t2 + l_extra {
+                let xb = syn_off + i_sf - l_extra
+                let yb = xb - t2
+                let ener = 0.01; let corr = 0.01; let tmp = 0.01
+                for i in 0..(USAC_L_SUBFR + l_extra) {
+                    let xv = syn[xb + i]; let yv = syn[yb + i]
+                    ener += xv * xv; corr += xv * yv; tmp += yv * yv
+                }
+                let prod = ener * tmp
+                if std.f64.is_finite(prod) && std.f64.is_finite(corr) && prod > 0.0
+                    && corr / std.f64.sqrt(prod) > 0.95 {
+                    t = t2
+                }
+            }
+            let avail: i64 = (l_frame + l_next).to_i64() - t.to_i64() - i_sf.to_i64()
+            let lg: u64 = if avail <= 0 { 0u64 } else if avail > 64 { 64u64 } else { avail.to_u64() }
+            if syn_off + i_sf + t < syn.len() {
+                lg = std.num.min(lg, syn.len() - (syn_off + i_sf + t))
+            } else {
+                lg = 0u64
+            }
+            if lg > 0 {
+                let e0 = 0.0; let e1 = 0.0
+                for i in 0..lg {
+                    let a = syn[syn_off + i_sf + i]
+                    let b = syn[syn_off + i_sf + i + t]
+                    e0 += a * a; e1 += b * b
+                }
+                if std.f64.is_finite(e0) && std.f64.is_finite(e1) && e1 > 0.0 {
+                    let lim = std.f64.sqrt(e0 / e1)
+                    if std.f64.is_finite(lim) && lim < gain { gain = lim }
+                }
+            }
+            let hg = 0.5 * gain
+            for i in 0..lg {
+                let cur = syn[syn_off + i_sf + i]
+                let prev = syn[syn_off + i_sf + i - t]
+                let nxt = syn[syn_off + i_sf + i + t]
+                nbuf[ni_off + i] = usac_sanitize_f64(hg * (cur - 0.5 * prev - 0.5 * nxt), USAC_MAX_SPEC_MAG)
+            }
+            for i in lg..USAC_L_SUBFR {
+                let cur = syn[syn_off + i_sf + i]
+                let prev = syn[syn_off + i_sf + i - t]
+                nbuf[ni_off + i] = usac_sanitize_f64(hg * (cur - prev), USAC_MAX_SPEC_MAG)
+            }
+        } else {
+            for i in 0..USAC_L_SUBFR { nbuf[ni_off + i] = 0.0 }
+        }
+        let mlen = USAC_BPF_FILT_LEN + USAC_L_SUBFR
+        for i in 0..mlen { nbuf[i] = mem_bpf[i] }
+        for i in 0..mlen { mem_bpf[i] = nbuf[USAC_L_SUBFR + i] }
+        for i in 0..USAC_L_SUBFR {
+            let acc = nbuf[n_off + i] * USAC_BPF_LP[0]
+            for j in 1u64..=USAC_BPF_FILT_LEN {
+                acc += (nbuf[n_off + i - j] + nbuf[n_off + i + j]) * USAC_BPF_LP[j]
+            }
+            out[i_sf + i] = usac_sanitize_f64(syn[syn_off + i_sf - USAC_L_SUBFR + i] - acc, USAC_MAX_SPEC_MAG)
+        }
+        i_sf += USAC_L_SUBFR
+        sf += 1
+    }
+    for i in l_frame..frame_len {
+        out[i] = usac_sanitize_f64(syn[syn_off - USAC_L_SUBFR + i], USAC_MAX_SPEC_MAG)
+    }
+    out
+}
+
+/// Persistent per-channel LPD / transition state.
+priv struct UsacLpdState {
+    priv imdct: UsacImdct
+    priv last_core_mode: u8 = USAC_CM_FD_LONG
+    priv last_lpd_mode: u8 = USAC_LPD_NONE
+    priv last_last_lpd_mode: u8 = USAC_LPD_NONE
+    priv lpc4_lsf: [f64; 16] = USAC_LSF_INIT
+    priv lp_old_0: [f64; 16] = [0.0; 16]
+    priv lp_old_1: [f64; 16] = [0.0; 16]
+    priv last_tcx_gain: f64 = 0.0
+    priv last_alfd_gains: [f64; 32] = [1.0; 32]
+    priv acelp: UsacAcelpState
+    priv old_synth: Vec<f64>
+    priv old_t_pf: [i32; 8] = [64; 8]
+    priv old_gain_pf: [f64; 8] = [0.0; 8]
+    priv old_bpf_ctrl: bool = false
+    priv mem_bpf: Vec<f64>
+}
+
+priv fn usac_lpd_state_new(core_frame_len: u64) -> UsacLpdState {
+    UsacLpdState {
+        imdct: usac_imdct_new(core_frame_len)
+        acelp: usac_acelp_state_new()
+        old_synth: zeros_f64(USAC_OLD_SYNTH_LEN)
+        mem_bpf: zeros_f64(USAC_BPF_FILT_LEN + USAC_L_SUBFR)
+    }
+}
+
+priv fn usac_lpd_state_clone(st: UsacLpdState) -> UsacLpdState {
+    UsacLpdState {
+        imdct: UsacImdct {
+            ov_size: st.imdct.ov_size
+            ov_freq: usac_copy_f64(st.imdct.ov_freq)
+            ov_time: usac_copy_f64(st.imdct.ov_time)
+            ov_offset: st.imdct.ov_offset
+            prev_nr: st.imdct.prev_nr
+            prev_fr: st.imdct.prev_fr
+            prev_tl: st.imdct.prev_tl
+            prev_shape: st.imdct.prev_shape
+            fac_zir: usac_copy_f64(st.imdct.fac_zir)
+            has_fac_zir: st.imdct.has_fac_zir
+        }
+        last_core_mode: st.last_core_mode
+        last_lpd_mode: st.last_lpd_mode
+        last_last_lpd_mode: st.last_last_lpd_mode
+        lpc4_lsf: st.lpc4_lsf
+        lp_old_0: st.lp_old_0
+        lp_old_1: st.lp_old_1
+        last_tcx_gain: st.last_tcx_gain
+        last_alfd_gains: st.last_alfd_gains
+        acelp: UsacAcelpState {
+            old_exc: usac_copy_f64(st.acelp.old_exc)
+            old_syn: st.acelp.old_syn
+            deemph_mem: st.acelp.deemph_mem
+            gc_threshold: st.acelp.gc_threshold
+        }
+        old_synth: usac_copy_f64(st.old_synth)
+        old_t_pf: st.old_t_pf
+        old_gain_pf: st.old_gain_pf
+        old_bpf_ctrl: st.old_bpf_ctrl
+        mem_bpf: usac_copy_f64(st.mem_bpf)
+    }
+}
+
+priv fn usac_lpd_state_reset(mut st: UsacLpdState) {
+    usac_imdct_reset(mut st.imdct)
+    st.last_core_mode = USAC_CM_FD_LONG
+    st.last_lpd_mode = USAC_LPD_NONE
+    st.last_last_lpd_mode = USAC_LPD_NONE
+    st.lpc4_lsf = USAC_LSF_INIT
+    st.lp_old_0 = [0.0; 16]
+    st.lp_old_1 = [0.0; 16]
+    st.last_tcx_gain = 0.0
+    st.last_alfd_gains = [1.0; 32]
+    usac_acelp_state_reset(mut st.acelp)
+    for v in mut st.old_synth { v = 0.0 }
+    st.old_t_pf = [64; 8]
+    st.old_gain_pf = [0.0; 8]
+    st.old_bpf_ctrl = false
+    for v in mut st.mem_bpf { v = 0.0 }
+}
+
+priv fn usac_lpd_reset_on_entry(mut st: UsacLpdState) {
+    usac_acelp_state_reset(mut st.acelp)
+    for v in mut st.old_synth { v = 0.0 }
+    st.old_t_pf = [64; 8]
+    st.old_gain_pf = [0.0; 8]
+    st.old_bpf_ctrl = false
+    for v in mut st.mem_bpf { v = 0.0 }
+    st.last_lpd_mode = USAC_LPD_NONE
+    st.last_last_lpd_mode = USAC_LPD_NONE
+    st.last_tcx_gain = 0.0
+    st.last_alfd_gains = [1.0; 32]
+}
+
+/// Parsed `lpd_channel_stream()` (ISO/IEC 23003-3 Table 30), read without mutating `UsacLpdState`.
+priv struct UsacLpdFrame {
+    priv mod_arr: [u8; 4]
+    priv bpf_ctrl: bool
+    priv core_mode_last: u8
+    priv lpd_mode_last: u8
+    priv first_lpd: bool
+    priv fac_present: [bool; 4]
+    priv fac_len: [u64; 4]
+    priv fac_data: Vec<f64>
+    priv acelp_div: [UsacAcelpDiv; 4]
+    priv tcx_nf: [u8; 4]
+    priv tcx_gg: [u8; 4]
+    priv tcx_quant: Vec<i32>
+    priv lsp: Vec<f64>
+    priv new_lpc4_lsf: [f64; 16]
+    priv stability: [f64; 4]
+}
+
+priv fn usac_lpd_map_mode(lpd_mode: u8) -> [u8; 4] fails { media.core.Error } {
+    if lpd_mode > 25 { fail .Malformed }
+    if lpd_mode == 25 { return [3, 3, 3, 3] }
+    if lpd_mode == 24 { return [2, 2, 2, 2] }
+    match lpd_mode >> 2 {
+        4 => [2, 2, if (lpd_mode & 1) != 0 { 1u8 } else { 0u8 }, if (lpd_mode & 2) != 0 { 1u8 } else { 0u8 }]
+        5 => [if (lpd_mode & 1) != 0 { 1u8 } else { 0u8 }, if (lpd_mode & 2) != 0 { 1u8 } else { 0u8 }, 2, 2]
+        _ => [
+            if (lpd_mode & 1) != 0 { 1u8 } else { 0u8 },
+            if (lpd_mode & 2) != 0 { 1u8 } else { 0u8 },
+            if (lpd_mode & 4) != 0 { 1u8 } else { 0u8 },
+            if (lpd_mode & 8) != 0 { 1u8 } else { 0u8 },
+        ]
+    }
+}
+
+priv fn usac_lpd_lg(ccfl: u64, m: u8) -> u64 {
+    let base = ccfl / 4u64
+    match m {
+        1 => base
+        2 => base * 2u64
+        3 => base * 4u64
+        _ => base
+    }
+}
+
+priv fn usac_fac_read(
+    tbl: UsacLpdTables,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    length: u64,
+    use_gain: bool,
+    mut out: [f64],
+) fails { media.core.Error } {
+    let gain: f64 = if use_gain {
+        let gc = read_bits_bounded(data, mut pos, end_bit, 7)?.to_f64()
+        std.f64.pow(10.0, gc / 28.0)
+    } else {
+        1.0
+    }
+    usac_avq_decode(tbl, data, mut pos, end_bit, 1u8, 1u64, length, mut out)?
+    if use_gain {
+        for i in 0..length { out[i] *= gain }
+    }
+}
+
+priv fn usac_parse_lpd_channel_stream(
+    plans: UsacLpdPlans,
+    tables_opt: Option<UsacArithTables>,
+    mut arith_state: UsacArithState,
+    prev_state: UsacLpdState,
+    data: [u8],
+    mut pos: media.bitstream.BitPos,
+    end_bit: u64,
+    core_sample_rate: u32,
+    ccfl: u64,
+    indep: bool,
+) -> UsacLpdFrame fails { media.core.Error } {
+    let sr = core_sample_rate.to_i64()
+    if sr < 6_000 || sr > 24_000 { fail .Malformed }
+    let i_offset = ((sr * USAC_PIT_MIN_12K8.to_i64() + (USAC_FSCALE_DENOM / 2)) / USAC_FSCALE_DENOM).to_i32() - USAC_PIT_MIN_12K8
+    let acelp_cm = read_bits_bounded(data, mut pos, end_bit, 3)?.to_u8()
+    let lpd_mode = read_bits_bounded(data, mut pos, end_bit, 5)?.to_u8()
+    let mod_arr = usac_lpd_map_mode(lpd_mode)?
+    let bpf_ctrl = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    let prev_was_lpd = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+    let fac_flag = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+
+    let cm_last: u8 = if !prev_was_lpd { USAC_CM_FD_LONG } else { USAC_CM_LPD }
+    let lpd_last: u8 = if !prev_was_lpd {
+        USAC_LPD_NONE
+    } else if (mod_arr[0] == 0 && fac_flag) || (mod_arr[0] != 0 && !fac_flag) {
+        if prev_state.last_lpd_mode == 0 || prev_state.last_lpd_mode == USAC_LPD_NONE { 1u8 } else { prev_state.last_lpd_mode }
+    } else {
+        0u8
+    }
+    let first_lpd = cm_last != USAC_CM_LPD
+    let cur_lpd_last = lpd_last
+    let first_tcx = true
+    let l_div = ccfl / 4u64
+    let gran = l_div / 2u64
+
+    let fac_present: [bool; 4] = [false; 4]
+    let fac_len: [u64; 4] = [0; 4]
+    let fac_data = zeros_f64(4u64 * 128u64)
+    let acelp_div: [UsacAcelpDiv; 4] = [UsacAcelpDiv {}, UsacAcelpDiv {}, UsacAcelpDiv {}, UsacAcelpDiv {}]
+    let tcx_nf: [u8; 4] = [0; 4]
+    let tcx_gg: [u8; 4] = [0; 4]
+    let tcx_quant = zeros_i32(ccfl)
+
+    let k: u64 = 0
+    while k < USAC_NB_DIV {
+        let mk = mod_arr[k]
+        if (k == 0 && cm_last == USAC_CM_LPD && fac_flag)
+            || (cur_lpd_last == 0 && mk > 0)
+            || (cur_lpd_last != USAC_LPD_NONE && cur_lpd_last > 0 && mk == 0) {
+            let fslice = fac_data.slice_mut(k * 128u64, k * 128u64 + gran)
+            usac_fac_read(plans.tbl, data, mut pos, end_bit, gran, false, mut fslice)?
+            fac_present[k] = true
+            fac_len[k] = gran
+        }
+        if mk == 0 {
+            acelp_div[k] = usac_acelp_read(data, mut pos, end_bit, acelp_cm, ccfl, i_offset)?
+            cur_lpd_last = 0
+            k += 1
+        } else {
+            let lg = usac_lpd_lg(ccfl, mk)
+            tcx_nf[k] = read_bits_bounded(data, mut pos, end_bit, 3)?.to_u8()
+            tcx_gg[k] = read_bits_bounded(data, mut pos, end_bit, 7)?.to_u8()
+            let rst = if first_tcx {
+                if indep { true } else { read_bits_bounded(data, mut pos, end_bit, 1)? == 1 }
+            } else {
+                false
+            }
+            let qm = tcx_quant.slice_mut(0, ccfl)
+            usac_decode_arith_data(tables_opt, mut arith_state, data, mut pos, end_bit, lg, lg, rst, mut qm, k * l_div)?
+            cur_lpd_last = mk
+            first_tcx = false
+            k += 1u64 << (mk - 1u8).to_u64()
+        }
+    }
+
+    // `lpc_data()` (order: LPC4, optional LPC0, LPC2, LPC1, LPC3).
+    let lsf = zeros_f64(5u64 * USAC_LPC_ORDER)
+    let lsf_m = lsf.slice_mut(0, 5u64 * USAC_LPC_ORDER)
+    let lpc_pres: [bool; 5] = [false, false, false, false, true]
+    usac_vlpc_1st(plans.tbl, data, mut pos, end_bit, mut lsf_m, 4u64 * 16u64)?
+    usac_vlpc_2st(plans.tbl, data, mut pos, end_bit, 0u8, mut lsf_m, 4u64 * 16u64)?
+
+    let lk: u64 = 0
+    if !first_lpd {
+        lpc_pres[0] = true
+        for i in 0u64..16u64 { lsf_m[i] = prev_state.lpc4_lsf[i] }
+        lk = 2
+    }
+    while lk < 3 {
+        if lk == 2 && mod_arr[0] == 3 { break }
+        lpc_pres[lk] = true
+        let mb = read_bits_bounded(data, mut pos, end_bit, 1)?
+        let nk_m: u8 = if mb == 0 {
+            usac_vlpc_1st(plans.tbl, data, mut pos, end_bit, mut lsf_m, lk * 16u64)?
+            0u8
+        } else {
+            for i in 0u64..16u64 { lsf_m[lk * 16u64 + i] = lsf_m[4u64 * 16u64 + i] }
+            3u8
+        }
+        usac_vlpc_2st(plans.tbl, data, mut pos, end_bit, nk_m, mut lsf_m, lk * 16u64)?
+        lk += 2
+    }
+    if mod_arr[0] < 2 {
+        lpc_pres[1] = true
+        let mb = usac_lpd_read_unary_n(data, mut pos, end_bit, 2)?
+        match mb {
+            1 => {
+                usac_vlpc_1st(plans.tbl, data, mut pos, end_bit, mut lsf_m, 16u64)?
+                usac_vlpc_2st(plans.tbl, data, mut pos, end_bit, 0u8, mut lsf_m, 16u64)?
+            }
+            2 => {
+                for i in 0u64..16u64 { lsf_m[16u64 + i] = 0.5 * (lsf_m[i] + lsf_m[32u64 + i]) }
+            }
+            _ => {
+                for i in 0u64..16u64 { lsf_m[16u64 + i] = lsf_m[32u64 + i] }
+                usac_vlpc_2st(plans.tbl, data, mut pos, end_bit, 2u8, mut lsf_m, 16u64)?
+            }
+        }
+    }
+    if mod_arr[2] < 2 {
+        lpc_pres[3] = true
+        let mb = usac_lpd_read_unary_n(data, mut pos, end_bit, 3)?
+        let nk_m: u8 = match mb {
+            1 => { usac_vlpc_1st(plans.tbl, data, mut pos, end_bit, mut lsf_m, 48u64)?; 0u8 }
+            0 => { for i in 0u64..16u64 { lsf_m[48u64 + i] = 0.5 * (lsf_m[32u64 + i] + lsf_m[64u64 + i]) }; 1u8 }
+            2 => { for i in 0u64..16u64 { lsf_m[48u64 + i] = lsf_m[32u64 + i] }; 2u8 }
+            _ => { for i in 0u64..16u64 { lsf_m[48u64 + i] = lsf_m[64u64 + i] }; 2u8 }
+        }
+        usac_vlpc_2st(plans.tbl, data, mut pos, end_bit, nk_m, mut lsf_m, 48u64)?
+    }
+
+    if fac_flag && first_lpd {
+        let short_fac = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+        if short_fac { cm_last = USAC_CM_FD_SHORT }
+        let flen = if short_fac { gran / 2u64 } else { gran }
+        let fslice = fac_data.slice_mut(0u64, flen)
+        usac_fac_read(plans.tbl, data, mut pos, end_bit, flen, true, mut fslice)?
+        fac_present[0] = true
+        fac_len[0] = flen
+    }
+
+    let new_lpc4: [f64; 16] = [0.0; 16]
+    for i in 0u64..16u64 { new_lpc4[i] = lsf[64u64 + i] }
+    let stab: [f64; 4] = [0.0; 4]
+    let last_idx: u64 = 0
+    for ii in 1u64..5u64 {
+        if lpc_pres[ii] {
+            let sum = 0.0
+            for j in 0u64..16u64 {
+                let d = lsf[ii * 16u64 + j] - lsf[last_idx * 16u64 + j]
+                sum += d * d
+            }
+            stab[last_idx] = std.f64.clamp(1.25 - sum / 400_000.0, 0.0, 1.0)
+            last_idx = ii
+        }
+    }
+    let lsp = zeros_f64(5u64 * 16u64)
+    let c_fac = std.f64.PI / 6400.0
+    for ii in 0u64..5u64 {
+        if lpc_pres[ii] {
+            for j in 0u64..16u64 {
+                lsp[ii * 16u64 + j] = std.f64.cos(lsf[ii * 16u64 + j] * c_fac)
+            }
+        }
+    }
+
+    UsacLpdFrame {
+        mod_arr
+        bpf_ctrl
+        core_mode_last: cm_last
+        lpd_mode_last: lpd_last
+        first_lpd
+        fac_present
+        fac_len
+        fac_data: move fac_data
+        acelp_div
+        tcx_nf
+        tcx_gg
+        tcx_quant: move tcx_quant
+        lsp: move lsp
+        new_lpc4_lsf: new_lpc4
+        stability: stab
+    }
+}
+
+priv fn usac_fac_apply_tcx_gains(
+    mut fac: [f64],
+    off: u64,
+    fac_len: u64,
+    tcx_gain: f64,
+    alfd: [f64; 32],
+    mod_v: u8,
+) {
+    let m_idx = if mod_v < 4 { mod_v.to_u64() } else { 3u64 }
+    let f = USAC_FAC_GAIN_TAB[m_idx] * tcx_gain
+    for i in 0..fac_len { fac[off + i] *= f }
+    let lim = fac_len / 4u64
+    let sh = if m_idx < 3 { 3u64 - m_idx } else { 0u64 }
+    for i in 0..lim {
+        let k = i >> sh
+        fac[off + i] *= alfd[k]
+    }
+}
+
+priv fn usac_tcx_decode_div(
+    quant: [i32],
+    q_off: u64,
+    lg: u64,
+    noise_factor: u8,
+    global_gain: u8,
+    a1: [f64; 16],
+    a2: [f64; 16],
+    fdns_npts: u64,
+    mut nf_seed: u32,
+    mut alfd_out: [f64; 32],
+) -> (Vec<f64>, f64) {
+    let r = zeros_f64(lg)
+    for i in 0..lg { r[i] = quant[q_off + i].to_f64() }
+    // TCX noise filling (8-bin consecutive zero blocks starting at `lg / 6`).
+    let nl = 0.0625 * (8u8 - noise_factor).to_f64()
+    let nf_bgn = lg / 6u64
+    let i = nf_bgn
+    while i < lg {
+        let end = std.num.min(i + 8u64, lg)
+        let all_zero = for k in i..end {
+            if quant[q_off + k] != 0 { break false }
+        } else {
+            true
+        }
+        if all_zero {
+            for k in i..end { r[k] = usac_nf_next_sign(mut nf_seed) * nl }
+        }
+        i += 8
+    }
+    // ALFD (Adaptive Low-Frequency De-emphasis) over `0..lg/4`.
+    let i_max = lg / 4u64
+    let n_blk = i_max / 8u64
+    let tmp = zeros_f64(n_blk)
+    let mx = 0.01
+    for b in 0..n_blk {
+        let e = 0.0
+        for j in 0u64..8u64 {
+            let v = r[b * 8u64 + j]
+            e += v * v
+        }
+        let tv = std.f64.max(usac_sanitize_f64(e, 1.0e30), 0.01)
+        tmp[b] = tv
+        if tv > mx { mx = tv }
+    }
+    let fac = 0.1
+    for b in 0..n_blk {
+        let t = std.f64.sqrt(tmp[b] / mx)
+        if std.f64.is_finite(t) && t > fac { fac = t }
+        for j in 0u64..8u64 { r[b * 8u64 + j] *= fac }
+        if b < 32 { alfd_out[b] = fac }
+    }
+    // Energy & TCX global gain.
+    let ener = 0.01
+    for k in 0..lg { ener += r[k] * r[k] }
+    let safe_ener = std.f64.max(usac_sanitize_f64(ener, 1.0e30), 0.01)
+    let tcx_gain = usac_sanitize_f64(
+        std.f64.pow(10.0, global_gain.to_f64() / 28.0) * lg.to_f64() / std.f64.sqrt(safe_ener),
+        USAC_MAX_SPEC_MAG,
+    )
+    // FDNS ODFT noise shaping.
+    let w1 = usac_a_weight(a1)
+    let w2 = usac_a_weight(a2)
+    let step = lg / fdns_npts
+    let rr_prev = 0.0
+    let out = zeros_f64(lg)
+    let pi_over_n = std.f64.PI / fdns_npts.to_f64()
+    for k in 0..fdns_npts {
+        let omega = pi_over_n * (k.to_f64() + 0.5)
+        let h1r = 1.0; let h1i = 0.0
+        let h2r = 1.0; let h2i = 0.0
+        for m in 0u64..16u64 {
+            let ang = omega * (m + 1u64).to_f64()
+            let cs = std.f64.cos(ang)
+            let sn = std.f64.sin(ang)
+            h1r += w1[m] * cs; h1i -= w1[m] * sn
+            h2r += w2[m] * cs; h2i -= w2[m] * sn
+        }
+        let g1 = 1.0 / std.f64.sqrt(std.f64.max(1.0e-24, usac_sanitize_f64(h1r * h1r + h1i * h1i, 1.0e30)))
+        let g2 = 1.0 / std.f64.sqrt(std.f64.max(1.0e-24, usac_sanitize_f64(h2r * h2r + h2i * h2i, 1.0e30)))
+        let ca = 2.0 * g1 * g2 / (g1 + g2)
+        let cb = (g2 - g1) / (g1 + g2)
+        for j in (k * step)..((k + 1u64) * step) {
+            let v = usac_sanitize_f64(ca * r[j] + cb * rr_prev, USAC_MAX_SPEC_MAG)
+            rr_prev = v
+            out[j] = v
+        }
+    }
+    (move out, tcx_gain)
+}
+
+/// Decodes and renders one parsed `UsacLpdFrame` into normalized `[-1, 1]` `f64` PCM of length `ccfl`.
+priv fn usac_render_lpd_frame(
+    mut st: UsacLpdState,
+    fb: UsacFilterbank,
+    lp_opt: Option<UsacLpdPlans>,
+    mut fr: UsacLpdFrame,
+    core_sample_rate: u32,
+    ccfl: u64,
+    mut nf_seed: u32,
+) -> Vec<f64> fails { media.core.Error } {
+    let .Some(plans) = lp_opt else { fail .InvalidArgument }
+    if st.last_core_mode != USAC_CM_LPD {
+        usac_lpd_reset_on_entry(mut st)
+    }
+    let l_div = ccfl / 4u64
+    let l_fac = l_div / 2u64
+    let nb_subfr = l_div / USAC_L_SUBFR
+    let nb_subfr_sf = 4u64 * nb_subfr
+    let syn_sfd = (nb_subfr_sf / 2u64) - 1u64
+    let syn_delay = syn_sfd * USAC_L_SUBFR
+    let aac_delay = ccfl / 2u64
+    let fdns_npts = l_fac / 2u64
+    let sr = core_sample_rate.to_i64()
+    let i_offset = ((sr * USAC_PIT_MIN_12K8.to_i64() + (USAC_FSCALE_DENOM / 2)) / USAC_FSCALE_DENOM).to_i32() - USAC_PIT_MIN_12K8
+
+    let lp_a: [[f64; 16]; 5] = [[0.0; 16]; 5]
+    if st.last_lpd_mode == USAC_LPD_NONE || fr.first_lpd {
+        lp_a[0] = usac_lsp_to_a(fr.lsp, 0u64)
+    } else if st.last_lpd_mode != 0 {
+        lp_a[0] = st.lp_old_0
+    }
+
+    // Pass 1: decode TCX spectra and apply TCX/ALFD gains to ACELP<->TCX FAC payloads.
+    let tcx_spec = zeros_f64(ccfl)
+    let tcx_gains: [f64; 4] = [0.0; 4]
+    let fm = fr.fac_data.slice_mut(0, fr.fac_data.len())
+    let k: u64 = 0
+    let lm_d = fr.lpd_mode_last
+    while k < USAC_NB_DIV {
+        let mk = fr.mod_arr[k]
+        if mk == 0 {
+            if lm_d > 0 && lm_d != USAC_LPD_NONE && fr.fac_present[k] {
+                usac_fac_apply_tcx_gains(mut fm, k * 128u64, l_fac, st.last_tcx_gain, st.last_alfd_gains, lm_d)
+            }
+            lm_d = 0
+            k += 1
+        } else {
+            let lg = usac_lpd_lg(ccfl, mk)
+            let nxt = k + (1u64 << (mk - 1u8).to_u64())
+            if lm_d == 0 { lp_a[k] = usac_lsp_to_a(fr.lsp, k * 16u64) }
+            lp_a[nxt] = usac_lsp_to_a(fr.lsp, nxt * 16u64)
+            let alfd = st.last_alfd_gains
+            let res = usac_tcx_decode_div(
+                fr.tcx_quant, k * l_div, lg, fr.tcx_nf[k], fr.tcx_gg[k],
+                lp_a[k], lp_a[nxt], fdns_npts, mut nf_seed, mut alfd,
+            )
+            st.last_alfd_gains = alfd
+            for j in 0..lg { tcx_spec[k * l_div + j] = res.0[j] }
+            tcx_gains[k] = res.1
+            st.last_tcx_gain = res.1
+            if lm_d == 0 && fr.fac_present[k] {
+                usac_fac_apply_tcx_gains(mut fm, k * 128u64, l_fac, res.1, alfd, mk)
+            }
+            lm_d = mk
+            k = nxt
+        }
+    }
+    st.lpc4_lsf = fr.new_lpc4_lsf
+
+    // Pass 2: render time-domain synthesis into `synth_buf` anchored at `USAC_OLD_SYNTH_LEN`.
+    let synth_off = USAC_OLD_SYNTH_LEN
+    let synth_buf = zeros_f64(synth_off + ccfl + aac_delay + 64u64)
+    for i in 0..synth_off { synth_buf[i] = st.old_synth[i] }
+    let pitch = zeros_i32(nb_subfr_sf + syn_sfd + 4u64)
+    let pit_gain = zeros_f64(nb_subfr_sf + syn_sfd + 4u64)
+    for i in 0..syn_sfd {
+        pitch[i] = st.old_t_pf[i]
+        pit_gain[i] = st.old_gain_pf[i]
+    }
+    for i in 0..nb_subfr_sf { pitch[syn_sfd + i] = 64 }
+
+    let nr_samples: u64 = 0
+    let last_k: i64 = -1
+    let last_lpd = if st.last_core_mode != USAC_CM_LPD { USAC_LPD_NONE } else { st.last_lpd_mode }
+    let last_last_lpd = st.last_last_lpd_mode
+    k = 0
+    while k < USAC_NB_DIV {
+        let mk = fr.mod_arr[k]
+        let sb_m = synth_buf.slice_mut(0, synth_buf.len())
+        let rem_ccfl = if ccfl > nr_samples { ccfl - nr_samples } else { 0u64 }
+        if mk == 0 {
+            if last_lpd != 0 {
+                let is_fd = fr.first_lpd && k == 0
+                let flen = if is_fd && fr.core_mode_last == USAC_CM_FD_SHORT { l_fac / 2u64 } else { l_fac }
+                let lp_k = usac_lsp_to_a(fr.lsp, k * 16u64)
+                lp_a[k] = lp_k
+                nr_samples += usac_fac_mdct2acelp(
+                    mut st.imdct, fb, plans, mut sb_m, synth_off + nr_samples,
+                    fr.fac_present[k], fr.fac_data, k * 128u64, lp_k,
+                    rem_ccfl, flen, is_fd,
+                )?
+                if synth_off + nr_samples > sb_m.len() || st.imdct.ov_offset > sb_m.len() - (synth_off + nr_samples)
+                    || st.imdct.ov_offset > st.imdct.ov_time.len() {
+                    fail .Malformed
+                }
+                for i in 0..st.imdct.ov_offset {
+                    sb_m[synth_off + nr_samples + i] = st.imdct.ov_time[i]
+                }
+                let lp_prev = lp_a[0]
+                if last_lpd != USAC_LPD_NONE {
+                    let lk = k.to_i64() - (1i64 << (last_lpd - 1u8).to_i64())
+                    lp_prev = if lk < 0 { st.lp_old_1 } else { lp_a[lk.to_u64()] }
+                }
+                usac_acelp_prepare_mem(
+                    sb_m, synth_off + aac_delay + k * l_div,
+                    last_lpd, last_last_lpd, lp_k, lp_prev, mut st.acelp, ccfl,
+                )
+            } else {
+                if k == 0 && st.imdct.ov_offset != aac_delay {
+                    st.imdct.ov_offset = aac_delay
+                }
+                nr_samples += usac_imdct_drain(mut st.imdct, mut sb_m, synth_off + nr_samples, rem_ccfl)
+            }
+            let pm = pitch.slice_mut(0, pitch.len())
+            let gm = pit_gain.slice_mut(0, pit_gain.len())
+            let ace_out = usac_acelp_decode_div(
+                plans.tbl, mut st.acelp, i_offset,
+                fr.lsp, k * 16u64, fr.lsp, (k + 1u64) * 16u64,
+                fr.stability[k], fr.acelp_div[k], ccfl,
+                mut pm, mut gm, syn_sfd + k * nb_subfr,
+            )
+            if nr_samples >= ccfl {
+                if st.imdct.ov_offset > st.imdct.ov_time.len() || l_div > st.imdct.ov_time.len() - st.imdct.ov_offset {
+                    fail .Malformed
+                }
+                for i in 0..l_div { st.imdct.ov_time[st.imdct.ov_offset + i] = ace_out[i] }
+                st.imdct.ov_offset += l_div
+            } else {
+                if synth_off + nr_samples > sb_m.len() || l_div > sb_m.len() - (synth_off + nr_samples) {
+                    fail .Malformed
+                }
+                for i in 0..l_div { sb_m[synth_off + nr_samples + i] = ace_out[i] }
+                nr_samples += l_div
+            }
+            if last_lpd != 0 && fr.bpf_ctrl {
+                let csf = syn_sfd + k * nb_subfr
+                if k > 0 || fr.core_mode_last != USAC_CM_FD_SHORT {
+                    pitch[csf - 2u64] = pitch[csf]; pitch[csf - 1u64] = pitch[csf]
+                    pit_gain[csf - 2u64] = pit_gain[csf]; pit_gain[csf - 1u64] = pit_gain[csf]
+                } else {
+                    pitch[csf - 1u64] = pitch[csf]; pit_gain[csf - 1u64] = pit_gain[csf]
+                }
+            }
+            last_last_lpd = last_lpd
+            last_lpd = 0
+            last_k = k.to_i64()
+            k += 1
+        } else {
+            let lg = usac_lpd_lg(ccfl, mk)
+            if last_lpd == 0 {
+                let lp_k = lp_a[k]
+                nr_samples += usac_fac_acelp2mdct(
+                    mut st.imdct, fb, plans, mut st.acelp,
+                    mut sb_m, synth_off + nr_samples,
+                    tcx_spec, k * l_div, 1u64,
+                    fr.fac_present[k], fr.fac_data, k * 128u64, l_fac,
+                    rem_ccfl, lg, .Sine, l_div, lp_k, tcx_gains[k], false,
+                )?
+                let csf = syn_sfd + k * nb_subfr
+                pitch[csf] = pitch[csf - 1u64]; pitch[csf + 1u64] = pitch[csf - 1u64]
+                pit_gain[csf] = pit_gain[csf - 1u64]; pit_gain[csf + 1u64] = pit_gain[csf - 1u64]
+            } else {
+                nr_samples += usac_imdct_block(
+                    mut st.imdct, fb, lp_opt,
+                    mut sb_m, synth_off + nr_samples,
+                    tcx_spec, k * l_div, 1u64, rem_ccfl,
+                    lg, .Sine, l_div, .Sine, l_div, tcx_gains[k],
+                )?
+            }
+            last_last_lpd = last_lpd
+            last_lpd = mk
+            last_k = k.to_i64()
+            k += 1u64 << (mk - 1u8).to_u64()
+        }
+    }
+    if last_lpd > 0 && last_k >= 0 {
+        st.lp_old_0 = lp_a[4]
+        st.lp_old_1 = lp_a[last_k.to_u64()]
+    }
+    if !fr.bpf_ctrl {
+        let start_z: u64 = if fr.mod_arr[0] != 0 && st.old_bpf_ctrl { 2u64 } else { 0u64 }
+        for i in start_z..nb_subfr_sf { pit_gain[syn_sfd + i] = 0.0 }
+    }
+    for i in 0..syn_sfd {
+        st.old_t_pf[i] = pitch[nb_subfr_sf + i]
+        st.old_gain_pf[i] = pit_gain[nb_subfr_sf + i]
+    }
+    st.old_bpf_ctrl = fr.bpf_ctrl
+
+    let copy_samp = if fr.mod_arr[3] == 0 { aac_delay } else { aac_delay - l_fac }
+    let sb_m2 = synth_buf.slice_mut(0, synth_buf.len())
+    if synth_off + nr_samples <= sb_m2.len() {
+        let _ = usac_imdct_copy_ov_and_nr(st.imdct, mut sb_m2, synth_off + nr_samples, copy_samp)
+    }
+    let p2_off = synth_off + USAC_L_SUBFR
+    for i in 0..nb_subfr_sf {
+        let t: u64 = if pitch[i] > 0 { pitch[i].to_u64() } else { 0u64 }
+        if pit_gain[i] > 0.0 && t > 0 && p2_off + i * 64u64 >= t {
+            pit_gain[i] = usac_lpd_get_gain(synth_buf, p2_off + i * 64u64, p2_off + i * 64u64 - t, 64u64)
+        }
+    }
+    let l_next = if fr.mod_arr[3] != 0 { syn_delay - l_fac } else { syn_delay }
+    let mb_m = st.mem_bpf.slice_mut(0, st.mem_bpf.len())
+    let raw = usac_bass_pf(synth_buf, p2_off, pitch, pit_gain, ccfl, ccfl, l_next, mut mb_m)
+    for i in 0..USAC_OLD_SYNTH_LEN { st.old_synth[i] = usac_sanitize_f64(synth_buf[ccfl + i], USAC_MAX_SPEC_MAG) }
+    st.last_core_mode = USAC_CM_LPD
+    st.last_lpd_mode = last_lpd
+    st.last_last_lpd_mode = last_last_lpd
+    for i in 0..ccfl { raw[i] = usac_sanitize_f64(raw[i] * IMDCT_PCM_SCALE, USAC_MAX_SPEC_MAG) }
+    raw
+}
+
+/// Synthesizes one FD channel using `UsacImdct` (including `LPD -> FD` ACELP FAC & BPF tail).
+priv fn usac_render_fd_frame(
+    mut st: UsacLpdState,
+    fb: UsacFilterbank,
+    lp: Option<UsacLpdPlans>,
+    ch: UsacFdChannel,
+    ccfl: u64,
+) -> Vec<f64> fails { media.core.Error } {
+    let tl = ccfl
+    let n_spec: u64 = 1
+    let fl = ccfl
+    let fr = ccfl
+    match ch.ics.sequence {
+        .OnlyLong => {}
+        .LongStart => { fr = ccfl >> 3 }
+        .LongStop => { fl = ccfl >> 3 }
+        .EightShort => { fl = ccfl >> 3; fr = ccfl >> 3; tl = ccfl >> 3; n_spec = 8 }
+    }
+    let shp = ch.ics.shape
+    let out: Vec<f64> = []
+    if st.last_core_mode == USAC_CM_LPD {
+        let nb_subfr = (ccfl / 4u64) / USAC_L_SUBFR
+        let lpd_sfd = (4u64 * nb_subfr) >> 1
+        let syn_sfd = lpd_sfd - 1u64
+        let synth_off = USAC_OLD_SYNTH_LEN
+        let synth_buf = zeros_f64(synth_off + ccfl + 64u64)
+        for i in 0..synth_off { synth_buf[i] = st.old_synth[i] }
+        let sb_m = synth_buf.slice_mut(0, synth_buf.len())
+        if st.last_lpd_mode == 0 {
+            let .Some(plans) = lp else { fail .InvalidArgument }
+            let fac_len = if ch.ics.sequence is .EightShort { ccfl >> 4 } else { ccfl >> 3 }
+            let lsp = zeros_f64(16)
+            for i in 0u64..16u64 { lsp[i] = std.f64.cos(st.lpc4_lsf[i] * std.f64.PI / 6400.0) }
+            let a = usac_lsp_to_a(lsp, 0u64)
+            let _ = usac_fac_acelp2mdct(
+                mut st.imdct, fb, plans, mut st.acelp,
+                mut sb_m, synth_off, ch.spec, 0u64, n_spec,
+                ch.fac_present, ch.fac_data, 0u64, fac_len,
+                ccfl, tl, shp, fr, a, 1.0, true,
+            )?
+        } else {
+            let _ = usac_imdct_block(
+                mut st.imdct, fb, lp, mut sb_m, synth_off,
+                ch.spec, 0u64, n_spec, ccfl, tl, shp, fl, shp, fr, 1.0,
+            )?
+        }
+        let pitch = zeros_i32(lpd_sfd + 4u64)
+        let pit_gain = zeros_f64(lpd_sfd + 4u64)
+        for i in 0..syn_sfd { pitch[i] = st.old_t_pf[i]; pit_gain[i] = st.old_gain_pf[i] }
+        for i in syn_sfd..(lpd_sfd + 3u64) { pitch[i] = 64 }
+        if st.last_lpd_mode == 0 {
+            pitch[syn_sfd] = pitch[syn_sfd - 1u64]; pit_gain[syn_sfd] = pit_gain[syn_sfd - 1u64]
+            if !(ch.ics.sequence is .EightShort) {
+                pitch[syn_sfd + 1u64] = pitch[syn_sfd]; pit_gain[syn_sfd + 1u64] = pit_gain[syn_sfd]
+            }
+        }
+        let p2_off = synth_off + USAC_L_SUBFR
+        for i in 0..(syn_sfd + 2u64) {
+            let t: u64 = if pitch[i] > 0 { pitch[i].to_u64() } else { 0u64 }
+            if pit_gain[i] > 0.0 && t > 0 && p2_off + i * 64u64 >= t {
+                pit_gain[i] = usac_lpd_get_gain(synth_buf, p2_off + i * 64u64, p2_off + i * 64u64 - t, 64u64)
+            }
+        }
+        let l_bpf = (lpd_sfd + 3u64) * USAC_L_SUBFR
+        let l_next = ccfl - (lpd_sfd + 4u64) * USAC_L_SUBFR
+        let mb_m = st.mem_bpf.slice_mut(0, st.mem_bpf.len())
+        out = usac_bass_pf(synth_buf, p2_off, pitch, pit_gain, ccfl, l_bpf, l_next, mut mb_m)
+    } else {
+        out = zeros_f64(ccfl)
+        let om = out.slice_mut(0, ccfl)
+        let _ = usac_imdct_block(
+            mut st.imdct, fb, lp, mut om, 0u64,
+            ch.spec, 0u64, n_spec, ccfl, tl, shp, fl, shp, fr, 1.0,
+        )?
+    }
+    st.last_core_mode = if ch.ics.sequence is .EightShort { USAC_CM_FD_SHORT } else { USAC_CM_FD_LONG }
+    st.last_lpd_mode = USAC_LPD_NONE
+    for i in 0..ccfl { out[i] = usac_sanitize_f64(out[i] * IMDCT_PCM_SCALE, USAC_MAX_SPEC_MAG) }
+    out
+}

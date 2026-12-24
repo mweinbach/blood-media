@@ -1,16 +1,29 @@
 /// Stateful MPEG-D USAC / xHE-AAC (`AOT_USAC = 42`) decoder (ISO/IEC 23003-3:2012/2020).
 ///
-/// Honest boundaries:
-/// - `UsacConfig`, `UsacFrame` extension framing (`FILL`, `AUDIOPREROLL`, `UNI_DRC`, `MPEGS`, `SAOC`,
-///   fragmentation reassembly, and `.Opaque` `SideData` preservation), FD header/scalefactor/TNS/stereo
-///   parsing, 768/1024 IMDCT + windowing, noise filling, M/S, real `cplx_pred`, and 2:1 non-HBE eSBR
-///   reuse of `SbrDecoder` are fully implemented.
-/// - Normative ISO/IEC 23003-3 arithmetic-coder tables (`ari_hash_m`, `ari_lookup_m`, `ari_cf_m`,
-///   `ari_cf_r`) are NOT bundled; decoding frames with `lg > 0` fails `.Unsupported` unless verified
-///   tables are supplied via `UsacDecodeOptions.arith_tables`.
-/// - LPD (`core_mode == 1`, ACELP/TCX), FAC (`fac_data_present == 1`), `tw_mdct` active frames,
-///   imaginary `cplx_pred` (`complex_coef == 1`), MPS212 (`stereoConfigIndex > 0`), and eSBR 8:3 / 4:1 /
-///   harmonic transposition (HBE) / PVC / inter-TES return `fail .Unsupported` cleanly (never fabricate PCM).
+/// Implemented:
+/// - `UsacConfig` and `UsacFrame` extension framing (`FILL`, `AUDIOPREROLL` same-config warm-up,
+///   `UNI_DRC`, `MPEGS`, `SAOC`, fragmentation reassembly, and `.Opaque` `SideData` preservation).
+/// - Bundled normative ISO/IEC 23003-3 Annex C arithmetic-coder tables (`ari_hash_m`,
+///   `ari_lookup_m`, `ari_cf_m`, 3-row `ari_cf_r`), RE8 Gosset lattice / 8-bit LSF VQ, ACELP
+///   7-bit gain codebook, fractional pitch interpolation, and 24-band QMF prototype window
+///   (gzip-9 + base64 + FNV-1a-64 verified via bounded decompression).
+/// - FD core (`768`/`1024` `ccfl`, `ONLY_LONG`/`LONG_START`/`STOP_START`/`EIGHT_SHORT`/`LONG_STOP`,
+///   sine/KBD windows, noise filling, TNS, M/S, real and imaginary `cplx_pred` with MDST estimation).
+/// - LPD core (`core_mode == 1`, `6..=24 kHz` core rate, `768`/`1024` `ccfl`): TCX20/40/80 with
+///   noise filling, ALFD, and FDNS; ACELP modes `0..=7` (12–64 bit 4-track algebraic codebooks,
+///   quarter-pel adaptive codebook, LP synthesis, de-emphasis); FAC (`MDCT <-> ACELP` for TCX and
+///   FD long/short); and 1-subframe-delay bass post-filter.
+/// - eSBR `2:1` (32->64 QMF), `8:3` (24->64 QMF), and `4:1` (16->64 QMF) bandwidth extension
+///   (plus `Downsampled` and `CoreOnly` modes), `interTES`, and `sbr_preprocessing`.
+///
+/// Honest boundaries (`fail .Unsupported`, never fabricating PCM):
+/// - Active `tw_mdct` frames (`tw_data_present == 1`).
+/// - Harmonic SBR transposition (`harmonic_sbr == true` at config level).
+/// - Predictive vector coding (`bs_pvc_mode != 0`).
+/// - MPS212 unified stereo (`stereoConfigIndex > 0`).
+/// - `SbrMode.Reject` when eSBR is configured; `usac_decode_arith_data` with `.None` tables and `lg > 0`.
+/// - `UNI_DRC` gain payloads are surfaced as `.Opaque` `SideData` without applying DRC gain curves;
+///   `AudioPreRoll` crossfading (`apply_crossfade`) and incompatible-config DASH IPF switches are not applied.
 namespace media.audio.aac
 
 /// Options for opening a `UsacDecoder`.
@@ -44,9 +57,8 @@ priv struct UsacStateSnapshot {
     priv arith_states: Vec<UsacArithState>
     priv cplx_states: Vec<UsacCplxPredState>
     priv frag_slots: Vec<UsacFragSlot>
-    priv sbr_snaps: Vec<SbrParseSnapshot>
-    priv sbr_infos: Vec<UsacSbrInfo>
-    priv nf_seed: u32
+    priv sbr_snaps: Vec<UsacEsbrSnap>
+    priv nf_seeds: Vec<u32>
 }
 
 /// Builds the output channel-reorder permutation matching ISO/IEC 23003-3 Table 68 -> canonical layout.
@@ -104,6 +116,27 @@ priv fn usac_channel_order(cfg: UsacConfig, n: u64) -> (Vec<u64>, media.core.Cha
     (move order, eff_layout)
 }
 
+priv fn usac_init_nf_seeds(cfg: UsacConfig, n_ch: u64) -> Vec<u32> {
+    let seeds: Vec<u32> = Vec.with_capacity(n_ch)
+    for i in 0..cfg.elements.len() {
+        match cfg.elements[i] {
+            .Sce(_) | .Lfe => seeds.push(USAC_NF_INIT_SEED)
+            .Cpe(c) => {
+                seeds.push(USAC_NF_INIT_SEED)
+                seeds.push(if c.stereo_config_index == 1u8 { USAC_NF_INIT_SEED } else { USAC_NF_INIT_SEED_CH1 })
+            }
+            .Ext(_) => {}
+        }
+    }
+    seeds
+}
+
+/// Parsed per-channel payload prior to time-domain rendering.
+priv enum UsacParsedCh {
+    Fd(UsacFdChannel)
+    Lpd(UsacLpdFrame)
+}
+
 /// Stateful USAC / xHE-AAC decoder.
 pub struct UsacDecoder {
     priv cfg: UsacConfig
@@ -120,12 +153,14 @@ pub struct UsacDecoder {
     priv sbr_unsupported_reason: bool
     priv books: Codebooks
     priv filterbank: UsacFilterbank
-    priv states: Vec<ChannelState>
+    priv lpd_plans: Option<UsacLpdPlans>
+    priv lpd_states: Vec<UsacLpdState>
     priv arith_states: Vec<UsacArithState>
     priv cplx_states: Vec<UsacCplxPredState>
-    priv sbr_elems: Vec<UsacSbrState>
+    priv sbr_elems: Vec<UsacEsbrState>
     priv frag_slots: Vec<UsacFragSlot>
-    priv nf_seed: u32
+    priv nf_seeds: Vec<u32>
+    priv has_decoded_frame: bool
     priv remaining_padding: u32
     priv config_sd: Vec<media.core.SideData>
     priv config_sd_pending: bool
@@ -134,7 +169,7 @@ pub struct UsacDecoder {
     priv last_indep: bool
 }
 
-/// Opens a `UsacDecoder` from `config` and standard `DecodeOptions` (without bundled arithmetic tables).
+/// Opens a `UsacDecoder` from `config` and standard `DecodeOptions` using bundled normative ISO/IEC 23003-3 tables.
 pub fn UsacDecoder.new(
     config: UsacConfig,
     options: DecodeOptions,
@@ -176,7 +211,8 @@ pub fn UsacDecoder.from_asc_bytes(
     UsacDecoder.from_asc(asc, options)?
 }
 
-/// Opens a `UsacDecoder` with full `UsacDecodeOptions` (including optional verified `arith_tables`).
+/// Opens a `UsacDecoder` with full `UsacDecodeOptions`. When `options.arith_tables` is `.None`,
+/// loads the bundled normative ISO/IEC 23003-3 Annex C arithmetic-coder tables.
 pub fn UsacDecoder.with_options(
     config: UsacConfig,
     options: UsacDecodeOptions,
@@ -217,7 +253,6 @@ pub fn UsacDecoder.with_options(
     if has_sbr && (mode is .Reject) {
         fail .Unsupported
     }
-    let is_2_1 = geom.sbr_ratio is .Ratio2To1
     let sbr_unsupported = false
     let n_cpe: u64 = 0
     let elem_ch: u64 = 0
@@ -227,11 +262,7 @@ pub fn UsacDecoder.with_options(
                 elem_ch = checked_add_u64(elem_ch, 1u64, limits.max_channels.to_u64())?
                 if has_sbr {
                     match s.sbr {
-                        .Some(sc) => {
-                            if sc.harmonic_sbr || sc.inter_tes || sc.pvc {
-                                sbr_unsupported = true
-                            }
-                        }
+                        .Some(sc) => { if sc.harmonic_sbr { sbr_unsupported = true } }
                         .None => fail .Malformed
                     }
                 }
@@ -247,11 +278,7 @@ pub fn UsacDecoder.with_options(
                 }
                 if has_sbr {
                     match c.sbr {
-                        .Some(sc) => {
-                            if sc.harmonic_sbr || sc.inter_tes || sc.pvc {
-                                sbr_unsupported = true
-                            }
-                        }
+                        .Some(sc) => { if sc.harmonic_sbr { sbr_unsupported = true } }
                         .None => fail .Malformed
                     }
                 }
@@ -265,23 +292,35 @@ pub fn UsacDecoder.with_options(
     if elem_ch == 0 || declared_ch != elem_ch {
         fail .Malformed
     }
-    if has_sbr && !is_2_1 {
-        sbr_unsupported = true
-    }
 
-    let use_core_out = !has_sbr || (mode is .CoreOnly) || (mode is .Downsampled)
-    let out_sr = if use_core_out { core_sr } else { config.sample_rate }
-    let out_frame_len = if use_core_out { core_frame_len } else { geom.output_frame_len.to_u64() }
+    let out_sr: u32 = if !has_sbr || (mode is .CoreOnly) {
+        core_sr
+    } else if mode is .Downsampled {
+        config.sample_rate / 2u32
+    } else {
+        config.sample_rate
+    }
+    let out_frame_len: u64 = if !has_sbr || (mode is .CoreOnly) {
+        core_frame_len
+    } else if mode is .Downsampled {
+        geom.output_frame_len.to_u64() / 2u64
+    } else {
+        geom.output_frame_len.to_u64()
+    }
+    if out_sr == 0 || out_frame_len == 0 {
+        fail .Malformed
+    }
     if out_sr > limits.max_sample_rate {
         fail .LimitExceeded
     }
     media.core.check_byte_limit(elem_ch * out_frame_len * 4u64, limits.max_frame_bytes)?
+    media.core.check_byte_limit(elem_ch * out_frame_len * 4u64, limits.max_output_bytes)?
     media.core.check_byte_limit(elem_ch * core_frame_len * 8u64, limits.max_frame_bytes)?
 
     let config_sd = config.side_data(limits)?
     let eff_tbl_rate: u32 = if core_frame_len == 768 {
-        let s = (core_sr.to_u64() * 3u64) / 4u64
-        if s == 0 { 1u32 } else { s.to_u32() }
+        let s = (core_sr.to_u64() * 4u64) / 3u64
+        if s == 0 { 1u32 } else if s > std.u32.MAX.to_u64() { std.u32.MAX } else { s.to_u32() }
     } else {
         core_sr
     }
@@ -289,32 +328,52 @@ pub fn UsacDecoder.with_options(
     let books = build_codebooks()?
     let filterbank = UsacFilterbank.new(core_frame_len, limits)?
 
-    let states: Vec<ChannelState> = Vec.with_capacity(elem_ch)
+    let resolved_opts = options.clone_options()
+    if resolved_opts.arith_tables.is_none() {
+        resolved_opts.arith_tables = .Some(UsacArithTables.normative()?)
+    }
+
+    let lpd_states: Vec<UsacLpdState> = Vec.with_capacity(elem_ch)
     let arith_states: Vec<UsacArithState> = Vec.with_capacity(elem_ch)
     for _ in 0..elem_ch {
-        states.push(ChannelState { overlap: zeros_f64(core_frame_len), prev_shape: .Sine })
+        lpd_states.push(usac_lpd_state_new(core_frame_len))
         arith_states.push(UsacArithState.new())
     }
     let cplx_states: Vec<UsacCplxPredState> = Vec.with_capacity(n_cpe)
     for _ in 0..n_cpe {
-        cplx_states.push(usac_cplx_pred_state_new())
+        cplx_states.push(usac_cplx_pred_state_new(core_frame_len))
     }
 
-    let sbr_elems: Vec<UsacSbrState> = []
+    let sbr_elems: Vec<UsacEsbrState> = []
     let sbr_supported = has_sbr && !sbr_unsupported
     let sbr_active = sbr_supported && !(mode is .CoreOnly)
     if sbr_supported {
+        let qmf240_vec: Vec<f64> = []
+        if geom.sbr_ratio is .Ratio8To3 {
+            media.core.check_byte_limit(USAC_LPD_RAW_LEN, limits.max_output_bytes)?
+            let lpd_tbl = usac_lpd_tables_load()?
+            qmf240_vec = Vec.with_capacity(240)
+            for qi in 0u64..240u64 {
+                qmf240_vec.push(usac_lpd_f32(lpd_tbl, USAC_LPD_OFF_QMF240, qi))
+            }
+        }
         let downsampled = (mode is .Downsampled) || (mode is .CoreOnly)
+        let sbr_need_total: u64 = 0
         for i in 0..config.elements.len() {
+            let q240_opt: Option<[f64]> = if geom.sbr_ratio is .Ratio8To3 { .Some(qmf240_vec) } else { .None }
             match config.elements[i] {
                 .Sce(s) => {
                     if s.sbr is .Some(sc) {
-                        sbr_elems.push(usac_sbr_state_new(sc, core_sr, config.sample_rate, false, downsampled, core_frame_len, limits)?)
+                        sbr_need_total = checked_add_u64(sbr_need_total, USAC_ESBR_Y_SLOTS * 192u64 * 8u64, limits.max_frame_bytes)?
+                        media.core.check_byte_limit(sbr_need_total, limits.max_output_bytes)?
+                        sbr_elems.push(usac_esbr_state_new(sc, geom.sbr_ratio, config.sample_rate, false, downsampled, core_frame_len, q240_opt, limits)?)
                     }
                 }
                 .Cpe(c) => {
                     if c.sbr is .Some(sc) {
-                        sbr_elems.push(usac_sbr_state_new(sc, core_sr, config.sample_rate, true, downsampled, core_frame_len, limits)?)
+                        sbr_need_total = checked_add_u64(sbr_need_total, 2u64 * USAC_ESBR_Y_SLOTS * 192u64 * 8u64, limits.max_frame_bytes)?
+                        media.core.check_byte_limit(sbr_need_total, limits.max_output_bytes)?
+                        sbr_elems.push(usac_esbr_state_new(sc, geom.sbr_ratio, config.sample_rate, true, downsampled, core_frame_len, q240_opt, limits)?)
                     }
                 }
                 .Lfe | .Ext(_) => {}
@@ -322,11 +381,12 @@ pub fn UsacDecoder.with_options(
         }
     }
 
-    let rem_pad = options.decode.initial_padding
-    let emit_cfg_sd = options.emit_config_side_data
+    let nf_seeds = usac_init_nf_seeds(config, elem_ch)
+    let rem_pad = resolved_opts.decode.initial_padding
+    let emit_cfg_sd = resolved_opts.emit_config_side_data
     UsacDecoder {
         cfg: config.clone_config()
-        options: options.clone_options()
+        options: move resolved_opts
         geom
         core_sample_rate: core_sr
         out_sample_rate: out_sr
@@ -339,12 +399,14 @@ pub fn UsacDecoder.with_options(
         sbr_unsupported_reason: sbr_unsupported
         books: move books
         filterbank: move filterbank
-        states: move states
+        lpd_plans: .None
+        lpd_states: move lpd_states
         arith_states: move arith_states
         cplx_states: move cplx_states
         sbr_elems: move sbr_elems
         frag_slots: []
-        nf_seed: USAC_NF_INIT_SEED
+        nf_seeds: move nf_seeds
+        has_decoded_frame: false
         remaining_padding: rem_pad
         config_sd: move config_sd
         config_sd_pending: emit_cfg_sd
@@ -376,10 +438,10 @@ pub fn UsacDecoder.channel_layout(dec: UsacDecoder) -> media.core.ChannelLayout 
     dec.cfg.channel_layout()
 }
 
-/// Returns `true` when 2:1 eSBR synthesis is active on this decoder.
+/// Returns `true` when eSBR synthesis is active on this decoder.
 pub fn UsacDecoder.active_sbr(dec: UsacDecoder) -> bool { dec.sbr_active }
 
-/// Returns `true` when caller-supplied arithmetic-coder tables are installed.
+/// Returns `true` when arithmetic-coder tables are installed (always `true` for default decoders).
 pub fn UsacDecoder.has_arith_tables(dec: UsacDecoder) -> bool { dec.options.arith_tables.is_some() }
 
 /// Returns config-level `.Opaque` `SideData` (`loudnessInfoSet`, `uniDrcConfig`, etc.).
@@ -395,10 +457,10 @@ pub fn UsacDecoder.last_pre_rolls(dec: UsacDecoder) -> [UsacAudioPreRoll] { dec.
 pub fn UsacDecoder.last_independency_flag(dec: UsacDecoder) -> bool { dec.last_indep }
 
 /// Resets overlap-add buffers, arithmetic context, `cplx_pred` history, eSBR state,
-/// fragment reassembly buffers, noise-filling PRNG, and initial padding counter.
+/// fragment reassembly buffers, noise-filling PRNG seeds, and initial padding counter.
 pub fn UsacDecoder.reset(mut dec: UsacDecoder) {
-    for st in mut dec.states {
-        channel_state_reset(mut st)
+    for st in mut dec.lpd_states {
+        usac_lpd_state_reset(mut st)
     }
     for ast in mut dec.arith_states {
         ast.reset()
@@ -407,16 +469,11 @@ pub fn UsacDecoder.reset(mut dec: UsacDecoder) {
         usac_cplx_pred_state_reset(mut cst)
     }
     for se in mut dec.sbr_elems {
-        se.sbr.reset()
-        se.info = UsacSbrInfo {}
-        let dflt = se.cfg.dflt_header.to_sbr_header(true, 0u8)
-        let tbl_res = try sbr_build_band_tables(dflt, dec.cfg.sample_rate)
-        if tbl_res is .Ok(tbl) {
-            sbr_restore_header_tables(mut se.sbr, dflt, tbl)
-        }
+        usac_esbr_reset(mut se)
     }
     dec.frag_slots.clear()
-    dec.nf_seed = USAC_NF_INIT_SEED
+    dec.nf_seeds = usac_init_nf_seeds(dec.cfg, dec.lpd_states.len())
+    dec.has_decoded_frame = false
     dec.remaining_padding = dec.options.decode.initial_padding
     dec.config_sd_pending = dec.options.emit_config_side_data
     dec.last_extensions.clear()
@@ -424,24 +481,27 @@ pub fn UsacDecoder.reset(mut dec: UsacDecoder) {
     dec.last_indep = false
 }
 
+priv fn usac_clone_u32(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for v in src { out.push(v) }
+    out
+}
+
 priv fn usac_snapshot(dec: UsacDecoder) -> UsacStateSnapshot {
     let a: Vec<UsacArithState> = Vec.with_capacity(dec.arith_states.len())
     for i in 0..dec.arith_states.len() { a.push(dec.arith_states[i].clone_state()) }
     let c: Vec<UsacCplxPredState> = Vec.with_capacity(dec.cplx_states.len())
     for i in 0..dec.cplx_states.len() { c.push(usac_cplx_pred_state_clone(dec.cplx_states[i])) }
-    let s: Vec<SbrParseSnapshot> = Vec.with_capacity(dec.sbr_elems.len())
-    let si: Vec<UsacSbrInfo> = Vec.with_capacity(dec.sbr_elems.len())
+    let s: Vec<UsacEsbrSnap> = Vec.with_capacity(dec.sbr_elems.len())
     for i in 0..dec.sbr_elems.len() {
-        s.push(sbr_decoder_snapshot_parse(dec.sbr_elems[i].sbr))
-        si.push(dec.sbr_elems[i].info)
+        s.push(usac_esbr_snapshot(dec.sbr_elems[i]))
     }
     UsacStateSnapshot {
         arith_states: move a
         cplx_states: move c
         frag_slots: usac_clone_frag_slots(dec.frag_slots)
         sbr_snaps: move s
-        sbr_infos: move si
-        nf_seed: dec.nf_seed
+        nf_seeds: usac_clone_u32(dec.nf_seeds)
     }
 }
 
@@ -449,18 +509,17 @@ priv fn usac_restore(mut dec: UsacDecoder, move snap: UsacStateSnapshot) {
     dec.arith_states = move snap.arith_states
     dec.cplx_states = move snap.cplx_states
     dec.frag_slots = move snap.frag_slots
-    dec.nf_seed = snap.nf_seed
+    dec.nf_seeds = move snap.nf_seeds
     let n = dec.sbr_elems.len()
-    let rev_snaps: Vec<SbrParseSnapshot> = []
+    let rev_snaps: Vec<UsacEsbrSnap> = []
     for sp in move snap.sbr_snaps { rev_snaps.push(move sp) }
     let i = n
     while i > 0 {
         i -= 1
-        let popped: Option<SbrParseSnapshot> = try { Option.Some(rev_snaps.pop()?) } catch { NotFound { .. } => Option.None }
+        let popped: Option<UsacEsbrSnap> = try { Option.Some(rev_snaps.pop()?) } catch { NotFound { .. } => Option.None }
         if move popped is .Some(sp) {
-            sbr_decoder_restore_parse(mut dec.sbr_elems[i].sbr, move sp)
+            usac_esbr_restore(mut dec.sbr_elems[i], move sp)
         }
-        dec.sbr_elems[i].info = snap.sbr_infos[i]
     }
 }
 
@@ -484,7 +543,7 @@ priv fn usac_decode_frame_inner(
     depth: u32,
 ) -> Option<media.core.AudioFrame> fails { media.core.Error } {
     let limits = media.core.Limits { ..dec.options.decode.limits }
-    if depth > limits.max_depth {
+    if depth > limits.max_depth || (depth == 0 && limits.max_index_entries == 0) {
         fail .LimitExceeded
     }
     media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
@@ -519,7 +578,7 @@ priv fn usac_decode_frame_inner(
     }
     let active_frag_bytes = usac_frag_active_bytes(dec.frag_slots, limits.max_side_data_bytes)?
     let _ = checked_add_u64(sd_bytes_used, active_frag_bytes, limits.max_side_data_bytes)?
-    let est_frame_bytes = dec.states.len() * out_count * 4u64
+    let est_frame_bytes = dec.lpd_states.len() * out_count * 4u64
     if depth == 0 && out_count > 0 {
         let b1 = checked_add_u64(out_bytes, est_frame_bytes, limits.max_output_bytes)?
         let _ = checked_add_u64(b1, sd_bytes_used, limits.max_output_bytes)?
@@ -533,11 +592,14 @@ priv fn usac_decode_frame_inner(
         fail .Unsupported
     }
     let snap = usac_snapshot(dec)
+    let saved_lpd_states: Option<Vec<UsacLpdState>> = .None
+    let saved_sbr_elems: Option<Vec<UsacEsbrState>> = .None
+    let leading_prerolls: Vec<UsacAudioPreRoll> = []
     let pending_prerolls: Vec<UsacAudioPreRoll> = []
     let pending_preroll_aus: u32 = 0
     let extensions: Vec<UsacExtElement> = []
     let pre_rolls: Vec<UsacAudioPreRoll> = []
-    let parsed_channels: Vec<UsacFdChannel> = []
+    let parsed_channels: Vec<UsacParsedCh> = []
     let completed_sd: Vec<media.core.SideData> = []
     let ch_cursor: u64 = 0
     let cpe_cursor: u64 = 0
@@ -546,32 +608,99 @@ priv fn usac_decode_frame_inner(
     let parse_res: Result<(), media.core.Error> = try {
         for elem_i in 0..dec.cfg.elements.len() {
             let elem_cfg = dec.cfg.elements[elem_i].clone_config()
+            if ch_cursor == 0 && !leading_prerolls.is_empty() && !(elem_cfg is .Ext(_)) {
+                for lpi in 0..leading_prerolls.len() {
+                    if depth >= limits.max_depth {
+                        fail .LimitExceeded
+                    }
+                    let lpr = leading_prerolls[lpi].clone_preroll()
+                    let warm_cfg = match lpr.config {
+                        .Some(new_cfg) => new_cfg.clone_config()
+                        .None => dec.cfg.clone_config()
+                    }
+                    let warm_opts = dec.options.clone_options()
+                    warm_opts.apply_preroll = false
+                    warm_opts.decode.initial_padding = 0
+                    let warm = UsacDecoder.with_options(warm_cfg, warm_opts)?
+                    for fi in 0..lpr.pre_roll_frames.len() {
+                        let scratch_bytes: u64 = 0
+                        let _ = usac_decode_frame_inner(
+                            mut warm, lpr.pre_roll_frames[fi], timing, [], mut scratch_bytes, depth + 1u32,
+                        )?
+                    }
+                    if warm.lpd_states.len() == dec.lpd_states.len() && warm.core_frame_len == dec.core_frame_len {
+                        if saved_lpd_states.is_none() {
+                            let old_st = move dec.lpd_states
+                            saved_lpd_states = .Some(move old_st)
+                        }
+                        dec.lpd_states = move warm.lpd_states
+                        if warm.lpd_plans.is_some() && dec.lpd_plans.is_none() {
+                            dec.lpd_plans = move warm.lpd_plans
+                        }
+                        dec.nf_seeds = move warm.nf_seeds
+                        dec.arith_states = move warm.arith_states
+                        dec.cplx_states = move warm.cplx_states
+                    }
+                    if dec.sbr_active && warm.sbr_active && warm.sbr_elems.len() == dec.sbr_elems.len() {
+                        let compat = true
+                        for si in 0..dec.sbr_elems.len() {
+                            if warm.sbr_elems[si].is_cpe != dec.sbr_elems[si].is_cpe
+                                || warm.sbr_elems[si].downsampled != dec.sbr_elems[si].downsampled
+                                || warm.sbr_elems[si].ana_bands != dec.sbr_elems[si].ana_bands
+                                || warm.sbr_elems[si].frame_len_core != dec.sbr_elems[si].frame_len_core {
+                                compat = false
+                            }
+                        }
+                        if compat {
+                            if saved_sbr_elems.is_none() {
+                                let old_se = move dec.sbr_elems
+                                saved_sbr_elems = .Some(move old_se)
+                            }
+                            dec.sbr_elems = move warm.sbr_elems
+                        }
+                    }
+                }
+                leading_prerolls.clear()
+            }
             match move elem_cfg {
                 .Sce(sce) => {
                     let core_mode = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
-                    if core_mode {
-                        fail .Unsupported
-                    }
-                    let tns_present = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
                     let ast = dec.arith_states[ch_cursor].clone_state()
-                    let ch = usac_parse_fd_channel_stream(
-                        dec.books, dec.options.arith_tables, mut ast,
-                        data, mut pos, end_bit,
-                        dec.core_sample_rate, dec.core_frame_len,
-                        move .None, false, sce.core.tw_mdct,
-                        tns_present, move .None,
-                        sce.core.noise_filling, false, indep,
-                    )?
-                    dec.arith_states[ch_cursor] = move ast
-                    usac_dequant_and_noise_fill(dec.books, mut ch, dec.core_frame_len, mut dec.nf_seed)
-                    usac_apply_tns(mut ch, dec.table_index, dec.core_frame_len)?
-                    parsed_channels.push(move ch)
+                    if core_mode {
+                        if dec.core_sample_rate < 6_000 || dec.core_sample_rate > 24_000 { fail .Malformed }
+                        if dec.lpd_plans.is_none() {
+                            dec.lpd_plans = .Some(usac_lpd_plans_new(dec.core_frame_len, limits)?)
+                        }
+                        let .Some(lp) = dec.lpd_plans else { fail .InvalidArgument }
+                        let lf = usac_parse_lpd_channel_stream(
+                            lp, dec.options.arith_tables, mut ast, dec.lpd_states[ch_cursor],
+                            data, mut pos, end_bit, dec.core_sample_rate, dec.core_frame_len, indep,
+                        )?
+                        dec.arith_states[ch_cursor] = move ast
+                        parsed_channels.push(.Lpd(move lf))
+                    } else {
+                        let tns_present = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+                        let ch = usac_parse_fd_channel_stream(
+                            dec.books, dec.options.arith_tables, mut dec.lpd_plans, limits, mut ast,
+                            data, mut pos, end_bit,
+                            dec.core_sample_rate, dec.core_frame_len,
+                            move .None, false, sce.core.tw_mdct,
+                            tns_present, move .None,
+                            sce.core.noise_filling, false, indep,
+                        )?
+                        dec.arith_states[ch_cursor] = move ast
+                        let seed0 = dec.nf_seeds[ch_cursor]
+                        usac_dequant_and_noise_fill(dec.books, mut ch, dec.core_frame_len, mut seed0)
+                        dec.nf_seeds[ch_cursor] = seed0
+                        usac_apply_tns(mut ch, dec.table_index, dec.core_frame_len, ch.ics.max_sfb)?
+                        parsed_channels.push(.Fd(move ch))
+                    }
                     ch_cursor += 1
                     if dec.geom.sbr_ratio.is_active() {
                         if !dec.sbr_supported {
                             fail .Unsupported
                         }
-                        usac_sbr_parse_data_at(mut dec.sbr_elems[sbr_cursor], data, mut pos, end_bit, indep)?
+                        usac_esbr_parse_data(mut dec.sbr_elems[sbr_cursor], data, mut pos, end_bit, indep)?
                         sbr_cursor += 1
                     }
                 }
@@ -582,83 +711,130 @@ priv fn usac_decode_frame_inner(
                     let cm0 = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
                     let cm1 = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
                     if cm0 || cm1 {
-                        fail .Unsupported
-                    }
-                    let cst = usac_cplx_pred_state_clone(dec.cplx_states[cpe_cursor])
-                    let st = usac_parse_stereo_info(
-                        dec.books, data, mut pos, end_bit,
-                        dec.core_sample_rate, dec.core_frame_len,
-                        cpe.core.tw_mdct, indep, mut cst,
-                    )?
-                    dec.cplx_states[cpe_cursor] = move cst
-                    cpe_cursor += 1
-                    if st.tw_active {
-                        fail .Unsupported
-                    }
-                    let ics0: Option<IcsInfo> = .None
-                    let ics1: Option<IcsInfo> = .None
-                    if st.shared_ics is .Some(ref_ics) {
-                        let c0 = clone_ics_info(ref_ics)
-                        let c1 = clone_ics_info(ref_ics)
-                        c1.max_sfb = st.max_sfb_1
-                        ics0 = .Some(move c0)
-                        ics1 = .Some(move c1)
-                    }
-                    let tns0: Option<TnsData> = match st.shared_tns {
-                        .Some(ref_t) => .Some(usac_clone_tns_data(ref_t))
-                        .None => .None
-                    }
-                    let tns1: Option<TnsData> = match st.shared_tns {
-                        .Some(ref_t) => .Some(usac_clone_tns_data(ref_t))
-                        .None => .None
-                    }
-                    let ast0 = dec.arith_states[ch_cursor].clone_state()
-                    let left = usac_parse_fd_channel_stream(
-                        dec.books, dec.options.arith_tables, mut ast0,
-                        data, mut pos, end_bit,
-                        dec.core_sample_rate, dec.core_frame_len,
-                        move ics0, st.common_tw, cpe.core.tw_mdct,
-                        st.tns_present_0, move tns0,
-                        cpe.core.noise_filling, false, indep,
-                    )?
-                    let ast1 = dec.arith_states[ch_cursor + 1u64].clone_state()
-                    let right = usac_parse_fd_channel_stream(
-                        dec.books, dec.options.arith_tables, mut ast1,
-                        data, mut pos, end_bit,
-                        dec.core_sample_rate, dec.core_frame_len,
-                        move ics1, st.common_tw, cpe.core.tw_mdct,
-                        st.tns_present_1, move tns1,
-                        cpe.core.noise_filling, false, indep,
-                    )?
-                    dec.arith_states[ch_cursor] = move ast0
-                    dec.arith_states[ch_cursor + 1u64] = move ast1
+                        usac_cplx_pred_state_reset(mut dec.cplx_states[cpe_cursor])
+                        cpe_cursor += 1
+                        let cms: [bool; 2] = [cm0, cm1]
+                        for ci in 0u64..2u64 {
+                            let idx = ch_cursor + ci
+                            let ast = dec.arith_states[idx].clone_state()
+                            if cms[ci] {
+                                if dec.core_sample_rate < 6_000 || dec.core_sample_rate > 24_000 { fail .Malformed }
+                                if dec.lpd_plans.is_none() {
+                                    dec.lpd_plans = .Some(usac_lpd_plans_new(dec.core_frame_len, limits)?)
+                                }
+                                let .Some(lp) = dec.lpd_plans else { fail .InvalidArgument }
+                                let lf = usac_parse_lpd_channel_stream(
+                                    lp, dec.options.arith_tables, mut ast, dec.lpd_states[idx],
+                                    data, mut pos, end_bit, dec.core_sample_rate, dec.core_frame_len, indep,
+                                )?
+                                dec.arith_states[idx] = move ast
+                                parsed_channels.push(.Lpd(move lf))
+                            } else {
+                                let tns_present = read_bits_bounded(data, mut pos, end_bit, 1)? == 1
+                                let ch = usac_parse_fd_channel_stream(
+                                    dec.books, dec.options.arith_tables, mut dec.lpd_plans, limits, mut ast,
+                                    data, mut pos, end_bit,
+                                    dec.core_sample_rate, dec.core_frame_len,
+                                    move .None, false, cpe.core.tw_mdct,
+                                    tns_present, move .None,
+                                    cpe.core.noise_filling, false, indep,
+                                )?
+                                dec.arith_states[idx] = move ast
+                                let sd = dec.nf_seeds[idx]
+                                usac_dequant_and_noise_fill(dec.books, mut ch, dec.core_frame_len, mut sd)
+                                dec.nf_seeds[idx] = sd
+                                usac_apply_tns(mut ch, dec.table_index, dec.core_frame_len, ch.ics.max_sfb)?
+                                parsed_channels.push(.Fd(move ch))
+                            }
+                        }
+                    } else {
+                        let cst = usac_cplx_pred_state_clone(dec.cplx_states[cpe_cursor])
+                        let st = usac_parse_stereo_info(
+                            dec.books, data, mut pos, end_bit,
+                            dec.core_sample_rate, dec.core_frame_len,
+                            cpe.core.tw_mdct, indep, mut cst,
+                        )?
+                        if st.tw_active {
+                            fail .Unsupported
+                        }
+                        let ics0: Option<IcsInfo> = .None
+                        let ics1: Option<IcsInfo> = .None
+                        if st.shared_ics is .Some(ref_ics) {
+                            let c0 = clone_ics_info(ref_ics)
+                            let c1 = clone_ics_info(ref_ics)
+                            c1.max_sfb = st.max_sfb_1
+                            ics0 = .Some(move c0)
+                            ics1 = .Some(move c1)
+                        }
+                        let tns0: Option<TnsData> = match st.shared_tns {
+                            .Some(ref_t) => .Some(usac_clone_tns_data(ref_t))
+                            .None => .None
+                        }
+                        let tns1: Option<TnsData> = match st.shared_tns {
+                            .Some(ref_t) => .Some(usac_clone_tns_data(ref_t))
+                            .None => .None
+                        }
+                        let ast0 = dec.arith_states[ch_cursor].clone_state()
+                        let left = usac_parse_fd_channel_stream(
+                            dec.books, dec.options.arith_tables, mut dec.lpd_plans, limits, mut ast0,
+                            data, mut pos, end_bit,
+                            dec.core_sample_rate, dec.core_frame_len,
+                            move ics0, st.common_tw, cpe.core.tw_mdct,
+                            st.tns_present_0, move tns0,
+                            cpe.core.noise_filling, false, indep,
+                        )?
+                        let ast1 = dec.arith_states[ch_cursor + 1u64].clone_state()
+                        let right = usac_parse_fd_channel_stream(
+                            dec.books, dec.options.arith_tables, mut dec.lpd_plans, limits, mut ast1,
+                            data, mut pos, end_bit,
+                            dec.core_sample_rate, dec.core_frame_len,
+                            move ics1, st.common_tw, cpe.core.tw_mdct,
+                            st.tns_present_1, move tns1,
+                            cpe.core.noise_filling, false, indep,
+                        )?
+                        dec.arith_states[ch_cursor] = move ast0
+                        dec.arith_states[ch_cursor + 1u64] = move ast1
 
-                    usac_dequant_and_noise_fill(dec.books, mut left, dec.core_frame_len, mut dec.nf_seed)
-                    usac_dequant_and_noise_fill(dec.books, mut right, dec.core_frame_len, mut dec.nf_seed)
-                    if !st.tns_on_lr {
-                        usac_apply_tns(mut left, dec.table_index, dec.core_frame_len)?
-                        usac_apply_tns(mut right, dec.table_index, dec.core_frame_len)?
+                        let s_l = dec.nf_seeds[ch_cursor]
+                        usac_dequant_and_noise_fill(dec.books, mut left, dec.core_frame_len, mut s_l)
+                        dec.nf_seeds[ch_cursor] = s_l
+                        let s_r = dec.nf_seeds[ch_cursor + 1u64]
+                        usac_dequant_and_noise_fill(dec.books, mut right, dec.core_frame_len, mut s_r)
+                        dec.nf_seeds[ch_cursor + 1u64] = s_r
+                        let tns_nb_l = if st.common_window { st.max_sfb_ste } else { left.ics.max_sfb }
+                        let tns_nb_r = if st.common_window { st.max_sfb_ste } else { right.ics.max_sfb }
+                        if !st.tns_on_lr {
+                            usac_apply_tns(mut left, dec.table_index, dec.core_frame_len, tns_nb_l)?
+                            usac_apply_tns(mut right, dec.table_index, dec.core_frame_len, tns_nb_r)?
+                        }
+                        usac_apply_stereo(mut left, mut right, st, cst, dec.core_frame_len)
+                        if st.tns_on_lr {
+                            usac_apply_tns(mut left, dec.table_index, dec.core_frame_len, tns_nb_l)?
+                            usac_apply_tns(mut right, dec.table_index, dec.core_frame_len, tns_nb_r)?
+                        }
+                        cst.win_seq_prev = left.ics.sequence
+                        cst.win_shape_prev = left.ics.shape
+                        cst.prev_spec_l = usac_copy_f64(left.spec)
+                        cst.prev_spec_r = usac_copy_f64(right.spec)
+                        cst.has_prev_spec = true
+                        dec.cplx_states[cpe_cursor] = move cst
+                        cpe_cursor += 1
+                        parsed_channels.push(.Fd(move left))
+                        parsed_channels.push(.Fd(move right))
                     }
-                    usac_apply_stereo(mut left, mut right, st, dec.core_frame_len)?
-                    if st.tns_on_lr {
-                        usac_apply_tns(mut left, dec.table_index, dec.core_frame_len)?
-                        usac_apply_tns(mut right, dec.table_index, dec.core_frame_len)?
-                    }
-                    parsed_channels.push(move left)
-                    parsed_channels.push(move right)
                     ch_cursor += 2
                     if dec.geom.sbr_ratio.is_active() {
                         if !dec.sbr_supported {
                             fail .Unsupported
                         }
-                        usac_sbr_parse_data_at(mut dec.sbr_elems[sbr_cursor], data, mut pos, end_bit, indep)?
+                        usac_esbr_parse_data(mut dec.sbr_elems[sbr_cursor], data, mut pos, end_bit, indep)?
                         sbr_cursor += 1
                     }
                 }
                 .Lfe => {
                     let ast = dec.arith_states[ch_cursor].clone_state()
                     let ch = usac_parse_fd_channel_stream(
-                        dec.books, dec.options.arith_tables, mut ast,
+                        dec.books, dec.options.arith_tables, mut dec.lpd_plans, limits, mut ast,
                         data, mut pos, end_bit,
                         dec.core_sample_rate, dec.core_frame_len,
                         move .None, false, false,
@@ -666,8 +842,10 @@ priv fn usac_decode_frame_inner(
                         false, true, indep,
                     )?
                     dec.arith_states[ch_cursor] = move ast
-                    usac_dequant_and_noise_fill(dec.books, mut ch, dec.core_frame_len, mut dec.nf_seed)
-                    parsed_channels.push(move ch)
+                    let seed_lfe = dec.nf_seeds[ch_cursor]
+                    usac_dequant_and_noise_fill(dec.books, mut ch, dec.core_frame_len, mut seed_lfe)
+                    dec.nf_seeds[ch_cursor] = seed_lfe
+                    parsed_channels.push(.Fd(move ch))
                     ch_cursor += 1
                 }
                 .Ext(ec) => {
@@ -700,13 +878,17 @@ priv fn usac_decode_frame_inner(
                             }
                             if !full_bytes.is_empty() {
                                 pre_rolls.push(pr.clone_preroll())
-                                if dec.options.apply_preroll && depth == 0 && !pr.pre_roll_frames.is_empty() {
+                                if dec.options.apply_preroll && !dec.has_decoded_frame && depth == 0 && !pr.pre_roll_frames.is_empty() {
                                     let add_aus = pr.pre_roll_frames.len().to_u32()
                                     if add_aus > USAC_MAX_PREROLL_FRAMES || pending_preroll_aus > USAC_MAX_PREROLL_FRAMES - add_aus {
                                         fail .LimitExceeded
                                     }
                                     pending_preroll_aus += add_aus
-                                    pending_prerolls.push(move pr)
+                                    if ch_cursor == 0 {
+                                        leading_prerolls.push(move pr)
+                                    } else {
+                                        pending_prerolls.push(move pr)
+                                    }
                                 }
                             }
                         }
@@ -731,6 +913,8 @@ priv fn usac_decode_frame_inner(
     }
 
     if parse_res is .Err(err) {
+        if move saved_lpd_states is .Some(st) { dec.lpd_states = move st }
+        if move saved_sbr_elems is .Some(se) { dec.sbr_elems = move se }
         usac_restore(mut dec, move snap)
         fail err
     }
@@ -745,6 +929,8 @@ priv fn usac_decode_frame_inner(
         match budget_res {
             .Ok(v) => v
             .Err(e) => {
+                if move saved_lpd_states is .Some(st) { dec.lpd_states = move st }
+                if move saved_sbr_elems is .Some(se) { dec.sbr_elems = move se }
                 usac_restore(mut dec, move snap)
                 fail e
             }
@@ -768,13 +954,10 @@ priv fn usac_decode_frame_inner(
             }
             let _ = validate_side_data(side_data, limits)?
         }
-        if dec.sbr_active {
-            for si in 0..dec.sbr_elems.len() {
-                let _ = sbr_prepare_process_buffers(mut dec.sbr_elems[si].sbr)?
-            }
-        }
     }
     if preflight_res is .Err(e) {
+        if move saved_lpd_states is .Some(st) { dec.lpd_states = move st }
+        if move saved_sbr_elems is .Some(se) { dec.sbr_elems = move se }
         usac_restore(mut dec, move snap)
         fail e
     }
@@ -795,18 +978,22 @@ priv fn usac_decode_frame_inner(
         match ts_res {
             .Ok(t) => { out_timing = t }
             .Err(e) => {
+                if move saved_lpd_states is .Some(st) { dec.lpd_states = move st }
+                if move saved_sbr_elems is .Some(se) { dec.sbr_elems = move se }
                 usac_restore(mut dec, move snap)
                 fail e
             }
         }
     }
 
-    // If this frame carried `AudioPreRoll()` AUs, warm up a fresh scratch decoder atomically per entry
-    // config and transfer its overlap-add and matching eSBR QMF delay lines before synthesizing.
+    // Fallback for any trailing `AudioPreRoll()` occurring after audio elements.
     if depth == 0 && !pending_prerolls.is_empty() {
         let warm_res: Result<Option<UsacDecoder>, media.core.Error> = try {
             let last_warm: Option<UsacDecoder> = .None
             for pi in 0..pending_prerolls.len() {
+                if depth >= limits.max_depth {
+                    fail .LimitExceeded
+                }
                 let warm_cfg = match pending_prerolls[pi].config {
                     .Some(new_cfg) => new_cfg.clone_config()
                     .None => dec.cfg.clone_config()
@@ -827,90 +1014,177 @@ priv fn usac_decode_frame_inner(
         }
         match move warm_res {
             .Ok(.Some(warm)) => {
-                if warm.states.len() == dec.states.len() && warm.core_frame_len == dec.core_frame_len {
-                    dec.states = move warm.states
+                if warm.lpd_states.len() == dec.lpd_states.len() && warm.core_frame_len == dec.core_frame_len {
+                    if saved_lpd_states.is_none() {
+                        let old_st = move dec.lpd_states
+                        saved_lpd_states = .Some(move old_st)
+                    }
+                    dec.lpd_states = move warm.lpd_states
+                    if warm.lpd_plans.is_some() && dec.lpd_plans.is_none() {
+                        dec.lpd_plans = move warm.lpd_plans
+                    }
                 }
                 if dec.sbr_active && warm.sbr_active && warm.sbr_elems.len() == dec.sbr_elems.len() {
-                    let si = dec.sbr_elems.len()
-                    while si > 0 {
-                        si -= 1
-                        let popped: Option<UsacSbrState> = try { Option.Some(warm.sbr_elems.pop()?) } catch { NotFound { .. } => Option.None }
-                        if move popped is .Some(w_se) {
-                            if w_se.sbr.is_cpe == dec.sbr_elems[si].sbr.is_cpe
-                                && w_se.sbr.downsampled == dec.sbr_elems[si].sbr.downsampled
-                                && w_se.sbr.frame_len_core == dec.sbr_elems[si].sbr.frame_len_core {
-                                dec.sbr_elems[si].sbr.qmf = move w_se.sbr.qmf
-                            }
+                    let compat = true
+                    for si in 0..dec.sbr_elems.len() {
+                        if warm.sbr_elems[si].is_cpe != dec.sbr_elems[si].is_cpe
+                            || warm.sbr_elems[si].downsampled != dec.sbr_elems[si].downsampled
+                            || warm.sbr_elems[si].ana_bands != dec.sbr_elems[si].ana_bands
+                            || warm.sbr_elems[si].frame_len_core != dec.sbr_elems[si].frame_len_core {
+                            compat = false
                         }
+                    }
+                    if compat {
+                        if saved_sbr_elems.is_none() {
+                            let old_se = move dec.sbr_elems
+                            saved_sbr_elems = .Some(move old_se)
+                        }
+                        dec.sbr_elems = move warm.sbr_elems
                     }
                 }
             }
             .Ok(.None) => {}
             .Err(e) => {
+                if move saved_lpd_states is .Some(st) { dec.lpd_states = move st }
+                if move saved_sbr_elems is .Some(se) { dec.sbr_elems = move se }
                 usac_restore(mut dec, move snap)
                 fail e
             }
         }
     }
 
-    // Synthesize core-domain PCM via 768/1024 IMDCT + overlap-add.
+    // Synthesize core-domain PCM via unified `UsacImdct` (FD) or LPD (TCX/ACELP + FAC + BPF).
+    let render_lpd_snap: Option<Vec<UsacLpdState>> = if saved_lpd_states.is_none() {
+        let copy_st: Vec<UsacLpdState> = Vec.with_capacity(dec.lpd_states.len())
+        for i in 0..dec.lpd_states.len() { copy_st.push(usac_lpd_state_clone(dec.lpd_states[i])) }
+        .Some(move copy_st)
+    } else {
+        .None
+    }
     let core_pcm: Vec<Vec<f64>> = Vec.with_capacity(n_ch)
-    for ci in 0..n_ch {
-        let pcm = usac_filterbank_synthesize(
-            dec.filterbank,
-            parsed_channels[ci].spec,
-            parsed_channels[ci].ics.sequence,
-            parsed_channels[ci].ics.shape,
-            mut dec.states[ci],
-        )?
-        core_pcm.push(move pcm)
+    let render_res: Result<(), media.core.Error> = try {
+        let ci: u64 = 0
+        for item in move parsed_channels {
+            let pcm = match move item {
+                .Fd(ch) => usac_render_fd_frame(
+                    mut dec.lpd_states[ci], dec.filterbank, dec.lpd_plans, ch, dec.core_frame_len,
+                )?
+                .Lpd(lf) => {
+                    let seed = dec.nf_seeds[ci]
+                    let out = usac_render_lpd_frame(
+                        mut dec.lpd_states[ci], dec.filterbank, dec.lpd_plans, mut lf,
+                        dec.core_sample_rate, dec.core_frame_len, mut seed,
+                    )?
+                    dec.nf_seeds[ci] = seed
+                    move out
+                }
+            }
+            core_pcm.push(move pcm)
+            ci += 1
+        }
+    }
+    if render_res is .Err(e) {
+        if move saved_lpd_states is .Some(st) {
+            dec.lpd_states = move st
+        } else if move render_lpd_snap is .Some(st) {
+            dec.lpd_states = move st
+        }
+        if move saved_sbr_elems is .Some(se) { dec.sbr_elems = move se }
+        usac_restore(mut dec, move snap)
+        fail e
     }
 
-    // Apply 2:1 eSBR synthesis when active.
+    // Apply eSBR synthesis (2:1, 8:3, or 4:1) when active (preflighted + wrapped in rollback).
     let final_pcm: Vec<Vec<f64>> = []
     if dec.sbr_active {
-        let upsample_lfe = dec.out_frame_len == dec.core_frame_len * 2u64
-        let c_i: u64 = 0
-        let s_i: u64 = 0
-        for elem_i in 0..dec.cfg.elements.len() {
-            match dec.cfg.elements[elem_i] {
-                .Sce(_) => {
-                    let inp: Vec<Vec<f64>> = [usac_copy_f64(core_pcm[c_i])]
-                    let res = dec.sbr_elems[s_i].sbr.process_frame(inp, true)?
-                    if res.len() != 1u64 {
-                        fail .Unsupported
-                    }
-                    for p in move res { final_pcm.push(move p) }
-                    c_i += 1
-                    s_i += 1
-                }
-                .Cpe(_) => {
-                    let inp: Vec<Vec<f64>> = [usac_copy_f64(core_pcm[c_i]), usac_copy_f64(core_pcm[c_i + 1u64])]
-                    let res = dec.sbr_elems[s_i].sbr.process_frame(inp, true)?
-                    if res.len() != 2u64 {
-                        fail .Unsupported
-                    }
-                    for p in move res { final_pcm.push(move p) }
-                    c_i += 2
-                    s_i += 1
-                }
-                .Lfe => {
-                    if upsample_lfe {
-                        let up = zeros_f64(dec.out_frame_len)
-                        for k in 0..dec.core_frame_len {
-                            let v = core_pcm[c_i][k]
-                            let next = if k + 1u64 < dec.core_frame_len { core_pcm[c_i][k + 1u64] } else { v }
-                            up[2u64 * k] = v
-                            up[2u64 * k + 1u64] = 0.5 * (v + next)
+        let sbr_res: Result<(), media.core.Error> = try {
+            let pc_i: u64 = 0
+            let ps_i: u64 = 0
+            for elem_i in 0..dec.cfg.elements.len() {
+                match dec.cfg.elements[elem_i] {
+                    .Sce(_) => {
+                        if ps_i >= dec.sbr_elems.len() || pc_i >= core_pcm.len()
+                            || dec.sbr_elems[ps_i].is_cpe
+                            || core_pcm[pc_i].len() < dec.sbr_elems[ps_i].frame_len_core {
+                            fail .InvalidArgument
                         }
-                        final_pcm.push(move up)
-                    } else {
-                        final_pcm.push(usac_copy_f64(core_pcm[c_i]))
+                        pc_i += 1; ps_i += 1
                     }
-                    c_i += 1
+                    .Cpe(_) => {
+                        if ps_i >= dec.sbr_elems.len() || pc_i + 1u64 >= core_pcm.len()
+                            || !dec.sbr_elems[ps_i].is_cpe
+                            || core_pcm[pc_i].len() < dec.sbr_elems[ps_i].frame_len_core
+                            || core_pcm[pc_i + 1u64].len() < dec.sbr_elems[ps_i].frame_len_core {
+                            fail .InvalidArgument
+                        }
+                        pc_i += 2; ps_i += 1
+                    }
+                    .Lfe => {
+                        if pc_i >= core_pcm.len() || core_pcm[pc_i].len() < dec.core_frame_len {
+                            fail .InvalidArgument
+                        }
+                        pc_i += 1
+                    }
+                    .Ext(_) => {}
                 }
-                .Ext(_) => {}
             }
+            let c_i: u64 = 0
+            let s_i: u64 = 0
+            for elem_i in 0..dec.cfg.elements.len() {
+                match dec.cfg.elements[elem_i] {
+                    .Sce(_) => {
+                        let inp: Vec<Vec<f64>> = [usac_copy_f64(core_pcm[c_i])]
+                        let res = usac_esbr_process(mut dec.sbr_elems[s_i], inp)?
+                        if res.len() != 1u64 {
+                            fail .Unsupported
+                        }
+                        for p in move res { final_pcm.push(move p) }
+                        c_i += 1
+                        s_i += 1
+                    }
+                    .Cpe(_) => {
+                        let inp: Vec<Vec<f64>> = [usac_copy_f64(core_pcm[c_i]), usac_copy_f64(core_pcm[c_i + 1u64])]
+                        let res = usac_esbr_process(mut dec.sbr_elems[s_i], inp)?
+                        if res.len() != 2u64 {
+                            fail .Unsupported
+                        }
+                        for p in move res { final_pcm.push(move p) }
+                        c_i += 2
+                        s_i += 1
+                    }
+                    .Lfe => {
+                        if dec.out_frame_len != dec.core_frame_len {
+                            let up = zeros_f64(dec.out_frame_len)
+                            let c_len = dec.core_frame_len
+                            let o_len = dec.out_frame_len
+                            for k in 0..o_len {
+                                let pos_f = (k.to_f64() * c_len.to_f64()) / o_len.to_f64()
+                                let idx = pos_f.to_u64()
+                                if idx >= c_len { idx = c_len - 1u64 }
+                                let frac = pos_f - idx.to_f64()
+                                let v0 = core_pcm[c_i][idx]
+                                let v1 = if idx + 1u64 < c_len { core_pcm[c_i][idx + 1u64] } else { v0 }
+                                up[k] = usac_sanitize_f64(v0 + (v1 - v0) * frac, USAC_MAX_SPEC_MAG)
+                            }
+                            final_pcm.push(move up)
+                        } else {
+                            final_pcm.push(usac_copy_f64(core_pcm[c_i]))
+                        }
+                        c_i += 1
+                    }
+                    .Ext(_) => {}
+                }
+            }
+        }
+        if sbr_res is .Err(e) {
+            if move saved_lpd_states is .Some(st) {
+                dec.lpd_states = move st
+            } else if move render_lpd_snap is .Some(st) {
+                dec.lpd_states = move st
+            }
+            if move saved_sbr_elems is .Some(se) { dec.sbr_elems = move se }
+            usac_restore(mut dec, move snap)
+            fail e
         }
     } else {
         final_pcm = move core_pcm
@@ -921,6 +1195,7 @@ priv fn usac_decode_frame_inner(
     }
 
     out_bytes = new_out_bytes
+    dec.has_decoded_frame = true
     dec.remaining_padding = (dec.remaining_padding.to_u64() - skip).to_u32()
     dec.last_indep = indep
     dec.last_extensions = move extensions
@@ -935,7 +1210,7 @@ priv fn usac_decode_frame_inner(
     let ordered = usac_channel_order(dec.cfg, final_pcm.len())
     let planes: Vec<Vec<u8>> = Vec.with_capacity(ordered.0.len())
     for i in 0..ordered.0.len() {
-        planes.push(encode_f32_plane(final_pcm[ordered.0[i]], skip, out_count))
+        planes.push(usac_encode_f32_plane(final_pcm[ordered.0[i]], skip, out_count))
     }
     .Some(media.core.AudioFrame {
         sample_rate: dec.out_sample_rate
@@ -946,6 +1221,18 @@ priv fn usac_decode_frame_inner(
         timing: out_timing
         side_data: move side_data
     })
+}
+
+priv fn usac_encode_f32_plane(samples: [f64], start: u64, count: u64) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(count * 4u64)
+    if start <= samples.len() && count <= samples.len() - start {
+        let end = start + count
+        for i in start..end {
+            let clean = usac_sanitize_f64(samples[i], USAC_MAX_SPEC_MAG).to_f32()
+            buf.push_u32_le(std.f32.to_bits(clean))
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
 }
 
 priv fn usac_copy_f64(src: [f64]) -> Vec<f64> {
