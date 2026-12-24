@@ -1006,6 +1006,7 @@ priv enum VideoDecInner {
 pub struct AnyVideoDecoder {
     priv codec_id: media.core.CodecId
     priv inner: VideoDecInner
+    priv damaged: bool = false
 }
 
 /// Opens a video/image decoder from explicit stream parameters.
@@ -1295,8 +1296,42 @@ pub fn AnyVideoDecoder.from_stream(
 /// Returns the decoder's `CodecId`.
 pub fn AnyVideoDecoder.codec(d: AnyVideoDecoder) -> media.core.CodecId { d.codec_id }
 
+/// True for decode errors that missing or damaged input bytes can cause.
+priv fn cd_is_damage_error(e: media.core.Error) -> bool {
+    e is .Truncated | .Malformed | .Unsupported | .ChecksumMismatch | .InvalidArgument | .NotFound
+}
+
+/// Drops a failed video packet when it, or one since the last intact keyframe, was marked `corrupt`.
+priv fn cd_drop_damaged_video(
+    mut damaged: bool,
+    packet: media.core.Packet,
+    move res: Result<Vec<media.core.VideoFrame>, media.core.Error>,
+) -> Vec<media.core.VideoFrame> fails { media.core.Error } {
+    if packet.corrupt {
+        damaged = true
+    }
+    match move res {
+        .Ok(frames) => {
+            if packet.keyframe && !packet.corrupt {
+                damaged = false
+            }
+            frames
+        }
+        .Err(e) => if damaged && cd_is_damage_error(e) { [] } else { fail e }
+    }
+}
+
 /// Decodes one video/image packet into zero or more `VideoFrame`s, preserving `timing` and `side_data`.
+/// A packet marked `corrupt` that cannot be decoded yields no frames instead of failing.
 pub fn AnyVideoDecoder.decode_packet(
+    mut d: AnyVideoDecoder,
+    packet: media.core.Packet,
+) -> Vec<media.core.VideoFrame> fails { media.core.Error } {
+    let res = try d.decode_packet_inner(packet)
+    cd_drop_damaged_video(mut d.damaged, packet, move res)?
+}
+
+priv fn AnyVideoDecoder.decode_packet_inner(
     mut d: AnyVideoDecoder,
     packet: media.core.Packet,
 ) -> Vec<media.core.VideoFrame> fails { media.core.Error } {
@@ -1520,6 +1555,14 @@ pub fn AnyVideoDecoder.raw_plane_layout(d: AnyVideoDecoder) -> Option<(Vec<u64>,
 /// `Vp9`, `ProRes`, and `JpegXl`/`Webp` image streams when `Tasks.width() > 1`; delegates all
 /// other codecs to `decode_packet`.
 pub fn AnyVideoDecoder.decode_packet_par(
+    mut d: AnyVideoDecoder,
+    packet: media.core.Packet,
+) -> Vec<media.core.VideoFrame> needs { std.tasks.Tasks } fails { media.core.Error } {
+    let res = try d.decode_packet_par_inner(packet)
+    cd_drop_damaged_video(mut d.damaged, packet, move res)?
+}
+
+priv fn AnyVideoDecoder.decode_packet_par_inner(
     mut d: AnyVideoDecoder,
     packet: media.core.Packet,
 ) -> Vec<media.core.VideoFrame> needs { std.tasks.Tasks } fails { media.core.Error } {
@@ -2416,6 +2459,11 @@ priv enum AudioDecInner {
 pub struct AnyAudioDecoder {
     priv codec_id: media.core.CodecId
     priv inner: AudioDecInner
+    priv max_frame_bytes: u64
+    priv damaged: bool = false
+    /// First decoded packet's PTS and the samples returned since, to measure what damage removed.
+    priv origin_pts: Option<i64> = .None
+    priv samples_out: i64 = 0
 }
 
 /// Returns the default `AacPacketMode` for elementary AAC carried in `container`.
@@ -2462,7 +2510,7 @@ priv fn AnyAudioDecoder.open_full_with_bitrate(
     media.core.check_byte_limit(extradata.len(), config.limits.max_extradata_bytes)?
     if media.audio.pcm_is_supported(codec) {
         let dec = media.audio.PcmDecoder.new(codec, params, config)?
-        return AnyAudioDecoder { codec_id: codec, inner: .Pcm(move dec) }
+        return AnyAudioDecoder { codec_id: codec, inner: .Pcm(move dec), max_frame_bytes: config.limits.max_frame_bytes }
     }
     let inner: AudioDecInner = match codec {
         .Flac => {
@@ -2787,7 +2835,7 @@ priv fn AnyAudioDecoder.open_full_with_bitrate(
         .DtsX => .DtsX(media.audio.dts.XDecoder.new(config.limits))
         _ => fail .Unsupported
     }
-    AnyAudioDecoder { codec_id: codec, inner: move inner }
+    AnyAudioDecoder { codec_id: codec, inner: move inner, max_frame_bytes: config.limits.max_frame_bytes }
 }
 
 /// Opens an audio decoder from a `media.core.StreamInfo` (with `AacPacketMode.Auto`).
@@ -2939,7 +2987,80 @@ priv fn cd_is_complete_adts(data: [u8], limits: media.core.Limits) -> bool {
 }
 
 /// Decodes one audio `Packet` into zero or more `AudioFrame`s, preserving `timing` and `side_data`.
+/// A packet marked `corrupt` that cannot be decoded yields no frames instead of failing; the next good
+/// packet is then preceded by silence for the lost time, so later audio keeps its place.
 pub fn AnyAudioDecoder.decode_packet(
+    mut d: AnyAudioDecoder,
+    packet: media.core.Packet,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    if packet.corrupt {
+        d.damaged = true
+    }
+    let res = try d.decode_packet_inner(packet)
+    let frames = match move res {
+        .Ok(fs) => move fs
+        .Err(e) => if d.damaged && cd_is_damage_error(e) { return [] } else { fail e }
+    }
+    if frames.is_empty() || frames[0].sample_count == 0 {
+        return frames
+    }
+    let rate = frames[0].sample_rate.to_i64()
+    let lost: i64 = if d.damaged { cd_lost_samples(d, packet.timing, rate)? } else { 0 }
+    if d.origin_pts.is_none() || lost > rate * 10 || lost < rate * -10 {
+        // First packet, or timestamps moved to another timeline: measure from here.
+        d.origin_pts = packet.timing.pts
+        d.samples_out = 0
+        lost = 0
+    }
+    if !packet.corrupt {
+        d.damaged = false
+    }
+    let out: Vec<media.core.AudioFrame> = []
+    if lost > rate / 100 { // Less than 10 ms is timestamp rounding.
+        out.push(cd_silence_like(frames[0], lost.to_u32(), d.max_frame_bytes)?)
+    }
+    for f in move frames {
+        out.push(move f)
+    }
+    for i in 0..out.len() {
+        d.samples_out += out[i].sample_count.to_i64()
+    }
+    out
+}
+
+/// Samples missing between what `d` has returned so far and the packet at `timing`.
+priv fn cd_lost_samples(d: AnyAudioDecoder, timing: media.core.Timestamp, rate: i64) -> i64 fails { media.core.Error } {
+    let .Some(origin) = d.origin_pts else { return 0 }
+    let .Some(pts) = timing.pts else { return 0 }
+    if !timing.time_base.is_positive() || rate == 0 {
+        return 0
+    }
+    let due = media.core.rescale_ts(tc_sat_sub_i64(pts, origin), timing.time_base, media.core.Rational { num: 1, den: rate }, .NearHalfUp)?
+    tc_sat_sub_i64(due, d.samples_out)
+}
+
+/// `count` samples of silence in the format and layout of `like`.
+priv fn cd_silence_like(like: media.core.AudioFrame, count: u32, max_bytes: u64) -> media.core.AudioFrame fails { media.core.Error } {
+    let zero: u8 = if like.format is .U8 | .U8p { 0x80 } else { 0 }
+    let planes: Vec<Vec<u8>> = Vec.with_capacity(like.planes.len())
+    let total: u64 = 0
+    for i in 0..like.planes.len() {
+        let len = checked_mul_limit_u64(like.planes[i].len() / like.sample_count.to_u64(), count.to_u64(), max_bytes)?
+        total = checked_add_limit_u64(total, len, max_bytes)?
+        planes.push(Vec.filled(len, zero))
+    }
+    media.core.AudioFrame {
+        sample_rate: like.sample_rate
+        sample_count: count
+        format: like.format
+        layout: like.layout
+        planes: move planes
+        timing: media.core.Timestamp {}
+        side_data: []
+    }
+}
+
+priv fn AnyAudioDecoder.decode_packet_inner(
     mut d: AnyAudioDecoder,
     packet: media.core.Packet,
 ) -> Vec<media.core.AudioFrame> fails { media.core.Error } {

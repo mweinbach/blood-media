@@ -2,6 +2,30 @@
 /// (ISO/IEC 13818-1, BDAV, Dolby Vision in MPEG-TS).
 namespace media.container
 
+/// Consecutive packets that must line up before a lost sync counts as found again.
+priv const TS_RESYNC_PACKETS: u64 = 3
+/// Packets whose headers are checked in one go while reading undamaged input.
+priv const TS_CHECK_PACKETS: u64 = 64
+
+/// MPEG-TS-specific demuxer configuration paired with `DemuxOptions`.
+@derive(Copy, Eq, Show)
+pub struct MpegTsDemuxOptions {
+    /// When `true`, fail on lost packet sync or a cut-off end. When `false`, resync to the next run of
+    /// aligned packets and mark each stream's interrupted PES packet, or else its first one after the
+    /// gap, as `corrupt`.
+    pub strict: bool = true
+}
+
+/// Default MPEG-TS demuxer options (`strict = true`).
+pub fn MpegTsDemuxOptions.default() -> MpegTsDemuxOptions {
+    MpegTsDemuxOptions {}
+}
+
+/// Tolerant MPEG-TS demuxer options that carry on after missing or damaged bytes.
+pub fn MpegTsDemuxOptions.resync() -> MpegTsDemuxOptions {
+    MpegTsDemuxOptions { strict: false }
+}
+
 /// Multi-packet PSI section assembler with continuity tracking.
 priv struct TsSectionAssembler {
     pub pid: u16
@@ -26,6 +50,8 @@ priv struct TsPesState {
     pub dts: Option<i64> = .None
     pub keyframe: bool = false
     pub corrupt: bool = false
+    /// Sync was lost while no PES packet was in progress, so packets may be missing before the next one.
+    pub after_gap: bool = false
     pub last_pts_ref: Option<i64> = .None
 }
 
@@ -33,10 +59,13 @@ priv struct TsPesState {
 /// `MemoryDemuxer` and `Demuxer`.
 pub struct MpegTsDemuxer {
     priv options: DemuxOptions
+    priv ts_options: MpegTsDemuxOptions = MpegTsDemuxOptions {}
     priv data: Vec<u8>
     priv format: MpegTsPacketFormat
     priv start_offset: u64
     priv pos: u64
+    /// Packets from `pos` on already known to be intact (tolerant reading only).
+    priv checked: u64 = 0
     priv meta: Info
     priv pat_table: Option<MpegTsPat>
     priv pmt_tables: Vec<MpegTsPmt>
@@ -51,6 +80,17 @@ pub struct MpegTsDemuxer {
     priv latest_pcr: Option<MpegTsPcr> = .None
     priv first_extra: Option<MpegTsExtraHeader> = .None
     priv latest_extra: Option<MpegTsExtraHeader> = .None
+}
+
+/// Opens `data` with explicit `MpegTsDemuxOptions` (e.g. `MpegTsDemuxOptions.resync()`).
+pub fn MpegTsDemuxer.from_bytes_with(
+    data: [u8],
+    options: DemuxOptions,
+    ts_options: MpegTsDemuxOptions,
+) -> MpegTsDemuxer fails { media.core.Error } {
+    let d = MpegTsDemuxer.from_bytes(data, options)?
+    d.ts_options = ts_options
+    d
 }
 
 /// Detected framing format (`Ts188` or `M2ts192`).
@@ -379,9 +419,13 @@ impl Demuxer for MpegTsDemuxer {
             if d.ready.pop_front() is .Some(pkt) {
                 return .Some(pkt)
             }
-            if d.pos >= d.data.len() {
+            let strict = d.ts_options.strict
+            if d.pos >= d.data.len() || (!strict && d.data.len() - d.pos < pkt_size) {
                 if !d.eof_flushed {
                     d.eof_flushed = true
+                    if !strict {
+                        ts_emit_broken_pes(mut d.pes_states, d.pos < d.data.len(), mut d.ready)
+                    }
                     ts_flush_all_pes_eof(mut d.pes_states, mut d.ready)?
                     continue
                 }
@@ -389,6 +433,20 @@ impl Demuxer for MpegTsDemuxer {
             }
             if d.data.len() - d.pos < pkt_size {
                 fail .Truncated
+            }
+            if !strict && d.checked == 0 {
+                d.checked = ts_count_intact(d.data, d.pos, d.format)
+                if d.checked == 0 {
+                    if !ts_packet_intact(d.data, d.pos, d.format) {
+                        ts_emit_broken_pes(mut d.pes_states, true, mut d.ready)
+                        d.pos = ts_find_sync(d.data, d.pos + 1, d.format) ?? d.data.len()
+                        continue
+                    }
+                    d.checked = 1
+                }
+            }
+            if !strict {
+                d.checked -= 1
             }
             let pkt_pos = d.pos
             d.pos += pkt_size
@@ -483,10 +541,12 @@ impl Demuxer for MpegTsDemuxer {
             fail .NotFound
         }
         let pkt_size = d.format.packet_size()
-        if entry.pos < d.start_offset || entry.pos > d.data.len() || ((entry.pos - d.start_offset) % pkt_size) != 0 {
+        let misaligned = d.ts_options.strict && entry.pos > d.start_offset && ((entry.pos - d.start_offset) % pkt_size) != 0
+        if entry.pos < d.start_offset || entry.pos > d.data.len() || misaligned {
             fail .Malformed
         }
         d.pos = entry.pos
+        d.checked = 0
         d.eof_flushed = false
         d.ready.clear()
         for st in mut d.pes_states {
@@ -689,7 +749,8 @@ priv fn ts_feed_pes_chunk(
         st.header_done = false
         st.start_pos = pkt_pos
         st.keyframe = random_access
-        st.corrupt = false
+        st.corrupt = st.after_gap
+        st.after_gap = false
     } else if !st.active {
         // Ignore leading continuation TS packets before the first PUSI.
         return
@@ -780,6 +841,29 @@ priv fn ts_append_pes_payload(mut st: TsPesState, slice: [u8], max_packet_bytes:
     st.payload_buf.push_bytes(slice[0..to_copy])
 }
 
+/// Emits interrupted PES packets as `corrupt` instead of joining later data to them: every active one
+/// when sync was `lost`, otherwise (clean end of input) only those still short of their declared length.
+priv fn ts_emit_broken_pes(mut states: Vec<TsPesState>, lost: bool, mut ready: std.VecDeque<media.core.Packet>) {
+    for i in 0..states.len() {
+        if lost {
+            states[i].cc = TsCcTracker {}
+            states[i].after_gap = !states[i].active || !states[i].header_done
+        }
+        if !states[i].active {
+            continue
+        }
+        if !states[i].header_done {
+            ts_reset_pes_state(mut states[i])
+            continue
+        }
+        let short = states[i].expected_payload_len is .Some(want) && states[i].payload_buf.len() < want
+        if lost || short {
+            states[i].corrupt = true
+            ts_emit_pes_state(mut states[i], mut ready)
+        }
+    }
+}
+
 priv fn ts_flush_all_pes_eof(mut states: Vec<TsPesState>, mut ready: std.VecDeque<media.core.Packet>) fails { media.core.Error } {
     for i in 0..states.len() {
         if !states[i].active {
@@ -819,11 +903,21 @@ priv fn ts_build_seek_index(
         refined.push(false)
         wrap_refs.push(.None)
     }
+    let checked: u64 = 0
     while p < data.len() && data.len() - p >= pkt_size {
-        let ts_off = p + sync_off
-        if data[ts_off] != MPEGTS_SYNC_BYTE {
-            break
+        if checked == 0 {
+            checked = ts_count_intact(data, p, fmt)
+            if checked == 0 {
+                if !ts_packet_intact(data, p, fmt) {
+                    let .Some(next) = ts_find_sync(data, p + 1, fmt) else { break }
+                    p = next
+                    continue
+                }
+                checked = 1
+            }
         }
+        checked -= 1
+        let ts_off = p + sync_off
         let hdr = try { mpegts_parse_packet_header(data, ts_off)? } catch {
             media.core.Error.Truncated | media.core.Error.Malformed | media.core.Error.Unsupported
             | media.core.Error.ChecksumMismatch | media.core.Error.InvalidArgument
