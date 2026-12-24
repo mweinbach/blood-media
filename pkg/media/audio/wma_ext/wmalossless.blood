@@ -1,0 +1,1542 @@
+/// Windows Media Audio 9/9.2 Lossless (`0x0163`) clean-room decoder (`namespace media.audio`).
+///
+/// Decodes 16-bit (`.S16` interleaved LE) and 24-bit (`.S24` interleaved 3-byte LE) PCM across
+/// `1..=8` channels with exact integer arithmetic: cross-packet bit-continuous carry reassembly,
+/// optional frame-length prefixes, DRC skip, start/end sample trimming, uniform/aligned variable
+/// subframe tiling (`1..=32` subframes per frame), raw PCM tiles, adaptive wrapping Golomb-Rice
+/// residual coding (including the 32-one escape), per-channel cascaded direct-form sign-sign LMS
+/// (`CDLMS`, `1..=8` stages, orders up to `256`, `update_speed` rescaling), multi-channel LMS
+/// (`MCLMS`, with optional transmitted coefficients), 2-channel integer lifting decorrelation,
+/// shared AR/FIR `ACFilter`, `quant_stepsize` scaling, and LSB padding shift.
+///
+/// **Honest boundaries (return `fail .Unsupported`):**
+/// - `bits_per_sample` other than `16` or `24`, `channels > 8`, or subframe depth `> 5`.
+/// - Both `start_skip` and `end_skip` are applied when present (note: `ffmpeg 6.1.1` only trims
+///   `end_skip`; standard Windows Media Foundation encoders emit `start_skip == 0`).
+/// - Spliced packets (packet header bit 5 set), unaligned per-channel tiling (`takes != channels`).
+/// - Arithmetic coding (`do_arith_coding == 1`), LPC filter payloads (`do_lpc == 1`), and
+///   transmitted initial CDLMS coefficients (`cdlms send_coefs == 1`), none of which are produced
+///   by standard Windows Media encoders or verified by a reference decoder oracle.
+///
+/// Wire-format documentation reference: MIT-licensed `ColeSpringer/WaxFlow` clean-room
+/// `codec/wmalossless` analysis (Copyright (c) 2026 Cole Springer, MIT License), verified strictly
+/// against `ffmpeg 6.1.1` (`wmalossless`) as a black-box oracle (0-LSB bit-exact) and real Windows
+/// Media Foundation synthetic streams. Zero GPL/LGPL source code.
+///
+/// Every decode failure rolls back internal decoder state atomically.
+namespace media.audio
+
+/// Maximum CDLMS filter count per channel (3-bit field + 1 = `1..=8`).
+priv const WMAL_MAX_CDLMS_FILTERS: u64 = 8u64
+/// Maximum CDLMS filter order (`(bits(7) + 1) * 8 <= 256`).
+priv const WMAL_MAX_CDLMS_ORDER: u64 = 256u64
+/// Maximum subframes per channel per frame (`1 << 5 = 32`).
+priv const WMAL_MAX_SUBFRAMES_PER_CH: u64 = 32u64
+/// Unary run count triggering the adaptive Golomb-Rice escape.
+priv const WMAL_MAX_GOLOMB_RUN: u64 = 32u64
+/// Hard cap on frames decoded from a single packet/carry run (prevents silence bombs).
+priv const WMAL_MAX_FRAMES_PER_PACKET: u64 = 1_024u64
+
+/// Per-channel adaptive Golomb-Rice state (32-bit wrapping moving-average accumulator).
+@derive(Copy, Eq, Show)
+priv struct WmalGolomb {
+    priv ave_sum: u32 = 0u32
+    priv scaling: u32 = 0u32
+}
+
+priv fn wmal_golomb_next(
+    mut g: WmalGolomb,
+    mut r: WmaxBitReader,
+    data: [u8],
+) -> i32 fails { media.core.Error } {
+    let (run, ok) = wmax_br_unary(mut r, data, WMAL_MAX_GOLOMB_RUN)
+    if !ok {
+        if r.overrun {
+            fail .Truncated
+        }
+        fail .Malformed
+    }
+    let q = run.to_u32()
+    if run == WMAL_MAX_GOLOMB_RUN {
+        let w = wmax_br_bits(mut r, data, 5u64).to_u64()
+        let extra = wmax_br_bits(mut r, data, w + 1u64)
+        if r.overrun {
+            fail .Truncated
+        }
+        q = q.wrapping_add(extra)
+    }
+    let sc = g.scaling
+    let ave_mean = g.ave_sum.wrapping_add(1u32 << sc) >> (sc + 1u32)
+    let u = if ave_mean > 1u32 {
+        let k = wmax_ceil_log2(ave_mean.to_u64())
+        let rem = wmax_br_bits(mut r, data, k.to_u64())
+        if r.overrun {
+            fail .Truncated
+        }
+        (q << k).wrapping_add(rem)
+    } else {
+        q
+    }
+    g.ave_sum = g.ave_sum.wrapping_add(u).wrapping_sub(g.ave_sum >> sc)
+    let half = (u >> 1u32).cast_signed()
+    let odd = (u & 1u32).cast_signed()
+    half ^ 0i32.wrapping_sub(odd)
+}
+
+priv fn wmal_sign_i32(x: i32) -> i32 {
+    if x > 0i32 { 1i32 } else if x < 0i32 { -1i32 } else { 0i32 }
+}
+
+priv fn wmal_i16_wrap(raw: u32) -> i32 {
+    let low = raw & 0xFFFFu32
+    if low >= 0x8000u32 {
+        (low | 0xFFFF_0000u32).cast_signed()
+    } else {
+        low.cast_signed()
+    }
+}
+
+/// One stage of a channel's cascaded direct-form sign-sign LMS predictor.
+priv struct WmalCdlms {
+    priv order: u64 = 0u64
+    priv scaling: u32 = 0u32
+    priv coeff: Vec<i32>
+    priv history: Vec<i32>
+    priv update: Vec<i32>
+    priv recent: u64 = 0u64
+}
+
+priv fn wmal_cdlms_new(order: u64, scaling: u32) -> WmalCdlms {
+    WmalCdlms {
+        order
+        scaling
+        coeff: Vec.filled<i32>(order, 0i32)
+        history: Vec.filled<i32>(order * 2u64, 0i32)
+        update: Vec.filled<i32>(order * 2u64, 0i32)
+        recent: order
+    }
+}
+
+priv fn wmal_cdlms_clone(f: WmalCdlms) -> WmalCdlms {
+    WmalCdlms {
+        order: f.order
+        scaling: f.scaling
+        coeff: f.coeff.clone()
+        history: f.history.clone()
+        update: f.update.clone()
+        recent: f.recent
+    }
+}
+
+priv fn WmalCdlms.advance(
+    mut f: WmalCdlms,
+    sample: i32,
+    update_speed: i32,
+    clip_lo: i32,
+    clip_hi: i32,
+) {
+    let ord = f.order
+    if ord == 0u64 {
+        return
+    }
+    if f.recent > 0u64 {
+        f.recent -= 1u64
+    } else {
+        for j in 0u64..ord {
+            f.history[ord + j] = f.history[j]
+            f.update[ord + j] = f.update[j]
+        }
+        f.recent = ord - 1u64
+    }
+    let rec = f.recent
+    let clipped = if sample < clip_lo {
+        clip_lo
+    } else if sample > clip_hi {
+        clip_hi
+    } else {
+        sample
+    }
+    f.history[rec] = clipped
+    f.update[rec] = wmal_sign_i32(sample).wrapping_mul(update_speed)
+    let i4 = rec + (ord >> 4u64)
+    let i3 = rec + (ord >> 3u64)
+    f.update[i4] = f.update[i4] >> 2i32
+    f.update[i3] = f.update[i3] >> 1i32
+}
+
+priv fn WmalCdlms.run(
+    mut f: WmalCdlms,
+    mut plane: Vec<i32>,
+    off: u64,
+    n: u64,
+    update_speed: i32,
+    clip_lo: i32,
+    clip_hi: i32,
+) {
+    let ord = f.order
+    let sh = f.scaling
+    let bias = ((1u32 << sh) >> 1u32).cast_signed()
+    let shi = sh.cast_signed()
+    for i in 0u64..n {
+        let residue = plane[off + i]
+        let rec = f.recent
+        let dot: i32 = 0i32
+        if residue > 0i32 {
+            for h in 0u64..ord {
+                let c = f.coeff[h]
+                dot = dot.wrapping_add(c.wrapping_mul(f.history[rec + h]))
+                f.coeff[h] = c.wrapping_add(f.update[rec + h])
+            }
+        } else if residue < 0i32 {
+            for h in 0u64..ord {
+                let c = f.coeff[h]
+                dot = dot.wrapping_add(c.wrapping_mul(f.history[rec + h]))
+                f.coeff[h] = c.wrapping_sub(f.update[rec + h])
+            }
+        } else {
+            for h in 0u64..ord {
+                dot = dot.wrapping_add(f.coeff[h].wrapping_mul(f.history[rec + h]))
+            }
+        }
+        let sample = residue.wrapping_add(bias.wrapping_add(dot) >> shi)
+        plane[off + i] = sample
+        f.advance(sample, update_speed, clip_lo, clip_hi)
+    }
+}
+
+priv fn WmalCdlms.rescale_updates(mut f: WmalCdlms, faster: bool, live_window: bool) {
+    let at = if live_window { f.recent } else { 0u64 }
+    let ord = f.order
+    if faster {
+        for i in 0u64..ord {
+            f.update[at + i] = f.update[at + i].wrapping_mul(2i32)
+        }
+    } else {
+        for i in 0u64..ord {
+            f.update[at + i] = f.update[at + i] / 2i32
+        }
+    }
+}
+
+/// Multi-channel sign-sign LMS predictor across all active channels.
+priv struct WmalMclms {
+    priv order: u64 = 0u64
+    priv scaling: u32 = 0u32
+    priv ch_count: u64 = 0u64
+    priv coeff: Vec<i32>
+    priv cur_coeff: Vec<i32>
+    priv history: Vec<i32>
+    priv update: Vec<i32>
+    priv recent: u64 = 0u64
+}
+
+priv fn wmal_mclms_empty() -> WmalMclms {
+    WmalMclms { coeff: [], cur_coeff: [], history: [], update: [] }
+}
+
+priv fn wmal_mclms_new(order: u64, scaling: u32, ch_count: u64) -> WmalMclms {
+    let span = order * ch_count
+    WmalMclms {
+        order
+        scaling
+        ch_count
+        coeff: Vec.filled<i32>(span * ch_count, 0i32)
+        cur_coeff: Vec.filled<i32>(ch_count * ch_count, 0i32)
+        history: Vec.filled<i32>(span * 2u64, 0i32)
+        update: Vec.filled<i32>(span * 2u64, 0i32)
+        recent: span
+    }
+}
+
+priv fn wmal_mclms_clone(m: WmalMclms) -> WmalMclms {
+    WmalMclms {
+        order: m.order
+        scaling: m.scaling
+        ch_count: m.ch_count
+        coeff: m.coeff.clone()
+        cur_coeff: m.cur_coeff.clone()
+        history: m.history.clone()
+        update: m.update.clone()
+        recent: m.recent
+    }
+}
+
+priv fn WmalMclms.run(
+    mut m: WmalMclms,
+    mut planes: Vec<Vec<i32>>,
+    coded: [bool],
+    off: u64,
+    n: u64,
+    clip_lo: i32,
+    clip_hi: i32,
+) {
+    let ch = m.ch_count
+    let span = m.order * ch
+    if span == 0u64 || ch == 0u64 {
+        return
+    }
+    let sh = m.scaling
+    let bias = ((1u32 << sh) >> 1u32).cast_signed()
+    let shi = sh.cast_signed()
+    let pred: [i32; 8] = [0i32; 8]
+    for i in 0u64..n {
+        let idx = off + i
+        let rec = m.recent
+        for c in 0u64..ch {
+            if !coded[c] {
+                pred[c] = 0i32
+                continue
+            }
+            let p: i32 = 0i32
+            let base = c * span
+            for h in 0u64..span {
+                p = p.wrapping_add(m.history[rec + h].wrapping_mul(m.coeff[base + h]))
+            }
+            let cbase = c * ch
+            for j in 0u64..c {
+                p = p.wrapping_add(planes[j][idx].wrapping_mul(m.cur_coeff[cbase + j]))
+            }
+            p = p.wrapping_add(bias) >> shi
+            pred[c] = p
+            planes[c][idx] = planes[c][idx].wrapping_add(p)
+        }
+        for c in 0u64..ch {
+            let err = planes[c][idx].wrapping_sub(pred[c])
+            if err == 0i32 {
+                continue
+            }
+            let base = c * span
+            let cbase = c * ch
+            if err > 0i32 {
+                for h in 0u64..span {
+                    m.coeff[base + h] = m.coeff[base + h].wrapping_add(m.update[rec + h])
+                }
+                for j in 0u64..c {
+                    m.cur_coeff[cbase + j] = m.cur_coeff[cbase + j].wrapping_add(wmal_sign_i32(planes[j][idx]))
+                }
+            } else {
+                for h in 0u64..span {
+                    m.coeff[base + h] = m.coeff[base + h].wrapping_sub(m.update[rec + h])
+                }
+                for j in 0u64..c {
+                    m.cur_coeff[cbase + j] = m.cur_coeff[cbase + j].wrapping_sub(wmal_sign_i32(planes[j][idx]))
+                }
+            }
+        }
+        let c = ch
+        while c > 0u64 {
+            c -= 1u64
+            if m.recent > 0u64 {
+                m.recent -= 1u64
+            } else {
+                for j in 0u64..span {
+                    m.history[span + j] = m.history[j]
+                    m.update[span + j] = m.update[j]
+                }
+                m.recent = span - 1u64
+            }
+            let raw = planes[c][idx]
+            let clipped = if raw < clip_lo {
+                clip_lo
+            } else if raw > clip_hi {
+                clip_hi
+            } else {
+                raw
+            }
+            m.history[m.recent] = clipped
+            m.update[m.recent] = wmal_sign_i32(raw)
+        }
+    }
+}
+
+/// Shared short-order integer FIR predictor (`ACFilter`).
+priv struct WmalAcFilter {
+    priv order: u64 = 0u64
+    priv scaling: u32 = 0u32
+    priv coeff: Vec<i32>
+}
+
+priv fn wmal_ac_clone(a: WmalAcFilter) -> WmalAcFilter {
+    WmalAcFilter { order: a.order, scaling: a.scaling, coeff: a.coeff.clone() }
+}
+
+priv fn WmalAcFilter.run(
+    a: WmalAcFilter,
+    mut plane: Vec<i32>,
+    off: u64,
+    n: u64,
+    mut prev: Vec<i32>,
+) {
+    let ord = a.order
+    if ord == 0u64 || n == 0u64 {
+        return
+    }
+    let shi = a.scaling.cast_signed()
+    for i in 0u64..n {
+        let p: i32 = 0i32
+        for j in 0u64..ord {
+            let tap = if i > j {
+                plane[off + i - j - 1u64]
+            } else {
+                prev[j - i]
+            }
+            p = p.wrapping_add(a.coeff[j].wrapping_mul(tap))
+        }
+        plane[off + i] = plane[off + i].wrapping_add(p >> shi)
+    }
+    let j = ord
+    while j > 0u64 {
+        j -= 1u64
+        if j < n {
+            prev[j] = plane[off + n - 1u64 - j]
+        } else {
+            prev[j] = prev[j - n]
+        }
+    }
+}
+
+priv struct WmalChannel {
+    priv golomb: WmalGolomb
+    priv filters: Vec<WmalCdlms>
+    priv update_speed: i32 = 0i32
+    priv ac_prev: Vec<i32>
+}
+
+priv fn wmal_channel_new() -> WmalChannel {
+    WmalChannel { golomb: WmalGolomb {}, filters: [], update_speed: 0i32, ac_prev: [] }
+}
+
+priv fn wmal_channel_clone(c: WmalChannel) -> WmalChannel {
+    let fs = Vec.with_capacity<WmalCdlms>(c.filters.len())
+    for i in 0u64..c.filters.len() {
+        fs.push(wmal_cdlms_clone(c.filters[i]))
+    }
+    WmalChannel {
+        golomb: c.golomb
+        filters: move fs
+        update_speed: c.update_speed
+        ac_prev: c.ac_prev.clone()
+    }
+}
+
+/// Snapshot-able WMA Lossless filter state (excluding carry buffer, for per-frame trial rollback).
+priv struct WmalFilterState {
+    priv ch: Vec<WmalChannel>
+    priv ac: WmalAcFilter
+    priv ac_on: bool = false
+    priv mc: WmalMclms
+    priv mc_on: bool = false
+    priv decorr: bool = false
+    priv movave: u32 = 0u32
+    priv quant_step: i32 = 1i32
+    priv started: bool = false
+}
+
+priv fn wmal_fs_new(ch_count: u64) -> WmalFilterState {
+    let ch = Vec.with_capacity<WmalChannel>(ch_count)
+    for _ in 0u64..ch_count {
+        ch.push(wmal_channel_new())
+    }
+    WmalFilterState {
+        ch: move ch
+        ac: WmalAcFilter { coeff: [] }
+        mc: wmal_mclms_empty()
+    }
+}
+
+priv fn wmal_fs_clone(s: WmalFilterState) -> WmalFilterState {
+    let ch = Vec.with_capacity<WmalChannel>(s.ch.len())
+    for i in 0u64..s.ch.len() {
+        ch.push(wmal_channel_clone(s.ch[i]))
+    }
+    WmalFilterState {
+        ch: move ch
+        ac: wmal_ac_clone(s.ac)
+        ac_on: s.ac_on
+        mc: wmal_mclms_clone(s.mc)
+        mc_on: s.mc_on
+        decorr: s.decorr
+        movave: s.movave
+        quant_step: s.quant_step
+        started: s.started
+    }
+}
+
+/// Full mutable state of [`WmaLosslessDecoder`], cloned for atomic rollback on error.
+priv struct WmalState {
+    priv fs: WmalFilterState
+    priv carry: WmaxBitBuf
+    priv carry_open: bool = false
+    priv carry_timing: media.core.Timestamp
+    priv seq: i32 = -1i32
+    priv frames_decoded: u64 = 0u64
+}
+
+priv fn wmal_state_new(ch_count: u64, max_carry_bytes: u64) -> WmalState fails { media.core.Error } {
+    WmalState {
+        fs: wmal_fs_new(ch_count)
+        carry: wmax_bitbuf_new(max_carry_bytes)?
+        carry_timing: media.core.Timestamp {}
+    }
+}
+
+priv fn wmal_state_clone(s: WmalState) -> WmalState {
+    WmalState {
+        fs: wmal_fs_clone(s.fs)
+        carry: wmax_bitbuf_clone(s.carry)
+        carry_open: s.carry_open
+        carry_timing: s.carry_timing
+        seq: s.seq
+        frames_decoded: s.frames_decoded
+    }
+}
+
+/// Derived immutable geometry for [`WmaLosslessDecoder`].
+@derive(Copy, Eq, Show)
+priv struct WmalGeom {
+    priv frame_len: u64 = 0u64
+    priv frame_len_bits: u32 = 0u32
+    priv max_subframes: u64 = 0u64
+    priv min_subframe_len: u64 = 0u64
+    priv frame_size_bits: u8 = 0u8
+    priv max_carry_bytes: u64 = 0u64
+    priv prefixed: bool = false
+    priv has_drc: bool = false
+    priv has_lpc_flag: bool = false
+    priv layout: media.core.ChannelLayout = media.core.ChannelLayout.Unspecified { channels: 0u16 }
+}
+
+priv fn wmal_validate_config(
+    cfg: WmaLosslessConfig,
+    limits: media.core.Limits,
+) -> WmalGeom fails { media.core.Error } {
+    if cfg.sample_rate == 0u32 || cfg.channels == 0u16 || cfg.block_align == 0u32 {
+        fail .InvalidArgument
+    }
+    if cfg.sample_rate > limits.max_sample_rate || cfg.channels > limits.max_channels {
+        fail .LimitExceeded
+    }
+    if cfg.channels > WMAX_MAX_CHANNELS {
+        fail .Unsupported
+    }
+    if cfg.bits_per_sample != 16u16 && cfg.bits_per_sample != 24u16 {
+        fail .Unsupported
+    }
+    if cfg.block_align > WMAX_MAX_BLOCK_ALIGN {
+        fail .LimitExceeded
+    }
+    media.core.check_byte_limit(cfg.block_align.to_u64(), limits.max_packet_bytes)?
+    let depth = ((cfg.encode_options & WMAX_FLAG_SUBFRAME_DEPTH) >> 3u16).to_u32()
+    if depth > WMAX_MAX_SUBFRAME_DEPTH {
+        fail .Unsupported
+    }
+    let fl_bits = wmax_frame_len_bits(cfg.sample_rate, cfg.encode_options)?
+    let frame_len = 1u64 << fl_bits.to_u64()
+    if frame_len > WMAL_MAX_SAMPLES_PER_FRAME {
+        fail .Unsupported
+    }
+    let max_subframes = 1u64 << depth.to_u64()
+    if frame_len < max_subframes {
+        fail .Malformed
+    }
+    let min_subframe_len = frame_len / max_subframes
+    let frame_size_bits = wmax_frame_size_bits(cfg.block_align)?
+    let bps_bytes: u64 = if cfg.bits_per_sample == 16u16 { 2u64 } else { 3u64 }
+    let samples_total = wmax_mul_u64(frame_len, cfg.channels.to_u64())?
+    let frame_bytes = wmax_mul_u64(samples_total, bps_bytes)?
+    let planes_bytes = wmax_mul_u64(samples_total, 4u64)?
+    media.core.check_byte_limit(frame_bytes, limits.max_frame_bytes)?
+    media.core.check_byte_limit(frame_bytes, limits.max_output_bytes)?
+    media.core.check_byte_limit(planes_bytes, limits.max_output_bytes)?
+    let max_carry = wmax_min_u64(
+        WMAX_MAX_CARRY_BYTES,
+        wmax_min_u64(
+            limits.max_packet_bytes,
+            wmax_min_u64(limits.max_frame_bytes, limits.max_output_bytes),
+        ),
+    )
+    WmalGeom {
+        frame_len
+        frame_len_bits: fl_bits
+        max_subframes
+        min_subframe_len
+        frame_size_bits
+        max_carry_bytes: max_carry
+        prefixed: (cfg.encode_options & WMAX_FLAG_LENGTH_PREFIX) != 0u16
+        has_drc: (cfg.encode_options & WMAX_FLAG_DRC) != 0u16
+        has_lpc_flag: (cfg.encode_options & WMAL_FLAG_LPC) != 0u16
+        layout: wmax_channel_layout(cfg.channels, cfg.channel_mask)
+    }
+}
+
+/// Stateful pure-Blood Windows Media Audio Lossless (`0x0163`) decoder.
+pub struct WmaLosslessDecoder {
+    priv config: WmaLosslessConfig
+    priv limits: media.core.Limits
+    priv geom: WmalGeom
+    priv init_err: Option<media.core.Error>
+    priv state: WmalState
+}
+
+/// Creates a [`WmaLosslessDecoder`] from `config` and `decode_config`.
+/// Validation errors (e.g. `> 8` channels or tight `limits`) are deferred to decode calls to keep
+/// this constructor infallible.
+pub fn WmaLosslessDecoder.new(
+    config: WmaLosslessConfig,
+    decode_config: DecodeConfig,
+) -> WmaLosslessDecoder {
+    let lim = decode_config.limits.clone()
+    let empty_state = WmalState {
+        fs: wmal_fs_new(0u64)
+        carry: WmaxBitBuf { data: [], bits: 0u64, max_bits: 0u64 }
+        carry_timing: media.core.Timestamp {}
+    }
+    let res = try wmal_validate_config(config, lim)
+    match res {
+        .Err(e) => WmaLosslessDecoder {
+            config
+            limits: move lim
+            geom: WmalGeom {}
+            init_err: .Some(e)
+            state: move empty_state
+        }
+        .Ok(geom) => {
+            let st_res = try wmal_state_new(config.channels.to_u64(), geom.max_carry_bytes)
+            match st_res {
+                .Ok(st) => WmaLosslessDecoder {
+                    config
+                    limits: move lim
+                    geom
+                    init_err: .None
+                    state: move st
+                }
+                .Err(e) => WmaLosslessDecoder {
+                    config
+                    limits: move lim
+                    geom
+                    init_err: .Some(e)
+                    state: move empty_state
+                }
+            }
+        }
+    }
+}
+
+/// Parses `extradata` and opens a validated [`WmaLosslessDecoder`] eagerly.
+pub fn WmaLosslessDecoder.from_extradata(
+    extradata: [u8],
+    sample_rate: u32,
+    channels: u16,
+    block_align: u32,
+    decode_config: DecodeConfig,
+) -> WmaLosslessDecoder fails { media.core.Error } {
+    let cfg = wmal_parse_extradata(extradata, sample_rate, channels, block_align, decode_config.limits)?
+    let dec = WmaLosslessDecoder.new(cfg, decode_config)
+    if dec.init_err is .Some(e) {
+        fail e
+    }
+    dec
+}
+
+/// Returns the parsed WMA Lossless configuration.
+pub fn WmaLosslessDecoder.config(dec: WmaLosslessDecoder) -> WmaLosslessConfig { dec.config }
+
+/// Returns the cumulative number of complete WMA Lossless frames decoded since open or `reset`.
+pub fn WmaLosslessDecoder.frames_decoded(dec: WmaLosslessDecoder) -> u64 { dec.state.frames_decoded }
+
+/// Resets packet carry, sequence tracking, and filter state (e.g. after seeking).
+pub fn WmaLosslessDecoder.reset(mut dec: WmaLosslessDecoder) {
+    wmax_bb_clear(mut dec.state.carry)
+    dec.state.carry_open = false
+    dec.state.carry_timing = media.core.Timestamp {}
+    dec.state.seq = -1i32
+    dec.state.fs.started = false
+    dec.state.fs.ac_on = false
+    dec.state.fs.mc_on = false
+    dec.state.fs.decorr = false
+    dec.state.fs.quant_step = 1i32
+    dec.state.frames_decoded = 0u64
+}
+
+/// Drops the pending cross-packet bit carry buffer and waits for the next seekable tile.
+pub fn WmaLosslessDecoder.reset_packet_buffer(mut dec: WmaLosslessDecoder) {
+    wmax_bb_clear(mut dec.state.carry)
+    dec.state.carry_open = false
+    dec.state.fs.started = false
+}
+
+/// Outcome of attempting to decode one WMA Lossless frame from a bit reader.
+@derive(Copy, Eq, Show)
+priv enum WmalFrameStatus {
+    /// Frame completed with `more` trailer bit (`true` if another frame follows in this run).
+    Done { more: bool, emitted_samples: u64 }
+    /// Coded subframe encountered before any seekable tile; caller drops the rest of this run.
+    NotStarted
+    /// Bit reader ran out of bits (or length prefix extends past the run); caller rolls back.
+    NeedMore
+}
+
+priv fn wmal_decode_tiling(
+    g: WmalGeom,
+    ch_count: u64,
+    mut r: WmaxBitReader,
+    data: [u8],
+) -> Vec<u64> fails { media.core.Error } {
+    // Read the alignment bit unconditionally even when `max_subframes == 1`.
+    let aligned = wmax_br_bit(mut r, data) != 0u32
+    let fixed = g.max_subframes == 1u64 || aligned
+    let last = g.frame_len - g.min_subframe_len
+    let ratio_bits = if g.max_subframes <= 1u64 {
+        0u64
+    } else {
+        (wmax_floor_log2(g.max_subframes - 1u64) + 1u32).to_u64()
+    }
+    let sub_lens: Vec<u64> = []
+    let counts: [u64; 8] = [0u64; 8]
+    loop {
+        let min_len = g.frame_len
+        let at_min: u64 = 0u64
+        for c in 0u64..ch_count {
+            let v = counts[c]
+            if v < min_len {
+                min_len = v
+                at_min = 1u64
+            } else if v == min_len {
+                at_min += 1u64
+            }
+        }
+        if min_len == g.frame_len {
+            break
+        }
+        let takes: u64 = 0u64
+        for c in 0u64..ch_count {
+            if counts[c] != min_len {
+                continue
+            }
+            if fixed || at_min == 1u64 || min_len == last || wmax_br_bit(mut r, data) != 0u32 {
+                takes += 1u64
+            }
+        }
+        if r.overrun {
+            fail .Truncated
+        }
+        if takes == 0u64 {
+            fail .Malformed
+        }
+        if takes != ch_count {
+            fail .Unsupported
+        }
+        let length = if min_len == last {
+            g.min_subframe_len
+        } else {
+            let ratio = wmax_br_bits(mut r, data, ratio_bits).to_u64() + 1u64
+            g.min_subframe_len * ratio
+        }
+        if r.overrun {
+            fail .Truncated
+        }
+        if length < g.min_subframe_len || length > g.frame_len || g.frame_len - min_len < length {
+            fail .Malformed
+        }
+        if sub_lens.len() >= WMAL_MAX_SUBFRAMES_PER_CH {
+            fail .Malformed
+        }
+        sub_lens.push(length)
+        for c in 0u64..ch_count {
+            counts[c] += length
+        }
+    }
+    sub_lens
+}
+
+priv fn wmal_read_filter_defs(
+    ch_count: u64,
+    mut fs: WmalFilterState,
+    mut r: WmaxBitReader,
+    data: [u8],
+) fails { media.core.Error } {
+    if wmax_br_bit(mut r, data) != 0u32 {
+        if r.overrun { fail .Truncated }
+        fail .Unsupported
+    }
+    fs.ac_on = wmax_br_bit(mut r, data) != 0u32
+    fs.decorr = wmax_br_bit(mut r, data) != 0u32
+    fs.mc_on = wmax_br_bit(mut r, data) != 0u32
+    if r.overrun {
+        fail .Truncated
+    }
+    if fs.ac_on {
+        let ord = wmax_br_bits(mut r, data, 4u64).to_u64() + 1u64
+        let sc = wmax_br_bits(mut r, data, 4u64)
+        let coeff = Vec.with_capacity<i32>(ord)
+        for _ in 0u64..ord {
+            let raw = wmax_br_bits(mut r, data, sc.to_u64()).wrapping_add(1u32)
+            coeff.push(wmal_i16_wrap(raw))
+        }
+        if r.overrun {
+            fail .Truncated
+        }
+        fs.ac = WmalAcFilter { order: ord, scaling: sc, coeff: move coeff }
+    } else {
+        fs.ac.order = 0u64
+        fs.ac.coeff.clear()
+    }
+    for c in 0u64..ch_count {
+        fs.ch[c].ac_prev = Vec.filled<i32>(fs.ac.order, 0i32)
+    }
+    if fs.mc_on {
+        let ord = (wmax_br_bits(mut r, data, 4u64).to_u64() + 1u64) * 2u64
+        let sc = wmax_br_bits(mut r, data, 4u64)
+        if r.overrun {
+            fail .Truncated
+        }
+        let mc = wmal_mclms_new(ord, sc, ch_count)
+        let send_c = wmax_br_bit(mut r, data) != 0u32
+        if r.overrun {
+            fail .Truncated
+        }
+        if send_c {
+            let w_bits = wmax_ceil_log2(sc.to_u64() + 1u64).to_u64()
+            let w = wmax_br_bits(mut r, data, w_bits).to_u64() + 2u64
+            let span = ord * ch_count
+            for i in 0u64..(span * ch_count) {
+                mc.coeff[i] = wmal_i16_wrap(wmax_br_bits(mut r, data, w))
+            }
+            for c in 1u64..ch_count {
+                for j in 0u64..c {
+                    mc.cur_coeff[c * ch_count + j] = wmal_i16_wrap(wmax_br_bits(mut r, data, w))
+                }
+            }
+            if r.overrun {
+                fail .Truncated
+            }
+        }
+        fs.mc = move mc
+    }
+    let send_cdlms = wmax_br_bit(mut r, data) != 0u32
+    if r.overrun {
+        fail .Truncated
+    }
+    if send_cdlms {
+        fail .Unsupported
+    }
+    for c in 0u64..ch_count {
+        let count = wmax_br_bits(mut r, data, 3u64).to_u64() + 1u64
+        if count > WMAL_MAX_CDLMS_FILTERS {
+            fail .Malformed
+        }
+        let orders: [u64; 8] = [0u64; 8]
+        let scalings: [u32; 8] = [0u32; 8]
+        for f in 0u64..count {
+            orders[f] = (wmax_br_bits(mut r, data, 7u64).to_u64() + 1u64) * 8u64
+        }
+        for f in 0u64..count {
+            scalings[f] = wmax_br_bits(mut r, data, 4u64)
+        }
+        if r.overrun {
+            fail .Truncated
+        }
+        let filters = Vec.with_capacity<WmalCdlms>(count)
+        for f in 0u64..count {
+            if orders[f] > WMAL_MAX_CDLMS_ORDER {
+                fail .Malformed
+            }
+            filters.push(wmal_cdlms_new(orders[f], scalings[f]))
+        }
+        fs.ch[c].filters = move filters
+    }
+    fs.movave = wmax_br_bits(mut r, data, 3u64)
+    fs.quant_step = (wmax_br_bits(mut r, data, 8u64) + 1u32).to_i32()
+    if r.overrun {
+        fail .Truncated
+    }
+    for c in 0u64..ch_count {
+        fs.ch[c].golomb = WmalGolomb { ave_sum: 0u32, scaling: fs.movave }
+    }
+}
+
+priv fn wmal_shift_out(
+    bps: u16,
+    quant_step: i32,
+    mut planes: Vec<Vec<i32>>,
+    off: u64,
+    n: u64,
+    padding: u32,
+    quantise: bool,
+) {
+    let ch_count = planes.len()
+    for c in 0u64..ch_count {
+        if quantise && quant_step != 1i32 {
+            for i in 0u64..n {
+                planes[c][off + i] = planes[c][off + i].wrapping_mul(quant_step)
+            }
+        }
+        if bps == 16u16 {
+            if padding >= 16u32 {
+                for i in 0u64..n {
+                    planes[c][off + i] = 0i32
+                }
+            } else {
+                for i in 0u64..n {
+                    let v = (planes[c][off + i].cast_unsigned() << padding) & 0xFFFFu32
+                    planes[c][off + i] = wmal_i16_wrap(v)
+                }
+            }
+        } else if padding >= 24u32 {
+            for i in 0u64..n {
+                planes[c][off + i] = 0i32
+            }
+        } else {
+            for i in 0u64..n {
+                let v = (planes[c][off + i].cast_unsigned() << padding) & 0x00FF_FFFFu32
+                planes[c][off + i] = if v >= 0x0080_0000u32 {
+                    (v | 0xFF00_0000u32).cast_signed()
+                } else {
+                    v.cast_signed()
+                }
+            }
+        }
+    }
+}
+
+/// Decodes one subframe into `planes[c][off .. off + n]`.
+/// Returns `false` when a coded subframe arrives before any seekable tile (`NotStarted`).
+priv fn wmal_decode_subframe(
+    g: WmalGeom,
+    bps: u16,
+    ch_count: u64,
+    mut fs: WmalFilterState,
+    mut r: WmaxBitReader,
+    data: [u8],
+    mut planes: Vec<Vec<i32>>,
+    off: u64,
+    n: u64,
+) -> bool fails { media.core.Error } {
+    let seekable = wmax_br_bit(mut r, data) != 0u32
+    if r.overrun {
+        fail .Truncated
+    }
+    if seekable {
+        wmal_read_filter_defs(ch_count, mut fs, mut r, data)?
+        fs.started = true
+    }
+    let raw_pcm = wmax_br_bit(mut r, data) != 0u32
+    if r.overrun {
+        fail .Truncated
+    }
+    let coded: [bool; 8] = [false; 8]
+    if !raw_pcm {
+        for c in 0u64..ch_count {
+            coded[c] = wmax_br_bit(mut r, data) != 0u32
+        }
+        if g.has_lpc_flag && wmax_br_bit(mut r, data) != 0u32 {
+            if r.overrun { fail .Truncated }
+            fail .Unsupported
+        }
+    }
+    let padding: u32 = if wmax_br_bit(mut r, data) != 0u32 {
+        wmax_br_bits(mut r, data, 5u64)
+    } else {
+        0u32
+    }
+    if r.overrun {
+        fail .Truncated
+    }
+    if raw_pcm {
+        if padding >= bps.to_u32() {
+            fail .Malformed
+        }
+        let w = (bps.to_u32() - padding).to_u64()
+        for c in 0u64..ch_count {
+            for i in 0u64..n {
+                planes[c][off + i] = wmax_br_signed(mut r, data, w)
+            }
+        }
+        if r.overrun {
+            fail .Truncated
+        }
+        wmal_shift_out(bps, fs.quant_step, mut planes, off, n, padding, false)
+        return true
+    }
+    if padding > bps.to_u32() {
+        fail .Malformed
+    }
+    if !fs.started {
+        return false
+    }
+    let clip_lo: i32 = if bps == 16u16 { -32_768i32 } else { -8_388_608i32 }
+    let clip_hi: i32 = if bps == 16u16 { 32_767i32 } else { 8_388_607i32 }
+    let extra: u64 = if fs.decorr { 1u64 } else { 0u64 }
+    let transient_bits = wmax_floor_log2(n).to_u64()
+    for c in 0u64..ch_count {
+        if !coded[c] {
+            for i in 0u64..n {
+                planes[c][off + i] = 0i32
+            }
+            continue
+        }
+        if wmax_br_bit(mut r, data) != 0u32 {
+            wmax_br_skip(mut r, transient_bits)
+        }
+        if r.overrun {
+            fail .Truncated
+        }
+        let first: u64 = 0u64
+        if seekable {
+            let mean = wmax_br_bits(mut r, data, bps.to_u64())
+            let sc = fs.movave
+            fs.ch[c].golomb.scaling = sc
+            fs.ch[c].golomb.ave_sum = mean << (sc + 1u32)
+            planes[c][off] = wmax_br_signed(mut r, data, bps.to_u64() + extra)
+            if r.overrun {
+                fail .Truncated
+            }
+            first = 1u64
+        }
+        for i in first..n {
+            planes[c][off + i] = wmal_golomb_next(mut fs.ch[c].golomb, mut r, data)?
+        }
+        let want: i32 = if seekable { 16i32 } else { 8i32 }
+        if fs.ch[c].update_speed != want {
+            let faster = want > fs.ch[c].update_speed
+            let live = g.has_lpc_flag
+            for fi in 0u64..fs.ch[c].filters.len() {
+                fs.ch[c].filters[fi].rescale_updates(faster, live)
+            }
+            fs.ch[c].update_speed = want
+        }
+        let fi = fs.ch[c].filters.len()
+        while fi > 0u64 {
+            fi -= 1u64
+            fs.ch[c].filters[fi].run(mut planes[c], off, n, want, clip_lo, clip_hi)
+        }
+    }
+    if fs.mc_on {
+        fs.mc.run(mut planes, coded, off, n, clip_lo, clip_hi)
+    }
+    if fs.decorr && ch_count == 2u64 && (coded[0] || coded[1]) {
+        for i in 0u64..n {
+            let a = planes[0][off + i].wrapping_sub(planes[1][off + i] >> 1i32)
+            let b = planes[1][off + i].wrapping_add(a)
+            planes[0][off + i] = a
+            planes[1][off + i] = b
+        }
+    }
+    if fs.ac_on {
+        for c in 0u64..ch_count {
+            fs.ac.run(mut planes[c], off, n, mut fs.ch[c].ac_prev)
+        }
+    }
+    wmal_shift_out(bps, fs.quant_step, mut planes, off, n, padding, true)
+    true
+}
+
+priv fn wmal_pack_frame(
+    cfg: WmaLosslessConfig,
+    g: WmalGeom,
+    planes: [Vec<i32>],
+    start_skip: u64,
+    emit_n: u64,
+    timing: media.core.Timestamp,
+    move side_data: Vec<media.core.SideData>,
+    limits: media.core.Limits,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    let ch_count = cfg.channels.to_u64()
+    let fmt: media.core.SampleFormat = if cfg.bits_per_sample == 16u16 { .S16 } else { .S24 }
+    let bps_bytes: u64 = if cfg.bits_per_sample == 16u16 { 2u64 } else { 3u64 }
+    let total_bytes = wmax_mul_u64(wmax_mul_u64(emit_n, ch_count)?, bps_bytes)?
+    media.core.check_byte_limit(total_bytes, limits.max_frame_bytes)?
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    if cfg.bits_per_sample == 16u16 {
+        for i in 0u64..emit_n {
+            for c in 0u64..ch_count {
+                buf.push_u16_le((planes[c][start_skip + i].cast_unsigned() & 0xFFFFu32).to_u16())
+            }
+        }
+    } else {
+        for i in 0u64..emit_n {
+            for c in 0u64..ch_count {
+                buf.push_u24_le(planes[c][start_skip + i].cast_unsigned() & 0x00FF_FFFFu32)
+            }
+        }
+    }
+    media.core.AudioFrame {
+        sample_rate: cfg.sample_rate
+        sample_count: emit_n.to_u32()
+        format: fmt
+        layout: g.layout
+        planes: [std.bytes.Bytes.into_vec(move buf)]
+        timing: wmax_clone_timing(timing, emit_n, cfg.sample_rate)
+        side_data: move side_data
+    }
+}
+
+priv fn wmal_decode_one_frame(
+    cfg: WmaLosslessConfig,
+    g: WmalGeom,
+    limits: media.core.Limits,
+    mut fs: WmalFilterState,
+    mut r: WmaxBitReader,
+    data: [u8],
+    mut planes: Vec<Vec<i32>>,
+    timing: media.core.Timestamp,
+    side_data_in: [media.core.SideData],
+    mut out: Vec<media.core.AudioFrame>,
+    mut out_bytes_used: u64,
+    allow_incomplete: bool,
+) -> WmalFrameStatus fails { media.core.Error } {
+    let ch_count = cfg.channels.to_u64()
+    let start = r.pos
+    let frame_bits: u64 = 0u64
+    if g.prefixed {
+        let fsb = g.frame_size_bits.to_u64()
+        if wmax_br_left(r) < fsb {
+            if allow_incomplete {
+                r.pos = start
+                return .NeedMore
+            }
+            fail .Truncated
+        }
+        frame_bits = wmax_br_bits(mut r, data, fsb).to_u64()
+        if frame_bits < 2u64 || (frame_bits < fsb) {
+            fail .Malformed
+        }
+        if r.nbits - start < frame_bits {
+            if allow_incomplete {
+                r.pos = start
+                return .NeedMore
+            }
+            fail .Truncated
+        }
+    }
+    let sub_lens = wmal_decode_tiling(g, ch_count, mut r, data)?
+    if g.has_drc {
+        wmax_br_skip(mut r, 8u64)
+    }
+    let start_skip: u64 = 0u64
+    let end_skip: u64 = 0u64
+    if wmax_br_bit(mut r, data) != 0u32 {
+        let sw = (g.frame_len_bits + 1u32).to_u64()
+        if wmax_br_bit(mut r, data) != 0u32 {
+            start_skip = wmax_br_bits(mut r, data, sw).to_u64()
+        }
+        if wmax_br_bit(mut r, data) != 0u32 {
+            end_skip = wmax_br_bits(mut r, data, sw).to_u64()
+        }
+    }
+    if r.overrun {
+        fail .Truncated
+    }
+    if start_skip > g.frame_len || end_skip > g.frame_len - start_skip {
+        fail .Malformed
+    }
+    let at: u64 = 0u64
+    for si in 0u64..sub_lens.len() {
+        let sl = sub_lens[si]
+        let ok = wmal_decode_subframe(g, cfg.bits_per_sample, ch_count, mut fs, mut r, data, mut planes, at, sl)?
+        if !ok {
+            return .NotStarted
+        }
+        at += sl
+    }
+    if g.prefixed {
+        let trailer_pos = start + frame_bits - 1u64
+        if r.pos > trailer_pos {
+            fail .Malformed
+        }
+        wmax_br_seek(mut r, trailer_pos)
+    }
+    let more = wmax_br_bit(mut r, data) != 0u32
+    if r.overrun {
+        fail .Truncated
+    }
+    let emit_n = g.frame_len - start_skip - end_skip
+    if emit_n > 0u64 {
+        let bps_bytes: u64 = if cfg.bits_per_sample == 16u16 { 2u64 } else { 3u64 }
+        let add_bytes = wmax_mul_u64(wmax_mul_u64(emit_n, ch_count)?, bps_bytes)?
+        let next_used = wmax_add_u64(out_bytes_used, add_bytes)?
+        media.core.check_byte_limit(next_used, limits.max_output_bytes)?
+        let sd: Vec<media.core.SideData> = if out.is_empty() {
+            wmax_clone_side_data(side_data_in, limits)?
+        } else {
+            []
+        }
+        out.push(wmal_pack_frame(cfg, g, planes.view_of(), start_skip, emit_n, timing, move sd, limits)?)
+        out_bytes_used = next_used
+    }
+    WmalFrameStatus.Done { more, emitted_samples: emit_n }
+}
+
+priv fn wmal_alloc_planes(ch_count: u64, frame_len: u64) -> Vec<Vec<i32>> {
+    let planes = Vec.with_capacity<Vec<i32>>(ch_count)
+    for _ in 0u64..ch_count {
+        planes.push(Vec.filled<i32>(frame_len, 0i32))
+    }
+    planes
+}
+
+/// Decodes frames from a complete bit run `data[0..nbits]` (ending at `more == 0`).
+priv fn wmal_decode_complete_run(
+    cfg: WmaLosslessConfig,
+    g: WmalGeom,
+    limits: media.core.Limits,
+    mut st: WmalState,
+    data: [u8],
+    nbits: u64,
+    timing: media.core.Timestamp,
+    side_data_in: [media.core.SideData],
+    mut planes: Vec<Vec<i32>>,
+    mut out: Vec<media.core.AudioFrame>,
+    mut out_bytes_used: u64,
+    mut frames_in_call: u64,
+    drop_on_eof: bool,
+) fails { media.core.Error } {
+    let r = wmax_br_new(data.len(), nbits)?
+    for count in 0u64..WMAL_MAX_FRAMES_PER_PACKET {
+        let _ = count
+        if wmax_br_left(r) == 0u64 {
+            if drop_on_eof {
+                return
+            }
+            fail .Malformed
+        }
+        if frames_in_call >= limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let saved_fs: Option<WmalFilterState> = if drop_on_eof { .Some(wmal_fs_clone(st.fs)) } else { .None }
+        let res = try wmal_decode_one_frame(
+            cfg, g, limits, mut st.fs, mut r, data, mut planes,
+            timing, side_data_in, mut out, mut out_bytes_used, drop_on_eof,
+        )
+        match res {
+            .Ok(.Done { more, .. }) => {
+                st.frames_decoded += 1u64
+                frames_in_call += 1u64
+                if !more {
+                    return
+                }
+            }
+            .Ok(.NotStarted) => {
+                return
+            }
+            .Ok(.NeedMore) => {
+                if saved_fs is .Some(prev) {
+                    st.fs = move prev
+                }
+                if drop_on_eof {
+                    return
+                }
+                fail .Truncated
+            }
+            .Err(e) => {
+                if drop_on_eof && (e is .Truncated) {
+                    if saved_fs is .Some(prev) {
+                        st.fs = move prev
+                    }
+                    return
+                }
+                fail e
+            }
+        }
+    }
+    fail .Malformed
+}
+
+/// Decodes as many complete frames as fit in `data[start_bit..total_bits]`, storing any trailing
+/// partial frame in `st.carry` for completion by subsequent packets.
+priv fn wmal_decode_eager_tail(
+    cfg: WmaLosslessConfig,
+    g: WmalGeom,
+    limits: media.core.Limits,
+    mut st: WmalState,
+    data: [u8],
+    start_bit: u64,
+    total_bits: u64,
+    timing: media.core.Timestamp,
+    side_data_in: [media.core.SideData],
+    mut planes: Vec<Vec<i32>>,
+    mut out: Vec<media.core.AudioFrame>,
+    mut out_bytes_used: u64,
+    mut frames_in_call: u64,
+) fails { media.core.Error } {
+    wmax_bb_clear(mut st.carry)
+    st.carry_open = false
+    let r = wmax_br_new(data.len(), total_bits)?
+    wmax_br_seek(mut r, start_bit)
+    for count in 0u64..WMAL_MAX_FRAMES_PER_PACKET {
+        let _ = count
+        if wmax_br_left(r) == 0u64 {
+            return
+        }
+        if frames_in_call >= limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let frame_start = r.pos
+        let saved_fs = wmal_fs_clone(st.fs)
+        let saved_out_len = out.len()
+        let saved_bytes = out_bytes_used
+        let res = try wmal_decode_one_frame(
+            cfg, g, limits, mut st.fs, mut r, data, mut planes,
+            timing, side_data_in, mut out, mut out_bytes_used, true,
+        )
+        match res {
+            .Ok(.Done { more, .. }) => {
+                st.frames_decoded += 1u64
+                frames_in_call += 1u64
+                if !more {
+                    return
+                }
+            }
+            .Ok(.NotStarted) => {
+                // Seek landing before any seekable tile; discard remainder of this packet.
+                return
+            }
+            .Ok(.NeedMore) => {
+                st.fs = move saved_fs
+                while out.len() > saved_out_len {
+                    let _ = out.pop() catch { NotFound => break }
+                }
+                out_bytes_used = saved_bytes
+                wmax_bb_append_from(mut st.carry, data, frame_start, total_bits - frame_start)?
+                st.carry_open = true
+                st.carry_timing = timing
+                return
+            }
+            .Err(e) => {
+                if (e is .Truncated) || r.overrun {
+                    st.fs = move saved_fs
+                    while out.len() > saved_out_len {
+                        let _ = out.pop() catch { NotFound => break }
+                    }
+                    out_bytes_used = saved_bytes
+                    wmax_bb_append_from(mut st.carry, data, frame_start, total_bits - frame_start)?
+                    st.carry_open = true
+                    st.carry_timing = timing
+                    return
+                }
+                fail e
+            }
+        }
+    }
+    fail .Malformed
+}
+
+priv fn wmal_decode_pkt_state(
+    cfg: WmaLosslessConfig,
+    g: WmalGeom,
+    limits: media.core.Limits,
+    mut st: WmalState,
+    data: [u8],
+    timing: media.core.Timestamp,
+    side_data_in: [media.core.SideData],
+    sd_bytes: u64,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    if data.is_empty() {
+        fail .Truncated
+    }
+    if data.len() > cfg.block_align.to_u64() {
+        fail .Malformed
+    }
+    let total_bits = wmax_mul_u64(data.len(), 8u64)?
+    let hdr_bits = 6u64 + g.frame_size_bits.to_u64()
+    if total_bits < hdr_bits {
+        fail .Truncated
+    }
+    let hdr = wmax_br_new(data.len(), total_bits)?
+    let seq = wmax_br_bits(mut hdr, data, 4u64).to_i32()
+    let _seek_hint = wmax_br_bit(mut hdr, data)
+    let spliced = wmax_br_bit(mut hdr, data) != 0u32
+    let raw_cont = wmax_br_bits(mut hdr, data, g.frame_size_bits.to_u64()).to_u64()
+    if spliced {
+        fail .Unsupported
+    }
+    if total_bits <= hdr_bits {
+        fail .Malformed
+    }
+    let payload = total_bits - hdr_bits
+    let cont = wmax_min_u64(raw_cont, payload)
+
+    let planes = wmal_alloc_planes(cfg.channels.to_u64(), g.frame_len)
+    let out: Vec<media.core.AudioFrame> = []
+    let out_bytes_used = sd_bytes
+    let frames_in_call: u64 = 0u64
+
+    if st.seq >= 0i32 && seq != ((st.seq + 1i32) & 15i32) {
+        wmax_bb_clear(mut st.carry)
+        st.carry_open = false
+        st.fs.started = false
+    }
+    st.seq = seq
+
+    if st.carry_open {
+        wmax_bb_append_from(mut st.carry, data, hdr_bits, cont)?
+    }
+    if cont >= payload {
+        return out
+    }
+    if st.carry_open {
+        let carry_data = std.mem.take(mut st.carry.data)
+        let carry_bits = st.carry.bits
+        let carry_timing = st.carry_timing
+        st.carry.bits = 0u64
+        st.carry_open = false
+        let saved_fs = wmal_fs_clone(st.fs)
+        let saved_out_len = out.len()
+        let saved_bytes = out_bytes_used
+        let saved_fic = frames_in_call
+        let res = try wmal_decode_complete_run(
+            cfg, g, limits, mut st, carry_data.view_of(), carry_bits,
+            carry_timing, side_data_in, mut planes, mut out, mut out_bytes_used, mut frames_in_call, false,
+        )
+        match res {
+            .Ok(()) => {}
+            .Err(e) => {
+                if cont == 0u64 && !(e is .LimitExceeded) {
+                    // Discontinuity: carry did not belong to this packet.
+                    st.fs = move saved_fs
+                    st.fs.started = false
+                    while out.len() > saved_out_len {
+                        let _ = out.pop() catch { NotFound => break }
+                    }
+                    out_bytes_used = saved_bytes
+                    frames_in_call = saved_fic
+                } else {
+                    fail e
+                }
+            }
+        }
+    }
+    wmal_decode_eager_tail(
+        cfg, g, limits, mut st, data, hdr_bits + cont, total_bits,
+        timing, side_data_in, mut planes, mut out, mut out_bytes_used, mut frames_in_call,
+    )?
+    out
+}
+
+/// Decodes one WMA Lossless packet into zero or more interleaved `.S16`/`.S24` `AudioFrame`s,
+/// advancing decoder state and preserving `timing` and `side_data`. On error, `dec` is unchanged.
+pub fn WmaLosslessDecoder.decode_frames(
+    mut dec: WmaLosslessDecoder,
+    packet: media.core.Packet,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    if dec.init_err is .Some(e) {
+        fail e
+    }
+    media.core.check_byte_limit(packet.data.len(), dec.limits.max_packet_bytes)?
+    let sd_bytes = wmax_side_data_bytes(packet.side_data.view_of(), dec.limits)?
+    if sd_bytes > dec.limits.max_output_bytes {
+        fail .LimitExceeded
+    }
+    let st = wmal_state_clone(dec.state)
+    let out = wmal_decode_pkt_state(
+        dec.config, dec.geom, dec.limits, mut st,
+        packet.data.view_of(), packet.timing, packet.side_data.view_of(), sd_bytes,
+    )?
+    dec.state = move st
+    out
+}
+
+/// Decodes one raw WMA Lossless packet byte slice into zero or more `AudioFrame`s.
+/// On error, `dec` is left unchanged.
+pub fn WmaLosslessDecoder.decode_bytes(
+    mut dec: WmaLosslessDecoder,
+    data: [u8],
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    if dec.init_err is .Some(e) {
+        fail e
+    }
+    media.core.check_byte_limit(data.len(), dec.limits.max_packet_bytes)?
+    let st = wmal_state_clone(dec.state)
+    let out = wmal_decode_pkt_state(
+        dec.config, dec.geom, dec.limits, mut st,
+        data, media.core.Timestamp {}, [], 0u64,
+    )?
+    dec.state = move st
+    out
+}
+
+/// Drains any pending partial/buffered frames at end of stream and clears the carry buffer.
+/// Trailing incomplete frames cut off by EOF are discarded cleanly (matching `ffmpeg`).
+pub fn WmaLosslessDecoder.flush(
+    mut dec: WmaLosslessDecoder,
+) -> Vec<media.core.AudioFrame> fails { media.core.Error } {
+    if dec.init_err is .Some(e) {
+        fail e
+    }
+    if !dec.state.carry_open {
+        return []
+    }
+    let st = wmal_state_clone(dec.state)
+    let carry_data = std.mem.take(mut st.carry.data)
+    let carry_bits = st.carry.bits
+    let carry_timing = st.carry_timing
+    st.carry.bits = 0u64
+    st.carry_open = false
+    let planes = wmal_alloc_planes(dec.config.channels.to_u64(), dec.geom.frame_len)
+    let out: Vec<media.core.AudioFrame> = []
+    let out_bytes_used: u64 = 0u64
+    let frames_in_call: u64 = 0u64
+    wmal_decode_complete_run(
+        dec.config, dec.geom, dec.limits, mut st, carry_data.view_of(), carry_bits,
+        carry_timing, [], mut planes, mut out, mut out_bytes_used, mut frames_in_call, true,
+    )?
+    dec.state = move st
+    out
+}
+
+/// Decodes one standalone WMA Lossless packet without mutating `dec` (preserving the original
+/// immutable-receiver API for existing callers) into a single concatenated `AudioFrame`, or fails
+/// `.Again` if no complete frame fits. For stateful multi-packet streaming, use `decode_frames` /
+/// `decode_bytes` followed by `flush`.
+pub fn WmaLosslessDecoder.decode_packet(
+    dec: WmaLosslessDecoder,
+    packet: media.core.Packet,
+) -> media.core.AudioFrame fails { media.core.Error } {
+    if dec.init_err is .Some(e) {
+        fail e
+    }
+    media.core.check_byte_limit(packet.data.len(), dec.limits.max_packet_bytes)?
+    let sd_bytes = wmax_side_data_bytes(packet.side_data.view_of(), dec.limits)?
+    if sd_bytes > dec.limits.max_output_bytes {
+        fail .LimitExceeded
+    }
+    let st = wmal_state_clone(dec.state)
+    let frames = wmal_decode_pkt_state(
+        dec.config, dec.geom, dec.limits, mut st,
+        packet.data.view_of(), packet.timing, packet.side_data.view_of(), sd_bytes,
+    )?
+    if frames.is_empty() {
+        fail .Again
+    }
+    if frames.len() == 1u64 {
+        return frames.pop() catch { NotFound => fail media.core.Error.Malformed }
+    }
+    let first_fmt = frames[0].format
+    let first_sr = frames[0].sample_rate
+    let first_layout = frames[0].layout
+    let first_timing = frames[0].timing
+    let total_samples: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    for i in 0u64..frames.len() {
+        total_samples = wmax_add_u64(total_samples, frames[i].sample_count.to_u64())?
+        total_bytes = wmax_add_u64(total_bytes, frames[i].planes[0].len())?
+    }
+    if total_samples > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    media.core.check_byte_limit(total_bytes, dec.limits.max_frame_bytes)?
+    let merged = std.bytes.Bytes.with_capacity(total_bytes)
+    for i in 0u64..frames.len() {
+        merged.push_bytes(frames[i].planes[0].view_of())
+    }
+    let sd = wmax_clone_side_data(packet.side_data.view_of(), dec.limits)?
+    media.core.AudioFrame {
+        sample_rate: first_sr
+        sample_count: total_samples.to_u32()
+        format: first_fmt
+        layout: first_layout
+        planes: [std.bytes.Bytes.into_vec(move merged)]
+        timing: wmax_clone_timing(first_timing, total_samples, first_sr)
+        side_data: move sd
+    }
+}
