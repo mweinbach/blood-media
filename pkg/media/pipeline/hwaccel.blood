@@ -1,0 +1,1999 @@
+/// Hardware acceleration hooks for `media.pipeline` (`caps: []`, zero `unsafe`).
+///
+/// Wraps `media.hwaccel.Accelerator` alongside the pure-Blood `AnyVideoDecoder` / `AnyVideoEncoder`
+/// baseline with deterministic surface cleanup, automatic `*_mp4toannexb` framing detection,
+/// `SideData` preservation, explicit `FallbackPolicy`, and zero-copy `.Hw(SurfaceFrame)` paths.
+namespace media.pipeline
+
+/// Pipeline-wide hardware acceleration configuration attached to `TranscodeConfig` / `StreamTranscodeConfig`.
+@derive(Eq, Show)
+pub struct HwPipelineConfig {
+    pub enabled: bool = false
+    pub decode_backend: media.hwaccel.Backend = .None
+    pub encode_backend: media.hwaccel.Backend = .None
+    pub filter_backend: media.hwaccel.Backend = .None
+    pub device_selector: str = ""
+    pub filter_device: str = ""
+    pub devices: Vec<media.hwaccel.DeviceSpec> = []
+    pub frame_policy: media.hwaccel.FramePolicy = .DownloadCpu
+    pub fallback: media.hwaccel.FallbackPolicy = .NextBackendThenCpu
+    pub target_os: media.hwaccel.TargetOs = .Unknown
+    pub extra_hw_frames: u32 = 0
+    pub allow_implicit_transfer: bool = true
+    /// Opt-in flag allowing `Accelerator.Emulated` devices during selection (always `false` in production).
+    pub allow_emulated: bool = false
+    pub resource_limits: media.hwaccel.ResourceLimits = media.hwaccel.ResourceLimits {}
+}
+
+/// Disabled hardware acceleration configuration (pure-Blood CPU baseline).
+pub fn HwPipelineConfig.disabled() -> HwPipelineConfig { HwPipelineConfig {} }
+
+/// Automatic hardware acceleration selection with zero-copy residency and fallback to CPU.
+pub fn HwPipelineConfig.auto() -> HwPipelineConfig {
+    HwPipelineConfig {
+        enabled: true
+        decode_backend: .Auto
+        encode_backend: .Auto
+        filter_backend: .Auto
+        frame_policy: .KeepHardware
+        fallback: .NextBackendThenCpu
+    }
+}
+
+/// Strict configuration targeting one explicit `backend` (no silent fallback to CPU).
+pub fn HwPipelineConfig.for_backend(backend: media.hwaccel.Backend) -> HwPipelineConfig {
+    HwPipelineConfig {
+        enabled: !(backend is .None)
+        decode_backend: backend
+        encode_backend: backend
+        filter_backend: backend
+        frame_policy: .KeepHardware
+        fallback: if backend is .Auto { .NextBackendThenCpu } else { .Strict }
+    }
+}
+
+/// True when any hardware hook is configured on `config`.
+pub fn hw_config_requested(config: HwPipelineConfig) -> bool {
+    config.enabled
+        || !(config.decode_backend is .None)
+        || !(config.encode_backend is .None)
+        || !(config.filter_backend is .None)
+        || !config.devices.is_empty()
+}
+
+/// True when `config` requests hardware decode, encode, filter, or initialized devices.
+pub fn transcode_requests_hw(config: TranscodeConfig) -> bool {
+    if hw_config_requested(config.hw) { return true }
+    for i in 0..config.inputs.len() {
+        if !(config.inputs[i].hw_decode_backend is .None) { return true }
+    }
+    for i in 0..config.output_streams.len() {
+        if !(config.output_streams[i].hw_encode_backend is .None) { return true }
+    }
+    false
+}
+
+/// True when `config` requests hardware acceleration.
+pub fn stream_transcode_requests_hw(config: StreamTranscodeConfig) -> bool {
+    hw_config_requested(config.hw) || !(config.spec.hw_encode_backend is .None)
+}
+
+/// Ensures non-`*_with_hw` transcode entrypoints do not silently ignore strict hardware requests.
+priv fn tc_check_hw_disabled_or_fallback(config: TranscodeConfig) fails { media.core.Error } {
+    if transcode_requests_hw(config) && !config.hw.fallback.allows_cpu() {
+        fail .Unsupported
+    }
+}
+
+/// Ensures non-`*_with_hw` streaming entrypoints do not silently ignore strict hardware requests.
+priv fn tc_check_stream_hw_disabled_or_fallback(config: StreamTranscodeConfig) fails { media.core.Error } {
+    if stream_transcode_requests_hw(config) && !config.hw.fallback.allows_cpu() {
+        fail .Unsupported
+    }
+}
+
+priv fn hw_clear_config(config: TranscodeConfig) -> TranscodeConfig {
+    let inputs: Vec<InputSpec> = Vec.with_capacity(config.inputs.len())
+    for i in 0..config.inputs.len() {
+        let inp = config.inputs[i]
+        inputs.push(InputSpec {
+            data: inp.data.clone()
+            format: inp.format
+            start_time_us: inp.start_time_us
+            duration_us: inp.duration_us
+        })
+    }
+    let streams: Vec<OutputStreamSpec> = Vec.with_capacity(config.output_streams.len())
+    for i in 0..config.output_streams.len() {
+        let st = config.output_streams[i].clone()
+        streams.push(OutputStreamSpec { hw_encode_backend: .None, ..st })
+    }
+    TranscodeConfig {
+        inputs: move inputs
+        output_format: config.output_format
+        output_streams: move streams
+        maps: config.maps.clone()
+        disable_video: config.disable_video
+        disable_audio: config.disable_audio
+        disable_subtitle: config.disable_subtitle
+        filter_complex: config.filter_complex.clone()
+        side_data_policy: config.side_data_policy
+        fast_start: config.fast_start
+        fragmented: config.fragmented
+        interleave: config.interleave
+        copy_chapters: config.copy_chapters
+        copy_attachments: config.copy_attachments
+        copy_tags: config.copy_tags
+        metadata: config.metadata.clone()
+        start_time_us: config.start_time_us
+        duration_us: config.duration_us
+        hw: HwPipelineConfig.disabled()
+        limits: config.limits.clone()
+    }
+}
+
+priv fn hw_clear_stream_config(config: StreamTranscodeConfig) -> StreamTranscodeConfig {
+    let st = config.spec.clone()
+    StreamTranscodeConfig {
+        input_format: config.input_format
+        output_format: config.output_format
+        spec: OutputStreamSpec { hw_encode_backend: .None, ..st }
+        side_data_policy: config.side_data_policy
+        fragmented: config.fragmented
+        copy_tags: config.copy_tags
+        metadata: config.metadata.clone()
+        start_time_us: config.start_time_us
+        duration_us: config.duration_us
+        hw: HwPipelineConfig.disabled()
+        limits: config.limits.clone()
+    }
+}
+
+/// Resolution outcome for one pipeline stage (decode, filter, or encode).
+@derive(Eq, Show)
+pub struct StageDecision {
+    pub requested: media.hwaccel.Backend = .None
+    pub active: media.hwaccel.Backend = .None
+    pub is_hardware: bool = false
+    pub device_name: str = ""
+    pub fallback_reason: str = ""
+}
+
+/// Hardware execution report returned alongside `TranscodeStats` from `*_with_hw` helpers.
+@derive(Eq, Show)
+pub struct HwExecutionReport {
+    pub decode: StageDecision = StageDecision {}
+    pub filter: StageDecision = StageDecision {}
+    pub encode: StageDecision = StageDecision {}
+    pub uploads: u64 = 0
+    pub downloads: u64 = 0
+    pub maps: u64 = 0
+    pub zero_copy_frames: u64 = 0
+    pub framing_bsf: str = ""
+}
+
+/// Parses an FFmpeg-style codec name that may carry a hardware backend suffix (e.g. `"hevc_nvenc"`,
+/// `"h264_videotoolbox"`, `"av1_vaapi"`, `"h264_v4l2_m2m"`). Plain codecs return `(codec, .None)`.
+pub fn parse_codec_id_with_hw(name: str) -> (media.core.CodecId, media.hwaccel.Backend) {
+    let (base, backend) = media.hwaccel.parse_codec_with_backend(name)
+    if backend is .None {
+        return (parse_codec_id(base), .None)
+    }
+    let cid = parse_codec_id(base)
+    if cid is .Unknown {
+        (parse_codec_id(name), .None)
+    } else {
+        (cid, backend)
+    }
+}
+
+/// Returns the bitstream filter required when `framing` is `.AnnexB` and `extradata` appears
+/// length-prefixed (AVCC/HVCC/VVCC) rather than start-code-delimited (`00 00 01` / `00 00 00 01`).
+pub fn hw_required_framing_bsf(
+    codec: media.core.CodecId,
+    extradata: [u8],
+    framing: media.hwaccel.PacketFraming,
+) -> Option<str> {
+    if !(framing is .AnnexB) || extradata.is_empty() {
+        return .None
+    }
+    let is_annexb = (extradata.len() >= 3 && extradata[0] == 0 && extradata[1] == 0 && extradata[2] == 1)
+        || (extradata.len() >= 4 && extradata[0] == 0 && extradata[1] == 0 && extradata[2] == 0 && extradata[3] == 1)
+    if is_annexb {
+        return .None
+    }
+    match codec {
+        .H264 => .Some("h264_mp4toannexb")
+        .Hevc => .Some("hevc_mp4toannexb")
+        .Vvc => .Some("vvc_mp4toannexb")
+        _ => .None
+    }
+}
+
+/// Converts a pure-Blood `media.video.EncodeConfig` + `VideoEncodeOptions` into `media.hwaccel.EncoderConfig`.
+pub fn encode_config_to_hw(
+    device: media.hwaccel.DeviceId,
+    codec: media.core.CodecId,
+    ecfg: media.video.EncodeConfig,
+    vopts: VideoEncodeOptions,
+    input_memory: media.hwaccel.MemoryKind,
+    limits: media.core.Limits,
+) -> media.hwaccel.EncoderConfig {
+    let rc: media.hwaccel.EncoderRateControl = match ecfg.rate_control {
+        .Lossless => .Lossless
+        .ConstantQuality { crf_q100 } => .ConstantQuality { q_x100: crf_q100 }
+        .ConstantQp { qp } => .ConstantQp { qp }
+        .AverageBitrate { kbps } => .AverageBitrate { bps: kbps.to_u64() * 1_000 }
+        .ConstrainedVbr { target_kbps, max_kbps } => .ConstrainedVbr {
+            target_bps: target_kbps.to_u64() * 1_000
+            max_bps: max_kbps.to_u64() * 1_000
+            vbv_buffer_bits: max_kbps.to_u64() * 1_000
+        }
+    }
+    media.hwaccel.EncoderConfig {
+        device
+        codec
+        width: ecfg.width
+        height: ecfg.height
+        sw_format: ecfg.format
+        color: ecfg.color
+        time_base: ecfg.time_base
+        frame_rate: ecfg.frame_rate
+        rate_control: rc
+        keyint_max: ecfg.keyint_max
+        preset: ecfg.preset
+        quality_hint: vopts.quality
+        annexb: vopts.annexb
+        input_memory
+        stream_index: vopts.stream_index
+        limits: limits.clone()
+    }
+}
+
+/// Converts a `media.core.StreamInfo` + `media.video.DecodeConfig` into `media.hwaccel.DecoderConfig`.
+pub fn decode_config_to_hw(
+    device: media.hwaccel.DeviceId,
+    stream: media.core.StreamInfo,
+    dcfg: media.video.DecodeConfig,
+    output_memory: media.hwaccel.MemoryKind,
+    extra_hw_frames: u32,
+) -> media.hwaccel.DecoderConfig {
+    let (w, h, fmt, color) = match stream.params {
+        .Video(vp) => (vp.width, vp.height, vp.format, vp.color)
+        _ => (0u32, 0u32, media.core.PixelFormat.Unknown, media.core.ColorDescriptor {})
+    }
+    media.hwaccel.DecoderConfig {
+        device
+        codec: stream.codec
+        width: w
+        height: h
+        sw_format: fmt
+        color
+        extradata: stream.extradata.clone()
+        extra_hw_frames
+        apply_film_grain: dcfg.apply_film_grain
+        output_memory
+        limits: dcfg.limits.clone()
+    }
+}
+
+/// Manages open/derived hardware devices and cached device pools for one pipeline run.
+/// Always call `rt.close()` (e.g. via `defer rt.close()`) before exiting the enclosing `provide`.
+pub struct HwRuntime {
+    pub config: HwPipelineConfig
+    pub report: HwExecutionReport = HwExecutionReport {}
+    priv aliases: Map<str, media.hwaccel.DeviceId>
+    priv by_key: Map<str, media.hwaccel.DeviceId>
+    priv infos: Map<u64, media.hwaccel.DeviceInfo>
+    priv owned_devices: Vec<media.hwaccel.DeviceId> = []
+    priv owned_pools: Vec<media.hwaccel.PoolId> = []
+}
+
+/// Creates an empty `HwRuntime` without opening devices yet.
+pub fn HwRuntime.empty(config: HwPipelineConfig) -> HwRuntime {
+    HwRuntime {
+        config: config.clone()
+        aliases: Map.new()
+        by_key: Map.new()
+        infos: Map.new()
+    }
+}
+
+/// Opens all explicitly configured `config.devices` (including `@source` derived devices).
+/// Rejects duplicate aliases, self-derivation, and missing derivation sources; closes any already
+/// opened devices before returning an error.
+pub fn HwRuntime.init(config: HwPipelineConfig) -> HwRuntime needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    if config.devices.len() > config.resource_limits.max_devices.to_u64() {
+        fail .LimitExceeded
+    }
+    let rt = HwRuntime.empty(config)
+    let seen_aliases: Set<str> = Set.new()
+    for i in 0..config.devices.len() {
+        let spec = config.devices[i]
+        if !spec.alias.is_empty() && !seen_aliases.insert(spec.alias.clone()) {
+            rt.close()
+            fail .InvalidArgument
+        }
+        if !spec.derive_from.is_empty() && spec.derive_from == spec.alias {
+            rt.close()
+            fail .InvalidArgument
+        }
+    }
+    let opened_r: Result<(), media.core.Error> = try {
+        for i in 0..config.devices.len() {
+            let spec = config.devices[i]
+            let dev_id = if !spec.derive_from.is_empty() {
+                let .Some(src_id) = rt.aliases.lookup(spec.derive_from) else {
+                    fail media.core.Error.NotFound
+                }
+                media.hwaccel.Accelerator.derive_device(src_id, spec.backend, spec.options)?
+            } else {
+                media.hwaccel.Accelerator.open_device(spec)?
+            }
+            rt.owned_devices.push(dev_id)
+            if !spec.alias.is_empty() {
+                rt.aliases.insert(spec.alias.clone(), dev_id)
+            }
+            let key = "${spec.backend.id()}:${spec.selector}"
+            rt.by_key.insert(move key, dev_id)
+            if (try media.hwaccel.Accelerator.query_caps(dev_id)) is .Ok(caps) {
+                rt.infos.insert(dev_id.raw, move caps.info)
+            }
+        }
+    }
+    if opened_r is .Err(e) {
+        rt.close()
+        fail e
+    }
+    move rt
+}
+
+/// Looks up a previously initialized device alias (from `-init_hw_device type=alias...`).
+pub fn HwRuntime.lookup_alias(rt: HwRuntime, alias: str) -> Option<media.hwaccel.DeviceId> {
+    if alias.is_empty() { return .None }
+    rt.aliases.lookup(alias)
+}
+
+/// Returns a human-readable device name if cached for `id`.
+pub fn HwRuntime.device_name(rt: HwRuntime, id: media.hwaccel.DeviceId) -> str {
+    match rt.infos.lookup(id.raw) {
+        .Some(info) => info.name.clone()
+        .None => media.hwaccel.handle_backend(id.raw).name()
+    }
+}
+
+/// Returns the cached `Backend` for `id`.
+pub fn HwRuntime.device_backend(rt: HwRuntime, id: media.hwaccel.DeviceId) -> media.hwaccel.Backend {
+    match rt.infos.lookup(id.raw) {
+        .Some(info) => info.backend
+        .None => media.hwaccel.handle_backend(id.raw)
+    }
+}
+
+/// Opens (or reuses a cached) device for `backend` and `selector`.
+pub fn HwRuntime.open_or_reuse(
+    mut rt: HwRuntime,
+    backend: media.hwaccel.Backend,
+    selector: str,
+) -> media.hwaccel.DeviceId needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    if !selector.is_empty() {
+        if rt.aliases.lookup(selector) is .Some(aliased) {
+            return aliased
+        }
+    }
+    let key = "${backend.id()}:${selector}"
+    if rt.by_key.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let id = media.hwaccel.Accelerator.open_device(media.hwaccel.DeviceSpec { backend, selector: selector.clone() })?
+    rt.owned_devices.push(id)
+    rt.by_key.insert(move key, id)
+    if (try media.hwaccel.Accelerator.query_caps(id)) is .Ok(caps) {
+        rt.infos.insert(id.raw, move caps.info)
+    }
+    id
+}
+
+priv struct HwCandidate {
+    pub device: media.hwaccel.DeviceId
+    pub backend: media.hwaccel.Backend
+    pub device_name: str
+    pub cap: Option<media.hwaccel.CodecCap> = .None
+}
+
+/// Resolves matching hardware devices for `req` in deterministic priority order, respecting
+/// explicit aliases, `fallback.allows_next_backend()`, and `config.allow_emulated`.
+priv fn hw_collect_candidates(
+    mut rt: HwRuntime,
+    req: media.hwaccel.SelectionRequest,
+    fallback: media.hwaccel.FallbackPolicy,
+) -> Vec<HwCandidate> needs { media.hwaccel.Accelerator } {
+    let out: Vec<HwCandidate> = []
+    if req.backend is .None {
+        return move out
+    }
+    if !req.selector.is_empty() {
+        if rt.aliases.lookup(req.selector) is .Some(aliased) {
+            let b = rt.device_backend(aliased)
+            let caps_r = try media.hwaccel.Accelerator.query_caps(aliased)
+            let matched_cap: Option<media.hwaccel.CodecCap> = if caps_r is .Ok(caps) {
+                let found: Option<media.hwaccel.CodecCap> = .None
+                for c in caps.codecs {
+                    if media.hwaccel.cap_matches_request(c, req) {
+                        found = .Some(c.clone())
+                        break
+                    }
+                }
+                move found
+            } else {
+                .None
+            }
+            if req.operation.is_none() || matched_cap.is_some() {
+                out.push(HwCandidate {
+                    device: aliased
+                    backend: b
+                    device_name: rt.device_name(aliased)
+                    cap: move matched_cap
+                })
+                if !fallback.allows_next_backend() {
+                    return move out
+                }
+            } else if !fallback.allows_next_backend() {
+                return move out
+            }
+        }
+    }
+    let devices = match (try media.hwaccel.Accelerator.enumerate_devices()) {
+        .Ok(ds) => move ds
+        .Err(_) => []
+    }
+    let eff_os = if !(req.target_os is .Unknown) {
+        req.target_os
+    } else if !(rt.config.target_os is .Unknown) {
+        rt.config.target_os
+    } else {
+        media.hwaccel.TargetOs.current_compile_time()
+    }
+    let order: Vec<media.hwaccel.Backend> = []
+    if req.backend is .Auto {
+        order = media.hwaccel.default_preference_order(eff_os)
+    } else {
+        order.push(req.backend)
+        if fallback.allows_next_backend() {
+            for b in media.hwaccel.default_preference_order(eff_os) {
+                if b != req.backend {
+                    order.push(b)
+                }
+            }
+        }
+    }
+    for want_b in order {
+        for i in 0..devices.len() {
+            let dev = devices[i]
+            if dev.backend != want_b { continue }
+            if dev.is_emulated && !rt.config.allow_emulated { continue }
+            let use_sel = if (req.backend is .Auto) || want_b == req.backend { req.selector } else { "" }
+            if !use_sel.is_empty() && !media.hwaccel.device_matches_selector(dev, use_sel) { continue }
+            let sel_key = if dev.device_path.is_empty() { "${dev.index}" } else { dev.device_path.clone() }
+            let did = match (try rt.open_or_reuse(dev.backend, sel_key)) {
+                .Ok(id) => id
+                .Err(_) => continue
+            }
+            let already = for k in 0..out.len() {
+                if out[k].device == did { break true }
+            } else { false }
+            if already { continue }
+            let matched_cap: Option<media.hwaccel.CodecCap> = if req.operation.is_some() {
+                let caps_r = try media.hwaccel.Accelerator.query_caps(did)
+                match move caps_r {
+                    .Ok(caps) => {
+                        let found: Option<media.hwaccel.CodecCap> = .None
+                        for c in caps.codecs {
+                            if media.hwaccel.cap_matches_request(c, req) {
+                                found = .Some(c.clone())
+                                break
+                            }
+                        }
+                        move found
+                    }
+                    .Err(_) => .None
+                }
+            } else {
+                .None
+            }
+            if req.operation.is_some() && matched_cap.is_none() { continue }
+            out.push(HwCandidate {
+                device: did
+                backend: dev.backend
+                device_name: dev.name.clone()
+                cap: move matched_cap
+            })
+        }
+    }
+    move out
+}
+
+/// Opens a device pool tracked by `rt` so `rt.close()` always destroys it.
+pub fn HwRuntime.create_pool(
+    mut rt: HwRuntime,
+    config: media.hwaccel.PoolConfig,
+) -> media.hwaccel.PoolId needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let pid = media.hwaccel.Accelerator.create_pool(config)?
+    rt.owned_pools.push(pid)
+    pid
+}
+
+/// Destroys all pools and closes all devices owned by `rt`.
+pub fn HwRuntime.close(mut rt: HwRuntime) needs { media.hwaccel.Accelerator } {
+    let np = rt.owned_pools.len()
+    for i in 0..np {
+        media.hwaccel.Accelerator.destroy_pool(rt.owned_pools[np - 1 - i])
+    }
+    rt.owned_pools.clear()
+    let nd = rt.owned_devices.len()
+    for i in 0..nd {
+        media.hwaccel.Accelerator.close_device(rt.owned_devices[nd - 1 - i])
+    }
+    rt.owned_devices.clear()
+    rt.aliases = Map.new()
+    rt.by_key = Map.new()
+    rt.infos = Map.new()
+}
+
+priv fn hw_err_reason(err: media.core.Error) -> str {
+    match err {
+        .Unsupported => "backend or codec unsupported"
+        .NotFound => "hardware device not found"
+        .InvalidArgument => "invalid hardware configuration"
+        .LimitExceeded => "hardware resource limit exceeded"
+        .Io => "hardware device I/O error"
+        _ => "hardware initialization failed"
+    }
+}
+
+priv fn hw_attach_packet_side_data(
+    move frame: media.hwaccel.VideoFrameData,
+    pkt_sd: [media.core.SideData],
+    limits: media.core.Limits,
+) -> media.hwaccel.VideoFrameData fails { media.core.Error } {
+    if pkt_sd.is_empty() { return move frame }
+    match move frame {
+        .Cpu(vf) => {
+            media.hwaccel.append_side_data_checked(mut vf.side_data, pkt_sd, limits)?
+            .Cpu(move vf)
+        }
+        .Hw(sf) => {
+            media.hwaccel.append_side_data_checked(mut sf.side_data, pkt_sd, limits)?
+            .Hw(move sf)
+        }
+    }
+}
+
+// --- VideoDecoderSession ---
+
+priv enum VdsInner {
+    Empty
+    Cpu(AnyVideoDecoder)
+    Hw {
+        id: media.hwaccel.DecoderId
+        device: media.hwaccel.DeviceId
+        backend: media.hwaccel.Backend
+        memory: media.hwaccel.MemoryKind
+        codec: media.core.CodecId
+    }
+}
+
+/// Hardware-or-CPU video decoder session with automatic framing BSF, `SideData` preservation,
+/// and deterministic `close()`.
+pub struct VideoDecoderSession {
+    priv inner: VdsInner = .Empty
+    priv bsf: Option<BsfChain> = .None
+    pub bsf_name: str = ""
+    pub active_backend: media.hwaccel.Backend = .None
+    pub is_hw: bool = false
+    pub device_name: str = ""
+    pub fallback_reason: str = ""
+    pub downloads: u64 = 0
+    priv limits: media.core.Limits = media.core.Limits {}
+    priv max_drain: u64 = 1_024
+}
+
+/// Opens a hardware decoder session when `want_backend` is active and supported, falling back to
+/// `AnyVideoDecoder` according to `fallback`.
+pub fn VideoDecoderSession.open(
+    mut rt: HwRuntime,
+    stream: media.core.StreamInfo,
+    want_backend: media.hwaccel.Backend,
+    selector: str,
+    extra_hw_frames: u32,
+    dcfg: media.video.DecodeConfig,
+    fallback: media.hwaccel.FallbackPolicy,
+) -> VideoDecoderSession needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let max_drain = rt.config.resource_limits.max_drain_items
+    let last_reason = ""
+    if !(want_backend is .None) {
+        let (w, h, fmt) = match stream.params {
+            .Video(vp) => (vp.width, vp.height, vp.format)
+            _ => (0u32, 0u32, media.core.PixelFormat.Unknown)
+        }
+        let req = media.hwaccel.SelectionRequest {
+            backend: want_backend
+            target_os: rt.config.target_os
+            selector: selector.clone()
+            operation: .Some(.Decode)
+            codec: stream.codec
+            width: w
+            height: h
+            sw_format: fmt
+            allow_emulated: rt.config.allow_emulated
+        }
+        let cands = hw_collect_candidates(mut rt, req, fallback)
+        if cands.is_empty() {
+            last_reason = "no matching ${want_backend.name()} hardware decode device"
+        }
+        for i in 0..cands.len() {
+            let cand = cands[i]
+            let framing: media.hwaccel.PacketFraming = match cand.cap {
+                .Some(cc) => cc.framing
+                .None => .Auto
+            }
+            let bsf_name = hw_required_framing_bsf(stream.codec, stream.extradata, framing) ?? ""
+            let bsf_opt: Option<BsfChain> = .None
+            let eff_stream = stream.clone()
+            if !bsf_name.is_empty() {
+                let specs_r = try parse_bsf_chain(bsf_name)
+                match move specs_r {
+                    .Ok(specs) => {
+                        match (try BsfChain.init(eff_stream, specs, dcfg.limits)) {
+                            .Ok(chain) => {
+                                if chain.output_extradata() is .Some(ed) {
+                                    eff_stream.extradata = move ed
+                                }
+                                bsf_opt = .Some(move chain)
+                            }
+                            .Err(e) => {
+                                last_reason = hw_err_reason(e)
+                                continue
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        last_reason = hw_err_reason(e)
+                        continue
+                    }
+                }
+            }
+            let hw_cfg = decode_config_to_hw(cand.device, eff_stream, dcfg, cand.backend.default_memory(), extra_hw_frames)
+            let hw_cfg2 = media.hwaccel.DecoderConfig { framing, ..hw_cfg }
+            match (try media.hwaccel.Accelerator.decoder_open(hw_cfg2)) {
+                .Ok(did) => {
+                    return VideoDecoderSession {
+                        inner: .Hw {
+                            id: did
+                            device: cand.device
+                            backend: cand.backend
+                            memory: cand.backend.default_memory()
+                            codec: stream.codec
+                        }
+                        bsf: move bsf_opt
+                        bsf_name
+                        active_backend: cand.backend
+                        is_hw: true
+                        device_name: cand.device_name.clone()
+                        limits: dcfg.limits.clone()
+                        max_drain
+                    }
+                }
+                .Err(e) => {
+                    last_reason = hw_err_reason(e)
+                    if !fallback.allows_next_backend() {
+                        break
+                    }
+                }
+            }
+        }
+        if !fallback.allows_cpu() {
+            fail .Unsupported
+        }
+    }
+    let cpu = AnyVideoDecoder.from_stream(stream, dcfg)?
+    VideoDecoderSession {
+        inner: .Cpu(move cpu)
+        active_backend: .None
+        is_hw: false
+        device_name: "cpu"
+        fallback_reason: if last_reason.is_empty() { "" } else { last_reason }
+        limits: dcfg.limits.clone()
+        max_drain
+    }
+}
+
+/// True when `s` is backed by a hardware decoder.
+pub fn VideoDecoderSession.is_hardware(s: VideoDecoderSession) -> bool { s.is_hw }
+
+/// Active backend (`.None` when running on CPU).
+pub fn VideoDecoderSession.backend(s: VideoDecoderSession) -> media.hwaccel.Backend { s.active_backend }
+
+/// Reason hardware decode fell back to CPU, or empty when no fallback occurred.
+pub fn VideoDecoderSession.fallback_reason(s: VideoDecoderSession) -> str { s.fallback_reason.clone() }
+
+/// Active device name (or `"cpu"`).
+pub fn VideoDecoderSession.device_name(s: VideoDecoderSession) -> str { s.device_name.clone() }
+
+/// Decodes `pkt` into `.Hw(SurfaceFrame)` or `.Cpu(VideoFrame)` entries, preserving packet `SideData`.
+pub fn VideoDecoderSession.decode_packet_surface(
+    mut s: VideoDecoderSession,
+    pkt: media.core.Packet,
+) -> Vec<media.hwaccel.VideoFrameData> needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let orig_sd = pkt.side_data.clone()
+    let pkts_to_feed: Vec<media.core.Packet> = match move std.mem.replace(mut s.bsf, .None) {
+        .Some(chain) => {
+            let r = try chain.filter_packet(pkt.clone())
+            s.bsf = .Some(move chain)
+            cd_unwrap(move r)?
+        }
+        .None => [pkt.clone()]
+    }
+    let state = std.mem.replace(mut s.inner, .Empty)
+    match move state {
+        .Cpu(dec) => {
+            let out: Vec<media.hwaccel.VideoFrameData> = []
+            let err_opt: Option<media.core.Error> = .None
+            for fp in move pkts_to_feed {
+                match (try dec.decode_packet(fp)) {
+                    .Ok(fs) => {
+                        for vf in move fs {
+                            match (try hw_attach_packet_side_data(.Cpu(move vf), orig_sd, s.limits)) {
+                                .Ok(attached) => out.push(move attached)
+                                .Err(e) => { err_opt = .Some(e); break }
+                            }
+                        }
+                    }
+                    .Err(e) => { err_opt = .Some(e); break }
+                }
+                if err_opt.is_some() { break }
+            }
+            s.inner = .Cpu(move dec)
+            if err_opt is .Some(e) { fail e }
+            move out
+        }
+        .Hw { id, device, backend, memory, codec } => {
+            let out: Vec<media.hwaccel.VideoFrameData> = []
+            let r: Result<(), media.core.Error> = try {
+                for fp in move pkts_to_feed {
+                    media.hwaccel.Accelerator.decoder_send_packet(id, fp)?
+                    let ready = media.hwaccel.drain_decoder(id, s.max_drain)?
+                    for rf in move ready {
+                        let attached = hw_attach_packet_side_data(move rf, orig_sd, s.limits)?
+                        out.push(move attached)
+                    }
+                }
+            }
+            s.inner = .Hw { id, device, backend, memory, codec }
+            if r is .Err(e) {
+                media.hwaccel.release_frame_list(out)
+                fail e
+            }
+            move out
+        }
+        .Empty => fail .InvalidArgument
+    }
+}
+
+/// Decodes `pkt` into CPU `VideoFrame`s, downloading and releasing any `.Hw` surfaces.
+pub fn VideoDecoderSession.decode_packet(
+    mut s: VideoDecoderSession,
+    pkt: media.core.Packet,
+) -> Vec<media.core.VideoFrame> needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let items = s.decode_packet_surface(pkt)?
+    defer media.hwaccel.release_frame_list(items)
+    let out: Vec<media.core.VideoFrame> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        match items[i] {
+            .Cpu(vf) => out.push(vf.clone())
+            .Hw(sf) => {
+                let vf = media.hwaccel.Accelerator.download_frame(sf.id, sf.sw_format, s.limits)?
+                s.downloads += 1
+                out.push(move vf)
+            }
+        }
+    }
+    move out
+}
+
+/// Flushes buffered frames from `s` as `.Hw` or `.Cpu` entries.
+pub fn VideoDecoderSession.flush_surfaces(
+    mut s: VideoDecoderSession,
+) -> Vec<media.hwaccel.VideoFrameData> needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let tail_pkts: Vec<media.core.Packet> = match move std.mem.replace(mut s.bsf, .None) {
+        .Some(chain) => {
+            let r = try chain.flush()
+            s.bsf = .Some(move chain)
+            cd_unwrap(move r)?
+        }
+        .None => []
+    }
+    let state = std.mem.replace(mut s.inner, .Empty)
+    match move state {
+        .Cpu(dec) => {
+            let out: Vec<media.hwaccel.VideoFrameData> = []
+            let r: Result<(), media.core.Error> = try {
+                for tp in move tail_pkts {
+                    for vf in move dec.decode_packet(tp)? { out.push(.Cpu(move vf)) }
+                }
+                for vf in move dec.flush()? { out.push(.Cpu(move vf)) }
+            }
+            s.inner = .Cpu(move dec)
+            if r is .Err(e) { fail e }
+            move out
+        }
+        .Hw { id, device, backend, memory, codec } => {
+            let out: Vec<media.hwaccel.VideoFrameData> = []
+            let r: Result<(), media.core.Error> = try {
+                for tp in move tail_pkts {
+                    media.hwaccel.Accelerator.decoder_send_packet(id, tp)?
+                }
+                media.hwaccel.Accelerator.decoder_flush(id)?
+                let drained = media.hwaccel.drain_decoder(id, s.max_drain)?
+                for df in move drained { out.push(move df) }
+            }
+            s.inner = .Hw { id, device, backend, memory, codec }
+            if r is .Err(e) {
+                media.hwaccel.release_frame_list(out)
+                fail e
+            }
+            move out
+        }
+        .Empty => []
+    }
+}
+
+/// Flushes buffered frames from `s` into CPU `VideoFrame`s.
+pub fn VideoDecoderSession.flush(
+    mut s: VideoDecoderSession,
+) -> Vec<media.core.VideoFrame> needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let items = s.flush_surfaces()?
+    defer media.hwaccel.release_frame_list(items)
+    let out: Vec<media.core.VideoFrame> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        match items[i] {
+            .Cpu(vf) => out.push(vf.clone())
+            .Hw(sf) => {
+                let vf = media.hwaccel.Accelerator.download_frame(sf.id, sf.sw_format, s.limits)?
+                s.downloads += 1
+                out.push(move vf)
+            }
+        }
+    }
+    move out
+}
+
+/// Closes any underlying hardware decoder session (safe to call repeatedly).
+pub fn VideoDecoderSession.close(mut s: VideoDecoderSession) needs { media.hwaccel.Accelerator } {
+    if move std.mem.replace(mut s.inner, .Empty) is .Hw { id, .. } {
+        media.hwaccel.Accelerator.decoder_close(id)
+    }
+}
+
+// --- VideoEncoderSession ---
+
+priv enum VesInner {
+    Empty
+    Cpu(AnyVideoEncoder)
+    Hw {
+        id: media.hwaccel.EncoderId
+        device: media.hwaccel.DeviceId
+        backend: media.hwaccel.Backend
+        memory: media.hwaccel.MemoryKind
+        codec: media.core.CodecId
+        upload_pool: Option<media.hwaccel.PoolId>
+        allow_implicit_transfer: bool
+    }
+}
+
+/// Hardware-or-CPU video encoder session supporting zero-copy `.Hw` submission, cross-backend
+/// `map_surface`, optional implicit upload/download, and deterministic `close()`.
+pub struct VideoEncoderSession {
+    priv inner: VesInner = .Empty
+    pub active_backend: media.hwaccel.Backend = .None
+    pub is_hw: bool = false
+    pub device_name: str = ""
+    pub fallback_reason: str = ""
+    pub uploads: u64 = 0
+    pub downloads: u64 = 0
+    pub maps: u64 = 0
+    pub zero_copy_frames: u64 = 0
+    priv limits: media.core.Limits = media.core.Limits {}
+    priv max_drain: u64 = 1_024
+}
+
+/// Opens a hardware encoder session when `want_backend` is active and supported, falling back to
+/// `AnyVideoEncoder` according to `fallback`.
+pub fn VideoEncoderSession.open(
+    mut rt: HwRuntime,
+    codec: media.core.CodecId,
+    want_backend: media.hwaccel.Backend,
+    selector: str,
+    ecfg: media.video.EncodeConfig,
+    vopts: VideoEncodeOptions,
+    allow_implicit_transfer: bool,
+    fallback: media.hwaccel.FallbackPolicy,
+    limits: media.core.Limits,
+) -> VideoEncoderSession needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let max_drain = rt.config.resource_limits.max_drain_items
+    let last_reason = ""
+    if !(want_backend is .None) {
+        let req = media.hwaccel.SelectionRequest {
+            backend: want_backend
+            target_os: rt.config.target_os
+            selector: selector.clone()
+            operation: .Some(.Encode)
+            codec
+            width: ecfg.width
+            height: ecfg.height
+            sw_format: ecfg.format
+            allow_emulated: rt.config.allow_emulated
+        }
+        let cands = hw_collect_candidates(mut rt, req, fallback)
+        if cands.is_empty() {
+            last_reason = "no matching ${want_backend.name()} hardware encode device"
+        }
+        for i in 0..cands.len() {
+            let cand = cands[i]
+            let hw_cfg = encode_config_to_hw(cand.device, codec, ecfg, vopts, cand.backend.default_memory(), limits)
+            match (try media.hwaccel.Accelerator.encoder_open(hw_cfg)) {
+                .Ok(eid) => {
+                    return VideoEncoderSession {
+                        inner: .Hw {
+                            id: eid
+                            device: cand.device
+                            backend: cand.backend
+                            memory: cand.backend.default_memory()
+                            codec
+                            upload_pool: .None
+                            allow_implicit_transfer
+                        }
+                        active_backend: cand.backend
+                        is_hw: true
+                        device_name: cand.device_name.clone()
+                        limits: limits.clone()
+                        max_drain
+                    }
+                }
+                .Err(e) => {
+                    last_reason = hw_err_reason(e)
+                    if !fallback.allows_next_backend() { break }
+                }
+            }
+        }
+        if !fallback.allows_cpu() {
+            fail .Unsupported
+        }
+    }
+    let cpu = AnyVideoEncoder.open(codec, ecfg, vopts, limits)?
+    VideoEncoderSession {
+        inner: .Cpu(move cpu)
+        active_backend: .None
+        is_hw: false
+        device_name: "cpu"
+        fallback_reason: last_reason
+        limits: limits.clone()
+        max_drain
+    }
+}
+
+/// True when `s` is backed by a hardware encoder.
+pub fn VideoEncoderSession.is_hardware(s: VideoEncoderSession) -> bool { s.is_hw }
+
+/// Active backend (`.None` when running on CPU).
+pub fn VideoEncoderSession.backend(s: VideoEncoderSession) -> media.hwaccel.Backend { s.active_backend }
+
+/// Reason hardware encode fell back to CPU, or empty when no fallback occurred.
+pub fn VideoEncoderSession.fallback_reason(s: VideoEncoderSession) -> str { s.fallback_reason.clone() }
+
+/// Active device name (or `"cpu"`).
+pub fn VideoEncoderSession.device_name(s: VideoEncoderSession) -> str { s.device_name.clone() }
+
+/// Submits a `.Hw(SurfaceFrame)` or `.Cpu(VideoFrame)` for encoding (caller retains ownership of any `SurfaceId`).
+pub fn VideoEncoderSession.encode_surface(
+    mut s: VideoEncoderSession,
+    frame: media.hwaccel.VideoFrameData,
+) -> Vec<media.core.Packet> needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let state = std.mem.replace(mut s.inner, .Empty)
+    match move state {
+        .Cpu(enc) => {
+            let r: Result<Vec<media.core.Packet>, media.core.Error> = try {
+                match frame {
+                    .Cpu(vf) => enc.encode_frame(vf)?
+                    .Hw(sf) => {
+                        let vf = media.hwaccel.Accelerator.download_frame(sf.id, sf.sw_format, s.limits)?
+                        s.downloads += 1
+                        enc.encode_frame(vf)?
+                    }
+                }
+            }
+            s.inner = .Cpu(move enc)
+            cd_unwrap(move r)?
+        }
+        .Hw { id, device, backend, memory, codec, upload_pool, allow_implicit_transfer } => {
+            let pool_opt = upload_pool
+            let r: Result<Vec<media.core.Packet>, media.core.Error> = try {
+                match frame {
+                    .Hw(sf) => {
+                        if sf.backend == backend {
+                            media.hwaccel.Accelerator.encoder_send_frame(id, .Hw(sf.clone()))?
+                            s.zero_copy_frames += 1
+                        } else {
+                            let map_r = try media.hwaccel.Accelerator.map_surface(sf.id, device, memory, .Read)
+                            match move map_r {
+                                .Ok(mapped) => {
+                                    let mapped_id = mapped.id
+                                    defer media.hwaccel.Accelerator.release_surface(mapped_id)
+                                    s.maps += 1
+                                    media.hwaccel.Accelerator.encoder_send_frame(id, .Hw(move mapped))?
+                                }
+                                .Err(_) => {
+                                    if !allow_implicit_transfer { fail media.core.Error.Unsupported }
+                                    let vf = media.hwaccel.Accelerator.download_frame(sf.id, sf.sw_format, s.limits)?
+                                    s.downloads += 1
+                                    let pid = match pool_opt {
+                                        .Some(p) => p
+                                        .None => {
+                                            let p = media.hwaccel.Accelerator.create_pool(media.hwaccel.PoolConfig {
+                                                device
+                                                width: vf.width
+                                                height: vf.height
+                                                sw_format: vf.format
+                                                memory
+                                            })?
+                                            pool_opt = .Some(p)
+                                            p
+                                        }
+                                    }
+                                    let up = media.hwaccel.Accelerator.upload_frame(pid, vf)?
+                                    let up_id = up.id
+                                    defer media.hwaccel.Accelerator.release_surface(up_id)
+                                    s.uploads += 1
+                                    media.hwaccel.Accelerator.encoder_send_frame(id, .Hw(move up))?
+                                }
+                            }
+                        }
+                    }
+                    .Cpu(vf) => {
+                        if !allow_implicit_transfer { fail media.core.Error.Unsupported }
+                        let pid = match pool_opt {
+                            .Some(p) => p
+                            .None => {
+                                let p = media.hwaccel.Accelerator.create_pool(media.hwaccel.PoolConfig {
+                                    device
+                                    width: vf.width
+                                    height: vf.height
+                                    sw_format: vf.format
+                                    memory
+                                })?
+                                pool_opt = .Some(p)
+                                p
+                            }
+                        }
+                        let up = media.hwaccel.Accelerator.upload_frame(pid, vf)?
+                        let up_id = up.id
+                        defer media.hwaccel.Accelerator.release_surface(up_id)
+                        s.uploads += 1
+                        media.hwaccel.Accelerator.encoder_send_frame(id, .Hw(move up))?
+                    }
+                }
+                media.hwaccel.drain_encoder(id, s.max_drain)?
+            }
+            s.inner = .Hw { id, device, backend, memory, codec, upload_pool: pool_opt, allow_implicit_transfer }
+            cd_unwrap(move r)?
+        }
+        .Empty => fail .InvalidArgument
+    }
+}
+
+/// Encodes a CPU `VideoFrame` (uploading implicitly when backed by hardware and permitted).
+pub fn VideoEncoderSession.encode_frame(
+    mut s: VideoEncoderSession,
+    frame: media.core.VideoFrame,
+) -> Vec<media.core.Packet> needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let state = std.mem.replace(mut s.inner, .Empty)
+    match move state {
+        .Cpu(enc) => {
+            let r = try enc.encode_frame(frame)
+            s.inner = .Cpu(move enc)
+            cd_unwrap(move r)?
+        }
+        .Hw { id, device, backend, memory, codec, upload_pool, allow_implicit_transfer } => {
+            let pool_opt = upload_pool
+            let r: Result<Vec<media.core.Packet>, media.core.Error> = try {
+                if !allow_implicit_transfer { fail media.core.Error.Unsupported }
+                let pid = match pool_opt {
+                    .Some(p) => p
+                    .None => {
+                        let p = media.hwaccel.Accelerator.create_pool(media.hwaccel.PoolConfig {
+                            device
+                            width: frame.width
+                            height: frame.height
+                            sw_format: frame.format
+                            memory
+                        })?
+                        pool_opt = .Some(p)
+                        p
+                    }
+                }
+                let up = media.hwaccel.Accelerator.upload_frame(pid, frame)?
+                let up_id = up.id
+                defer media.hwaccel.Accelerator.release_surface(up_id)
+                s.uploads += 1
+                media.hwaccel.Accelerator.encoder_send_frame(id, .Hw(move up))?
+                media.hwaccel.drain_encoder(id, s.max_drain)?
+            }
+            s.inner = .Hw { id, device, backend, memory, codec, upload_pool: pool_opt, allow_implicit_transfer }
+            cd_unwrap(move r)?
+        }
+        .Empty => fail .InvalidArgument
+    }
+}
+
+/// Returns codec extradata produced by the encoder, if any.
+pub fn VideoEncoderSession.extradata(s: VideoEncoderSession) -> Option<Vec<u8>> needs { media.hwaccel.Accelerator } {
+    match s.inner {
+        .Cpu(enc) => enc.extradata()
+        .Hw { id, .. } => media.hwaccel.Accelerator.encoder_extradata(id)
+        .Empty => .None
+    }
+}
+
+/// Returns the codec FourCC tag (when known by a CPU encoder; `0` for generic hardware encoders).
+pub fn VideoEncoderSession.codec_tag(s: VideoEncoderSession) -> u32 {
+    match s.inner {
+        .Cpu(enc) => enc.codec_tag()
+        .Hw { .. } | .Empty => 0u32
+    }
+}
+
+/// Flushes delayed encoded packets.
+pub fn VideoEncoderSession.flush_encoder(
+    mut s: VideoEncoderSession,
+) -> Vec<media.core.Packet> needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let state = std.mem.replace(mut s.inner, .Empty)
+    match move state {
+        .Cpu(enc) => {
+            let r = try enc.flush_encoder()
+            s.inner = .Cpu(move enc)
+            cd_unwrap(move r)?
+        }
+        .Hw { id, device, backend, memory, codec, upload_pool, allow_implicit_transfer } => {
+            let r: Result<Vec<media.core.Packet>, media.core.Error> = try {
+                media.hwaccel.Accelerator.encoder_flush(id)?
+                media.hwaccel.drain_encoder(id, s.max_drain)?
+            }
+            s.inner = .Hw { id, device, backend, memory, codec, upload_pool, allow_implicit_transfer }
+            cd_unwrap(move r)?
+        }
+        .Empty => []
+    }
+}
+
+/// Closes any underlying hardware encoder session and its temporary upload pool.
+pub fn VideoEncoderSession.close(mut s: VideoEncoderSession) needs { media.hwaccel.Accelerator } {
+    if move std.mem.replace(mut s.inner, .Empty) is .Hw { id, upload_pool, .. } {
+        media.hwaccel.Accelerator.encoder_close(id)
+        if upload_pool is .Some(pid) {
+            media.hwaccel.Accelerator.destroy_pool(pid)
+        }
+    }
+}
+
+// --- Hardware-aware transcode helpers ---
+
+priv fn hw_frame_dims(f: media.hwaccel.VideoFrameData) -> (u32, u32, media.core.PixelFormat, media.core.ColorDescriptor, media.core.Rational) {
+    match f {
+        .Cpu(vf) => (vf.width, vf.height, vf.format, vf.color, vf.sample_aspect_ratio)
+        .Hw(sf) => (sf.width, sf.height, sf.sw_format, sf.color, sf.sample_aspect_ratio)
+    }
+}
+
+priv fn hw_apply_frame_policy(
+    move frames: Vec<media.hwaccel.VideoFrameData>,
+    policy: media.hwaccel.FramePolicy,
+    mut rt: HwRuntime,
+    limits: media.core.Limits,
+) -> Vec<media.hwaccel.VideoFrameData> needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let out: Vec<media.hwaccel.VideoFrameData> = Vec.with_capacity(frames.len())
+    let r: Result<(), media.core.Error> = try {
+        for i in 0..frames.len() {
+            match frames[i] {
+                .Cpu(vf) => out.push(.Cpu(vf.clone()))
+                .Hw(sf) => match policy {
+                    .DownloadCpu => {
+                        let vf = media.hwaccel.Accelerator.download_frame(sf.id, sf.sw_format, limits)?
+                        rt.report.downloads += 1
+                        out.push(.Cpu(move vf))
+                    }
+                    .KeepHardware => {
+                        let rid = media.hwaccel.Accelerator.retain_surface(sf.id)?
+                        let kept = media.hwaccel.SurfaceFrame { id: rid, ..sf.clone() }
+                        out.push(.Hw(move kept))
+                    }
+                    .PreferBackend(tb) => {
+                        if sf.backend == tb {
+                            let rid = media.hwaccel.Accelerator.retain_surface(sf.id)?
+                            out.push(.Hw(media.hwaccel.SurfaceFrame { id: rid, ..sf.clone() }))
+                        } else {
+                            let tdev = rt.open_or_reuse(tb, "")?
+                            let mapped = media.hwaccel.Accelerator.map_surface(sf.id, tdev, tb.default_memory(), .Read)?
+                            rt.report.maps += 1
+                            out.push(.Hw(move mapped))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    media.hwaccel.release_frame_list(frames)
+    if r is .Err(e) {
+        media.hwaccel.release_frame_list(out)
+        fail e
+    }
+    move out
+}
+
+priv fn hw_run_filter_chain<H: media.filter.Handler>(
+    spec_str: str,
+    move frames: Vec<media.hwaccel.VideoFrameData>,
+    mut rt: HwRuntime,
+    mut handler: H,
+    limits: media.core.Limits,
+) -> Vec<media.hwaccel.VideoFrameData> needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let trimmed = spec_str.trim()
+    if trimmed.is_empty() {
+        return move frames
+    }
+    let parsed = media.filter.parse_filter_graph(trimmed, limits)?
+    let resolved = parsed.resolve(limits)?
+    let graph = move resolved.graph
+    let order = graph.topological_order()?
+    let cur = move frames
+    let want_fb = if !(rt.config.filter_backend is .None) { rt.config.filter_backend } else { rt.config.decode_backend }
+    let r: Result<(), media.core.Error> = try {
+        for ni in order {
+            let node = graph.nodes[ni.to_u64()]
+            let fname = std.text.ascii_lower_str(node.filter_name.trim())
+            if fname == "hwdownload" {
+                let next: Vec<media.hwaccel.VideoFrameData> = Vec.with_capacity(cur.len())
+                for k in 0..cur.len() {
+                    match cur[k] {
+                        .Cpu(vf) => next.push(.Cpu(vf.clone()))
+                        .Hw(sf) => {
+                            let vf = media.hwaccel.Accelerator.download_frame(sf.id, sf.sw_format, limits)?
+                            rt.report.downloads += 1
+                            next.push(.Cpu(move vf))
+                        }
+                    }
+                }
+                media.hwaccel.release_frame_list(cur)
+                cur = move next
+                continue
+            }
+            if fname == "hwupload" {
+                let cands = hw_collect_candidates(mut rt, media.hwaccel.SelectionRequest {
+                    backend: if want_fb is .None { .Auto } else { want_fb }
+                    selector: rt.config.filter_device.clone()
+                    allow_emulated: rt.config.allow_emulated
+                }, rt.config.fallback)
+                if cands.is_empty() { fail media.core.Error.Unsupported }
+                let dev = cands[0].device
+                let mem = cands[0].backend.default_memory()
+                let next: Vec<media.hwaccel.VideoFrameData> = Vec.with_capacity(cur.len())
+                for k in 0..cur.len() {
+                    match cur[k] {
+                        .Hw(sf) => {
+                            let rid = media.hwaccel.Accelerator.retain_surface(sf.id)?
+                            next.push(.Hw(media.hwaccel.SurfaceFrame { id: rid, ..sf.clone() }))
+                        }
+                        .Cpu(vf) => {
+                            let pid = rt.create_pool(media.hwaccel.PoolConfig {
+                                device: dev
+                                width: vf.width
+                                height: vf.height
+                                sw_format: vf.format
+                                memory: mem
+                            })?
+                            let up = media.hwaccel.Accelerator.upload_frame(pid, vf)?
+                            rt.report.uploads += 1
+                            next.push(.Hw(move up))
+                        }
+                    }
+                }
+                media.hwaccel.release_frame_list(cur)
+                cur = move next
+                continue
+            }
+            if fname == "hwmap" {
+                let target_b: media.hwaccel.Backend = if !node.args.is_empty() {
+                    match (try media.hwaccel.Backend.parse(node.args)) {
+                        .Ok(b) => b
+                        .Err(_) => if want_fb is .None { .Auto } else { want_fb }
+                    }
+                } else if want_fb is .None {
+                    .Auto
+                } else {
+                    want_fb
+                }
+                let tdev_opt: Option<media.hwaccel.DeviceId> = if !rt.config.filter_device.is_empty() {
+                    rt.lookup_alias(rt.config.filter_device)
+                } else if target_b.is_concrete() {
+                    match (try rt.open_or_reuse(target_b, "")) { .Ok(d) => .Some(d), .Err(_) => .None }
+                } else {
+                    .None
+                }
+                let .Some(tdev) = tdev_opt else { fail media.core.Error.Unsupported }
+                let tb = rt.device_backend(tdev)
+                let next: Vec<media.hwaccel.VideoFrameData> = Vec.with_capacity(cur.len())
+                for k in 0..cur.len() {
+                    match cur[k] {
+                        .Hw(sf) => {
+                            let mapped = media.hwaccel.Accelerator.map_surface(sf.id, tdev, tb.default_memory(), .Read)?
+                            rt.report.maps += 1
+                            next.push(.Hw(move mapped))
+                        }
+                        .Cpu(vf) => next.push(.Cpu(vf.clone()))
+                    }
+                }
+                media.hwaccel.release_frame_list(cur)
+                cur = move next
+                continue
+            }
+            // Try opening a hardware filter node on the active/requested device.
+            let any_hw = false
+            let src_dev = media.hwaccel.DeviceId {}
+            let src_backend = media.hwaccel.Backend.None
+            for k in 0..cur.len() {
+                if cur[k] is .Hw(sf) {
+                    any_hw = true
+                    src_dev = sf.device
+                    src_backend = sf.backend
+                    break
+                }
+            }
+            let try_dev: Option<media.hwaccel.DeviceId> = if !rt.config.filter_device.is_empty() {
+                rt.lookup_alias(rt.config.filter_device)
+            } else if src_dev.is_valid() {
+                .Some(src_dev)
+            } else {
+                .None
+            }
+            let did_hw = false
+            if try_dev is .Some(fdev) && (!(want_fb is .None) || any_hw) {
+                let fargs: Vec<media.hwaccel.OptionEntry> = []
+                if !node.args.trim().is_empty() {
+                    let arg_copy = node.args.trim().clone()
+                    for seg in arg_copy.split(":") {
+                        let part = seg.trim().clone()
+                        if part.is_empty() { continue }
+                        match (try std.text.split_once(part, "=")) {
+                            .Ok(eq) => fargs.push(media.hwaccel.OptionEntry { key: eq.before.trim().clone(), value: eq.after.trim().clone() })
+                            .Err(_) => fargs.push(media.hwaccel.OptionEntry { key: part.clone(), value: "" })
+                        }
+                    }
+                }
+                let fcfg = media.hwaccel.FilterConfig {
+                    device: fdev
+                    name: node.filter_name.clone()
+                    args: move fargs
+                    out_memory: if src_backend.is_concrete() { src_backend.default_memory() } else { .Opaque }
+                }
+                if (try media.hwaccel.Accelerator.filter_open(fcfg)) is .Ok(fid) {
+                    defer media.hwaccel.Accelerator.filter_close(fid)
+                    let next: Vec<media.hwaccel.VideoFrameData> = []
+                    let fr_r: Result<(), media.core.Error> = try {
+                        for k in 0..cur.len() {
+                            media.hwaccel.Accelerator.filter_send_frame(fid, 0, cur[k])?
+                            let drained = media.hwaccel.drain_filter(fid, 0, rt.config.resource_limits.max_drain_items)?
+                            for df in move drained { next.push(move df) }
+                        }
+                        media.hwaccel.Accelerator.filter_flush(fid)?
+                        let tail = media.hwaccel.drain_filter(fid, 0, rt.config.resource_limits.max_drain_items)?
+                        for df in move tail { next.push(move df) }
+                    }
+                    if fr_r is .Err(e) {
+                        media.hwaccel.release_frame_list(next)
+                        fail e
+                    }
+                    media.hwaccel.release_frame_list(cur)
+                    cur = move next
+                    let fb_active = rt.device_backend(fdev)
+                    rt.report.filter = StageDecision {
+                        requested: want_fb
+                        active: fb_active
+                        is_hardware: true
+                        device_name: rt.device_name(fdev)
+                    }
+                    did_hw = true
+                }
+            }
+            if !did_hw {
+                if any_hw && !rt.config.allow_implicit_transfer {
+                    fail media.core.Error.Unsupported
+                }
+                let cpu_in: Vec<media.core.Frame> = Vec.with_capacity(cur.len())
+                for k in 0..cur.len() {
+                    match cur[k] {
+                        .Cpu(vf) => cpu_in.push(.Video(vf.clone()))
+                        .Hw(sf) => {
+                            let vf = media.hwaccel.Accelerator.download_frame(sf.id, sf.sw_format, limits)?
+                            rt.report.downloads += 1
+                            cpu_in.push(.Video(move vf))
+                        }
+                    }
+                }
+                media.hwaccel.release_frame_list(cur)
+                cur = []
+                let full_spec: str = if node.args.is_empty() { node.filter_name.clone() } else { "${node.filter_name}=${node.args}" }
+                let cpu_out = tc_run_single_filter(full_spec, .Video, move cpu_in, mut handler, limits)?
+                let next: Vec<media.hwaccel.VideoFrameData> = Vec.with_capacity(cpu_out.len())
+                for cf in move cpu_out {
+                    if cf is .Video(vf) { next.push(.Cpu(move vf)) }
+                }
+                cur = move next
+                rt.report.filter = StageDecision { requested: want_fb, active: .None, is_hardware: false, device_name: "cpu" }
+            }
+        }
+    }
+    if r is .Err(e) {
+        media.hwaccel.release_frame_list(cur)
+        fail e
+    }
+    move cur
+}
+
+priv fn hw_make_rate_control(spec: OutputStreamSpec, dst_codec: media.core.CodecId) -> media.video.RateControl {
+    match spec.qp {
+        .Some(q) => .ConstantQp { qp: q }
+        .None => match spec.crf {
+            .Some(c) => .ConstantQuality { crf_q100: c }
+            .None => match spec.bitrate {
+                .Some(br) => .AverageBitrate { kbps: (br / 1_000).to_u32() }
+                .None => if dst_codec is .Ffv1 | .RawVideo | .UtVideo | .HuffYuv | .MagicYuv | .Lagarith {
+                    .Lossless
+                } else {
+                    .ConstantQuality { crf_q100: 2300 }
+                }
+            }
+        }
+    }
+}
+
+priv fn hw_run_single_video_transcode<H: media.filter.Handler>(
+    config: TranscodeConfig,
+    mut rt: HwRuntime,
+    mut handler: H,
+) -> (Vec<u8>, TranscodeStats, HwExecutionReport) needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let limits = config.limits.clone()
+    let opened_in = tc_open_input(config.inputs[0], limits)?
+    let info0 = tc_open_input_info(opened_in)
+    let in_fmt = tc_open_input_format(opened_in)
+    let opened_vec: Vec<TcOpenInput> = [move opened_in]
+    let infos = [info0.clone()]
+    let spec: OutputStreamSpec = if !config.output_streams.is_empty() {
+        config.output_streams[0].clone()
+    } else {
+        let mask = StreamSelectionMask {
+            disable_video: config.disable_video
+            disable_audio: config.disable_audio
+            disable_subtitle: config.disable_subtitle
+        }
+        let pairs = resolve_default_streams(infos, mask)
+        if pairs.is_empty() { fail .NotFound }
+        OutputStreamSpec { input_index: pairs[0].0, stream_index: pairs[0].1, codec: .None }
+    }
+    let si = spec.stream_index.to_u64()
+    if si >= info0.streams.len() { fail .NotFound }
+    let src_stream = info0.streams[si].clone()
+    let out_fmt = config.output_format
+    if !can_mux(out_fmt) { fail .Unsupported }
+    let caps = container_capabilities(out_fmt)
+    let dst_codec = match spec.codec {
+        .Some(c) => c
+        .None => tc_default_codec_for_stream(src_stream.kind, out_fmt)?
+    }
+    let stats = TranscodeStats {}
+    let read_bytes: u64 = 0
+    let all_pkts = tc_read_input_packets(
+        mut opened_vec, 0, info0, config.inputs[0].start_time_us, config.inputs[0].duration_us,
+        mut stats, mut read_bytes, limits,
+    )?
+    let dec_backend = if !(config.inputs[0].hw_decode_backend is .None) {
+        config.inputs[0].hw_decode_backend
+    } else {
+        config.hw.decode_backend
+    }
+    let dec_sel = if !config.inputs[0].hw_decode_device.is_empty() {
+        config.inputs[0].hw_decode_device.clone()
+    } else {
+        config.hw.device_selector.clone()
+    }
+    let extra = if config.inputs[0].extra_hw_frames > 0 { config.inputs[0].extra_hw_frames } else { config.hw.extra_hw_frames }
+    let frame_policy = if !(config.inputs[0].hw_decode_backend is .None) && (config.hw.frame_policy is .DownloadCpu) {
+        config.inputs[0].hw_output_format
+    } else if !(config.hw.frame_policy is .DownloadCpu) {
+        config.hw.frame_policy
+    } else {
+        config.inputs[0].hw_output_format
+    }
+    let dec = VideoDecoderSession.open(
+        mut rt, src_stream, dec_backend, dec_sel, extra,
+        media.video.DecodeConfig { limits: limits.clone() }, config.hw.fallback,
+    )?
+    defer dec.close()
+    rt.report.decode = StageDecision {
+        requested: dec_backend
+        active: dec.backend()
+        is_hardware: dec.is_hardware()
+        device_name: dec.device_name()
+        fallback_reason: dec.fallback_reason()
+    }
+    rt.report.framing_bsf = dec.bsf_name.clone()
+
+    let decoded: Vec<media.hwaccel.VideoFrameData> = []
+    let dec_r: Result<(), media.core.Error> = try {
+        for i in 0..all_pkts.len() {
+            if all_pkts[i].stream_index != spec.stream_index { continue }
+            let fs = dec.decode_packet_surface(all_pkts[i])?
+            stats.frames_decoded += fs.len()
+            for f in move fs { decoded.push(move f) }
+        }
+        let tail = dec.flush_surfaces()?
+        stats.frames_decoded += tail.len()
+        for f in move tail { decoded.push(move f) }
+    }
+    if dec_r is .Err(e) {
+        media.hwaccel.release_frame_list(decoded)
+        fail e
+    }
+    let staged = hw_apply_frame_policy(move decoded, frame_policy, mut rt, limits)?
+    let filtered = match spec.filter_spec {
+        .Some(fs) if !fs.trim().is_empty() => hw_run_filter_chain(fs, move staged, mut rt, mut handler, limits)?
+        _ => move staged
+    }
+    defer media.hwaccel.release_frame_list(filtered)
+
+    let src_vp = match src_stream.params { .Video(vp) => vp, _ => media.core.VideoParams {} }
+    let fps = if spec.fps.is_positive() { spec.fps } else if src_vp.frame_rate.is_positive() { src_vp.frame_rate } else { TC_DEFAULT_FPS }
+    let frame_tb = fps.invert()?
+    let enc_backend = if !(spec.hw_encode_backend is .None) { spec.hw_encode_backend } else { config.hw.encode_backend }
+    let enc_opt: Option<VideoEncoderSession> = .None
+    let final_w = src_vp.width
+    let final_h = src_vp.height
+    let final_fmt = src_vp.format
+    let final_color = src_vp.color
+    let final_sar = src_vp.sample_aspect_ratio
+    let raw_pkts: Vec<media.core.Packet> = []
+    let raw_bytes: u64 = 0
+
+    let enc_r: Result<(), media.core.Error> = try {
+        for i in 0..filtered.len() {
+            if spec.max_frames is .Some(mf) && i >= mf { break }
+            let item = filtered[i]
+            if enc_opt.is_none() {
+                let (fw, fh, ff, fc, fsar) = hw_frame_dims(item)
+                final_w = fw
+                final_h = fh
+                final_fmt = ff
+                final_color = fc
+                final_sar = fsar
+                let keyint_max: u32 = match spec.gop_size {
+                    .Some(0u32) => fail media.core.Error.InvalidArgument
+                    .Some(g) => g
+                    .None => 250u32
+                }
+                let ecfg = media.video.EncodeConfig {
+                    width: final_w
+                    height: final_h
+                    format: final_fmt
+                    color: final_color
+                    time_base: frame_tb
+                    frame_rate: fps
+                    rate_control: hw_make_rate_control(spec, dst_codec)
+                    keyint_max
+                }
+                let vopts = VideoEncodeOptions {
+                    quality: spec.quality
+                    compression_level: spec.compression_level
+                    stream_index: 0u32
+                    annexb: out_fmt is .AnnexB | .MpegTs | .M2ts | .MpegPs
+                }
+                let enc = VideoEncoderSession.open(
+                    mut rt, dst_codec, enc_backend, config.hw.device_selector,
+                    ecfg, vopts, config.hw.allow_implicit_transfer, config.hw.fallback, limits,
+                )?
+                rt.report.encode = StageDecision {
+                    requested: enc_backend
+                    active: enc.backend()
+                    is_hardware: enc.is_hardware()
+                    device_name: enc.device_name()
+                    fallback_reason: enc.fallback_reason()
+                }
+                enc_opt = .Some(move enc)
+            }
+            let .Some(enc) = move std.mem.replace(mut enc_opt, .None) else { fail media.core.Error.InvalidArgument }
+            let r_enc = try enc.encode_surface(item)
+            let ok_pkts = match move r_enc {
+                .Ok(ps) => { enc_opt = .Some(move enc); move ps }
+                .Err(e) => { enc.close(); fail e }
+            }
+            stats.frames_encoded += 1
+            for ep in move ok_pkts { tc_push_raw_packet(mut raw_pkts, mut raw_bytes, move ep, limits)? }
+        }
+    }
+    if enc_r is .Err(e) {
+        if move enc_opt is .Some(enc) { enc.close() }
+        fail e
+    }
+    let (extradata, raw_tag): (Vec<u8>, u32) = match move enc_opt {
+        .Some(enc) => {
+            let fl = try enc.flush_encoder()
+            let ed = enc.extradata() ?? []
+            let tag = enc.codec_tag()
+            rt.report.uploads += enc.uploads
+            rt.report.downloads += enc.downloads + dec.downloads
+            rt.report.maps += enc.maps
+            rt.report.zero_copy_frames += enc.zero_copy_frames
+            enc.close()
+            for ep in move cd_unwrap(move fl)? { tc_push_raw_packet(mut raw_pkts, mut raw_bytes, move ep, limits)? }
+            (move ed, tag)
+        }
+        .None => ([], 0u32)
+    }
+    let out_stream = media.core.StreamInfo {
+        index: 0u32
+        id: src_stream.id
+        kind: .Video
+        codec: dst_codec
+        codec_tag: if raw_tag != 0 && (out_fmt is .Avi) { cd_swap_u32(raw_tag) } else { raw_tag }
+        bit_rate: spec.bitrate
+        language: src_stream.language.clone()
+        is_default: src_stream.is_default
+        is_forced: src_stream.is_forced
+        extradata: format_extradata_for_container(dst_codec, extradata, out_fmt)
+        params: .Video(media.core.VideoParams {
+            width: final_w
+            height: final_h
+            format: final_fmt
+            color: final_color
+            sample_aspect_ratio: final_sar
+            frame_rate: fps
+        })
+        tags: if config.copy_tags && caps.supports_tags { src_stream.tags.clone() } else { [] }
+        side_data: src_stream.side_data.clone()
+    }
+    let sd_res = filter_side_data_for_target(out_stream.side_data, caps, config.side_data_policy)?
+    out_stream.side_data = move sd_res.0
+    stats.side_data_preserved += sd_res.1
+    tc_add_dropped(mut stats, sd_res.2)
+    let dst_tb = tc_choose_time_base(.Unknown, out_fmt, out_stream)
+    out_stream.time_base = dst_tb
+    let chain = BsfChain.init(out_stream, spec.bsfs, limits)?
+    if chain.output_extradata() is .Some(ed) { out_stream.extradata = move ed }
+    let out_pkts: Vec<media.core.Packet> = []
+    let dummy_bytes: u64 = 0
+    for rp in move raw_pkts {
+        for fp in move chain.filter_packet(move rp)? {
+            tc_append_mux_packet(mut out_pkts, move fp, 0u32, frame_tb, dst_tb, caps, config.side_data_policy, 0, .None, mut stats, mut dummy_bytes, limits)?
+        }
+    }
+    for fp in move chain.flush()? {
+        tc_append_mux_packet(mut out_pkts, move fp, 0u32, frame_tb, dst_tb, caps, config.side_data_policy, 0, .None, mut stats, mut dummy_bytes, limits)?
+    }
+    let step = tc_default_step_ticks(out_stream, dst_tb)
+    synthesize_monotonic_dts(mut out_pkts, step)
+    let _ = in_fmt
+    let (bytes, final_stats) = tc_mux_transcode_outputs(
+        infos, config, caps, out_fmt, [move out_stream], [move out_pkts], [dst_tb], dst_tb.is_positive(), mut stats, limits,
+    )?
+    (move bytes, final_stats, rt.report.clone())
+}
+
+/// Hardware-aware variant of `transcode_with_handler`, returning `(bytes, stats, HwExecutionReport)`.
+pub fn transcode_with_handler_and_hw<H: media.filter.Handler>(
+    config: TranscodeConfig,
+    mut handler: H,
+) -> (Vec<u8>, TranscodeStats, HwExecutionReport) needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    if !transcode_requests_hw(config) {
+        let (bytes, stats) = transcode_with_handler(config, mut handler)?
+        return (move bytes, stats, HwExecutionReport {})
+    }
+    let rt_r = try HwRuntime.init(config.hw)
+    let rt = match move rt_r {
+        .Ok(r) => move r
+        .Err(e) => {
+            if !config.hw.fallback.allows_cpu() { fail e }
+            let clean = hw_clear_config(config)
+            let (bytes, stats) = transcode_with_handler(clean, mut handler)?
+            return (move bytes, stats, HwExecutionReport {
+                decode: StageDecision { requested: config.hw.decode_backend, active: .None, fallback_reason: hw_err_reason(e) }
+            })
+        }
+    }
+    defer rt.close()
+    let single_video = config.inputs.len() == 1
+        && config.output_streams.len() <= 1
+        && config.maps.is_empty()
+        && config.filter_complex.is_none()
+        && !is_image_container(config.output_format)
+        && !(config.output_format is .Unknown)
+    if single_video {
+        return hw_run_single_video_transcode(config, mut rt, mut handler)?
+    }
+    if !config.hw.fallback.allows_cpu() {
+        fail .Unsupported
+    }
+    let clean = hw_clear_config(config)
+    let (bytes, stats) = transcode_with_handler(clean, mut handler)?
+    (move bytes, stats, HwExecutionReport {
+        decode: StageDecision { requested: config.hw.decode_backend, active: .None, fallback_reason: "multi-stream graph used CPU fallback" }
+    })
+}
+
+/// Hardware-aware variant of `transcode` using `media.filter.StandardHandler`.
+pub fn transcode_with_hw(
+    config: TranscodeConfig,
+) -> (Vec<u8>, TranscodeStats, HwExecutionReport) needs { media.hwaccel.Accelerator } fails { media.core.Error } {
+    let handler = media.filter.StandardHandler.new()
+    transcode_with_handler_and_hw(config, mut handler)?
+}
+
+/// Hardware-aware variant of `transcode_par` (delegates to `transcode_par` when HW is not active or falls back to CPU).
+pub fn transcode_par_with_hw(
+    config: TranscodeConfig,
+) -> (Vec<u8>, TranscodeStats, HwExecutionReport) needs { std.tasks.Tasks, media.hwaccel.Accelerator } fails { media.core.Error } {
+    if !transcode_requests_hw(config) {
+        let (bytes, stats) = transcode_par(config)?
+        return (move bytes, stats, HwExecutionReport {})
+    }
+    let devs = try media.hwaccel.Accelerator.enumerate_devices()
+    let has_live = match move devs {
+        .Ok(ds) => {
+            for d in ds {
+                if !d.is_emulated || config.hw.allow_emulated { break true }
+            } else { false }
+        }
+        .Err(_) => false
+    }
+    if !has_live {
+        if !config.hw.fallback.allows_cpu() { fail .Unsupported }
+        let clean = hw_clear_config(config)
+        let (bytes, stats) = transcode_par(clean)?
+        return (move bytes, stats, HwExecutionReport {
+            decode: StageDecision { requested: config.hw.decode_backend, active: .None, fallback_reason: "no hardware device available" }
+        })
+    }
+    transcode_with_hw(config)?
+}
+
+priv fn hw_stream_video(
+    config: StreamTranscodeConfig,
+    mut rt: HwRuntime,
+) -> (TranscodeStats, HwExecutionReport) needs { media.io.Source, media.io.Sink, media.hwaccel.Accelerator } fails { media.core.Error } {
+    let limits = config.limits
+    let dopts = media.container.DemuxOptions { limits: limits.clone() }
+    let demuxer = media.container.AnyStreamDemuxer.open_as(config.input_format, dopts)?
+    let in_info = demuxer.info().to_owned()
+    let si = config.spec.stream_index.to_u64()
+    if si >= in_info.streams.len() { fail .NotFound }
+    let src_stream = in_info.streams[si].clone()
+    let dst_codec = match config.spec.codec {
+        .Some(c) => c
+        .None => tc_default_codec_for_stream(src_stream.kind, config.output_format)?
+    }
+    let caps = container_capabilities(config.output_format)
+    let mopts = media.container.MuxOptions {
+        limits: limits.clone()
+        fragmented: config.fragmented
+        strict_side_data: config.side_data_policy is .StrictPreserve
+    }
+    let muxer = media.container.AnyStreamMuxer.from_format(config.output_format, mopts)?
+    let spec = config.spec
+    let src_vp = match src_stream.params { .Video(vp) => vp, _ => media.core.VideoParams {} }
+    let fps = if spec.fps.is_positive() { spec.fps } else if src_vp.frame_rate.is_positive() { src_vp.frame_rate } else { TC_DEFAULT_FPS }
+    let frame_tb = fps.invert()?
+    let dec = VideoDecoderSession.open(
+        mut rt, src_stream, config.hw.decode_backend, config.hw.device_selector,
+        config.hw.extra_hw_frames, media.video.DecodeConfig { limits: limits.clone() }, config.hw.fallback,
+    )?
+    defer dec.close()
+    rt.report.decode = StageDecision {
+        requested: config.hw.decode_backend
+        active: dec.backend()
+        is_hardware: dec.is_hardware()
+        device_name: dec.device_name()
+        fallback_reason: dec.fallback_reason()
+    }
+    let enc_backend = if !(spec.hw_encode_backend is .None) { spec.hw_encode_backend } else { config.hw.encode_backend }
+    let enc_opt: Option<VideoEncoderSession> = .None
+    let chain_opt: Option<BsfChain> = .None
+    let header_written = false
+    let dst_tb = frame_tb
+    let stats = TranscodeStats { streams_out: 1 }
+    let handler = media.filter.StandardHandler.new()
+
+    let run_r: Result<(), media.core.Error> = try {
+        let eof = false
+        while !eof {
+            let batch: Vec<media.hwaccel.VideoFrameData> = match demuxer.read_packet()? {
+                .Some(pkt) => {
+                    stats.packets_read += 1
+                    if pkt.stream_index != spec.stream_index { continue }
+                    dec.decode_packet_surface(pkt)?
+                }
+                .None => {
+                    eof = true
+                    dec.flush_surfaces()?
+                }
+            }
+            stats.frames_decoded += batch.len()
+            let staged = hw_apply_frame_policy(move batch, config.hw.frame_policy, mut rt, limits)?
+            let filtered = match spec.filter_spec {
+                .Some(fs) if !fs.trim().is_empty() => hw_run_filter_chain(fs, move staged, mut rt, mut handler, limits)?
+                _ => move staged
+            }
+            defer media.hwaccel.release_frame_list(filtered)
+            for i in 0..filtered.len() {
+                if spec.max_frames is .Some(mf) && stats.frames_encoded >= mf { eof = true; break }
+                let item = filtered[i]
+                if enc_opt.is_none() {
+                    let (fw, fh, ff, fc, fsar) = hw_frame_dims(item)
+                    let ecfg = media.video.EncodeConfig {
+                        width: fw
+                        height: fh
+                        format: ff
+                        color: fc
+                        time_base: frame_tb
+                        frame_rate: fps
+                        rate_control: hw_make_rate_control(spec, dst_codec)
+                        keyint_max: spec.gop_size ?? 250u32
+                    }
+                    let vopts = VideoEncodeOptions {
+                        quality: spec.quality
+                        compression_level: spec.compression_level
+                        stream_index: 0u32
+                        annexb: config.output_format is .AnnexB | .MpegTs | .M2ts | .MpegPs
+                    }
+                    let enc = VideoEncoderSession.open(
+                        mut rt, dst_codec, enc_backend, config.hw.device_selector,
+                        ecfg, vopts, config.hw.allow_implicit_transfer, config.hw.fallback, limits,
+                    )?
+                    rt.report.encode = StageDecision {
+                        requested: enc_backend
+                        active: enc.backend()
+                        is_hardware: enc.is_hardware()
+                        device_name: enc.device_name()
+                        fallback_reason: enc.fallback_reason()
+                    }
+                    let out_stream = media.core.StreamInfo {
+                        index: 0u32
+                        id: src_stream.id
+                        kind: .Video
+                        codec: dst_codec
+                        codec_tag: enc.codec_tag()
+                        bit_rate: spec.bitrate
+                        language: src_stream.language.clone()
+                        is_default: src_stream.is_default
+                        is_forced: src_stream.is_forced
+                        extradata: format_extradata_for_container(dst_codec, enc.extradata() ?? [], config.output_format)
+                        params: .Video(media.core.VideoParams {
+                            width: fw
+                            height: fh
+                            format: ff
+                            color: fc
+                            sample_aspect_ratio: fsar
+                            frame_rate: fps
+                        })
+                        tags: if config.copy_tags && caps.supports_tags { src_stream.tags.clone() } else { [] }
+                        side_data: src_stream.side_data.clone()
+                    }
+                    dst_tb = tc_choose_time_base(.Unknown, config.output_format, out_stream)
+                    out_stream.time_base = dst_tb
+                    let ch = BsfChain.init(out_stream, spec.bsfs, limits)?
+                    let out_info = tcs_build_out_info(in_info, config.output_format, caps, config.copy_tags, config.metadata, move out_stream, limits)?
+                    muxer.write_header(out_info)?
+                    header_written = true
+                    chain_opt = .Some(move ch)
+                    enc_opt = .Some(move enc)
+                }
+                let .Some(enc) = move std.mem.replace(mut enc_opt, .None) else { fail media.core.Error.InvalidArgument }
+                let er = try enc.encode_surface(item)
+                let pkts = match move er {
+                    .Ok(ps) => { enc_opt = .Some(move enc); move ps }
+                    .Err(e) => { enc.close(); fail e }
+                }
+                stats.frames_encoded += 1
+                if move std.mem.replace(mut chain_opt, .None) is .Some(ch) {
+                    let pr: Result<(), media.core.Error> = try {
+                        for ep in move pkts {
+                            tcs_emit_packet(mut muxer, mut ch, move ep, frame_tb, dst_tb, caps, config.side_data_policy, mut stats, limits)?
+                        }
+                    }
+                    chain_opt = .Some(move ch)
+                    cd_unwrap(move pr)?
+                }
+            }
+        }
+    }
+    if run_r is .Err(e) {
+        if move enc_opt is .Some(enc) { enc.close() }
+        fail e
+    }
+    if move enc_opt is .Some(enc) {
+        let fl = try enc.flush_encoder()
+        rt.report.uploads += enc.uploads
+        rt.report.downloads += enc.downloads + dec.downloads
+        rt.report.maps += enc.maps
+        rt.report.zero_copy_frames += enc.zero_copy_frames
+        enc.close()
+        let tail = cd_unwrap(move fl)?
+        if move std.mem.replace(mut chain_opt, .None) is .Some(ch) {
+            for ep in move tail {
+                tcs_emit_packet(mut muxer, mut ch, move ep, frame_tb, dst_tb, caps, config.side_data_policy, mut stats, limits)?
+            }
+            for fp in move ch.flush()? {
+                let out_pkts: Vec<media.core.Packet> = []
+                let dummy_bytes: u64 = 0
+                tc_append_mux_packet(mut out_pkts, move fp, 0u32, frame_tb, dst_tb, caps, config.side_data_policy, 0, .None, mut stats, mut dummy_bytes, limits)?
+                for mp in move out_pkts { muxer.write_packet(mp)?; stats.packets_written += 1 }
+            }
+        }
+    }
+    if !header_written { fail .NotFound }
+    muxer.write_trailer()?
+    stats.bytes_written = muxer.bytes_written()
+    (stats, rt.report.clone())
+}
+
+/// Hardware-aware variant of `transcode_stream` (sequential, deterministic).
+pub fn transcode_stream_with_hw(
+    config: StreamTranscodeConfig,
+) -> (TranscodeStats, HwExecutionReport) needs { media.io.Source, media.io.Sink, media.hwaccel.Accelerator } fails { media.core.Error } {
+    if !stream_transcode_requests_hw(config) {
+        return (transcode_stream(config)?, HwExecutionReport {})
+    }
+    let rt = match (try HwRuntime.init(config.hw)) {
+        .Ok(r) => move r
+        .Err(e) => {
+            if !config.hw.fallback.allows_cpu() { fail e }
+            let st = transcode_stream(hw_clear_stream_config(config))?
+            return (st, HwExecutionReport {
+                decode: StageDecision { requested: config.hw.decode_backend, active: .None, fallback_reason: hw_err_reason(e) }
+            })
+        }
+    }
+    defer rt.close()
+    hw_stream_video(config, mut rt)?
+}
+
+/// Hardware-aware variant of `transcode_stream_par`.
+pub fn transcode_stream_par_with_hw(
+    config: StreamTranscodeConfig,
+) -> (TranscodeStats, HwExecutionReport) needs { media.io.Source, media.io.Sink, std.tasks.Tasks, media.hwaccel.Accelerator } fails { media.core.Error } {
+    if !stream_transcode_requests_hw(config) {
+        return (transcode_stream_par(config)?, HwExecutionReport {})
+    }
+    let has_live = match (try media.hwaccel.Accelerator.enumerate_devices()) {
+        .Ok(ds) => {
+            let found = for d in ds {
+                if !d.is_emulated || config.hw.allow_emulated { break true }
+            } else { false }
+            found
+        }
+        .Err(_) => false
+    }
+    if !has_live {
+        if !config.hw.fallback.allows_cpu() { fail .Unsupported }
+        let st = transcode_stream_par(hw_clear_stream_config(config))?
+        return (st, HwExecutionReport {
+            decode: StageDecision { requested: config.hw.decode_backend, active: .None, fallback_reason: "no hardware device available" }
+        })
+    }
+    transcode_stream_with_hw(config)?
+}

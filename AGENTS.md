@@ -12,6 +12,7 @@ All-in-one, pure-Blood native rewrite of FFmpeg's media stack: containers, video
 - **Conformance, differential oracles & fuzzing:** `docs/TESTING_AND_CONFORMANCE.md`
 - **Parallel swarm waves, briefs & ownership rules:** `docs/SWARM_PLAYBOOK.md`
 - **Cross-platform builds (Linux, macOS, Windows, mobile, WASM, C11):** `docs/PLATFORMS.md`
+- **Hardware acceleration hooks (cross-OS / cross-silicon):** `docs/HWACCEL.md`
 - **Live progress scoreboard (never copy counts into markdown):** run `blood run blood_media.main -- summary` (or `blood-media summary`).
 
 ## Workflow
@@ -33,7 +34,7 @@ Use `blood map pkg/media/core --sig` and `blood show --docs SYMBOL` to inspect l
 
 All library packages live under `pkg/media/` (`namespace media.*`) so they never collide with Blood's own `pkg/*` (`core`, `color`, `audio`, `image`, `flac`, `ffv1`, `timeline`).
 
-- **Layer 0 (foundation):** `media.core`, `media.bitstream`, `media.io` (`caps: []`), `media.io.fs` (`caps: [.Fs]`)
+- **Layer 0 (foundation):** `media.core`, `media.bitstream`, `media.io`, `media.hwaccel` (`caps: []`), `media.io.fs` (`caps: [.Fs]`)
 - **Layer 1 (engines):** `media.dsp`, `media.color`, `media.hdr`, `media.spatial`, `media.resample`
 - **Layer 1 (containers & codecs):** `media.container`, `media.video`, `media.video.{h264,hevc,vvc,av1,av2}`, `media.audio`, `media.audio.{aac,opus,dolby,dts,mpegh}`, `media.image`, `media.subtitle`
 - **Layer 1 (processing & catalog):** `media.filter`, `media.pipeline`, `media.registry`
@@ -41,7 +42,7 @@ All library packages live under `pkg/media/` (`namespace media.*`) so they never
 
 ## Non-negotiable invariants
 
-1. **Pure Blood, zero `unsafe`, zero C codec libraries.** Every package under `pkg/media/` (except `media.cabi`'s `@export` boundary and `media.io.fs`'s `std.sys.Fs` wrapper) MUST stay `caps: []` with no `ffi`, no C/C++/Rust/asm wrappers, and no `std.os.Libc`. Optional hardware acceleration belongs only in future, isolated `pkg/media/hwaccel/*` packages and never replaces the pure-Blood baseline.
+1. **Pure Blood, zero `unsafe`, zero C codec libraries.** Every package under `pkg/media/` (except `media.cabi`'s `@export` boundary and `media.io.fs`'s `std.sys.Fs` wrapper) MUST stay `caps: []` with no `ffi`, no C/C++/Rust/asm wrappers, and no `std.os.Libc`. `media.hwaccel` (`pkg/media/hwaccel/`) is a pure-Blood `caps: []` contract package; optional native driver implementations belong only in future, isolated `pkg/media/hwaccel/<backend>/` packages and never replace the pure-Blood baseline.
 2. **Self-contained workspace.** Keep `blood-media` free of external `.Blood` `package.lock` dependencies by default so it stays compatible with the latest Blood toolchain immediately (`std.compress` and `std.hash` are already in `std`). Do not add external deps without explicit maintainer approval.
 3. **Zero-trust parsing (`media.core.Limits`).** Every demuxer, decoder, and metadata parser accepts `Limits` and validates dimensions, counts, and byte lengths *before* allocating. Never trust a length read from a bitstream. Add truncation/overflow/fuzz tests for every parser.
 4. **Never silently drop `SideData`.** HDR static/dynamic metadata (ST 2086, CLLI, HDR10+, ST 2094-50, Dolby Vision config/RPU/EL, ISO 21496-1 gain map), film grain, rotation, ICC, captions, and spatial audio metadata (IAMF, ADM, Atmos/JOC, DTS:X, MPEG-H) travel on `StreamInfo`, `Packet`, and `Frame` as `media.core.SideData`. Remuxers and filters must preserve or explicitly transform them (e.g. `crop` adjusts Dolby Vision L5).

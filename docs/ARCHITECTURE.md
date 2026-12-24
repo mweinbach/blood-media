@@ -7,6 +7,7 @@
 ```mermaid
 flowchart TD
     core["media.core (caps: [])"]
+    hwaccel["media.hwaccel (caps: [])"]
     bits["media.bitstream (caps: [])"]
     io["media.io (caps: [])"]
     iofs["media.io.fs (caps: [.Fs])"]
@@ -27,6 +28,7 @@ flowchart TD
     cabi["media.cabi (C11 / WASM @export, caps: [])"]
     cli["apps/blood-media (CLI binary)"]
 
+    hwaccel --> core
     bits --> core
     io --> core
     iofs --> io
@@ -56,24 +58,29 @@ flowchart TD
     filter --> spatial
     filter --> resample
     filter --> subtitle
+    filter --> hwaccel
     pipeline --> container
     pipeline --> filter
+    pipeline --> hwaccel
     registry --> core
     facade --> pipeline
     facade --> registry
     facade --> video
     facade --> audio
     facade --> image
+    facade --> hwaccel
     cabi --> facade
+    cabi --> hwaccel
     cli --> facade
     cli --> iofs
+    cli --> hwaccel
 ```
 
 ## Layer & capability rules
 
 | Layer | Packages | Allowed `caps` | Allowed `ffi` |
 |---|---|---|---|
-| 0 — Foundation | `media.core`, `media.bitstream`, `media.io` | `[]` | None |
+| 0 — Foundation | `media.core`, `media.bitstream`, `media.io`, `media.hwaccel` | `[]` | None |
 | 0 — OS I/O edge | `media.io.fs` (future: `media.io.net`) | `[.Fs]` (`[.Net]`) | None |
 | 1 — Engines | `media.dsp`, `media.color`, `media.hdr`, `media.spatial`, `media.resample` | `[]` | None |
 | 1 — Formats | `media.container`, `media.video*`, `media.audio*`, `media.image`, `media.subtitle` | `[]` | None |
@@ -128,7 +135,7 @@ Every parser/decoder takes a `media.core.Limits` (`default()` or `strict()`):
 
 ## Optional future hardware acceleration
 
-Hardware-accelerated decode/encode (VideoToolbox, VA-API, NVDEC/NVENC, D3D12/MediaFoundation, Vulkan Video, Android MediaCodec, WebCodecs) is intentionally out of the core repository layers. When added later, each backend must live in an isolated `pkg/media/hwaccel/<backend>/` package behind a pure trait/service in `media.pipeline`, opt-in at runtime, and always fall back cleanly to the pure-Blood CPU implementation.
+The pure-Blood hardware-acceleration service contract, backend/memory/interop catalog, `Accelerator.None` / `Accelerator.Guarded` layers, and opt-in `Accelerator.Emulated` test layer live in `media.hwaccel` (`pkg/media/hwaccel/`, `caps: []`, zero `unsafe`, zero FFI), wired into `media.filter`, `media.pipeline`, `media.cabi` (additive discovery/parsing exports with 0 `wasm32` host imports), and `apps/blood-media` (`provide { Accelerator.None }`). Concrete OS/silicon driver packages (VideoToolbox, Metal, VA-API, NVDEC/NVENC, oneVPL/QSV, AMF, D3D12VA, D3D11VA, MediaFoundation, Vulkan Video, Android MediaCodec, V4L2-M2M/Request, RKMPP, OpenCL, ROCm, WebCodecs, WebGPU) remain intentionally out of the core layers; when added, each lives in an isolated `pkg/media/hwaccel/<backend>/` package and falls back cleanly according to `FallbackPolicy`. See `docs/HWACCEL.md`.
 
 ## Package registry split (zero merge conflicts)
 
