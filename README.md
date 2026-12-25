@@ -46,17 +46,20 @@ blood build media.cabi --emit staticlib -o build/libblood_media.a
 
 ## Apple Silicon on macOS
 
-Build the [optional VideoToolbox CLI](docs/HWACCEL.md#apple-silicon-on-macos) for hardware H.264 and HEVC encode and decode. It uses Apple's system frameworks and the same transcode pipeline as the portable CLI.
+Build the [optional VideoToolbox CLI](docs/HWACCEL.md#apple-silicon-on-macos) for H.264, HEVC (including alpha), ProRes, Motion JPEG, AV1 and VP9 acceleration. It uses Apple's system frameworks and the same transcode pipeline as the portable CLI.
 
 ```sh
 mkdir -p build
 blood build blood_media_macos.main -o build/blood-media-macos
-./build/blood-media-macos hwaccels --implemented
+./build/blood-media-macos hwaccels --codecs
+./build/blood-media-macos hwaccels --codec av1 --json
+./build/blood-media-macos hwaccels --codec prores
 ./build/blood-media-macos -hwaccel videotoolbox -i input.mp4 -c:v hevc_videotoolbox output.mp4
-./build/blood-media-macos bench-videotoolbox
+./build/blood-media-macos -i input.y4m -c:v prores_videotoolbox -profile:v hq output.mov
+./build/blood-media-macos bench-videotoolbox --codec all
 ```
 
-Plain codec names use the software baseline. Explicit VideoToolbox requests are strict by default. The comparison checks for real hardware, times both backends and verifies decoded pixels. See the [supported formats and benchmark method](docs/HWACCEL.md#apple-silicon-on-macos).
+Each Mac reports decode and encode support separately, down to individual ProRes profiles. AV1 and VP9 are decode-only in this adapter. Plain codec names select software. Explicit VideoToolbox requests require hardware unless you pass `--hwaccel-fallback cpu`. The benchmark times both backends and compares the decoded pixels. See the [supported formats and benchmark method](docs/HWACCEL.md#apple-silicon-on-macos).
 
 ## Documentation
 

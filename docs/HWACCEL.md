@@ -4,37 +4,59 @@ The portable CLI and libraries use the pure-Blood `media.hwaccel.Accelerator` co
 
 ## Apple Silicon on macOS
 
-The opt-in `blood_media_macos.main` executable uses the Apple media engine for H.264/AVC and HEVC/H.265. Build natively on arm64 macOS with the Xcode Command Line Tools and Blood 0.0.22. The executable links VideoToolbox, CoreMedia, CoreVideo and CoreFoundation. The portable CLI, C ABI and WebAssembly builds keep their existing dependencies.
+The opt-in `blood_media_macos.main` executable queries VideoToolbox on the current Mac for each codec and operation. Build natively on arm64 macOS with the Xcode Command Line Tools and Blood 0.0.22. The executable links VideoToolbox, CoreMedia, CoreVideo and CoreFoundation. The portable CLI, C ABI and WebAssembly builds keep their existing dependencies.
 
 ```sh
 mkdir -p build
 blood build blood_media_macos.main --release --opt 3 --lto off -o build/blood-media-macos
 B=./build/blood-media-macos
-"$B" hwaccels --implemented
+"$B" hwaccels --codecs
+"$B" hwaccels --codec av1 --json
+"$B" hwaccels --codec prores
+"$B" hwaccels --codec apch
 
 # CPU encode, hardware encode, hardware decode, and hardware transcode
 "$B" -i input.y4m -c:v h264 cpu.mp4
 "$B" -i input.y4m -c:v h264_videotoolbox apple.mp4
 "$B" -hwaccel videotoolbox -i apple.mp4 -c:v rawvideo decoded.y4m
 "$B" -hwaccel videotoolbox -i apple.mp4 -c:v hevc_videotoolbox output.mp4
+"$B" -hwaccel videotoolbox -i av1.webm -c:v prores_videotoolbox -profile:v hq edit.mov
+"$B" -hwaccel videotoolbox -i vp9.webm -c:v mjpeg_videotoolbox preview.avi
+"$B" -i alpha.y4m -vf format=yuva420p -c:v hevc_videotoolbox transparent.mov
 ```
 
-Use `-hwaccel videotoolbox` before `-i` for decoding. Use `-c:v h264_videotoolbox` or `-c:v hevc_videotoolbox` for encoding. Plain codec names select CPU encoding. At the default log level, the CLI prints the active backend for each video stage. An explicit request fails when the requested session cannot open. To allow software fallback at selection or open, pass `--hwaccel-fallback cpu`. A failure after the session starts stops the conversion. The CLI does not replay a partly consumed stream.
+Use `-hwaccel videotoolbox` before `-i` for decoding and the `_videotoolbox` suffix for encoding. Plain codec names select CPU encoding. At the default log level, the CLI prints the active backend for each video stage. An explicit request fails when the requested session cannot open. To allow software fallback at selection or open, pass `--hwaccel-fallback cpu`. A failure after the session starts stops the conversion. The CLI does not replay a partly consumed stream.
 
-The adapter in `pkg/media/hwaccel/videotoolbox/` checks packet boundaries, parameter sets, resource limits and handles. The system framework bindings live in `apps/blood-media-macos/native/session.c`. The host wraps the provider in `Accelerator.Guarded`. It probes available operations locally, requires hardware at session creation and checks the active hardware property for each session. A VM or sandbox can deny access to the media engine. In that case the provider exposes no usable hardware for the blocked operation.
+### Check the current Mac
+
+`hwaccels --codecs` prints one row per native FourCC. `hwaccels --codec NAME` accepts a codec family, a listed name or a FourCC. Add `--json` for a JSON array with `codec`, `fourcc`, and independent `hardware` and `adapter` decode/encode booleans. A known codec with no hardware support returns false values and exit status 0. Unknown names exit with status 2.
+
+- **Hardware** shows what macOS reports on this computer. The host registers supplemental VP9 and professional codecs, calls `VTIsHardwareDecodeSupported` per subtype and checks the hardware-only entries from `VTCopyVideoEncoderList`. A CPU model string or an OS version does not determine this matrix. In particular, AV1, VP9 and individual ProRes profiles can be absent on older machines.
+- **Adapter** shows the intersection of those results and the operations this CLI implements. RAW sensor data, depth/disparity maps and Dolby Vision-specific sessions are discovery-only. A positive result still depends on the file's profile, resolution, timing and the ability to allocate a session.
+- **Opening a session** checks the exact direction and subtype again. The host requires hardware in the creation specification and checks the active hardware property. Some JPEG components omit the optional property. For JPEG only, the provider accepts a successful hardware-required session when that property is unsupported. A reported false value always rejects the session. A sandbox, VM or busy media engine can prevent session creation.
 
 ### Supported inputs and outputs
 
-- Use progressive, video-range, 8-bit planar YUV 4:2:0. Dimensions must be even, from 16 through 4096 on each axis, and supported by the actual session. Individual codec, profile and system limits can be tighter.
-- Decode accepts one complete access unit per packet with four-byte NAL lengths and one fixed set of parameter sets in avcC or hvcC. MP4 is the tested container. The synchronous provider emits one frame per access unit. Use CPU decoding for reordered streams, interlaced material, in-band parameter changes or Annex B.
-- Encoding produces length-prefixed H.264 Baseline or HEVC Main with no B-frames. The muxer obtains the configuration record from the first real sample. Use MP4 output. Average bitrate maps to the VideoToolbox average bitrate property. Constant quality uses a linear mapping to Apple's quality scale and has no exact CRF equivalence.
-- CPU-resident planes are copied to and from video-range NV12 pixel buffers, including when both stages use VideoToolbox. This path has no zero-copy filtering, Metal, HDR or 10-bit support. The catalog's `CVPixelBuffer` default describes the native API. Live codec capabilities report CPU memory at the Blood interface.
+| Codec | Decode | Encode | Input constraints and examples |
+|---|---|---|---|
+| H.264 / HEVC | Yes | Yes | Progressive, four-byte NAL lengths, fixed avcC/hvcC. Output is H.264 Baseline or HEVC Main without B-frames. |
+| HEVC with alpha | Yes | Yes | Paired base and alpha layers in hvcC, including alpha-channel information. YUVA420P input selects the separate hardware subtype. |
+| AV1 | Yes | — | Main, 8-bit 4:2:0, one displayed picture per access unit. Accepts av1C or a sequence header in the first sample, including IVF. |
+| VP9 | Yes | — | Profile 0, one displayed frame per packet. The provider reads vpcC from MOV/MP4 or constructs it for WebM. |
+| ProRes | Yes | Yes | Each of Proxy, LT, Standard, HQ, 4444 and 4444 XQ is queried separately. Use MOV with `-profile:v proxy\|lt\|standard\|hq\|4444\|4444xq`. The default hardware profile is Standard. |
+| Motion JPEG | Yes | Yes | One complete 8-bit, three-component baseline JPEG per packet. Encode with `mjpeg_videotoolbox`. OpenDML JPEG has its own decode query. |
+
+Use even dimensions from 16 through 4096 on each axis. The provider in `pkg/media/hwaccel/videotoolbox/` validates limits, codec headers, input planes and session lifetimes. A packet must yield one frame in submission order. Use CPU decoding for B-frame reordering, interlaced material, in-band parameter changes or Annex B. For H.264 and HEVC the MP4 muxer gets its configuration record from the first encoded sample. Average bitrate and constant quality map to the corresponding encoder properties. ProRes selects quality by profile.
+
+The pipeline exchanges CPU planes with the system bindings in `apps/blood-media-macos/native/session.c`. The default is progressive, 8-bit, video-range 4:2:0. Motion JPEG decodes to full range. ProRes encoding also accepts 10-bit 4:2:2 planar input. The decoder downloads 8-bit 4:2:0, including a separate alpha plane for HEVC with alpha and ProRes 4444/4444 XQ. Only these alpha-capable encoders accept `yuva420p`. For a Y4M export with transparency, request `-vf format=yuva444p`. Use software for 10-bit output, HDR or other unsupported formats. The host copies CPU planes to and from CoreVideo pixel buffers, including when both stages use VideoToolbox.
 
 ### Reproducing the software comparison
 
-Run `./build/blood-media-macos bench-videotoolbox` on an idle Mac. No fixture downloads or retained media files are needed. The command generates 30 moving 1280×720 8-bit 4:2:0 frames at 30 fps, requests 3 Mb/s with a 60-frame keyframe interval, warms each path once and reports the median of three full in-memory transcodes. Timings include session setup, copies, demux, drain and mux. They exclude test pattern generation and disk I/O.
+Run `./build/blood-media-macos bench-videotoolbox` for H.264 and HEVC. Add `--codec av1`, `--codec vp9`, `--codec mjpeg`, `--codec prores` or `--codec all` to select other paths. The benchmark checks the local direction mask and skips unsupported hardware. It never counts CPU fallback as hardware.
 
-Both decoders read the same hardware-produced MP4. The command verifies frame counts, strict backend selection and equality of all decoded Y, U and V samples. It computes luma PSNR against the source using the software decoder for both encodes. Compare the reported byte counts and PSNR alongside fps. Short-clip bitrate control, quality, machine load and resolution affect these results. The synthetic clip provides a smoke test and a local comparison, with no claim of general codec conformance.
+The benchmark generates 30 moving 1280×720 frames at 30 fps, warms each path once and reports the median of three in-memory transcodes. Both encoders receive the same frames. ProRes Standard uses a 10-bit 4:2:2 version of the pattern. The other tests use 8-bit 4:2:0. H.264 and HEVC request 3 Mb/s and a 60-frame keyframe interval. The other codecs use their default quality settings. Timings include session setup, copies, demux, drain and mux. They exclude fixture generation and disk I/O.
+
+Both decoders consume the same compressed bytes, using a software-encoded fixture for decode-only hardware. The benchmark checks frame counts, strict backend selection and decoded planes. For differing samples it prints decoder-to-decoder luma PSNR. The 8-bit comparison includes normalization of the software ProRes output. Compare encode speed alongside file size and luma PSNR. The encoders can select different bitrates and quantization on this one-second test.
 
 #### Example from an Apple M5 Max
 
@@ -42,12 +64,27 @@ This run used a native arm64 release build with Blood 0.0.22, optimization level
 
 | Operation | Pure Blood | VideoToolbox | Speedup |
 |---|---:|---:|---:|
-| H.264 encode | 20.6 fps | 193.6 fps | 9.39× |
-| H.264 decode | 433.5 fps | 1174.5 fps | 2.71× |
-| HEVC encode | 16.3 fps | 167.7 fps | 10.27× |
-| HEVC decode | 233.2 fps | 1323.7 fps | 5.68× |
+| H.264 encode | 21.7 fps | 137.8 fps | 6.34× |
+| H.264 decode | 463.3 fps | 1055.0 fps | 2.28× |
+| HEVC encode | 17.1 fps | 126.5 fps | 7.42× |
+| HEVC decode | 246.8 fps | 1147.7 fps | 4.65× |
+| AV1 decode | 193.6 fps | 704.7 fps | 3.64× |
+| VP9 decode | 341.4 fps | 723.3 fps | 2.12× |
+| ProRes Standard encode | 137.2 fps | 596.1 fps | 4.34× |
+| ProRes Standard decode | 154.6 fps | 498.0 fps | 3.22× |
+| Motion JPEG encode | 202.0 fps | 981.0 fps | 4.86× |
+| Motion JPEG decode | 320.1 fps | 923.4 fps | 2.88× |
 
-Both decoders returned identical planes for all 30 frames of each hardware-produced file. The H.264 hardware encode used 421,602 bytes at 43.39 dB luma PSNR, versus 352,506 bytes at 48.61 dB for software. HEVC used 434,396 bytes at 46.60 dB on hardware and 371,082 bytes at 45.33 dB on software. The encoders produced different bitrates over this one-second clip, so the speed comparisons do not establish equal quality at a fixed output size.
+Both decoders produced identical planes on all 30 frames for H.264, HEVC, AV1 and VP9. The ProRes and Motion JPEG decoders differed, with 58.33 dB and 76.62 dB luma PSNR between decoders respectively. This Mac reported no AV1 or VP9 hardware encoder.
+
+The next table compares each encoder's output against the original pattern. File sizes differ, so the speed comparisons do not establish equal quality at a fixed bitrate.
+
+| Codec | CPU bytes | VideoToolbox bytes | CPU luma PSNR | VideoToolbox luma PSNR |
+|---|---:|---:|---:|---:|
+| H.264 | 352,506 | 421,602 | 48.61 dB | 43.39 dB |
+| HEVC | 371,082 | 434,396 | 45.33 dB | 46.60 dB |
+| ProRes Standard | 7,038,701 | 9,606,779 | 53.14 dB | 66.31 dB |
+| Motion JPEG | 4,188,516 | 2,366,352 | 41.03 dB | 32.89 dB |
 
 ## Architecture & layering
 
