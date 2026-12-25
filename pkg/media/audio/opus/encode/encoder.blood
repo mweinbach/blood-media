@@ -205,13 +205,25 @@ priv fn enc_read_u64_le(data: [u8], at: u64) -> u64 {
     lo | (hi << 32)
 }
 
-/// Validates and unpacks `frame` into newly allocated interleaved sanitized `f64` samples.
-priv fn enc_unpack_audio_frame(
+priv fn enc_set_len_f64(mut v: Vec<f64>, target: u64) {
+    let cur = v.len()
+    if cur > target {
+        v.truncate(target)
+    } else if cur < target {
+        for _ in cur..target {
+            v.push(0.0)
+        }
+    }
+}
+
+/// Validates and unpacks `frame` into reusable interleaved sanitized `f64` buffer `out`.
+priv fn enc_unpack_audio_frame_into(
     frame: media.core.AudioFrame,
     expected_rate: u32,
     expected_channels: u8,
     limits: media.core.Limits,
-) -> Vec<f64> fails { media.core.Error } {
+    mut out: Vec<f64>,
+) fails { media.core.Error } {
     if frame.sample_rate != expected_rate {
         fail .InvalidArgument
     }
@@ -245,16 +257,16 @@ priv fn enc_unpack_audio_frame(
         }
     }
     if ns == 0 {
-        return []
+        out.clear()
+        return
     }
-
-    let out = celt_zeros_f64(total_samples)
+    enc_set_len_f64(mut out, total_samples)
     match frame.format {
         .F32 => {
             let plane = frame.planes[0].view_of()
-            for i in 0..total_samples {
-                let v = std.f32.from_bits(enc_read_u32_le(plane, i * 4)).to_f64()
-                out[i] = enc_sanitize_sample(v)?
+            let dst = out.slice_mut(0, total_samples)
+            if !enc_unpack_f32_simd(plane, total_samples, mut dst) {
+                fail .InvalidArgument
             }
         }
         .F32p => {
@@ -316,7 +328,6 @@ priv fn enc_unpack_audio_frame(
         }
         _ => fail .Unsupported
     }
-    out
 }
 
 priv fn enc_resolve_bandwidth(
@@ -785,6 +796,10 @@ pub struct Encoder {
     priv resamp_plan: EncResamplerPlan
     priv resamp_state: EncResamplerState
     priv queue: EncStreamQueue
+    priv scratch: EncCeltScratch
+    priv pcm_48k_buf: Vec<f64>
+    priv incoming_buf: Vec<f64>
+    priv bridge_buf: Vec<f64>
 }
 
 /// Creates a new single-stream Opus encoder (mapping family 0, 1 or 2 channels).
@@ -817,7 +832,11 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error }
         channel_mapping: move mapping
         demixing_matrix: []
     }
-    let resamp_state = enc_resampler_state_new(resamp_plan, options.channels.to_u64())
+    let ch_u = options.channels.to_u64()
+    let resamp_state = enc_resampler_state_new(resamp_plan, ch_u)
+    let scratch = enc_celt_scratch_new(meta.lm)?
+    let chunk_elems = meta.frame_samples.to_u64() * ch_u
+    let pcm_48k_elems = if resamp_plan.ratio <= 1 { 0u64 } else { meta.frame_samples_48k.to_u64() * ch_u }
     Encoder {
         final_range: 0
         options: options.clone()
@@ -830,6 +849,10 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error }
         resamp_plan: move resamp_plan
         resamp_state: move resamp_state
         queue: enc_queue_new()
+        scratch: move scratch
+        pcm_48k_buf: celt_zeros_f64(pcm_48k_elems)
+        incoming_buf: Vec.with_capacity<f64>(chunk_elems)
+        bridge_buf: celt_zeros_f64(chunk_elems)
     }
 }
 
@@ -867,28 +890,40 @@ pub fn Encoder.reset(mut enc: Encoder) {
 }
 
 priv fn enc_single_encode_chunk(
-    enc: Encoder,
+    channels: u8,
+    meta: EncCommonMeta,
+    limits: media.core.Limits,
+    toc: u8,
+    params: EncCeltParams,
+    plans: EncCeltPlans,
+    resamp_plan: EncResamplerPlan,
     mut st_celt: EncCeltState,
     mut st_resamp: EncResamplerState,
+    mut pcm_48k_buf: Vec<f64>,
+    mut scratch: EncCeltScratch,
     sanitized_in: [f64],
     written_so_far: u64,
 ) -> (Vec<u8>, u32, u64) fails { media.core.Error } {
-    let ch = enc.options.channels.to_u64()
-    let n_in = enc.meta.frame_samples.to_u64()
-    let n_48k = enc.meta.frame_samples_48k.to_u64()
-    media.core.check_byte_limit(enc_mul_u64(n_48k * ch, 8)?, enc.options.limits.max_frame_bytes)?
-    let pcm_48k = celt_zeros_f64(n_48k * ch)
-    enc_resampler_process(enc.resamp_plan, mut st_resamp, sanitized_in, n_in, mut pcm_48k)
-    let (payload, rng) = enc_celt_encode_frame(enc.plans, mut st_celt, pcm_48k, enc.params)?
-    let pkt_len = 1u64 + payload.len()
-    media.core.check_byte_limit(pkt_len, enc.options.limits.max_packet_bytes)?
-    let next_written = enc_add_u64(written_so_far, pkt_len)?
-    media.core.check_byte_limit(next_written, enc.options.limits.max_output_bytes)?
-    let pkt = Vec.with_capacity<u8>(pkt_len)
-    pkt.push(enc.toc)
-    for i in 0..payload.len() {
-        pkt.push(payload[i])
+    let ch = channels.to_u64()
+    let n_in = meta.frame_samples.to_u64()
+    let n_48k = meta.frame_samples_48k.to_u64()
+    media.core.check_byte_limit(enc_mul_u64(n_48k * ch, 8)?, limits.max_frame_bytes)?
+    let rng = if resamp_plan.ratio <= 1 {
+        enc_celt_encode_frame_into(plans, mut st_celt, sanitized_in, params, mut scratch)?
+    } else {
+        let need = n_48k * ch
+        if pcm_48k_buf.len() < need {
+            enc_set_len_f64(mut pcm_48k_buf, need)
+        }
+        let pcm_s = pcm_48k_buf.slice_mut(0, need)
+        enc_resampler_process(resamp_plan, mut st_resamp, sanitized_in, n_in, mut pcm_s)
+        enc_celt_encode_frame_into(plans, mut st_celt, pcm_48k_buf.view_of()[0..need], params, mut scratch)?
     }
+    let pkt_len = 1u64 + scratch.ec_main.storage.to_u64()
+    media.core.check_byte_limit(pkt_len, limits.max_packet_bytes)?
+    let next_written = enc_add_u64(written_so_far, pkt_len)?
+    media.core.check_byte_limit(next_written, limits.max_output_bytes)?
+    let pkt = enc_range_copy_packet(scratch.ec_main, toc)
     (move pkt, rng, next_written)
 }
 
@@ -905,13 +940,16 @@ pub fn Encoder.encode_frame(mut enc: Encoder, pcm: [f64]) -> Vec<u8> fails { med
         fail .InvalidArgument
     }
     media.core.check_byte_limit(expected * 8, enc.options.limits.max_frame_bytes)?
-    let clean = Vec.with_capacity<f64>(expected)
+    enc_set_len_f64(mut enc.incoming_buf, expected)
     for i in 0..expected {
-        clean.push(enc_sanitize_sample(pcm[i])?)
+        enc.incoming_buf[i] = enc_sanitize_sample(pcm[i])?
     }
     let st_celt = enc_celt_state_clone(enc.celt)
     let st_resamp = enc_resampler_state_clone(enc.resamp_state)
-    let (pkt, rng, next_written) = enc_single_encode_chunk(enc, mut st_celt, mut st_resamp, clean, enc.queue.output_bytes_written)?
+    let (pkt, rng, next_written) = enc_single_encode_chunk(
+        enc.options.channels, enc.meta, enc.options.limits, enc.toc, enc.params, enc.plans, enc.resamp_plan,
+        mut st_celt, mut st_resamp, mut enc.pcm_48k_buf, mut enc.scratch, enc.incoming_buf, enc.queue.output_bytes_written,
+    )?
     let f48 = enc.meta.frame_samples_48k.to_u64()
     let next_in = enc_add_u64(enc.queue.total_in_48k, f48)?
     let next_em = enc_add_u64(enc.queue.emitted_48k, f48)?
@@ -936,24 +974,38 @@ pub fn Encoder.encode_audio_frame(
         fail .InvalidArgument
     }
     enc_check_side_data_cumulative(enc.queue.pending_side_data, frame.side_data, enc.options.limits)?
-    let incoming = enc_unpack_audio_frame(frame, enc.options.sample_rate, enc.options.channels, enc.options.limits)?
+    enc_unpack_audio_frame_into(frame, enc.options.sample_rate, enc.options.channels, enc.options.limits, mut enc.incoming_buf)?
     let ch = enc.options.channels.to_u64()
-    let combined_len = enc_add_u64(enc.queue.pending_pcm.len(), incoming.len())?
+    let p_len = enc.queue.pending_pcm.len()
+    let m_len = enc.incoming_buf.len()
+    let combined_len = enc_add_u64(p_len, m_len)?
     media.core.check_byte_limit(enc_mul_u64(combined_len, 8)?, enc.options.limits.max_frame_bytes)?
 
-    let st_q = enc_queue_clone(enc.queue)
-    let pending_in_samples = st_q.pending_pcm.len() / ch
+    let staged_sd: Vec<media.core.SideData> = if enc.queue.pending_side_data.is_empty() && frame.side_data.is_empty() {
+        []
+    } else {
+        let s = enc_clone_side_data_list(enc.queue.pending_side_data)
+        for i in 0..frame.side_data.len() {
+            s.push(media.core.SideData {
+                kind: frame.side_data[i].kind
+                tag: frame.side_data[i].tag.clone()
+                data: frame.side_data[i].data.clone()
+            })
+        }
+        s
+    }
+    let st_q = EncStreamQueue {
+        pending_pcm: []
+        pending_side_data: move staged_sd
+        total_in_48k: enc.queue.total_in_48k
+        emitted_48k: enc.queue.emitted_48k
+        output_bytes_written: enc.queue.output_bytes_written
+        next_pts: enc.queue.next_pts
+        next_dts: enc.queue.next_dts
+        ended: enc.queue.ended
+    }
+    let pending_in_samples = p_len / ch
     enc_anchor_timing(mut st_q, frame.timing, pending_in_samples, enc.meta.ratio)?
-    for i in 0..frame.side_data.len() {
-        st_q.pending_side_data.push(media.core.SideData {
-            kind: frame.side_data[i].kind
-            tag: frame.side_data[i].tag.clone()
-            data: frame.side_data[i].data.clone()
-        })
-    }
-    for i in 0..incoming.len() {
-        st_q.pending_pcm.push(incoming[i])
-    }
     let add_48k = enc_mul_u64(frame.sample_count.to_u64(), enc.meta.ratio)?
     st_q.total_in_48k = enc_add_u64(st_q.total_in_48k, add_48k)?
 
@@ -962,11 +1014,31 @@ pub fn Encoder.encode_audio_frame(
     let st_resamp = enc_resampler_state_clone(enc.resamp_state)
     let rng = enc.final_range
     let out: Vec<media.core.Packet> = []
-    let cursor: u64 = 0
-    while st_q.pending_pcm.len() - cursor >= chunk_elems {
-        let slice = st_q.pending_pcm.view_of()[cursor..(cursor + chunk_elems)]
+
+    if combined_len < chunk_elems {
+        for i in 0..m_len {
+            enc.queue.pending_pcm.push(enc.incoming_buf[i])
+        }
+        enc.queue.pending_side_data = move st_q.pending_side_data
+        enc.queue.total_in_48k = st_q.total_in_48k
+        enc.queue.next_pts = st_q.next_pts
+        enc.queue.next_dts = st_q.next_dts
+        return out
+    }
+
+    let inc_cursor: u64 = 0
+    if p_len > 0 {
+        let take_inc = chunk_elems - p_len
+        for i in 0..p_len {
+            enc.bridge_buf[i] = enc.queue.pending_pcm[i]
+        }
+        for i in 0..take_inc {
+            enc.bridge_buf[p_len + i] = enc.incoming_buf[i]
+        }
         let (pkt_bytes, next_rng, next_written) = enc_single_encode_chunk(
-            enc, mut st_celt, mut st_resamp, slice, st_q.output_bytes_written,
+            enc.options.channels, enc.meta, enc.options.limits, enc.toc, enc.params, enc.plans, enc.resamp_plan,
+            mut st_celt, mut st_resamp, mut enc.pcm_48k_buf, mut enc.scratch,
+            enc.bridge_buf.view_of()[0..chunk_elems], st_q.output_bytes_written,
         )?
         st_q.output_bytes_written = next_written
         st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, enc.meta.frame_samples_48k.to_u64())?
@@ -979,19 +1051,41 @@ pub fn Encoder.encode_audio_frame(
             taken
         }
         out.push(enc_build_packet(stream_index, mut st_q, enc.meta.frame_samples_48k, enc.options.limits.max_output_bytes, move pkt_bytes, move sd)?)
-        cursor += chunk_elems
+        inc_cursor = take_inc
     }
-    if cursor > 0 {
-        let rem_len = st_q.pending_pcm.len() - cursor
-        let rem = Vec.with_capacity<f64>(rem_len)
-        for i in cursor..st_q.pending_pcm.len() {
-            rem.push(st_q.pending_pcm[i])
+    while m_len - inc_cursor >= chunk_elems {
+        let slice = enc.incoming_buf.view_of()[inc_cursor..(inc_cursor + chunk_elems)]
+        let (pkt_bytes, next_rng, next_written) = enc_single_encode_chunk(
+            enc.options.channels, enc.meta, enc.options.limits, enc.toc, enc.params, enc.plans, enc.resamp_plan,
+            mut st_celt, mut st_resamp, mut enc.pcm_48k_buf, mut enc.scratch, slice, st_q.output_bytes_written,
+        )?
+        st_q.output_bytes_written = next_written
+        st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, enc.meta.frame_samples_48k.to_u64())?
+        rng = next_rng
+        let sd = if st_q.pending_side_data.is_empty() {
+            []
+        } else {
+            let taken = enc_clone_side_data_list(st_q.pending_side_data)
+            st_q.pending_side_data.clear()
+            taken
         }
-        st_q.pending_pcm = move rem
+        out.push(enc_build_packet(stream_index, mut st_q, enc.meta.frame_samples_48k, enc.options.limits.max_output_bytes, move pkt_bytes, move sd)?)
+        inc_cursor += chunk_elems
     }
+
+    // All chunks succeeded: commit pending tail and staged state atomically without re-allocating.
+    enc.queue.pending_pcm.clear()
+    for i in inc_cursor..m_len {
+        enc.queue.pending_pcm.push(enc.incoming_buf[i])
+    }
+    enc.queue.pending_side_data = move st_q.pending_side_data
+    enc.queue.total_in_48k = st_q.total_in_48k
+    enc.queue.emitted_48k = st_q.emitted_48k
+    enc.queue.output_bytes_written = st_q.output_bytes_written
+    enc.queue.next_pts = st_q.next_pts
+    enc.queue.next_dts = st_q.next_dts
     enc.celt = move st_celt
     enc.resamp_state = move st_resamp
-    enc.queue = move st_q
     enc.final_range = rng
     out
 }
@@ -1022,7 +1116,8 @@ pub fn Encoder.flush(mut enc: Encoder, stream_index: u32) -> Vec<media.core.Pack
             padded[i] = st_q.pending_pcm[i]
         }
         let (pkt_bytes, next_rng, next_written) = enc_single_encode_chunk(
-            enc, mut st_celt, mut st_resamp, padded, st_q.output_bytes_written,
+            enc.options.channels, enc.meta, enc.options.limits, enc.toc, enc.params, enc.plans, enc.resamp_plan,
+            mut st_celt, mut st_resamp, mut enc.pcm_48k_buf, mut enc.scratch, padded, st_q.output_bytes_written,
         )?
         st_q.output_bytes_written = next_written
         st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, f48)?
@@ -1037,7 +1132,8 @@ pub fn Encoder.flush(mut enc: Encoder, stream_index: u32) -> Vec<media.core.Pack
     let zeros = celt_zeros_f64(chunk_elems)
     while st_q.emitted_48k < need_48k {
         let (pkt_bytes, next_rng, next_written) = enc_single_encode_chunk(
-            enc, mut st_celt, mut st_resamp, zeros, st_q.output_bytes_written,
+            enc.options.channels, enc.meta, enc.options.limits, enc.toc, enc.params, enc.plans, enc.resamp_plan,
+            mut st_celt, mut st_resamp, mut enc.pcm_48k_buf, mut enc.scratch, zeros, st_q.output_bytes_written,
         )?
         st_q.output_bytes_written = next_written
         st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, f48)?
@@ -1080,6 +1176,8 @@ pub struct MultistreamEncoder {
     priv resamp_plan: EncResamplerPlan
     priv resamp_state: EncResamplerState
     priv queue: EncStreamQueue
+    priv scratch: EncCeltScratch
+    priv incoming_buf: Vec<f64>
 }
 
 priv fn enc_distribute_bitrates(
@@ -1193,6 +1291,7 @@ priv fn enc_ms_build(
         demixing_matrix: move demixing_matrix
     }
     let resamp_state = enc_resampler_state_new(resamp_plan, options.channels.to_u64())
+    let scratch = enc_celt_scratch_new(meta.lm)?
     MultistreamEncoder {
         remap_smpte_to_vorbis: true
         final_range: 0
@@ -1207,6 +1306,8 @@ priv fn enc_ms_build(
         resamp_plan: move resamp_plan
         resamp_state: move resamp_state
         queue: enc_queue_new()
+        scratch: move scratch
+        incoming_buf: []
     }
 }
 
@@ -1387,46 +1488,55 @@ priv fn enc_ms_clone_streams(streams: [EncCeltState]) -> Vec<EncCeltState> {
 }
 
 priv fn enc_ms_encode_chunk(
-    enc: MultistreamEncoder,
+    remap_smpte_to_vorbis: bool,
+    options: EncodeOptions,
+    meta: EncCommonMeta,
+    header_val: Header,
+    mixing_matrix: [f64],
+    tocs: [u8],
+    stream_params: [EncCeltParams],
+    plans: EncCeltPlans,
+    resamp_plan: EncResamplerPlan,
     mut st_streams: Vec<EncCeltState>,
     mut st_resamp: EncResamplerState,
+    mut scratch: EncCeltScratch,
     sanitized_in: [f64],
     written_so_far: u64,
 ) -> (Vec<u8>, u32, u64) fails { media.core.Error } {
-    let ch = enc.options.channels.to_u64()
-    let n_in = enc.meta.frame_samples.to_u64()
-    let n_48k = enc.meta.frame_samples_48k.to_u64()
-    let sc = enc.header_val.stream_count.to_u64()
-    let cc = enc.header_val.coupled_count.to_u64()
+    let ch = options.channels.to_u64()
+    let n_in = meta.frame_samples.to_u64()
+    let n_48k = meta.frame_samples_48k.to_u64()
+    let sc = header_val.stream_count.to_u64()
+    let cc = header_val.coupled_count.to_u64()
     let k_ch = sc + cc
 
-    media.core.check_byte_limit(enc_mul_u64(n_48k * ch, 8)?, enc.options.limits.max_frame_bytes)?
-    media.core.check_byte_limit(enc_mul_u64(n_48k * k_ch, 8)?, enc.options.limits.max_frame_bytes)?
+    media.core.check_byte_limit(enc_mul_u64(n_48k * ch, 8)?, options.limits.max_frame_bytes)?
+    media.core.check_byte_limit(enc_mul_u64(n_48k * k_ch, 8)?, options.limits.max_frame_bytes)?
 
     let pcm_48k = celt_zeros_f64(n_48k * ch)
-    enc_resampler_process(enc.resamp_plan, mut st_resamp, sanitized_in, n_in, mut pcm_48k)
+    enc_resampler_process(resamp_plan, mut st_resamp, sanitized_in, n_in, mut pcm_48k)
 
     // Route interleaved input channels into `k_ch` planar decoded-stream inputs.
     let planes = celt_zeros_f64(k_ch * n_48k)
-    if enc.header_val.mapping_family is .AmbisonicsMatrix {
+    if header_val.mapping_family is .AmbisonicsMatrix {
         for col in 0..k_ch {
             let pbase = col * n_48k
             for t in 0..n_48k {
                 let acc = 0.0
                 for row in 0..ch {
-                    acc += enc.mixing_matrix[col * ch + row] * pcm_48k[t * ch + row]
+                    acc += mixing_matrix[col * ch + row] * pcm_48k[t * ch + row]
                 }
                 planes[pbase + t] = enc_sanitize_sample(acc)?
             }
         }
     } else {
         for in_row in 0..ch {
-            let vorbis_row = if enc.remap_smpte_to_vorbis && (enc.header_val.mapping_family is .Vorbis) {
-                vorbis_to_smpte_index(enc.header_val.channels, in_row.to_u8()).to_u64()
+            let vorbis_row = if remap_smpte_to_vorbis && (header_val.mapping_family is .Vorbis) {
+                vorbis_to_smpte_index(header_val.channels, in_row.to_u8()).to_u64()
             } else {
                 in_row
             }
-            let map_idx = enc.header_val.channel_mapping[vorbis_row]
+            let map_idx = header_val.channel_mapping[vorbis_row]
             if map_idx == 255 || map_idx.to_u64() >= k_ch {
                 continue
             }
@@ -1439,36 +1549,36 @@ priv fn enc_ms_encode_chunk(
 
     let out = std.bytes.Bytes.new()
     let xor_rng: u32 = 0
+    let sub_stereo = celt_zeros_f64(n_48k * 2)
+    let sub_mono = celt_zeros_f64(n_48k)
     for s in 0..sc {
         let is_stereo = s < cc
-        let sub_in = if is_stereo {
-            let buf = celt_zeros_f64(n_48k * 2)
+        let rng = if is_stereo {
             let lb = (2 * s) * n_48k
             let rb = (2 * s + 1) * n_48k
             for t in 0..n_48k {
-                buf[2 * t] = planes[lb + t]
-                buf[2 * t + 1] = planes[rb + t]
+                sub_stereo[2 * t] = planes[lb + t]
+                sub_stereo[2 * t + 1] = planes[rb + t]
             }
-            buf
+            enc_celt_encode_frame_into(plans, mut st_streams[s], sub_stereo, stream_params[s], mut scratch)?
         } else {
-            let buf = celt_zeros_f64(n_48k)
             let mb = (2 * cc + (s - cc)) * n_48k
             for t in 0..n_48k {
-                buf[t] = planes[mb + t]
+                sub_mono[t] = planes[mb + t]
             }
-            buf
+            enc_celt_encode_frame_into(plans, mut st_streams[s], sub_mono, stream_params[s], mut scratch)?
         }
-        let (payload, rng) = enc_celt_encode_frame(enc.plans, mut st_streams[s], sub_in, enc.stream_params[s])?
         xor_rng = xor_rng ^ rng
-        out.push_byte(enc.tocs[s])
+        out.push_byte(tocs[s])
+        let payload_len = scratch.ec_main.storage.to_u64()
         if s + 1 < sc {
-            enc_push_frame_size(mut out, payload.len())
+            enc_push_frame_size(mut out, payload_len)
         }
-        out.push_bytes(payload)
-        media.core.check_byte_limit(out.len(), enc.options.limits.max_packet_bytes)?
+        enc_range_push_into(scratch.ec_main, mut out)
+        media.core.check_byte_limit(out.len(), options.limits.max_packet_bytes)?
     }
     let next_written = enc_add_u64(written_so_far, out.len())?
-    media.core.check_byte_limit(next_written, enc.options.limits.max_output_bytes)?
+    media.core.check_byte_limit(next_written, options.limits.max_output_bytes)?
     (std.bytes.Bytes.into_vec(move out), xor_rng, next_written)
 }
 
@@ -1485,14 +1595,16 @@ pub fn MultistreamEncoder.encode_frame(mut enc: MultistreamEncoder, pcm: [f64]) 
         fail .InvalidArgument
     }
     media.core.check_byte_limit(enc_mul_u64(expected, 8)?, enc.options.limits.max_frame_bytes)?
-    let clean = Vec.with_capacity<f64>(expected)
+    enc_set_len_f64(mut enc.incoming_buf, expected)
     for i in 0..expected {
-        clean.push(enc_sanitize_sample(pcm[i])?)
+        enc.incoming_buf[i] = enc_sanitize_sample(pcm[i])?
     }
     let st_streams = enc_ms_clone_streams(enc.streams)
     let st_resamp = enc_resampler_state_clone(enc.resamp_state)
     let (pkt, rng, next_written) = enc_ms_encode_chunk(
-        enc, mut st_streams, mut st_resamp, clean, enc.queue.output_bytes_written,
+        enc.remap_smpte_to_vorbis, enc.options, enc.meta, enc.header_val, enc.mixing_matrix,
+        enc.tocs, enc.stream_params, enc.plans, enc.resamp_plan,
+        mut st_streams, mut st_resamp, mut enc.scratch, enc.incoming_buf, enc.queue.output_bytes_written,
     )?
     let f48 = enc.meta.frame_samples_48k.to_u64()
     let next_in = enc_add_u64(enc.queue.total_in_48k, f48)?
@@ -1517,9 +1629,9 @@ pub fn MultistreamEncoder.encode_audio_frame(
         fail .InvalidArgument
     }
     enc_check_side_data_cumulative(enc.queue.pending_side_data, frame.side_data, enc.options.limits)?
-    let incoming = enc_unpack_audio_frame(frame, enc.options.sample_rate, enc.options.channels, enc.options.limits)?
+    enc_unpack_audio_frame_into(frame, enc.options.sample_rate, enc.options.channels, enc.options.limits, mut enc.incoming_buf)?
     let ch = enc.options.channels.to_u64()
-    let combined_len = enc_add_u64(enc.queue.pending_pcm.len(), incoming.len())?
+    let combined_len = enc_add_u64(enc.queue.pending_pcm.len(), enc.incoming_buf.len())?
     media.core.check_byte_limit(enc_mul_u64(combined_len, 8)?, enc.options.limits.max_frame_bytes)?
 
     let st_q = enc_queue_clone(enc.queue)
@@ -1532,8 +1644,8 @@ pub fn MultistreamEncoder.encode_audio_frame(
             data: frame.side_data[i].data.clone()
         })
     }
-    for i in 0..incoming.len() {
-        st_q.pending_pcm.push(incoming[i])
+    for i in 0..enc.incoming_buf.len() {
+        st_q.pending_pcm.push(enc.incoming_buf[i])
     }
     let add_48k = enc_mul_u64(frame.sample_count.to_u64(), enc.meta.ratio)?
     st_q.total_in_48k = enc_add_u64(st_q.total_in_48k, add_48k)?
@@ -1547,7 +1659,9 @@ pub fn MultistreamEncoder.encode_audio_frame(
     while st_q.pending_pcm.len() - cursor >= chunk_elems {
         let slice = st_q.pending_pcm.view_of()[cursor..(cursor + chunk_elems)]
         let (pkt_bytes, next_rng, next_written) = enc_ms_encode_chunk(
-            enc, mut st_streams, mut st_resamp, slice, st_q.output_bytes_written,
+            enc.remap_smpte_to_vorbis, enc.options, enc.meta, enc.header_val, enc.mixing_matrix,
+            enc.tocs, enc.stream_params, enc.plans, enc.resamp_plan,
+            mut st_streams, mut st_resamp, mut enc.scratch, slice, st_q.output_bytes_written,
         )?
         st_q.output_bytes_written = next_written
         st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, enc.meta.frame_samples_48k.to_u64())?
@@ -1603,7 +1717,9 @@ pub fn MultistreamEncoder.flush(mut enc: MultistreamEncoder, stream_index: u32) 
             padded[i] = st_q.pending_pcm[i]
         }
         let (pkt_bytes, next_rng, next_written) = enc_ms_encode_chunk(
-            enc, mut st_streams, mut st_resamp, padded, st_q.output_bytes_written,
+            enc.remap_smpte_to_vorbis, enc.options, enc.meta, enc.header_val, enc.mixing_matrix,
+            enc.tocs, enc.stream_params, enc.plans, enc.resamp_plan,
+            mut st_streams, mut st_resamp, mut enc.scratch, padded, st_q.output_bytes_written,
         )?
         st_q.output_bytes_written = next_written
         st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, f48)?
@@ -1618,7 +1734,9 @@ pub fn MultistreamEncoder.flush(mut enc: MultistreamEncoder, stream_index: u32) 
     let zeros = celt_zeros_f64(chunk_elems)
     while st_q.emitted_48k < need_48k {
         let (pkt_bytes, next_rng, next_written) = enc_ms_encode_chunk(
-            enc, mut st_streams, mut st_resamp, zeros, st_q.output_bytes_written,
+            enc.remap_smpte_to_vorbis, enc.options, enc.meta, enc.header_val, enc.mixing_matrix,
+            enc.tocs, enc.stream_params, enc.plans, enc.resamp_plan,
+            mut st_streams, mut st_resamp, mut enc.scratch, zeros, st_q.output_bytes_written,
         )?
         st_q.output_bytes_written = next_written
         st_q.emitted_48k = enc_add_u64(st_q.emitted_48k, f48)?
