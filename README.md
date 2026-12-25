@@ -49,6 +49,18 @@ blood build media.cabi --emit cdylib \
 blood build media.cabi --emit staticlib -o build/libblood_media.a
 ```
 
+## Media jobs for agents
+
+Use the CLI from a tool runner with JSON on stdin or pass a local job file. The same native pipeline handles regular CLI commands and agent requests.
+
+```sh
+./build/blood-media agent tools
+./build/blood-media agent plan '{"op":"video","input":"clip.mp4","output":"short.mp4","start":2,"duration":5,"video_codec":"h264"}'
+./build/blood-media agent run '{"op":"image","input":"photo.png","output":"preview.jpg","size":"640x480"}'
+```
+
+See the [agent CLI guide](docs/AGENT_CLI.md) for JSON Schemas, ordered batches, video edits, thumbnails, audio extraction, replacement soundtracks and error handling.
+
 ## Apple Silicon on macOS
 
 Build the [optional VideoToolbox CLI](docs/HWACCEL.md#apple-silicon-on-macos) for H.264, HEVC (including alpha), ProRes, Motion JPEG, AV1 and VP9 acceleration. It uses Apple's system frameworks and the same transcode pipeline as the portable CLI.
