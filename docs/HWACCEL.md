@@ -4,7 +4,7 @@ The portable CLI and libraries use the pure-Blood `media.hwaccel.Accelerator` co
 
 ## Apple Silicon on macOS
 
-The opt-in `blood_media_macos.main` executable queries VideoToolbox on the current Mac for each codec and operation. Build natively on arm64 macOS with the Xcode Command Line Tools and Blood 0.0.22. The executable links VideoToolbox, CoreMedia, CoreVideo and CoreFoundation. The portable CLI, C ABI and WebAssembly builds keep their existing dependencies.
+The opt-in `blood_media_macos.main` executable queries VideoToolbox on the current Mac for each codec and operation. Build natively on arm64 macOS with the Xcode Command Line Tools and Blood 0.0.23. The executable links VideoToolbox, CoreMedia, CoreVideo and CoreFoundation. The portable CLI, C ABI and WebAssembly builds keep their existing dependencies.
 
 ```sh
 mkdir -p build
@@ -60,20 +60,20 @@ Both decoders consume the same compressed bytes, using a software-encoded fixtur
 
 #### Example from an Apple M5 Max
 
-This run used a native arm64 release build with Blood 0.0.22, optimization level 3 and LTO disabled. Each row covers a full in-memory video pipeline. Decode timings include Y4M output.
+This run used a native arm64 release build with Blood 0.0.23, optimization level 3 and LTO disabled. Each row covers a full in-memory video pipeline. Decode timings include Y4M output.
 
 | Operation | Pure Blood | VideoToolbox | Speedup |
 |---|---:|---:|---:|
-| H.264 encode | 21.7 fps | 137.8 fps | 6.34× |
-| H.264 decode | 463.3 fps | 1055.0 fps | 2.28× |
-| HEVC encode | 17.1 fps | 126.5 fps | 7.42× |
-| HEVC decode | 246.8 fps | 1147.7 fps | 4.65× |
-| AV1 decode | 193.6 fps | 704.7 fps | 3.64× |
-| VP9 decode | 341.4 fps | 723.3 fps | 2.12× |
-| ProRes Standard encode | 137.2 fps | 596.1 fps | 4.34× |
-| ProRes Standard decode | 154.6 fps | 498.0 fps | 3.22× |
-| Motion JPEG encode | 202.0 fps | 981.0 fps | 4.86× |
-| Motion JPEG decode | 320.1 fps | 923.4 fps | 2.88× |
+| H.264 encode | 18.6 fps | 188.8 fps | 10.16× |
+| H.264 decode | 437.4 fps | 1013.7 fps | 2.32× |
+| HEVC encode | 16.3 fps | 142.3 fps | 8.73× |
+| HEVC decode | 208.8 fps | 1197.3 fps | 5.73× |
+| AV1 decode | 194.1 fps | 771.5 fps | 3.97× |
+| VP9 decode | 344.2 fps | 741.7 fps | 2.15× |
+| ProRes Standard encode | 125.4 fps | 609.4 fps | 4.86× |
+| ProRes Standard decode | 149.4 fps | 539.3 fps | 3.61× |
+| Motion JPEG encode | 200.0 fps | 944.8 fps | 4.72× |
+| Motion JPEG decode | 311.0 fps | 959.9 fps | 3.09× |
 
 Both decoders produced identical planes on all 30 frames for H.264, HEVC, AV1 and VP9. The ProRes and Motion JPEG decoders differed, with 58.33 dB and 76.62 dB luma PSNR between decoders respectively. This Mac reported no AV1 or VP9 hardware encoder.
 

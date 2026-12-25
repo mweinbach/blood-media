@@ -17,7 +17,13 @@ Because the entire `media.*` core is pure Blood with zero `unsafe`, zero C libra
 | `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos-*`, `visionos-*`, `watchos-*` | Apple SDK triples | `staticlib`, `ir` | Cross-compile on macOS with Xcode SDK (`BLOOD_IOS_SDK`, etc.; fails before IR without SDK). |
 | `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | IR/codegen verified from Linux; linking requires Android NDK API 28+ (`ANDROID_NDK_HOME` or `BLOOD_CC`; no `staticlib`). |
 
-For hardware H.264 and HEVC on Apple Silicon, build the [macOS VideoToolbox host](HWACCEL.md#apple-silicon-on-macos). An arm64 Mac with media engine access is required for the hardware comparison.
+For hardware video acceleration on Apple Silicon, build the [macOS VideoToolbox host](HWACCEL.md#apple-silicon-on-macos). An arm64 Mac with media engine access is required for the hardware comparison.
+
+## Workspace cache
+
+Blood 0.0.23 creates a fresh compiler store under `<cache>/v1/ws/<key>/f36/` on the first build or check. The old `.blood/` directory can stay in place during the upgrade. Deleting it or removing a worktree leaves the new cache intact.
+
+Set `BLOOD_CACHE_DIR` to a writable directory outside the checkout if the default location is unavailable. If you set `BLOOD_DB` explicitly, point it at a separate store for this checkout. Use `blood cache prune --dry-run` to preview cache cleanup.
 
 ## Build commands
 
@@ -70,7 +76,7 @@ Build `media.cabi` with `--emit-header include/generated/blood_media.h` and link
 
 int main(void) {
     blood_thread_enter();
-    const uint8_t mp4[12] = {0,0,0,20,'f','t','y','p','i','s','o','m'};
+    const uint8_t mp4[16] = {0,0,0,16,'f','t','y','p','i','s','o','m',0,0,0,0};
     uint8_t out[64] = {0};
     if (bmedia_probe_bytes(mp4, sizeof(mp4), out, sizeof(out)) == 0) {
         uint32_t score = (uint32_t)out[0] | ((uint32_t)out[1] << 8);
@@ -80,4 +86,12 @@ int main(void) {
     blood_thread_leave();
     return 0;
 }
+```
+
+On macOS, the shared library uses `@rpath/libblood_media.dylib`. Save the example as `build/probe.c` and link it with the library built in the [quick start](../README.md#quick-start). The executable will look for the library beside itself.
+
+```sh
+clang -std=c11 -Iinclude/generated build/probe.c build/libblood_media.dylib \
+  -Wl,-rpath,@loader_path -o build/probe
+./build/probe
 ```

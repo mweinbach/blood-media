@@ -20,7 +20,9 @@ Build it as:
 
 ## Quick start
 
-Use the latest [Blood](https://github.com/anomalyco/blood) toolchain and Clang 16+. The workspace has been tested with Blood `0.0.22`. For `wasm32-unknown-unknown`, use Clang 19+ and `wasm-ld`.
+Use the latest [Blood](https://github.com/anomalyco/blood) toolchain and Clang 16+. The workspace has been tested with Blood `0.0.23`. For `wasm32-unknown-unknown`, use Clang 19+ and `wasm-ld`.
+
+When upgrading from 0.0.22, run `blood update` and check `blood --version`. The workspace uses only local packages and the standard library, so there is no lockfile to refresh. Blood 0.0.23 [stores compiler caches outside the checkout](docs/PLATFORMS.md#workspace-cache).
 
 ```sh
 # Check, test, and lint the workspace
@@ -29,6 +31,7 @@ blood test
 blood lint
 
 # Build the CLI binary
+mkdir -p build include/generated
 blood build blood_media.main -o build/blood-media
 ./build/blood-media summary
 ./build/blood-media probe sample.mkv --json
@@ -36,9 +39,11 @@ blood build blood_media.main -o build/blood-media
 ./build/blood-media codecs video
 
 # Build the C11 shared library + generated header
+ext=so
+if [ "$(uname -s)" = Darwin ]; then ext=dylib; fi
 blood build media.cabi --emit cdylib \
   --emit-header include/generated/blood_media.h \
-  -o build/libblood_media.so
+  -o "build/libblood_media.$ext"
 
 # Build a static archive (Linux ELF / Apple arm64)
 blood build media.cabi --emit staticlib -o build/libblood_media.a
