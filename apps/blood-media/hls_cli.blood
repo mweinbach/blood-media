@@ -1,0 +1,302 @@
+/// CLI live HLS segmenter runner (`apps/blood-media`): stdin/file streaming, atomic temp-then-rename
+/// segment & playlist writes, and rolling-window expired-segment deletion.
+namespace blood_media
+
+priv const HLS_STDIN_CHUNK: u64 = 65_536
+
+priv fn hls_cli_new_pos() -> Shared<Mutex<u64>> {
+    Shared.new_mutex<u64>(0)
+}
+
+priv fn hls_cli_stdin_read(
+    mut pos: u64,
+    max_bytes: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 needs { std.sys.Stdio } fails { media.core.Error } {
+    if max_bytes == 0 {
+        return 0
+    }
+    let step = if max_bytes < HLS_STDIN_CHUNK { max_bytes } else { HLS_STDIN_CHUNK }
+    let got = try { std.sys.Stdio.read_in_max(mut into, step)? } catch { e => fail media.io.fs.map_io_error(e) }
+    pos += got
+    got
+}
+
+/// Provides `media.io.Source` backed by standard input (`-i -` / `-i pipe:0`).
+priv layer HlsStdinSource(): media.io.Source needs { std.sys.Stdio } {
+    let pos: Shared<Mutex<u64>> = hls_cli_new_pos()
+    fn read_some(max_bytes: u64, mut into: std.bytes.Bytes) -> u64 fails { media.core.Error } {
+        Shared.with_mutex(pos) { p => hls_cli_stdin_read(mut p, max_bytes, mut into)? }
+    }
+    fn seek(_anchor: media.io.SeekFrom) -> u64 fails { media.core.Error } {
+        fail .Unsupported
+    }
+    fn size() -> Option<u64> {
+        .None
+    }
+    fn position() -> u64 {
+        Shared.with_mutex(pos) { p => p }
+    }
+}
+
+priv fn hls_cli_split_dir_file(path: str) -> (str, str) {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            let dir = if i == 0 { "/" } else { path[0..i].clone() }
+            let file = path[(i + 1)..path.len()].clone()
+            return (dir, file)
+        }
+    }
+    (".", path.clone())
+}
+
+priv fn hls_cli_join_path(dir: str, name: str) -> str {
+    if dir.is_empty() || dir == "." {
+        return name.clone()
+    }
+    if dir.ends_with("/") {
+        "${dir}${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+/// Extracts `(dir, prefix)` from an FFmpeg `-hls_segment_filename` template like `/out/seg_%d.ts`.
+priv fn hls_cli_parse_segment_template(tmpl: str, default_dir: str) -> (str, str) {
+    if tmpl.is_empty() {
+        return (default_dir.clone(), "seg_")
+    }
+    let (dir, leaf) = hls_cli_split_dir_file(tmpl)
+    let eff_dir = if dir == "." && !tmpl.starts_with("./") && !tmpl.starts_with("/") {
+        default_dir.clone()
+    } else {
+        dir
+    }
+    let pct_pos: Option<u64> = .None
+    for i in 0..leaf.len() {
+        if leaf.byte(i) == '%' {
+            pct_pos = .Some(i)
+            break
+        }
+    }
+    let prefix = match pct_pos {
+        .Some(p) if p > 0 => leaf[0..p].clone()
+        .Some(_) => "seg_"
+        .None => {
+            // Strip trailing extension if no `%d` placeholder was given.
+            let dot: Option<u64> = .None
+            let k = leaf.len()
+            while k > 0 {
+                k -= 1
+                if leaf.byte(k) == '.' {
+                    dot = .Some(k)
+                    break
+                }
+            }
+            match dot {
+                .Some(d) if d > 0 => leaf[0..d].clone()
+                _ => if leaf.is_empty() { "seg_" } else { leaf.clone() }
+            }
+        }
+    }
+    (eff_dir, prefix)
+}
+
+priv fn hls_cli_parse_fourcc(tag: str) -> u32 fails { media.core.Error } {
+    if tag.is_empty() { return 0 }
+    if tag.len() != 4 { fail .InvalidArgument }
+    (tag.byte(0).to_u32() << 24)
+        | (tag.byte(1).to_u32() << 16)
+        | (tag.byte(2).to_u32() << 8)
+        | tag.byte(3).to_u32()
+}
+
+priv fn hls_cli_make_dir(dir: str) needs { std.sys.Fs } fails { media.core.Error } {
+    if dir.is_empty() || dir == "." || dir == "/" {
+        return
+    }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail media.io.fs.map_io_error(e) }
+}
+
+priv fn hls_cli_write_batch(
+    out_dir: str,
+    seg_dir: str,
+    delete_segments: bool,
+    batch: media.container.HlsSegmentBatch,
+) needs { std.sys.Fs } fails { media.core.Error } {
+    for i in 0..batch.files.len() {
+        let f = batch.files[i]
+        let dir = match f.kind {
+            .MediaSegment | .InitSegment => seg_dir
+            .MediaPlaylist | .MasterPlaylist => out_dir
+        }
+        let full = hls_cli_join_path(dir, f.filename)
+        media.io.fs.write_file_bytes(full, f.data)?
+    }
+    if delete_segments {
+        for i in 0..batch.expired.len() {
+            let full = hls_cli_join_path(seg_dir, batch.expired[i])
+            let exists = try { std.sys.Fs.exists(full)? } catch { e => fail media.io.fs.map_io_error(e) }
+            if exists {
+                try { std.sys.Fs.remove(full)? } catch { e => {
+                    if !(e.kind is .NotFound) { fail media.io.fs.map_io_error(e) }
+                } }
+            }
+        }
+    }
+}
+
+/// Runs streaming live/VOD HLS segmentation for `ConvertArgs` targeting `-f hls` / `.m3u8`.
+priv fn cmd_convert_hls(
+    ca: ConvertArgs,
+    mut summary: ConvertReport,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { media.core.Error } {
+    if ca.inputs.len() != 1 {
+        if ca.log_level >= .Error {
+            std.sys.Stdio.eprintln("blood-media: HLS output currently requires a single input")
+        }
+        return 2
+    }
+    let ia = ca.inputs[0]
+    let is_stdin = ia.path == "-" || ia.path == "pipe:0"
+    let in_fmt = if !ia.format.is_empty() {
+        let f = media.pipeline.parse_container_id(ia.format)
+        if f is .Unknown { fail .InvalidArgument }
+        f
+    } else if is_stdin {
+        media.core.ContainerId.MpegTs
+    } else {
+        let head = media.io.fs.read_head(ia.path, media.container.RECOMMENDED_PROBE_BYTES)?
+        media.probe_bytes(head.bytes).container
+    }
+    if !media.container.can_stream_demux(in_fmt) {
+        if ca.log_level >= .Error {
+            std.sys.Stdio.eprintln("blood-media: input format does not support streaming HLS demuxing")
+        }
+        return 3
+    }
+
+    let (out_dir, pl_name) = hls_cli_split_dir_file(ca.output_path)
+    if pl_name.is_empty() { fail .InvalidArgument }
+    let (seg_dir, seg_prefix) = hls_cli_parse_segment_template(ca.hls_segment_filename, out_dir)
+    hls_cli_make_dir(out_dir)?
+    if seg_dir != out_dir {
+        hls_cli_make_dir(seg_dir)?
+    }
+
+    // Resolve audio mode (copy, transcode, or disabled).
+    let audio_mode: media.pipeline.HlsAudioMode = if ca.disable_audio {
+        .None
+    } else {
+        let asel = conv_select_codec_value(ca.codecs, 1, .Audio, 0)
+        let low = std.text.ascii_lower_str(asel.trim())
+        if low.is_empty() || low == "copy" {
+            if ca.sample_rate > 0 || ca.channels > 0 || ca.audio_bitrate.is_some() {
+                .Transcode {
+                    codec: .Aac
+                    sample_rate: if ca.sample_rate > 0 { ca.sample_rate } else { 48_000 }
+                    channels: if ca.channels > 0 { ca.channels } else { 2 }
+                    bitrate_bps: match ca.audio_bitrate {
+                        .Some(br) => if br > std.u32.MAX.to_u64() { std.u32.MAX } else { br.to_u32() }
+                        .None => 160_000u32
+                    }
+                }
+            } else {
+                .Copy
+            }
+        } else {
+            let (cid, _) = media.pipeline.parse_codec_id_with_hw(low)
+            if cid is .Unknown { fail .InvalidArgument }
+            .Transcode {
+                codec: cid
+                sample_rate: if ca.sample_rate > 0 { ca.sample_rate } else { 48_000 }
+                channels: if ca.channels > 0 { ca.channels } else { 2 }
+                bitrate_bps: match ca.audio_bitrate {
+                    .Some(br) => if br > std.u32.MAX.to_u64() { std.u32.MAX } else { br.to_u32() }
+                    .None => 160_000u32
+                }
+            }
+        }
+    }
+
+    let vsel = conv_select_codec_value(ca.codecs, 0, .Video, 0)
+    if !ca.disable_video && !vsel.is_empty() && std.text.ascii_lower_str(vsel.trim()) != "copy" {
+        if ca.log_level >= .Error {
+            std.sys.Stdio.eprintln("blood-media: live HLS segmenter currently requires video stream copy (`-c:v copy`)")
+        }
+        return 3
+    }
+
+    let hls_mode: media.container.HlsMode = {
+        let lp = std.text.ascii_lower_str(ca.hls_playlist_type.trim())
+        if lp == "vod" {
+            .Vod
+        } else if lp == "event" {
+            .Event
+        } else if ca.hls_omit_endlist || ca.hls_delete_segments {
+            .Live
+        } else if ca.hls_list_size == 0 {
+            .Vod
+        } else {
+            .Live
+        }
+    }
+
+    let limits = cli_limits_for_container(in_fmt)
+    let vtag = hls_cli_parse_fourcc(ca.video_tag)?
+    let seg_cfg = media.container.HlsSegmenterConfig {
+        format: ca.hls_segment_type
+        mode: hls_mode
+        target_duration: ca.hls_time
+        list_size: ca.hls_list_size
+        delete_threshold: ca.hls_delete_threshold
+        start_number: ca.hls_start_number
+        discontinuity_start: ca.hls_discont_start
+        independent_segments: ca.hls_independent_segments
+        base_url: ca.hls_base_url.clone()
+        segment_prefix: seg_prefix
+        init_filename: ca.hls_fmp4_init_filename.clone()
+        playlist_filename: pl_name
+        master_playlist_filename: ca.hls_master_pl_name.clone()
+        video_codec_tag: vtag
+        limits: limits.clone()
+    }
+    let live_cfg = media.pipeline.HlsLiveConfig {
+        input_format: in_fmt
+        segmenter: move seg_cfg
+        disable_video: ca.disable_video
+        audio_mode
+        max_duration_us: ca.duration_us
+        limits
+    }
+
+    let stats: media.pipeline.HlsLiveStats = if is_stdin {
+        provide { HlsStdinSource() } {
+            let sess = media.pipeline.HlsLiveSession.open(live_cfg)?
+            while sess.next_batch()? is .Some(batch) {
+                hls_cli_write_batch(out_dir, seg_dir, ca.hls_delete_segments, batch)?
+            }
+            sess.stats()
+        }
+    } else {
+        provide { media.io.fs.Source.File(ia.path) } {
+            let sess = media.pipeline.HlsLiveSession.open(live_cfg)?
+            while sess.next_batch()? is .Some(batch) {
+                hls_cli_write_batch(out_dir, seg_dir, ca.hls_delete_segments, batch)?
+            }
+            sess.stats()
+        }
+    }
+
+    summary.streams = (if ca.disable_video { 0u64 } else { 1u64 }) + (if audio_mode is .None { 0u64 } else { 1u64 })
+    summary.decoded = stats.audio_frames_decoded
+    summary.encoded = stats.audio_frames_encoded
+    summary.packets = stats.video_packets_out + stats.audio_packets_out
+    if ca.log_level >= .Info {
+        write_stdout("hls: ${stats.segments_emitted} segment(s), ${stats.video_packets_out} video + ${stats.audio_packets_out} audio packet(s), ${stats.bytes_written} bytes -> ${ca.output_path}\n")?
+    }
+    0
+}
