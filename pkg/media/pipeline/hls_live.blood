@@ -1,0 +1,667 @@
+/// Bounded-RAM pure-Blood (`caps: []`, zero `unsafe`) live HLS streaming pipeline.
+///
+/// Connects `media.container.AnyStreamDemuxer` (with MPEG-TS resync on packet drops) ->
+/// video stream copy + optional audio decode/remix/resample/encode (e.g. E-AC-3 5.1 -> stereo AAC) ->
+/// `media.container.HlsSegmenter` (`.Ts` or `.Fmp4` / CMAF), emitting completed segments as soon as
+/// each video keyframe boundary closes.
+namespace media.pipeline
+
+/// Audio handling mode for `HlsLiveSession`.
+@derive(Copy, Eq, Show)
+pub enum HlsAudioMode {
+    /// Copy the selected audio stream without re-encoding.
+    Copy
+    /// Decode, remix/resample as requested, and re-encode audio (e.g. E-AC-3 -> stereo AAC).
+    Transcode {
+        codec: media.core.CodecId
+        sample_rate: u32 = 48_000
+        channels: u32 = 2
+        bitrate_bps: u32 = 160_000
+    }
+    /// Omit audio streams (video-only rendition).
+    None
+}
+
+/// Configuration for `HlsLiveSession`.
+pub struct HlsLiveConfig {
+    /// Input container format (e.g. `.MpegTs`).
+    pub input_format: media.core.ContainerId = .MpegTs
+    /// HLS segmenter configuration (`.Ts` or `.Fmp4`, target duration, window size, etc.).
+    pub segmenter: media.container.HlsSegmenterConfig = media.container.HlsSegmenterConfig {}
+    /// Optional explicit input video stream index (`.None` selects the first video stream).
+    pub video_stream: Option<u32> = .None
+    /// Optional explicit input audio stream index (`.None` selects the first audio stream).
+    pub audio_stream: Option<u32> = .None
+    /// Optional MPEG-TS elementary PID for audio selection (checked when `audio_stream` is `.None`).
+    pub audio_pid: Option<i64> = .None
+    /// Omit video streams (audio-only rendition).
+    pub disable_video: bool = false
+    /// Audio copy / transcode / disable policy.
+    pub audio_mode: HlsAudioMode = .Copy
+    /// Optional input duration cap in microseconds (`.None` runs until input EOF).
+    pub max_duration_us: Option<i64> = .None
+    /// Zero-trust resource limits.
+    pub limits: media.core.Limits = media.core.Limits.default()
+}
+
+/// Cumulative counters reported by `HlsLiveSession.stats`.
+@derive(Copy, Eq, Show)
+pub struct HlsLiveStats {
+    pub packets_read: u64 = 0
+    pub video_packets_out: u64 = 0
+    pub audio_packets_out: u64 = 0
+    pub audio_frames_decoded: u64 = 0
+    pub audio_frames_encoded: u64 = 0
+    pub corrupt_packets_skipped: u64 = 0
+    pub segments_emitted: u64 = 0
+    pub bytes_written: u64 = 0
+}
+
+priv struct HlsAudioTranscoder {
+    pub dec: AnyAudioDecoder
+    pub enc: Option<AnyAudioEncoder> = .None
+    pub resampler: Option<media.resample.Resampler> = .None
+    pub dst_codec: media.core.CodecId
+    pub req_sr: u32
+    pub req_ch: u32
+    pub req_bitrate: u32
+    pub in_sr: u32 = 0
+    pub out_sr: u32 = 48_000
+    pub out_layout: media.core.ChannelLayout = .Stereo
+    pub enc_sfmt: media.core.SampleFormat = .F32
+    pub out_stream_index: u32
+    pub src_stream: media.core.StreamInfo
+    pub dst_tb: media.core.Rational = media.core.Rational { num: 1, den: 48_000 }
+    pub sample_tb: media.core.Rational = media.core.Rational { num: 1, den: 48_000 }
+    pub base_pts_samples: Option<i64> = .None
+    pub cursor_samples: u64 = 0
+    pub unwrap_offset: i64 = 0
+    pub last_raw_ts: Option<i64> = .None
+    pub limits: media.core.Limits
+}
+
+/// Streaming pure-Blood live HLS pipeline session (`caps: []`).
+pub struct HlsLiveSession {
+    priv config: HlsLiveConfig
+    priv demuxer: media.container.AnyStreamDemuxer
+    priv in_info: media.container.Info
+    priv in_video_idx: Option<u32>
+    priv in_audio_idx: Option<u32>
+    priv out_video_idx: Option<u32>
+    priv out_audio_idx: Option<u32>
+    priv segmenter: Option<media.container.HlsSegmenter> = .None
+    priv audio_tx: Option<HlsAudioTranscoder> = .None
+    priv deferred_video: Vec<media.core.Packet>
+    priv deferred_video_bytes: u64 = 0
+    priv first_ts_us: Option<i64> = .None
+    priv finished: bool = false
+    priv stats: HlsLiveStats = HlsLiveStats {}
+}
+
+priv const HLS_LIVE_TB_US: media.core.Rational = media.core.Rational { num: 1, den: 1_000_000 }
+priv const HLS_LIVE_TB_90K: media.core.Rational = media.core.Rational { num: 1, den: 90_000 }
+priv const HLS_LIVE_TS_WRAP_PERIOD: i64 = 8_589_934_592
+priv const HLS_LIVE_TS_WRAP_HALF: i64 = 4_294_967_296
+priv const HLS_LIVE_MAX_DEFERRED_VIDEO: u64 = 256
+
+/// Opens a live HLS session over the ambient `media.io.Source`.
+pub fn HlsLiveSession.open(config: HlsLiveConfig) -> HlsLiveSession needs { media.io.Source } fails { media.core.Error } {
+    if !media.container.can_stream_demux(config.input_format) {
+        fail .Unsupported
+    }
+    let lim = config.limits
+    let demuxer = media.container.AnyStreamDemuxer.open_as(
+        config.input_format,
+        media.container.DemuxOptions { limits: lim.clone() },
+    )?
+    let in_info = demuxer.info().to_owned()
+
+    // Select input video stream.
+    let in_video_idx: Option<u32> = if config.disable_video {
+        .None
+    } else if config.video_stream is .Some(vi) {
+        if vi.to_u64() >= in_info.streams.len() { fail .InvalidArgument }
+        .Some(vi)
+    } else {
+        hls_live_find_first_stream(in_info.streams, .Video)
+    }
+
+    // Select input audio stream (explicit index, PID, or first audio stream).
+    let in_audio_idx: Option<u32> = match config.audio_mode {
+        .None => .None
+        _ => if config.audio_stream is .Some(ai) {
+            if ai.to_u64() >= in_info.streams.len() { fail .InvalidArgument }
+            .Some(ai)
+        } else if config.audio_pid is .Some(pid) {
+            hls_live_find_stream_by_pid(in_info.streams, pid)
+        } else {
+            hls_live_find_first_stream(in_info.streams, .Audio)
+        }
+    }
+
+    if in_video_idx.is_none() && in_audio_idx.is_none() {
+        fail .InvalidArgument
+    }
+
+    let out_video_idx: Option<u32> = if in_video_idx.is_some() { .Some(0u32) } else { .None }
+    let out_audio_idx: Option<u32> = if in_audio_idx.is_some() {
+        .Some(if out_video_idx.is_some() { 1u32 } else { 0u32 })
+    } else {
+        .None
+    }
+
+    let audio_tx: Option<HlsAudioTranscoder> = .None
+    let segmenter: Option<media.container.HlsSegmenter> = .None
+
+    match config.audio_mode {
+        .Transcode { codec, sample_rate, channels, bitrate_bps } => {
+            if in_audio_idx is .Some(ai) {
+                if !can_encode_audio(codec) {
+                    fail .Unsupported
+                }
+                let src_a = in_info.streams[ai.to_u64()]
+                let dec = AnyAudioDecoder.from_stream_for_container(
+                    src_a,
+                    config.input_format,
+                    media.audio.DecodeConfig { limits: lim.clone() },
+                )?
+                let out_ai = out_audio_idx ?? 0u32
+                audio_tx = .Some(HlsAudioTranscoder {
+                    dec: move dec
+                    dst_codec: codec
+                    req_sr: sample_rate
+                    req_ch: channels
+                    req_bitrate: bitrate_bps
+                    out_stream_index: out_ai
+                    src_stream: src_a.clone()
+                    limits: lim.clone()
+                })
+            } else {
+                // Video-only input even though audio transcode was configured.
+                let out_info = hls_live_build_out_info(in_info, in_video_idx, .None, .None, config.segmenter.format)
+                segmenter = .Some(media.container.HlsSegmenter.new(out_info, config.segmenter)?)
+            }
+        }
+        .Copy | .None => {
+            let out_info = hls_live_build_out_info(in_info, in_video_idx, in_audio_idx, .None, config.segmenter.format)
+            segmenter = .Some(media.container.HlsSegmenter.new(out_info, config.segmenter)?)
+        }
+    }
+
+    HlsLiveSession {
+        config: config.clone()
+        demuxer: move demuxer
+        in_info: move in_info
+        in_video_idx
+        in_audio_idx
+        out_video_idx
+        out_audio_idx
+        segmenter: move segmenter
+        audio_tx: move audio_tx
+        deferred_video: []
+        deferred_video_bytes: 0
+    }
+}
+
+/// Returns cumulative processing statistics.
+pub fn HlsLiveSession.stats(s: HlsLiveSession) -> HlsLiveStats { s.stats }
+
+/// Advances the live stream until the next HLS segment batch is ready (or EOF completes).
+/// Returns `.None` once all segments and final playlists have been emitted.
+pub fn HlsLiveSession.next_batch(
+    mut s: HlsLiveSession,
+) -> Option<media.container.HlsSegmentBatch> needs { media.io.Source } fails { media.core.Error } {
+    if s.finished {
+        return .None
+    }
+    let pending_batch = media.container.HlsSegmentBatch { files: [], expired: [] }
+    loop {
+        if !pending_batch.files.is_empty() || !pending_batch.expired.is_empty() {
+            hls_live_record_batch(mut s.stats, pending_batch)
+            return .Some(move pending_batch)
+        }
+        let pkt_opt = s.demuxer.read_packet()?
+        let .Some(pkt) = move pkt_opt else {
+            return hls_live_finish(mut s, move pending_batch)?
+        }
+        s.stats.packets_read += 1
+
+        // Check optional max_duration_us cutoff.
+        if s.config.max_duration_us is .Some(max_us) && max_us >= 0 {
+            if hls_live_packet_us(s.in_info, pkt) is .Some(pu) {
+                let base = match s.first_ts_us {
+                    .Some(b) => b
+                    .None => {
+                        s.first_ts_us = .Some(pu)
+                        pu
+                    }
+                }
+                if pu >= base && (pu - base) >= max_us {
+                    return hls_live_finish(mut s, move pending_batch)?
+                }
+            }
+        }
+
+        if s.in_video_idx == .Some(pkt.stream_index) {
+            if pkt.corrupt {
+                s.stats.corrupt_packets_skipped += 1
+                continue
+            }
+            let out_vi = s.out_video_idx ?? 0u32
+            pkt.stream_index = out_vi
+            if s.segmenter.is_none() {
+                // Waiting for first audio frame to establish transcoded AAC stream info.
+                if s.deferred_video.len() < HLS_LIVE_MAX_DEFERRED_VIDEO
+                    && s.deferred_video_bytes + pkt.data.len() <= s.config.limits.max_output_bytes
+                {
+                    s.deferred_video_bytes += pkt.data.len()
+                    s.deferred_video.push(move pkt)
+                    continue
+                }
+                // Too much video arrived without any audio: open segmenter with default audio config.
+                hls_live_open_segmenter_fallback(mut s, mut pending_batch)?
+            }
+            hls_live_push_to_segmenter(mut s, pkt, true, mut pending_batch)?
+        } else if s.in_audio_idx == .Some(pkt.stream_index) {
+            if s.audio_tx.is_some() {
+                if pkt.corrupt {
+                    s.stats.corrupt_packets_skipped += 1
+                }
+                hls_live_handle_transcode_audio(mut s, move pkt, mut pending_batch)?
+            } else {
+                if pkt.corrupt {
+                    s.stats.corrupt_packets_skipped += 1
+                    continue
+                }
+                let out_ai = s.out_audio_idx ?? 0u32
+                pkt.stream_index = out_ai
+                hls_live_push_to_segmenter(mut s, pkt, false, mut pending_batch)?
+            }
+        }
+    }
+}
+
+// --- Internal helpers ---
+
+priv fn hls_live_find_first_stream(streams: [media.core.StreamInfo], kind: media.core.MediaKind) -> Option<u32> {
+    for i in 0..streams.len() {
+        if streams[i].kind == kind {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn hls_live_find_stream_by_pid(streams: [media.core.StreamInfo], pid: i64) -> Option<u32> {
+    for i in 0..streams.len() {
+        if streams[i].id == pid {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn hls_live_build_out_info(
+    in_info: media.container.Info,
+    in_video_idx: Option<u32>,
+    in_audio_idx: Option<u32>,
+    transcoded_audio: Option<media.core.StreamInfo>,
+    seg_fmt: media.container.HlsSegmentFormat,
+) -> media.container.Info {
+    let out_cid: media.core.ContainerId = match seg_fmt {
+        .Ts => .MpegTs
+        .Fmp4 => .Fmp4
+    }
+    let out = media.container.Info.new(
+        out_cid,
+        if seg_fmt is .Ts { "mpegts" } else { "fmp4" },
+        if seg_fmt is .Ts { "video/mp2t" } else { "video/mp4" },
+    )
+    for t in in_info.tags {
+        out.tags.push(t.clone())
+    }
+    if in_video_idx is .Some(vi) {
+        let vs = in_info.streams[vi.to_u64()].clone()
+        vs.index = out.streams.len().to_u32()
+        out.streams.push(move vs)
+    }
+    match transcoded_audio {
+        .Some(ast) => {
+            let owned = ast.clone()
+            owned.index = out.streams.len().to_u32()
+            out.streams.push(move owned)
+        }
+        .None => if in_audio_idx is .Some(ai) {
+            let as_copy = in_info.streams[ai.to_u64()].clone()
+            as_copy.index = out.streams.len().to_u32()
+            out.streams.push(move as_copy)
+        }
+    }
+    out
+}
+
+priv fn hls_live_packet_us(info: media.container.Info, pkt: media.core.Packet) -> Option<i64> {
+    let si = pkt.stream_index.to_u64()
+    let tb = if pkt.timing.time_base.is_positive() {
+        pkt.timing.time_base
+    } else if si < info.streams.len() {
+        info.streams[si].time_base
+    } else {
+        return .None
+    }
+    let raw = if pkt.timing.dts.is_some() { pkt.timing.dts } else { pkt.timing.pts }
+    let .Some(v) = raw else { return .None }
+    match (try media.core.rescale_ts(v, tb, HLS_LIVE_TB_US, .NearHalfUp)) {
+        .Ok(u) => .Some(u)
+        .Err(_) => .None
+    }
+}
+
+priv fn hls_live_merge_batch(
+    mut dst: media.container.HlsSegmentBatch,
+    move src: media.container.HlsSegmentBatch,
+) {
+    for f in move src.files { dst.files.push(move f) }
+    for e in move src.expired { dst.expired.push(move e) }
+}
+
+priv fn hls_live_record_batch(mut stats: HlsLiveStats, batch: media.container.HlsSegmentBatch) {
+    for i in 0..batch.files.len() {
+        let f = batch.files[i]
+        stats.bytes_written += f.data.len()
+        if f.kind is .MediaSegment {
+            stats.segments_emitted += 1
+        }
+    }
+}
+
+priv fn hls_live_push_to_segmenter(
+    mut s: HlsLiveSession,
+    pkt: media.core.Packet,
+    is_video: bool,
+    mut batch: media.container.HlsSegmentBatch,
+) fails { media.core.Error } {
+    let seg_opt = std.mem.replace(mut s.segmenter, .None)
+    let .Some(seg) = move seg_opt else { fail .InvalidArgument }
+    let res = try seg.push_packet(pkt)
+    s.segmenter = .Some(move seg)
+    let b = match move res {
+        .Ok(v) => move v
+        .Err(e) => fail e
+    }
+    if is_video {
+        s.stats.video_packets_out += 1
+    } else {
+        s.stats.audio_packets_out += 1
+    }
+    hls_live_merge_batch(mut batch, move b)
+}
+
+priv fn hls_live_open_segmenter_fallback(
+    mut s: HlsLiveSession,
+    mut batch: media.container.HlsSegmentBatch,
+) fails { media.core.Error } {
+    if s.segmenter.is_some() { return }
+    let out_info = hls_live_build_out_info(s.in_info, s.in_video_idx, .None, .None, s.config.segmenter.format)
+    let seg = media.container.HlsSegmenter.new(out_info, s.config.segmenter)?
+    s.segmenter = .Some(move seg)
+    let deferred = std.mem.replace(mut s.deferred_video, [])
+    s.deferred_video_bytes = 0
+    for vp in move deferred {
+        hls_live_push_to_segmenter(mut s, vp, true, mut batch)?
+    }
+}
+
+priv fn hls_live_unwrap_audio_pts(mut tx: HlsAudioTranscoder, pkt: media.core.Packet) -> Option<i64> {
+    let tb = if pkt.timing.time_base.is_positive() { pkt.timing.time_base } else { tx.src_stream.time_base }
+    let raw_opt = if pkt.timing.pts.is_some() { pkt.timing.pts } else { pkt.timing.dts }
+    let .Some(raw) = raw_opt else { return .None }
+    let is_90k = tb.num == 1 && tb.den == 90_000
+    if !is_90k {
+        return .Some(raw)
+    }
+    if tx.last_raw_ts is .Some(prev) {
+        if raw < prev && (prev - raw) > HLS_LIVE_TS_WRAP_HALF {
+            tx.unwrap_offset += HLS_LIVE_TS_WRAP_PERIOD
+        }
+    }
+    tx.last_raw_ts = .Some(raw)
+    .Some(raw + tx.unwrap_offset)
+}
+
+priv fn hls_live_handle_transcode_audio(
+    mut s: HlsLiveSession,
+    move pkt: media.core.Packet,
+    mut batch: media.container.HlsSegmentBatch,
+) fails { media.core.Error } {
+    let tx_opt = std.mem.replace(mut s.audio_tx, .None)
+    let .Some(tx) = move tx_opt else { return }
+
+    let pkt_tb = if pkt.timing.time_base.is_positive() { pkt.timing.time_base } else { tx.src_stream.time_base }
+    let unwrapped_pts = hls_live_unwrap_audio_pts(mut tx, pkt)
+    let dec_res = try tx.dec.decode_packet(pkt)
+    let frames = match move dec_res {
+        .Ok(fs) => move fs
+        .Err(e) => {
+            s.audio_tx = .Some(move tx)
+            fail e
+        }
+    }
+
+    let newly_opened_stream: Option<media.core.StreamInfo> = .None
+    let encoded_packets: Vec<media.core.Packet> = []
+
+    let proc_res: Result<(), media.core.Error> = try {
+        for af in move frames {
+            if af.sample_count == 0 { continue }
+            if af.sample_rate == 0 { fail .InvalidArgument }
+            s.stats.audio_frames_decoded += 1
+
+            if tx.enc.is_none() {
+                tx.in_sr = af.sample_rate
+                let in_layout: media.core.ChannelLayout = if af.layout.channels_checked() > 0 { af.layout } else { .Stereo }
+                tx.out_sr = if tx.req_sr > 0 { tx.req_sr } else { preferred_audio_sample_rate(tx.dst_codec, tx.in_sr) }
+                tx.out_layout = if tx.req_ch > 0 { default_channel_layout(tx.req_ch) } else { in_layout }
+                let out_ch = tx.out_layout.channels_checked()
+                if out_ch == 0 || tx.out_sr == 0 { fail .InvalidArgument }
+                if out_ch > tx.limits.max_channels.to_u32() || tx.out_sr > tx.limits.max_sample_rate {
+                    fail .LimitExceeded
+                }
+                let out_sfmt = preferred_audio_sample_format(tx.dst_codec, af.format, 16)
+                let ecfg = media.audio.EncodeConfig {
+                    sample_rate: tx.out_sr
+                    format: out_sfmt
+                    layout: tx.out_layout
+                    bitrate_bps: tx.req_bitrate
+                    compression_level: 5u8
+                }
+                let enc = AnyAudioEncoder.open(
+                    tx.dst_codec,
+                    ecfg,
+                    AudioEncodeOptions { stream_index: tx.out_stream_index },
+                    tx.limits,
+                )?
+                tx.enc_sfmt = enc.sample_format()
+                tx.sample_tb = media.core.Rational { num: 1, den: tx.out_sr.to_i64() }
+                tx.dst_tb = match s.config.segmenter.format {
+                    .Ts => HLS_LIVE_TB_90K
+                    .Fmp4 => tx.sample_tb
+                }
+                if tx.in_sr != tx.out_sr {
+                    tx.resampler = .Some(media.resample.Resampler.new(tx.in_sr, tx.out_sr, out_ch.to_u16(), .High, .Linear, tx.limits)?)
+                }
+                let raw_extra = enc.extradata() ?? []
+                let out_ast = media.core.StreamInfo {
+                    index: tx.out_stream_index
+                    id: tx.src_stream.id
+                    kind: .Audio
+                    codec: tx.dst_codec
+                    bit_rate: if tx.req_bitrate > 0 { .Some(tx.req_bitrate.to_u64()) } else { .None }
+                    language: tx.src_stream.language.clone()
+                    is_default: tx.src_stream.is_default
+                    is_forced: tx.src_stream.is_forced
+                    time_base: tx.dst_tb
+                    extradata: move raw_extra
+                    params: .Audio(media.core.AudioParams {
+                        sample_rate: tx.out_sr
+                        format: tx.enc_sfmt
+                        layout: tx.out_layout
+                        bits_per_coded_sample: coded_bits_per_sample(tx.dst_codec, tx.enc_sfmt)
+                        initial_padding: enc.initial_padding()
+                        frame_size: enc.frame_size()
+                    })
+                    tags: tx.src_stream.tags.clone()
+                    side_data: []
+                }
+                newly_opened_stream = .Some(move out_ast)
+                tx.enc = .Some(move enc)
+            }
+
+            if tx.base_pts_samples.is_none() {
+                tx.base_pts_samples = .Some(match unwrapped_pts {
+                    .Some(p) => media.core.rescale_ts(p, pkt_tb, tx.sample_tb, .NearHalfUp)?
+                    .None => 0
+                })
+            }
+
+            // Convert format, downmix/remix channels, and resample if needed.
+            let adapted_opt: Option<media.core.AudioFrame> = if tx.resampler.is_some() || af.sample_rate != tx.out_sr {
+                let planar = media.resample.frame_to_planar(af, .Little, tx.limits)?
+                let remixed = if af.layout != tx.out_layout {
+                    media.resample.remix_channels(planar, af.layout, tx.out_layout, media.resample.RemixOptions {}, tx.limits)?
+                } else {
+                    move planar
+                }
+                if tx.resampler.is_none() || af.sample_rate != tx.in_sr {
+                    tx.in_sr = af.sample_rate
+                    let out_ch = tx.out_layout.channels_checked()
+                    tx.resampler = .Some(media.resample.Resampler.new(af.sample_rate, tx.out_sr, out_ch.to_u16(), .High, .Linear, tx.limits)?)
+                }
+                let .Some(rs) = move std.mem.replace(mut tx.resampler, .None) else { fail .InvalidArgument }
+                let out_planar: Vec<Vec<f64>> = []
+                let nr = try rs.process(remixed, mut out_planar)
+                tx.resampler = .Some(move rs)
+                if cd_unwrap(move nr)? == 0 {
+                    .None
+                } else {
+                    .Some(media.resample.frame_from_planar(out_planar, tx.out_sr, tx.enc_sfmt, tx.out_layout, .Little, af.timing, [], tx.limits)?)
+                }
+            } else if af.format != tx.enc_sfmt || af.layout != tx.out_layout {
+                .Some(media.resample.convert_frame(move af, tx.enc_sfmt, tx.out_layout, .Little, .Little, tx.limits)?)
+            } else {
+                .Some(move af)
+            }
+
+            if move adapted_opt is .Some(mut_af) {
+                let base_s = tx.base_pts_samples ?? 0
+                let pts_s = tc_sat_add_i64(base_s, tx.cursor_samples.to_i64())
+                tx.cursor_samples += mut_af.sample_count.to_u64()
+                mut_af.timing = media.core.Timestamp {
+                    pts: .Some(pts_s)
+                    dts: .Some(pts_s)
+                    duration: .Some(mut_af.sample_count.to_i64())
+                    time_base: tx.sample_tb
+                }
+                let .Some(enc) = move std.mem.replace(mut tx.enc, .None) else { fail .InvalidArgument }
+                let er = try enc.encode_frame(mut_af)
+                tx.enc = .Some(move enc)
+                s.stats.audio_frames_encoded += 1
+                let pkts = cd_unwrap(move er)?
+                for ep in move pkts {
+                    encoded_packets.push(hls_live_rescale_audio_pkt(move ep, tx.sample_tb, tx.dst_tb, tx.out_stream_index)?)
+                }
+            }
+        }
+    }
+    s.audio_tx = .Some(move tx)
+    match proc_res {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+
+    // Initialize segmenter once the audio encoder gives us final AAC StreamInfo, and drain deferred video.
+    if s.segmenter.is_none() {
+        if move newly_opened_stream is .Some(ast) {
+            let out_info = hls_live_build_out_info(s.in_info, s.in_video_idx, .None, .Some(move ast), s.config.segmenter.format)
+            let seg = media.container.HlsSegmenter.new(out_info, s.config.segmenter)?
+            s.segmenter = .Some(move seg)
+            let deferred = std.mem.replace(mut s.deferred_video, [])
+            s.deferred_video_bytes = 0
+            for vp in move deferred {
+                hls_live_push_to_segmenter(mut s, vp, true, mut batch)?
+            }
+        }
+    }
+
+    if s.segmenter.is_some() {
+        for ep in move encoded_packets {
+            hls_live_push_to_segmenter(mut s, ep, false, mut batch)?
+        }
+    }
+}
+
+priv fn hls_live_rescale_audio_pkt(
+    move pkt: media.core.Packet,
+    src_tb: media.core.Rational,
+    dst_tb: media.core.Rational,
+    stream_index: u32,
+) -> media.core.Packet fails { media.core.Error } {
+    pkt.stream_index = stream_index
+    let in_tb = if pkt.timing.time_base.is_positive() { pkt.timing.time_base } else { src_tb }
+    if in_tb == dst_tb {
+        pkt.timing.time_base = dst_tb
+        return pkt
+    }
+    pkt.timing.pts = match pkt.timing.pts {
+        .Some(p) => .Some(media.core.rescale_ts(p, in_tb, dst_tb, .NearHalfUp)?)
+        .None => .None
+    }
+    pkt.timing.dts = match pkt.timing.dts {
+        .Some(d) => .Some(media.core.rescale_ts(d, in_tb, dst_tb, .NearHalfUp)?)
+        .None => .None
+    }
+    pkt.timing.duration = match pkt.timing.duration {
+        .Some(du) => .Some(media.core.rescale_ts(du, in_tb, dst_tb, .NearHalfUp)?)
+        .None => .None
+    }
+    pkt.timing.time_base = dst_tb
+    pkt
+}
+
+priv fn hls_live_finish(
+    mut s: HlsLiveSession,
+    move batch: media.container.HlsSegmentBatch,
+) -> Option<media.container.HlsSegmentBatch> fails { media.core.Error } {
+    s.finished = true
+    // Flush any remaining transcoded audio frames.
+    if move std.mem.replace(mut s.audio_tx, .None) is .Some(tx) {
+        let flushed: Vec<media.core.Packet> = []
+        if move std.mem.replace(mut tx.enc, .None) is .Some(enc) {
+            let pkts = enc.flush_encoder()?
+            for ep in move pkts {
+                flushed.push(hls_live_rescale_audio_pkt(move ep, tx.sample_tb, tx.dst_tb, tx.out_stream_index)?)
+            }
+        }
+        if s.segmenter.is_none() && !s.deferred_video.is_empty() {
+            hls_live_open_segmenter_fallback(mut s, mut batch)?
+        }
+        if s.segmenter.is_some() {
+            for ep in move flushed {
+                hls_live_push_to_segmenter(mut s, ep, false, mut batch)?
+            }
+        }
+    } else if s.segmenter.is_none() && !s.deferred_video.is_empty() {
+        hls_live_open_segmenter_fallback(mut s, mut batch)?
+    }
+
+    if move std.mem.replace(mut s.segmenter, .None) is .Some(seg) {
+        let end_batch = seg.finish()?
+        hls_live_merge_batch(mut batch, move end_batch)
+    }
+
+    if batch.files.is_empty() && batch.expired.is_empty() {
+        return .None
+    }
+    hls_live_record_batch(mut s.stats, batch)
+    .Some(move batch)
+}
