@@ -135,7 +135,7 @@ Every parser/decoder takes a `media.core.Limits` (`default()` or `strict()`):
 
 ## Optional future hardware acceleration
 
-The pure-Blood hardware-acceleration service contract, backend/memory/interop catalog, `Accelerator.None` / `Accelerator.Guarded` layers, and opt-in `Accelerator.Emulated` test layer live in `media.hwaccel` (`pkg/media/hwaccel/`, `caps: []`, zero `unsafe`, zero FFI), wired into `media.filter`, `media.pipeline`, `media.cabi` (additive discovery/parsing exports with 0 `wasm32` host imports), and `apps/blood-media` (`provide { Accelerator.None }`). Concrete OS/silicon driver packages (VideoToolbox, Metal, VA-API, NVDEC/NVENC, oneVPL/QSV, AMF, D3D12VA, D3D11VA, MediaFoundation, Vulkan Video, Android MediaCodec, V4L2-M2M/Request, RKMPP, OpenCL, ROCm, WebCodecs, WebGPU) remain intentionally out of the core layers; when added, each lives in an isolated `pkg/media/hwaccel/<backend>/` package and falls back cleanly according to `FallbackPolicy`. See `docs/HWACCEL.md`.
+The pure-Blood hardware-acceleration service contract, backend/memory/interop catalog, `Accelerator.None` / `Accelerator.Guarded` layers, and opt-in `Accelerator.Emulated` test layer live in `media.hwaccel` (`pkg/media/hwaccel/`, `caps: []`, zero `unsafe`, zero FFI), wired into `media.filter`, `media.pipeline`, `media.cabi` (additive discovery/parsing exports with 0 `wasm32` host imports), and `apps/blood-media` (`provide { Accelerator.None }`). The opt-in Apple Silicon CLI supplies the `media.hwaccel.videotoolbox` layer and owns the system framework calls in `apps/blood-media-macos`. See [Hardware acceleration](HWACCEL.md).
 
 ## Package registry split (zero merge conflicts)
 

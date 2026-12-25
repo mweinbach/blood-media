@@ -1,6 +1,6 @@
 # blood-media
 
-An all-in-one, **pure-Blood native** media toolkit — a clean-room, memory-safe, zero-C-FFI rewrite of FFmpeg's container, codec, HDR, spatial audio, filter, and pipeline stack.
+An all-in-one native media toolkit with a clean-room, **pure-Blood** implementation of FFmpeg's container, codec, HDR, spatial audio, filter, and pipeline stack.
 
 Build it as:
 - A single native **`blood-media` CLI** binary
@@ -20,7 +20,7 @@ Build it as:
 
 ## Quick start
 
-Requires the latest [Blood](https://github.com/anomalyco/blood) toolchain and Clang 16+ (plus `lld` on Linux x86-64 for Blood `0.0.19` and `wasm-ld`; Clang 19+ is needed for `wasm32-unknown-unknown`).
+Use the latest [Blood](https://github.com/anomalyco/blood) toolchain and Clang 16+. The workspace has been tested with Blood `0.0.22`. For `wasm32-unknown-unknown`, use Clang 19+ and `wasm-ld`.
 
 ```sh
 # Check, test, and lint the workspace
@@ -43,6 +43,20 @@ blood build media.cabi --emit cdylib \
 # Build a static archive (Linux ELF / Apple arm64)
 blood build media.cabi --emit staticlib -o build/libblood_media.a
 ```
+
+## Apple Silicon on macOS
+
+Build the [optional VideoToolbox CLI](docs/HWACCEL.md#apple-silicon-on-macos) for hardware H.264 and HEVC encode and decode. It uses Apple's system frameworks and the same transcode pipeline as the portable CLI.
+
+```sh
+mkdir -p build
+blood build blood_media_macos.main -o build/blood-media-macos
+./build/blood-media-macos hwaccels --implemented
+./build/blood-media-macos -hwaccel videotoolbox -i input.mp4 -c:v hevc_videotoolbox output.mp4
+./build/blood-media-macos bench-videotoolbox
+```
+
+Plain codec names use the software baseline. Explicit VideoToolbox requests are strict by default. The comparison checks for real hardware, times both backends and verifies decoded pixels. See the [supported formats and benchmark method](docs/HWACCEL.md#apple-silicon-on-macos).
 
 ## Documentation
 

@@ -17,6 +17,8 @@ Because the entire `media.*` core is pure Blood with zero `unsafe`, zero C libra
 | `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos-*`, `visionos-*`, `watchos-*` | Apple SDK triples | `staticlib`, `ir` | Cross-compile on macOS with Xcode SDK (`BLOOD_IOS_SDK`, etc.; fails before IR without SDK). |
 | `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | IR/codegen verified from Linux; linking requires Android NDK API 28+ (`ANDROID_NDK_HOME` or `BLOOD_CC`; no `staticlib`). |
 
+For hardware H.264 and HEVC on Apple Silicon, build the [macOS VideoToolbox host](HWACCEL.md#apple-silicon-on-macos). An arm64 Mac with media engine access is required for the hardware comparison.
+
 ## Build commands
 
 ```sh

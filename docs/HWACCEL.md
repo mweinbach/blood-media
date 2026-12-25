@@ -1,15 +1,60 @@
 # Hardware Acceleration Architecture (`media.hwaccel`)
 
-`blood-media` keeps its core stack **100% pure Blood, zero `unsafe`, zero FFI, `caps: []`**. Hardware acceleration is wired as an opt-in, pure-Blood effect-service contract in `pkg/media/hwaccel/` (`media.hwaccel.Accelerator`, defaulting to `Accelerator.None`) paired with isolated future FFI driver packages under `pkg/media/hwaccel/<backend>/`.
+The portable CLI and libraries use the pure-Blood `media.hwaccel.Accelerator` contract with `caps: []`. The default provider is `Accelerator.None`. The static catalog describes target APIs and default memory types. Use live device discovery for the current executable. `Accelerator.Emulated` is a test provider only.
 
-> **Honest status:** In the core workspace, **all 21 concrete backends carry `SupportLevel.Planned`**. No native OS GPU/codec driver binaries are linked by default. The CLI binds `Accelerator.None` at its single swap point in `apps/blood-media/main.blood`, and `media.cabi` remains export-only with **0 host imports on `wasm32-unknown-unknown`**. `Accelerator.Emulated` is strictly an opt-in in-memory test/reference layer (`is_emulated: true`, `silicon_class: .CpuEmulated`) and is never wired into production CLI/C-ABI defaults or `Accelerator.None`.
+## Apple Silicon on macOS
+
+The opt-in `blood_media_macos.main` executable uses the Apple media engine for H.264/AVC and HEVC/H.265. Build natively on arm64 macOS with the Xcode Command Line Tools and Blood 0.0.22. The executable links VideoToolbox, CoreMedia, CoreVideo and CoreFoundation. The portable CLI, C ABI and WebAssembly builds keep their existing dependencies.
+
+```sh
+mkdir -p build
+blood build blood_media_macos.main --release --opt 3 --lto off -o build/blood-media-macos
+B=./build/blood-media-macos
+"$B" hwaccels --implemented
+
+# CPU encode, hardware encode, hardware decode, and hardware transcode
+"$B" -i input.y4m -c:v h264 cpu.mp4
+"$B" -i input.y4m -c:v h264_videotoolbox apple.mp4
+"$B" -hwaccel videotoolbox -i apple.mp4 -c:v rawvideo decoded.y4m
+"$B" -hwaccel videotoolbox -i apple.mp4 -c:v hevc_videotoolbox output.mp4
+```
+
+Use `-hwaccel videotoolbox` before `-i` for decoding. Use `-c:v h264_videotoolbox` or `-c:v hevc_videotoolbox` for encoding. Plain codec names select CPU encoding. At the default log level, the CLI prints the active backend for each video stage. An explicit request fails when the requested session cannot open. To allow software fallback at selection or open, pass `--hwaccel-fallback cpu`. A failure after the session starts stops the conversion. The CLI does not replay a partly consumed stream.
+
+The adapter in `pkg/media/hwaccel/videotoolbox/` checks packet boundaries, parameter sets, resource limits and handles. The system framework bindings live in `apps/blood-media-macos/native/session.c`. The host wraps the provider in `Accelerator.Guarded`. It probes available operations locally, requires hardware at session creation and checks the active hardware property for each session. A VM or sandbox can deny access to the media engine. In that case the provider exposes no usable hardware for the blocked operation.
+
+### Supported inputs and outputs
+
+- Use progressive, video-range, 8-bit planar YUV 4:2:0. Dimensions must be even, from 16 through 4096 on each axis, and supported by the actual session. Individual codec, profile and system limits can be tighter.
+- Decode accepts one complete access unit per packet with four-byte NAL lengths and one fixed set of parameter sets in avcC or hvcC. MP4 is the tested container. The synchronous provider emits one frame per access unit. Use CPU decoding for reordered streams, interlaced material, in-band parameter changes or Annex B.
+- Encoding produces length-prefixed H.264 Baseline or HEVC Main with no B-frames. The muxer obtains the configuration record from the first real sample. Use MP4 output. Average bitrate maps to the VideoToolbox average bitrate property. Constant quality uses a linear mapping to Apple's quality scale and has no exact CRF equivalence.
+- CPU-resident planes are copied to and from video-range NV12 pixel buffers, including when both stages use VideoToolbox. This path has no zero-copy filtering, Metal, HDR or 10-bit support. The catalog's `CVPixelBuffer` default describes the native API. Live codec capabilities report CPU memory at the Blood interface.
+
+### Reproducing the software comparison
+
+Run `./build/blood-media-macos bench-videotoolbox` on an idle Mac. No fixture downloads or retained media files are needed. The command generates 30 moving 1280×720 8-bit 4:2:0 frames at 30 fps, requests 3 Mb/s with a 60-frame keyframe interval, warms each path once and reports the median of three full in-memory transcodes. Timings include session setup, copies, demux, drain and mux. They exclude test pattern generation and disk I/O.
+
+Both decoders read the same hardware-produced MP4. The command verifies frame counts, strict backend selection and equality of all decoded Y, U and V samples. It computes luma PSNR against the source using the software decoder for both encodes. Compare the reported byte counts and PSNR alongside fps. Short-clip bitrate control, quality, machine load and resolution affect these results. The synthetic clip provides a smoke test and a local comparison, with no claim of general codec conformance.
+
+#### Example from an Apple M5 Max
+
+This run used a native arm64 release build with Blood 0.0.22, optimization level 3 and LTO disabled. Each row covers a full in-memory video pipeline. Decode timings include Y4M output.
+
+| Operation | Pure Blood | VideoToolbox | Speedup |
+|---|---:|---:|---:|
+| H.264 encode | 20.6 fps | 193.6 fps | 9.39× |
+| H.264 decode | 433.5 fps | 1174.5 fps | 2.71× |
+| HEVC encode | 16.3 fps | 167.7 fps | 10.27× |
+| HEVC decode | 233.2 fps | 1323.7 fps | 5.68× |
+
+Both decoders returned identical planes for all 30 frames of each hardware-produced file. The H.264 hardware encode used 421,602 bytes at 43.39 dB luma PSNR, versus 352,506 bytes at 48.61 dB for software. HEVC used 434,396 bytes at 46.60 dB on hardware and 371,082 bytes at 45.33 dB on software. The encoders produced different bitrates over this one-second clip, so the speed comparisons do not establish equal quality at a fixed output size.
 
 ## Architecture & layering
 
 ```mermaid
 flowchart LR
     cli["apps/blood-media<br/>provide { Accelerator.None }"]
-    drv["pkg/media/hwaccel/&lt;backend&gt;/<br/>(isolated FFI / driver layer)"]
+    drv["apps/blood-media-macos<br/>VideoToolbox host + Apple layer"]
     guard["Accelerator.Guarded<br/>(ResourceLimits + Limits)"]
     svc["media.hwaccel.Accelerator<br/>(caps: [], default None)"]
     flt["media.filter.negotiate<br/>(MemoryKind, HwUpload/Download/Map)"]
@@ -17,7 +62,7 @@ flowchart LR
     cabi["media.cabi<br/>bmedia_hwaccel_* (0 wasm imports)"]
 
     cli --> pipe
-    cli -. swaps in .-> drv
+    drv --> pipe
     drv --> guard --> svc
     pipe --> svc
     pipe --> flt
@@ -26,7 +71,6 @@ flowchart LR
 ```
 
 - **Why `media.core.VideoFrame` stays strictly CPU-resident:** Blood uses `linear struct` + `defer` (not implicit `Drop` destructors). Keeping `VideoFrame` CPU-only guarantees that dropping a `VideoFrame` inside `media.filter` can never silently leak a GPU handle (`CVPixelBufferRef`, `VASurfaceID`, `VkImage`, `ID3D12Resource`, `AHardwareBuffer`, or `dma-buf` fd). Hardware-resident frames travel as `media.hwaccel.VideoFrameData.Hw(SurfaceFrame)` and are released via `Accelerator.release_surface(id)` (or `OwnedSurface` linear guard / `release_frame_list`).
-- **Why no empty FFI backend stubs live under `pkg/media/hwaccel/<backend>/`:** `workspace.blood` declares `members: ["pkg/**", "apps/*"]`. Any OS-specific driver package added under `pkg/media/hwaccel/` is compiled as part of the workspace unless guarded or placed outside the default member glob; templates below show the exact manifest layout when building an opt-in backend on its target OS.
 
 ## OS × silicon × backend matrix
 
@@ -96,25 +140,6 @@ provide { media.hwaccel.Accelerator.None } {
 ## Manifest templates for future backend packages
 
 Concrete driver packages live in `pkg/media/hwaccel/<backend>/` (isolated from core `caps: []` packages). Because Blood's `Ffi` `Link` groups link settings by `common`, `macos`, `linux`, and `windows` (with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks`, `ld_flags`):
-
-### Apple VideoToolbox + Metal (`pkg/media/hwaccel/videotoolbox/package.blood`)
-```blood
-Package {
-    name: "media.hwaccel.videotoolbox"
-    src: "."
-    caps: [.Ffi]
-    deps: [Dep { name: "media.core" }, Dep { name: "media.hwaccel" }]
-    ffi: Ffi {
-        symbols: ["bmedia_vt_*"]
-        link: Link {
-            macos: LinkPlatform {
-                c_sources: ["shim/vt_shim.m"]
-                frameworks: ["VideoToolbox", "CoreVideo", "CoreMedia", "CoreFoundation", "Metal"]
-            }
-        }
-    }
-}
-```
 
 ### Linux VA-API / NVDEC / Vulkan / V4L2 / RKMPP (`pkg/media/hwaccel/vaapi/package.blood`)
 ```blood
@@ -189,7 +214,7 @@ Keep `media.cabi` strictly `0` host imports. A browser build that opts into WebC
   - Per-input: `-hwaccel <name|auto|none>`, `-hwaccel_device <sel|alias>`, `-hwaccel_output_format <fmt|keep|cpu>`, `-extra_hw_frames <N>`
   - Hardware-suffixed codecs: `-c:v h264_videotoolbox`, `-c:v hevc_nvenc`, `-c:v av1_vaapi`, etc.
   - Fallback & transfer control: `--hwaccel-fallback strict|next|cpu|next-then-cpu` (explicit backend defaults to `strict`; `-hwaccel auto` defaults to `next-then-cpu`), `--no-hw-implicit-transfer`
-  - Unlinked explicit backend exits with code `3` naming the expected package path and suggesting `--hwaccel-fallback cpu`.
+  - An unavailable or unsupported explicit backend exits with code `3` and suggests `--hwaccel-fallback cpu`.
 - **C-ABI (`media.cabi`, additive v1, `0` wasm imports):**
   - `HWACCEL_*` constants matching `BACKEND_ID_*`
   - `bmedia_hwaccel_count`, `bmedia_hwaccel_id_from_name`, `bmedia_hwaccel_name`, `bmedia_hwaccel_list_json`, `bmedia_hwaccel_preferred_for_target`, `bmedia_hwaccel_parse_codec`
