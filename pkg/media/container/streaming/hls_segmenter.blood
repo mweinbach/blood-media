@@ -1,0 +1,1184 @@
+/// Pure-Blood (`caps: []`, zero `unsafe`) streaming live & VOD HLS segmenter (RFC 8216).
+///
+/// Consumes demuxed `media.core.Packet`s and emits keyframe-aligned MPEG-TS (`.ts`) or
+/// fragmented MP4 / CMAF (`init.mp4` + `.m4s`) segments together with rolling M3U8 playlists
+/// as soon as each segment closes (bounded to one segment in memory).
+namespace media.container
+
+/// Output media segment container format for `HlsSegmenter`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HlsSegmentFormat {
+    /// 188-byte MPEG-2 Transport Stream segments (`.ts`) with PAT/PMT and parameter sets per segment.
+    Ts
+    /// Fragmented MP4 / CMAF initialization segment (`init.mp4`) + media segments (`.m4s`).
+    Fmp4
+}
+
+/// Playlist lifecycle mode for `HlsSegmenter`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HlsMode {
+    /// Sliding live window (`list_size` segments, no `#EXT-X-ENDLIST`).
+    Live
+    /// Append-only live event (`#EXT-X-PLAYLIST-TYPE:EVENT`, `#EXT-X-ENDLIST` on `finish`).
+    Event
+    /// Complete VOD playlist (`#EXT-X-PLAYLIST-TYPE:VOD`, `#EXT-X-ENDLIST` on `finish`).
+    Vod
+}
+
+/// Kind of file emitted by `HlsSegmenter.push_packet` or `HlsSegmenter.finish`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HlsOutputKind {
+    InitSegment
+    MediaSegment
+    MediaPlaylist
+    MasterPlaylist
+}
+
+/// Configuration for `HlsSegmenter`.
+pub struct HlsSegmenterConfig {
+    /// Segment container format (`.Ts` or `.Fmp4`).
+    pub format: HlsSegmentFormat = .Ts
+    /// Playlist lifecycle mode (`.Live`, `.Event`, or `.Vod`).
+    pub mode: HlsMode = .Live
+    /// Target segment duration in whole seconds (>= 1).
+    pub target_duration: u64 = 2
+    /// Maximum segments kept in the rolling live playlist (`0` = keep all).
+    pub list_size: u64 = 24
+    /// Extra expired segments retained before appearing in `HlsSegmentBatch.expired`.
+    pub delete_threshold: u64 = 4
+    /// Initial segment sequence number (`#EXT-X-MEDIA-SEQUENCE` and filename numbering).
+    pub start_number: u64 = 0
+    /// Emits `#EXT-X-DISCONTINUITY` before the first segment (useful on live reconnect/re-tune).
+    pub discontinuity_start: bool = false
+    /// Emits `#EXT-X-INDEPENDENT-SEGMENTS` when cutting on video keyframes.
+    pub independent_segments: bool = true
+    /// Optional URL prefix prepended to segment and init URIs inside playlists.
+    pub base_url: str = ""
+    /// Filename prefix for numbered segments (`"${segment_prefix}${seq}.${ext}"`).
+    pub segment_prefix: str = "seg_"
+    /// Optional filename template with one decimal sequence field (%d or %0Nd).
+    /// Overrides segment_prefix and the default extension.
+    pub segment_template: str = ""
+    /// Initialization segment filename for `.Fmp4` mode (e.g. `"init.mp4"`).
+    pub init_filename: str = "init.mp4"
+    /// Media playlist filename (e.g. `"index.m3u8"`).
+    pub playlist_filename: str = "index.m3u8"
+    /// Optional multivariant master playlist filename (omitted when empty).
+    pub master_playlist_filename: str = ""
+    /// Optional FourCC override for fMP4 video sample entry (0 = auto: `hvc1` for HEVC, `avc1` for H.264).
+    pub video_codec_tag: u32 = 0
+    /// MPEG-TS muxer configuration used in `.Ts` mode.
+    pub mpegts_config: MpegTsMuxConfig = MpegTsMuxConfig.default()
+    /// Zero-trust resource bounds.
+    pub limits: media.core.Limits = media.core.Limits.default()
+}
+
+/// One emitted file payload ready to be written atomically to disk or served over HTTP.
+@derive(Eq, Show)
+pub struct HlsOutputFile {
+    pub kind: HlsOutputKind
+    pub filename: str
+    pub data: Vec<u8>
+    pub sequence: u64 = 0
+    pub duration: f64 = 0.0
+}
+
+/// Output produced by a single `HlsSegmenter.push_packet` or `HlsSegmenter.finish` step.
+@derive(Eq, Show)
+pub struct HlsSegmentBatch {
+    /// Files to publish in order (init segment before media segment before playlists).
+    pub files: Vec<HlsOutputFile>
+    /// Filenames that have aged past `list_size + delete_threshold` and may be deleted.
+    pub expired: Vec<str>
+}
+
+/// Descriptor for one audio rendition in a multi-audio master playlist.
+@derive(Eq, Show)
+pub struct HlsAudioRenditionSpec {
+    pub group_id: str = "aud"
+    pub name: str
+    pub language: str = ""
+    pub uri: str
+    pub is_default: bool = false
+    pub autoselect: bool = true
+    pub channels: str = ""
+    pub codec: media.core.CodecId = .Aac
+}
+
+/// Internal record of one published segment in the playlist window.
+priv struct HlsWindowEntry {
+    pub sequence: u64
+    pub filename: str
+    pub duration_us: u64
+    pub discontinuity: bool
+    pub map_uri: str
+    pub bytes: u64
+}
+
+/// Per-stream timestamp unwrap and duration tracking state.
+priv struct HlsStreamTrack {
+    pub info: media.core.StreamInfo
+    pub unwrap_offset: i64 = 0
+    pub last_raw_ts: Option<i64> = .None
+    pub last_dts_us: Option<i64> = .None
+    pub last_dur_us: u64 = 33_333
+    pub audio_asc: Vec<u8> = []
+}
+
+/// Buffered packet belonging to the currently open segment.
+priv struct HlsBufferedPacket {
+    pub pkt: media.core.Packet
+    pub pts_us: i64
+    pub dts_us: i64
+    pub is_keyframe: bool
+}
+
+/// Streaming pure-Blood HLS segmenter (`caps: []`).
+pub struct HlsSegmenter {
+    priv config: HlsSegmenterConfig
+    priv info: Info
+    priv tracks: Vec<HlsStreamTrack>
+    priv primary_video: Option<u32> = .None
+    priv video_cache: Option<HlsVideoParamCache> = .None
+    priv pending: Vec<HlsBufferedPacket>
+    priv pending_bytes: u64 = 0
+    priv started_on_keyframe: bool = false
+    priv seg_start_us: Option<i64> = .None
+    priv next_sequence: u64 = 0
+    priv media_sequence: u64 = 0
+    priv discontinuity_sequence: u64 = 0
+    priv pending_discontinuity: bool = false
+    priv force_cut_next: bool = false
+    priv window: Vec<HlsWindowEntry>
+    priv retained_expired: Vec<str>
+    priv fmp4_muxer: Option<Mp4Muxer> = .None
+    priv init_bytes: Option<Vec<u8>> = .None
+    priv init_emitted: bool = false
+    priv fmp4_common_shift_us: Option<i64> = .None
+    priv total_segments: u64 = 0
+    priv finished: bool = false
+    priv avg_bitrate: u64 = 0
+}
+
+priv const HLS_TIME_BASE_US: media.core.Rational = media.core.Rational { num: 1, den: 1_000_000 }
+priv const HLS_TS_WRAP_PERIOD: i64 = 8_589_934_592 // 2^33
+priv const HLS_TS_WRAP_HALF: i64 = 4_294_967_296   // 2^32
+priv const HLS_CUT_JITTER_US: i64 = 50_000         // 50 ms tolerance so 1.96-2.00s GOPs cut at 2s
+
+/// Creates a new streaming `HlsSegmenter` for the streams described by `info`.
+pub fn HlsSegmenter.new(info: Info, config: HlsSegmenterConfig) -> HlsSegmenter fails { media.core.Error } {
+    if config.target_duration == 0 {
+        fail .InvalidArgument
+    }
+    if config.target_duration > std.i64.MAX.to_u64() / 1_000_000 || config.start_number == std.u64.MAX {
+        fail .LimitExceeded
+    }
+    if !config.segment_template.is_empty() {
+        let _ = hls_expand_segment_name(config.segment_template, config.start_number)?
+    }
+    if config.playlist_filename.is_empty() || (config.segment_prefix.is_empty() && config.segment_template.is_empty()) {
+        fail .InvalidArgument
+    }
+    if (config.format is .Fmp4) && config.init_filename.is_empty() {
+        fail .InvalidArgument
+    }
+    validate_info(info, config.limits)?
+    if info.streams.is_empty() {
+        fail .InvalidArgument
+    }
+
+    let tracks: Vec<HlsStreamTrack> = Vec.with_capacity(info.streams.len())
+    let primary_video: Option<u32> = .None
+    let video_cache: Option<HlsVideoParamCache> = .None
+    for i in 0..info.streams.len() {
+        let s = info.streams[i]
+        if !s.time_base.is_positive() {
+            fail .InvalidArgument
+        }
+        let default_dur: u64 = match s.params {
+            .Video(vp) => if vp.frame_rate.is_positive() {
+                let d = (1_000_000u64 * vp.frame_rate.den.to_u64()) / vp.frame_rate.num.to_u64()
+                if d > 0 { d } else { 33_333 }
+            } else { 33_333 }
+            .Audio(ap) => {
+                let sr = if ap.sample_rate > 0 { ap.sample_rate.to_u64() } else { 48_000 }
+                let fs = if ap.frame_size > 0 { ap.frame_size.to_u64() } else { 1_024 }
+                (fs * 1_000_000u64) / sr
+            }
+            _ => 33_333
+        }
+        if (s.kind is .Video) && primary_video.is_none() {
+            primary_video = .Some(i.to_u32())
+            let vc = HlsVideoParamCache { codec: s.codec }
+            if !s.extradata.is_empty() {
+                hls_seed_video_cache_from_extradata(mut vc, s.extradata, config.limits)?
+            }
+            video_cache = .Some(move vc)
+        }
+        let asc: Vec<u8> = if (s.kind is .Audio) && (s.codec is .Aac | .HeAac | .HeAacV2) && s.extradata.len() >= 2 {
+            s.extradata.clone()
+        } else {
+            []
+        }
+        tracks.push(HlsStreamTrack {
+            info: s.clone()
+            last_dur_us: default_dur
+            audio_asc: move asc
+        })
+    }
+
+    let start_seq = config.start_number
+    let disc_start = config.discontinuity_start
+    HlsSegmenter {
+        config: config.clone()
+        info: info.clone()
+        tracks: move tracks
+        primary_video
+        video_cache: move video_cache
+        pending: []
+        next_sequence: start_seq
+        media_sequence: start_seq
+        pending_discontinuity: disc_start
+        window: []
+        retained_expired: []
+    }
+}
+
+/// Marks a stream discontinuity so the next emitted segment carries `#EXT-X-DISCONTINUITY`.
+pub fn HlsSegmenter.mark_discontinuity(mut s: HlsSegmenter) {
+    s.pending_discontinuity = true
+    if !s.pending.is_empty() {
+        s.force_cut_next = true
+    }
+}
+
+/// Total number of media segments emitted so far.
+pub fn HlsSegmenter.segment_count(s: HlsSegmenter) -> u64 { s.total_segments }
+
+/// Current `#EXT-X-MEDIA-SEQUENCE` of the playlist window.
+pub fn HlsSegmenter.media_sequence(s: HlsSegmenter) -> u64 { s.media_sequence }
+
+/// Returns a copy of the generated fMP4 initialization segment once available.
+pub fn HlsSegmenter.init_segment(s: HlsSegmenter) -> Option<Vec<u8>> { s.init_bytes.clone() }
+
+/// Feeds one demuxed packet into the segmenter, returning any newly completed segment & playlist files.
+pub fn HlsSegmenter.push_packet(mut s: HlsSegmenter, packet: media.core.Packet) -> HlsSegmentBatch fails { media.core.Error } {
+    if s.finished {
+        fail .InvalidArgument
+    }
+    let sc = s.tracks.len().to_u32()
+    validate_packet(packet, sc, s.config.limits)?
+    if packet.data.is_empty() {
+        return HlsSegmentBatch { files: [], expired: [] }
+    }
+
+    let si = packet.stream_index
+    let si_u = si.to_u64()
+    let is_primary_video = s.primary_video == .Some(si)
+    let is_video = s.tracks[si_u].info.kind is .Video
+    let is_aac = (s.tracks[si_u].info.kind is .Audio)
+        && (s.tracks[si_u].info.codec is .Aac | .HeAac | .HeAacV2)
+
+    // Extract video parameter sets / HDR SEI metadata and detect IDR/IRAP keyframes.
+    let is_key = packet.keyframe
+    if is_primary_video {
+        if move std.mem.replace(mut s.video_cache, .None) is .Some(vc) {
+            let upd = try hls_update_video_cache_from_packet(mut vc, packet.data, s.config.limits)
+            is_key = hls_packet_is_video_keyframe(vc.codec, packet.data, packet.keyframe, vc.mp4_nal_len_size, s.config.limits)
+            s.video_cache = .Some(move vc)
+            let changed = match upd {
+                .Ok(c) => c
+                .Err(e) => fail e
+            }
+            if changed && !s.pending.is_empty() {
+                s.force_cut_next = true
+                s.pending_discontinuity = true
+            }
+        }
+    }
+
+    // Wait for the first video keyframe so segment 0 starts cleanly (independent segments).
+    if s.primary_video.is_some() && !s.started_on_keyframe {
+        if is_primary_video && is_key {
+            s.started_on_keyframe = true
+        } else {
+            // Still capture audio ASC from any skipped leading ADTS packet so fMP4 init is ready sooner.
+            if is_aac && s.tracks[si_u].audio_asc.is_empty() && hls_has_adts_sync(packet.data) {
+                if (try hls_parse_adts_at(packet.data, 0)) is .Ok(hdr) {
+                    s.tracks[si_u].audio_asc = hls_asc_from_adts(hdr)
+                }
+            }
+            return HlsSegmentBatch { files: [], expired: [] }
+        }
+    }
+
+    // Unwrap timestamps and normalize into both track time_base and microseconds.
+    let unwrapped_pkt = hls_unwrap_packet_ts(mut s.tracks[si_u], packet.clone())
+    let pts_us = hls_packet_pts_us(s.tracks[si_u], unwrapped_pkt)?
+    let dts_us = hls_packet_dts_us(s.tracks[si_u], unwrapped_pkt)?
+
+    // Handle multi-frame ADTS packets in fMP4 mode (split into individual raw AAC samples).
+    if (s.config.format is .Fmp4) && is_aac && hls_has_adts_sync(unwrapped_pkt.data) {
+        let (raw_frames, asc) = hls_split_adts_to_raw(unwrapped_pkt.data, s.config.limits)?
+        if s.tracks[si_u].audio_asc.is_empty() && !asc.is_empty() {
+            s.tracks[si_u].audio_asc = asc.clone()
+        }
+        let sr: u32 = match hls_audio_params_from_asc(s.tracks[si_u].audio_asc) {
+            .Some((r, _)) => r
+            .None => match s.tracks[si_u].info.params {
+                .Audio(ap) => if ap.sample_rate > 0 { ap.sample_rate } else { 48_000 }
+                _ => 48_000
+            }
+        }
+        let tb = if unwrapped_pkt.timing.time_base.is_positive() {
+            unwrapped_pkt.timing.time_base
+        } else {
+            s.tracks[si_u].info.time_base
+        }
+        let frame_dur_tb = media.core.rescale_ts(1_024, media.core.Rational { num: 1, den: sr.to_i64() }, tb, .NearHalfUp)?
+        let frame_dur_us = (1_024u64 * 1_000_000u64) / sr.to_u64()
+        let combined = HlsSegmentBatch { files: [], expired: [] }
+        let fi: u64 = 0
+        for raw_f in move raw_frames {
+            let offset_tb = frame_dur_tb * fi.to_i64()
+            let sub_pkt = media.core.Packet {
+                stream_index: unwrapped_pkt.stream_index
+                timing: media.core.Timestamp {
+                    pts: match unwrapped_pkt.timing.pts { .Some(p) => .Some(p + offset_tb), .None => .None }
+                    dts: match unwrapped_pkt.timing.dts { .Some(d) => .Some(d + offset_tb), .None => .None }
+                    duration: .Some(frame_dur_tb)
+                    time_base: tb
+                }
+                keyframe: true
+                corrupt: unwrapped_pkt.corrupt
+                discard: unwrapped_pkt.discard
+                pos: unwrapped_pkt.pos
+                data: move raw_f
+                side_data: if fi == 0 { unwrapped_pkt.side_data.clone() } else { [] }
+            }
+            let sub_pts_us = pts_us + (fi * frame_dur_us).to_i64()
+            let sub_dts_us = dts_us + (fi * frame_dur_us).to_i64()
+            let b = hls_push_normalized(mut s, move sub_pkt, sub_pts_us, sub_dts_us, true, false)?
+            for f in move b.files { combined.files.push(move f) }
+            for e in move b.expired { combined.expired.push(move e) }
+            fi += 1
+        }
+        return combined
+    }
+
+    // Update audio ASC from raw ADTS if in TS mode (useful for master playlist / info).
+    if is_aac && s.tracks[si_u].audio_asc.is_empty() && hls_has_adts_sync(unwrapped_pkt.data) {
+        if (try hls_parse_adts_at(unwrapped_pkt.data, 0)) is .Ok(hdr) {
+            s.tracks[si_u].audio_asc = hls_asc_from_adts(hdr)
+        }
+    }
+
+    hls_push_normalized(mut s, move unwrapped_pkt, pts_us, dts_us, is_key, is_video)?
+}
+
+/// Flushes the final open segment and finalizes the playlist (adding `#EXT-X-ENDLIST` for VOD/Event).
+pub fn HlsSegmenter.finish(mut s: HlsSegmenter) -> HlsSegmentBatch fails { media.core.Error } {
+    if s.finished {
+        return HlsSegmentBatch { files: [], expired: [] }
+    }
+    s.finished = true
+    let batch = HlsSegmentBatch { files: [], expired: [] }
+    if !s.pending.is_empty() {
+        let end_us = hls_estimate_open_end_us(s)
+        hls_emit_open_segment(mut s, end_us, .None, mut batch)?
+    } else if !s.window.is_empty() && !(s.config.mode is .Live) {
+        // Re-emit media playlist with `#EXT-X-ENDLIST`.
+        let pl_bytes = hls_write_playlist(s.media_playlist(), s.config.limits)?
+        batch.files.push(HlsOutputFile {
+            kind: .MediaPlaylist
+            filename: s.config.playlist_filename.clone()
+            data: move pl_bytes
+            sequence: s.media_sequence
+            duration: 0.0
+        })
+    }
+    batch
+}
+
+/// Returns the current RFC 8216 `HlsPlaylist` snapshot for the media playlist.
+pub fn HlsSegmenter.media_playlist(s: HlsSegmenter) -> HlsPlaylist {
+    let pl = HlsPlaylist.new(.Media)
+    pl.version = .Some(match s.config.format {
+        .Fmp4 => 7u32
+        .Ts => if s.config.independent_segments { 6u32 } else { 3u32 }
+    })
+    pl.independent_segments = s.config.independent_segments
+    pl.media_sequence = s.media_sequence
+    pl.discontinuity_sequence = s.discontinuity_sequence
+    pl.playlist_type = match s.config.mode {
+        .Live => .None
+        .Event => .Event
+        .Vod => .Vod
+    }
+    pl.end_list = s.finished && !(s.config.mode is .Live)
+
+    let max_td = s.config.target_duration
+    for i in 0..s.window.len() {
+        let e = s.window[i]
+        // RFC 8216 §4.3.3.1: EXTINF duration rounded to the nearest integer <= TARGETDURATION.
+        let rounded_sec = (e.duration_us + 500_000u64) / 1_000_000u64
+        if rounded_sec > max_td {
+            max_td = rounded_sec
+        }
+        let dur_f64 = e.duration_us.to_f64() / 1_000_000.0
+        let uri = if s.config.base_url.is_empty() {
+            e.filename.clone()
+        } else {
+            "${s.config.base_url}${e.filename}"
+        }
+        let map_opt: Option<HlsMap> = if e.map_uri.is_empty() {
+            .None
+        } else {
+            .Some(HlsMap { uri: e.map_uri.clone() })
+        }
+        pl.segments.push(HlsSegment {
+            uri
+            duration: dur_f64
+            duration_raw: hls_format_duration_us(e.duration_us)
+            discontinuity: e.discontinuity
+            map: move map_opt
+            parts: []
+            media_sequence: e.sequence
+            discontinuity_sequence: s.discontinuity_sequence
+        })
+    }
+    pl.target_duration = .Some(max_td)
+    pl
+}
+
+/// Returns the current RFC 8216 master playlist snapshot when `master_playlist_filename` is configured.
+pub fn HlsSegmenter.master_playlist(s: HlsSegmenter) -> Option<HlsPlaylist> {
+    if s.config.master_playlist_filename.is_empty() {
+        return .None
+    }
+    let pl = HlsPlaylist.new(.Master)
+    pl.version = .Some(match s.config.format {
+        .Fmp4 => 7u32
+        .Ts => 6u32
+    })
+    pl.independent_segments = s.config.independent_segments
+
+    let codecs = hls_build_codecs_attr(s)
+    let res = hls_video_resolution(s)
+    let vrange = hls_video_range_attr(s)
+    let bw = if s.avg_bitrate > 0 { s.avg_bitrate } else { 2_000_000 }
+    let uri = if s.config.base_url.is_empty() {
+        s.config.playlist_filename.clone()
+    } else {
+        "${s.config.base_url}${s.config.playlist_filename}"
+    }
+    pl.variants.push(HlsVariant {
+        uri
+        bandwidth: bw
+        codecs
+        resolution: res
+        video_range: vrange
+        extra: []
+    })
+    .Some(move pl)
+}
+
+/// Builds an RFC 8216 master playlist pairing a video rendition segmenter with separate audio renditions.
+pub fn hls_build_multi_audio_master(
+    video_seg: HlsSegmenter,
+    video_uri: str,
+    audio_renditions: [HlsAudioRenditionSpec],
+) -> HlsPlaylist {
+    let pl = HlsPlaylist.new(.Master)
+    pl.version = .Some(match video_seg.config.format {
+        .Fmp4 => 7u32
+        .Ts => 6u32
+    })
+    pl.independent_segments = video_seg.config.independent_segments
+
+    let group_id = if !audio_renditions.is_empty() {
+        audio_renditions[0].group_id.clone()
+    } else {
+        "aud"
+    }
+    let first_audio_codec = ""
+    for i in 0..audio_renditions.len() {
+        let a = audio_renditions[i]
+        if first_audio_codec.is_empty() {
+            first_audio_codec = hls_audio_codec_string(a.codec)
+        }
+        pl.media.push(HlsMediaRendition {
+            media_type: .Audio
+            group_id: a.group_id.clone()
+            name: a.name.clone()
+            language: a.language.clone()
+            is_default: a.is_default
+            autoselect: a.autoselect
+            channels: a.channels.clone()
+            uri: a.uri.clone()
+            extra: []
+        })
+    }
+    let vcodec = hls_build_video_only_codec_attr(video_seg)
+    let codecs = if !vcodec.is_empty() && !first_audio_codec.is_empty() {
+        "${vcodec},${first_audio_codec}"
+    } else if !vcodec.is_empty() {
+        vcodec
+    } else {
+        first_audio_codec
+    }
+    let bw = if video_seg.avg_bitrate > 0 { video_seg.avg_bitrate } else { 2_000_000 }
+    pl.variants.push(HlsVariant {
+        uri: video_uri.clone()
+        bandwidth: bw
+        codecs
+        resolution: hls_video_resolution(video_seg)
+        video_range: hls_video_range_attr(video_seg)
+        audio: if !audio_renditions.is_empty() { group_id } else { "" }
+        extra: []
+    })
+    pl
+}
+
+// --- Internal segmenter helpers ---
+
+priv fn hls_push_normalized(
+    mut s: HlsSegmenter,
+    move pkt: media.core.Packet,
+    pts_us: i64,
+    dts_us: i64,
+    is_key: bool,
+    is_video: bool,
+) -> HlsSegmentBatch fails { media.core.Error } {
+    let batch = HlsSegmentBatch { files: [], expired: [] }
+    let is_cut_track = match s.primary_video {
+        .Some(vi) => pkt.stream_index == vi
+        .None => pkt.stream_index == 0
+    }
+    let can_cut = is_cut_track && (if s.primary_video.is_some() { is_key } else { true })
+    if can_cut && !s.pending.is_empty() {
+        let start_us = s.seg_start_us ?? pts_us
+        let elapsed_us: i64 = if pts_us >= start_us { pts_us - start_us } else { 0 }
+        let target_us = (s.config.target_duration * 1_000_000u64).to_i64()
+        let threshold_us = if target_us > HLS_CUT_JITTER_US { target_us - HLS_CUT_JITTER_US } else { target_us }
+        if s.force_cut_next || elapsed_us >= threshold_us {
+            let next_dts_opt: Option<(u32, i64)> = match hls_opt_or(pkt.timing.dts, pkt.timing.pts) {
+                .Some(d) => .Some((pkt.stream_index, d))
+                .None => .None
+            }
+            hls_emit_open_segment(mut s, pts_us, next_dts_opt, mut batch)?
+            s.force_cut_next = false
+        }
+    }
+
+    if s.pending.is_empty() {
+        s.seg_start_us = .Some(pts_us)
+    }
+    let si_u = pkt.stream_index.to_u64()
+    if s.tracks[si_u].last_dts_us is .Some(prev_us) {
+        if dts_us > prev_us {
+            let delta = (dts_us - prev_us).to_u64()
+            if delta > 0 && delta <= 2_000_000 {
+                s.tracks[si_u].last_dur_us = delta
+            }
+        }
+    }
+    s.tracks[si_u].last_dts_us = .Some(dts_us)
+
+    let next_bytes = hls_bs_checked_add(s.pending_bytes, pkt.data.len(), s.config.limits.max_output_bytes)?
+    if s.pending.len() >= s.config.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    s.pending_bytes = next_bytes
+    let _ = is_video
+    s.pending.push(HlsBufferedPacket { pkt: move pkt, pts_us, dts_us, is_keyframe: is_key })
+    batch
+}
+
+// Accept only a single decimal placeholder. A literal filename would overwrite
+// a segment still referenced by the playlist. Bound padding to a u64's digits.
+priv fn hls_expand_segment_name(pattern: str, seq: u64) -> str fails { media.core.Error } {
+    let at: u64 = 0
+    while at < pattern.len() && pattern.byte(at) != '%' { at += 1 }
+    if at == pattern.len() { fail .InvalidArgument }
+    let end = at + 1
+    let width: u64 = 0
+    if end < pattern.len() && pattern.byte(end) == '0' {
+        end += 1
+        while end < pattern.len() && pattern.byte(end) >= '0' && pattern.byte(end) <= '9' {
+            width = width * 10 + (pattern.byte(end) - '0').to_u64()
+            if width > 20 { fail .InvalidArgument }
+            end += 1
+        }
+        if width == 0 { fail .InvalidArgument }
+    }
+    if end >= pattern.len() || pattern.byte(end) != 'd' { fail .InvalidArgument }
+    let suffix = pattern[(end + 1)..pattern.len()]
+    for i in 0..suffix.len() {
+        if suffix.byte(i) == '%' { fail .InvalidArgument }
+    }
+    let prefix = pattern[0..at]
+    let digits = "${seq}"
+    let pad = "00000000000000000000"
+    let zeros = if width > digits.len() { width - digits.len() } else { 0 }
+    let lead = pad[0..zeros]
+    "${prefix}${lead}${digits}${suffix}"
+}
+
+priv fn hls_emit_open_segment(
+    mut s: HlsSegmenter,
+    end_us: i64,
+    next_cut_ts: Option<(u32, i64)>,
+    mut batch: HlsSegmentBatch,
+) fails { media.core.Error } {
+    if s.pending.is_empty() {
+        return
+    }
+    let start_us = s.seg_start_us ?? s.pending[0].dts_us
+    let dur_us: u64 = if end_us > start_us {
+        (end_us - start_us).to_u64()
+    } else {
+        hls_estimate_duration_from_pending(s)
+    }
+    if dur_us == 0 {
+        dur_us = 33_333
+    }
+
+    let seq = s.next_sequence
+    let ext = match s.config.format {
+        .Ts => "ts"
+        .Fmp4 => "m4s"
+    }
+    if seq == std.u64.MAX { fail .LimitExceeded }
+    let seg_filename = if s.config.segment_template.is_empty() {
+        "${s.config.segment_prefix}${seq}.${ext}"
+    } else {
+        hls_expand_segment_name(s.config.segment_template, seq)?
+    }
+    let map_uri = ""
+
+    let seg_bytes: Vec<u8> = match s.config.format {
+        .Ts => hls_mux_ts_segment(mut s)?
+        .Fmp4 => {
+            if s.fmp4_muxer.is_none() {
+                let init_data = hls_init_fmp4_muxer(mut s)?
+                s.init_bytes = .Some(init_data.clone())
+                if !s.init_emitted {
+                    batch.files.push(HlsOutputFile {
+                        kind: .InitSegment
+                        filename: s.config.init_filename.clone()
+                        data: move init_data
+                        sequence: 0
+                        duration: 0.0
+                    })
+                    s.init_emitted = true
+                }
+            }
+            map_uri = if s.config.base_url.is_empty() {
+                s.config.init_filename.clone()
+            } else {
+                "${s.config.base_url}${s.config.init_filename}"
+            }
+            hls_mux_fmp4_segment(mut s, next_cut_ts)?
+        }
+    }
+
+    let seg_len = seg_bytes.len()
+    let disc = s.pending_discontinuity
+    s.pending_discontinuity = false
+    s.pending.clear()
+    s.pending_bytes = 0
+    s.seg_start_us = .None
+    s.next_sequence += 1
+    s.total_segments += 1
+
+    // Update rolling average bitrate estimate for master playlist BANDWIDTH.
+    let seg_bps = (seg_len * 8_000_000u64) / dur_us
+    if s.avg_bitrate == 0 || seg_bps > s.avg_bitrate {
+        s.avg_bitrate = seg_bps
+    }
+
+    s.window.push(HlsWindowEntry {
+        sequence: seq
+        filename: seg_filename.clone()
+        duration_us: dur_us
+        discontinuity: disc
+        map_uri
+        bytes: seg_len
+    })
+
+    // Enforce rolling window size in Live mode.
+    if (s.config.mode is .Live) && s.config.list_size > 0 && s.window.len() > s.config.list_size {
+        let drop_count = s.window.len() - s.config.list_size
+        let kept: Vec<HlsWindowEntry> = Vec.with_capacity(s.config.list_size)
+        for i in 0..s.window.len() {
+            if i < drop_count {
+                s.media_sequence += 1
+                if s.window[i].discontinuity {
+                    s.discontinuity_sequence += 1
+                }
+                s.retained_expired.push(s.window[i].filename.clone())
+            } else {
+                kept.push(HlsWindowEntry {
+                    sequence: s.window[i].sequence
+                    filename: s.window[i].filename.clone()
+                    duration_us: s.window[i].duration_us
+                    discontinuity: s.window[i].discontinuity
+                    map_uri: s.window[i].map_uri.clone()
+                    bytes: s.window[i].bytes
+                })
+            }
+        }
+        s.window = move kept
+        if s.retained_expired.len() > s.config.delete_threshold {
+            let expire_n = s.retained_expired.len() - s.config.delete_threshold
+            let still_retained: Vec<str> = Vec.with_capacity(s.config.delete_threshold)
+            for i in 0..s.retained_expired.len() {
+                if i < expire_n {
+                    batch.expired.push(s.retained_expired[i].clone())
+                } else {
+                    still_retained.push(s.retained_expired[i].clone())
+                }
+            }
+            s.retained_expired = move still_retained
+        }
+    }
+
+    let dur_f64 = dur_us.to_f64() / 1_000_000.0
+    batch.files.push(HlsOutputFile {
+        kind: .MediaSegment
+        filename: seg_filename
+        data: move seg_bytes
+        sequence: seq
+        duration: dur_f64
+    })
+
+    let pl_bytes = hls_write_playlist(s.media_playlist(), s.config.limits)?
+    batch.files.push(HlsOutputFile {
+        kind: .MediaPlaylist
+        filename: s.config.playlist_filename.clone()
+        data: move pl_bytes
+        sequence: s.media_sequence
+        duration: 0.0
+    })
+
+    if s.master_playlist() is .Some(mpl) {
+        let mpl_bytes = hls_write_playlist(mpl, s.config.limits)?
+        batch.files.push(HlsOutputFile {
+            kind: .MasterPlaylist
+            filename: s.config.master_playlist_filename.clone()
+            data: move mpl_bytes
+            sequence: 0
+            duration: 0.0
+        })
+    }
+}
+
+priv fn hls_mux_ts_segment(mut s: HlsSegmenter) -> Vec<u8> fails { media.core.Error } {
+    let ts_info = Info.new(.MpegTs, "mpegts", "video/mp2t")
+    for i in 0..s.tracks.len() {
+        ts_info.streams.push(s.tracks[i].info.clone())
+    }
+    for t in s.info.tags {
+        ts_info.tags.push(t.clone())
+    }
+    let mux = MpegTsMuxer.with_config(
+        MuxOptions { strict_side_data: false, limits: s.config.limits.clone() },
+        s.config.mpegts_config,
+    )?
+    mux.write_header(ts_info)?
+
+    let first_video_written = false
+    for i in 0..s.pending.len() {
+        let bp = s.pending[i]
+        let si_u = bp.pkt.stream_index.to_u64()
+        let out_pkt = bp.pkt.clone()
+        out_pkt.keyframe = bp.is_keyframe
+        if s.primary_video == .Some(bp.pkt.stream_index) {
+            let ensure = !first_video_written || bp.is_keyframe
+            first_video_written = true
+            if s.video_cache is .Some(vc) {
+                out_pkt.data = hls_prepare_ts_video_payload(vc, bp.pkt.data, ensure, s.config.limits)?
+            }
+        } else if (s.tracks[si_u].info.kind is .Audio)
+            && (s.tracks[si_u].info.codec is .Aac | .HeAac | .HeAacV2)
+            && !hls_has_adts_sync(bp.pkt.data)
+            && !s.tracks[si_u].audio_asc.is_empty()
+        {
+            out_pkt.data = hls_ensure_adts_frame(bp.pkt.data, s.tracks[si_u].audio_asc, s.config.limits)?
+        }
+        mux.write_packet(out_pkt)?
+    }
+    mux.write_trailer()?
+    mux.into_bytes()
+}
+
+priv fn hls_init_fmp4_muxer(mut s: HlsSegmenter) -> Vec<u8> fails { media.core.Error } {
+    let mp4_info = Info.new(.Fmp4, "fmp4", "video/mp4")
+    for i in 0..s.tracks.len() {
+        let st = s.tracks[i].info.clone()
+        if s.primary_video == .Some(i.to_u32()) {
+            if s.config.video_codec_tag != 0 {
+                st.codec_tag = s.config.video_codec_tag
+            } else if st.codec is .Hevc {
+                st.codec_tag = MP4_HVC1
+            } else if st.codec is .H264 {
+                st.codec_tag = MP4_AVC1
+            }
+            if s.video_cache is .Some(vc) {
+                hls_populate_video_stream_from_cache(mut st, vc, s.config.limits)?
+            }
+        } else if (st.kind is .Audio) && (st.codec is .Aac | .HeAac | .HeAacV2) {
+            if st.extradata.is_empty() && !s.tracks[i].audio_asc.is_empty() {
+                st.extradata = s.tracks[i].audio_asc.clone()
+            }
+            if !st.extradata.is_empty() {
+                if hls_audio_params_from_asc(st.extradata) is .Some((sr, layout)) {
+                    let cur_ap = match st.params {
+                        .Audio(a) => a
+                        _ => media.core.AudioParams {}
+                    }
+                    if cur_ap.sample_rate == 0 { cur_ap.sample_rate = sr }
+                    if cur_ap.layout.channels_checked() == 0 { cur_ap.layout = layout }
+                    if cur_ap.frame_size == 0 { cur_ap.frame_size = 1_024 }
+                    st.params = .Audio(cur_ap)
+                }
+            }
+        }
+        mp4_info.streams.push(move st)
+    }
+    for t in s.info.tags {
+        mp4_info.tags.push(t.clone())
+    }
+    let mux = Mp4Muxer.from_options(MuxOptions {
+        fragmented: true
+        strict_side_data: false
+        limits: s.config.limits.clone()
+    })?
+    mux.write_header(mp4_info)?
+    let init_bytes = mux.take_bytes()
+    s.fmp4_muxer = .Some(move mux)
+    init_bytes
+}
+
+priv fn hls_populate_video_stream_from_cache(
+    mut st: media.core.StreamInfo,
+    vc: HlsVideoParamCache,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    let vp = match st.params {
+        .Video(v) => v
+        _ => media.core.VideoParams {}
+    }
+    match st.codec {
+        .H264 => {
+            if (st.extradata.is_empty() || hls_is_annexb(st.extradata)) && !vc.sps.is_empty() && !vc.pps.is_empty() {
+                st.extradata = hls_build_avcc(vc.sps, vc.pps, vc.h264_sps, limits)?
+            }
+            if vc.h264_sps is .Some(si) {
+                if vp.width == 0 { vp.width = si.width }
+                if vp.height == 0 { vp.height = si.height }
+                if !mp4_color_is_specified(vp.color) && si.has_color {
+                    vp.color = si.color
+                }
+                if !vp.sample_aspect_ratio.is_positive() {
+                    vp.sample_aspect_ratio = si.sar
+                }
+            }
+        }
+        .Hevc => {
+            if (st.extradata.is_empty() || hls_is_annexb(st.extradata))
+                && !vc.vps.is_empty() && !vc.sps.is_empty() && !vc.pps.is_empty()
+            {
+                if vc.hevc_sps is .Some(si) {
+                    st.extradata = hls_build_hvcc(vc.vps, vc.sps, vc.pps, si, limits)?
+                }
+            }
+            if vc.hevc_sps is .Some(si) {
+                if vp.width == 0 { vp.width = si.width }
+                if vp.height == 0 { vp.height = si.height }
+                if !mp4_color_is_specified(vp.color) && si.has_color {
+                    vp.color = si.color
+                }
+                if !vp.sample_aspect_ratio.is_positive() {
+                    vp.sample_aspect_ratio = si.sar
+                }
+            }
+        }
+        _ => {}
+    }
+    st.params = .Video(vp)
+    if vc.mdcv is .Some(md) && find_side_data(st.side_data, .MasteringDisplay).is_none() {
+        upsert_side_data(mut st.side_data, media.core.SideData {
+            kind: .MasteringDisplay
+            tag: "mdcv"
+            data: md.clone()
+        })
+    }
+    if vc.clli is .Some(cl) && find_side_data(st.side_data, .ContentLightLevel).is_none() {
+        upsert_side_data(mut st.side_data, media.core.SideData {
+            kind: .ContentLightLevel
+            tag: "clli"
+            data: cl.clone()
+        })
+    }
+}
+
+priv fn hls_mux_fmp4_segment(
+    mut s: HlsSegmenter,
+    next_cut_ts: Option<(u32, i64)>,
+) -> Vec<u8> fails { media.core.Error } {
+    // Establish a single common timestamp shift across all tracks if any starts negative.
+    if s.fmp4_common_shift_us.is_none() {
+        let min_us: i64 = 0
+        for i in 0..s.pending.len() {
+            if s.pending[i].dts_us < min_us {
+                min_us = s.pending[i].dts_us
+            }
+        }
+        s.fmp4_common_shift_us = .Some(if min_us < 0 { -min_us } else { 0 })
+    }
+    let shift_us = s.fmp4_common_shift_us ?? 0
+
+    // Precompute next DTS per packet within each stream so the last sample of each track gets exact duration.
+    let n = s.pending.len()
+    let next_dts_for: Vec<Option<i64>> = Vec.with_capacity(n)
+    for _ in 0..n { next_dts_for.push(.None) }
+    for ti in 0..s.tracks.len() {
+        let last_idx: Option<u64> = .None
+        for i in 0..n {
+            if s.pending[i].pkt.stream_index.to_u64() != ti { continue }
+            let cur_dts = hls_opt_or(s.pending[i].pkt.timing.dts, s.pending[i].pkt.timing.pts)
+            if last_idx is .Some(prev) {
+                next_dts_for[prev] = cur_dts
+            }
+            last_idx = .Some(i)
+        }
+        if last_idx is .Some(last) {
+            if next_cut_ts is .Some((cut_si, cut_dts)) && cut_si.to_u64() == ti {
+                next_dts_for[last] = .Some(cut_dts)
+            }
+        }
+    }
+
+    let mux_opt = std.mem.replace(mut s.fmp4_muxer, .None)
+    let .Some(mux) = move mux_opt else { fail .InvalidArgument }
+
+    let res: Result<Vec<u8>, media.core.Error> = try {
+        for i in 0..n {
+            let bp = s.pending[i]
+            let si_u = bp.pkt.stream_index.to_u64()
+            let out_pkt = bp.pkt.clone()
+            out_pkt.keyframe = bp.is_keyframe
+            let tb = if out_pkt.timing.time_base.is_positive() {
+                out_pkt.timing.time_base
+            } else {
+                s.tracks[si_u].info.time_base
+            }
+            if out_pkt.timing.duration.is_none() {
+                if next_dts_for[i] is .Some(nd) {
+                    if hls_opt_or(out_pkt.timing.dts, out_pkt.timing.pts) is .Some(cd) && nd > cd {
+                        out_pkt.timing.duration = .Some(nd - cd)
+                    }
+                }
+            }
+            if shift_us > 0 {
+                let shift_tb = media.core.rescale_ts(shift_us, HLS_TIME_BASE_US, tb, .NearHalfUp)?
+                if out_pkt.timing.pts is .Some(p) { out_pkt.timing.pts = .Some(p + shift_tb) }
+                if out_pkt.timing.dts is .Some(d) { out_pkt.timing.dts = .Some(d + shift_tb) }
+            }
+            if s.primary_video == .Some(bp.pkt.stream_index) {
+                if s.video_cache is .Some(vc) {
+                    out_pkt.data = hls_prepare_fmp4_video_payload(vc, bp.pkt.data, s.config.limits)?
+                }
+            }
+            if !out_pkt.data.is_empty() {
+                mux.write_packet(out_pkt)?
+            }
+        }
+        mux.flush()?
+        mux.take_bytes()
+    }
+    s.fmp4_muxer = .Some(move mux)
+    match move res {
+        .Ok(bytes) => bytes
+        .Err(e) => fail e
+    }
+}
+
+priv fn hls_opt_or(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    if a.is_some() { a } else { b }
+}
+
+priv fn hls_unwrap_packet_ts(mut tr: HlsStreamTrack, move pkt: media.core.Packet) -> media.core.Packet {
+    let tb = if pkt.timing.time_base.is_positive() { pkt.timing.time_base } else { tr.info.time_base }
+    let is_90k = tb.num == 1 && tb.den == 90_000
+    if !is_90k {
+        return pkt
+    }
+    let ref_ts = hls_opt_or(pkt.timing.dts, pkt.timing.pts)
+    if ref_ts is .Some(raw) {
+        if tr.last_raw_ts is .Some(prev) {
+            if raw < prev && (prev - raw) > HLS_TS_WRAP_HALF {
+                tr.unwrap_offset += HLS_TS_WRAP_PERIOD
+            }
+        }
+        tr.last_raw_ts = .Some(raw)
+        if tr.unwrap_offset != 0 {
+            if pkt.timing.pts is .Some(p) {
+                // Handle PTS slightly across the wrap boundary relative to DTS.
+                let off = if p < raw && (raw - p) > HLS_TS_WRAP_HALF {
+                    tr.unwrap_offset + HLS_TS_WRAP_PERIOD
+                } else {
+                    tr.unwrap_offset
+                }
+                pkt.timing.pts = .Some(p + off)
+            }
+            if pkt.timing.dts is .Some(d) {
+                pkt.timing.dts = .Some(d + tr.unwrap_offset)
+            }
+        }
+    }
+    pkt
+}
+
+priv fn hls_packet_pts_us(tr: HlsStreamTrack, pkt: media.core.Packet) -> i64 fails { media.core.Error } {
+    let tb = if pkt.timing.time_base.is_positive() { pkt.timing.time_base } else { tr.info.time_base }
+    let raw = hls_opt_or(pkt.timing.pts, pkt.timing.dts)
+    match raw {
+        .Some(v) => media.core.rescale_ts(v, tb, HLS_TIME_BASE_US, .NearHalfUp)?
+        .None => match tr.last_dts_us {
+            .Some(prev) => prev + tr.last_dur_us.to_i64()
+            .None => 0
+        }
+    }
+}
+
+priv fn hls_packet_dts_us(tr: HlsStreamTrack, pkt: media.core.Packet) -> i64 fails { media.core.Error } {
+    let tb = if pkt.timing.time_base.is_positive() { pkt.timing.time_base } else { tr.info.time_base }
+    let raw = hls_opt_or(pkt.timing.dts, pkt.timing.pts)
+    match raw {
+        .Some(v) => media.core.rescale_ts(v, tb, HLS_TIME_BASE_US, .NearHalfUp)?
+        .None => match tr.last_dts_us {
+            .Some(prev) => prev + tr.last_dur_us.to_i64()
+            .None => 0
+        }
+    }
+}
+
+priv fn hls_estimate_open_end_us(s: HlsSegmenter) -> i64 {
+    let cut_si: u32 = s.primary_video ?? 0
+    let max_us: Option<i64> = .None
+    for i in 0..s.pending.len() {
+        if s.pending[i].pkt.stream_index == cut_si {
+            let u = s.pending[i].pts_us
+            if max_us is .Some(prev) {
+                if u > prev { max_us = .Some(u) }
+            } else {
+                max_us = .Some(u)
+            }
+        }
+    }
+    match max_us {
+        .Some(u) => u + s.tracks[cut_si.to_u64()].last_dur_us.to_i64()
+        .None => (s.seg_start_us ?? 0) + s.tracks[0].last_dur_us.to_i64()
+    }
+}
+
+priv fn hls_estimate_duration_from_pending(s: HlsSegmenter) -> u64 {
+    let cut_si: u32 = s.primary_video ?? 0
+    let first: Option<i64> = .None
+    let last: Option<i64> = .None
+    for i in 0..s.pending.len() {
+        if s.pending[i].pkt.stream_index == cut_si {
+            let d = s.pending[i].dts_us
+            if first.is_none() { first = .Some(d) }
+            last = .Some(d)
+        }
+    }
+    match (first, last) {
+        (.Some(a), .Some(b)) if b >= a => (b - a).to_u64() + s.tracks[cut_si.to_u64()].last_dur_us
+        _ => s.tracks[cut_si.to_u64()].last_dur_us
+    }
+}
+
+priv fn hls_format_duration_us(dur_us: u64) -> str {
+    let whole = dur_us / 1_000_000u64
+    let frac = dur_us % 1_000_000u64
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64(whole)
+    out.push_byte('.')
+    // 6-digit zero-padded fractional seconds.
+    let div: u64 = 100_000
+    for _ in 0..6 {
+        let digit = (frac / div) % 10
+        out.push_byte('0' + digit.to_u8())
+        div /= 10
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hls_video_resolution(s: HlsSegmenter) -> Option<HlsResolution> {
+    let .Some(vi) = s.primary_video else { return .None }
+    if s.tracks[vi.to_u64()].info.params is .Video(vp) && vp.width > 0 && vp.height > 0 {
+        return .Some(HlsResolution { width: vp.width, height: vp.height })
+    }
+    if s.video_cache is .Some(vc) {
+        if vc.h264_sps is .Some(si) && si.width > 0 && si.height > 0 {
+            return .Some(HlsResolution { width: si.width, height: si.height })
+        }
+        if vc.hevc_sps is .Some(si) && si.width > 0 && si.height > 0 {
+            return .Some(HlsResolution { width: si.width, height: si.height })
+        }
+    }
+    .None
+}
+
+priv fn hls_video_range_attr(s: HlsSegmenter) -> str {
+    let color = media.core.ColorDescriptor {}
+    if s.primary_video is .Some(vi) {
+        if s.tracks[vi.to_u64()].info.params is .Video(vp) {
+            color = vp.color
+        }
+    }
+    if !mp4_color_is_specified(color) {
+        if s.video_cache is .Some(vc) {
+            if vc.hevc_sps is .Some(si) && si.has_color {
+                color = si.color
+            } else if vc.h264_sps is .Some(si) && si.has_color {
+                color = si.color
+            }
+        }
+    }
+    match color.transfer {
+        .Smpte2084 => "PQ"
+        .AribStdB67 => "HLG"
+        _ => ""
+    }
+}
+
+priv fn hls_build_video_only_codec_attr(s: HlsSegmenter) -> str {
+    let .Some(vi) = s.primary_video else { return "" }
+    let st = s.tracks[vi.to_u64()].info
+    let tag = if s.config.video_codec_tag != 0 { s.config.video_codec_tag } else { st.codec_tag }
+    match s.video_cache {
+        .Some(vc) => hls_video_codec_string(vc, st.codec, tag)
+        .None => ""
+    }
+}
+
+priv fn hls_build_codecs_attr(s: HlsSegmenter) -> str {
+    let parts: Vec<str> = []
+    let vc = hls_build_video_only_codec_attr(s)
+    if !vc.is_empty() { parts.push(vc) }
+    for i in 0..s.tracks.len() {
+        if s.tracks[i].info.kind is .Audio {
+            let ac = hls_audio_codec_string(s.tracks[i].info.codec)
+            if !ac.is_empty() {
+                parts.push(ac)
+                break
+            }
+        }
+    }
+    std.text.join(parts, ",")
+}

@@ -61,6 +61,26 @@ Use the CLI from a tool runner with JSON on stdin or pass a local job file. The 
 
 See the [agent CLI guide](docs/AGENT_CLI.md) for JSON Schemas, ordered batches, video edits, thumbnails, audio extraction, replacement soundtracks and error handling.
 
+## Raw Dolby audio and HLS output
+
+The CLI reads raw AC-3 and E-AC-3 syncframes, including a 5.1 AC-3 core with dependent E-AC-3 rear channels. The demuxer keeps the core and its extensions together so the decoder can produce 7.1 PCM.
+
+```sh
+./build/blood-media convert -i input.eac3 -c:a pcm_s16le output.wav
+```
+
+For HLS, use a single streaming input. Video is copied, so keyframe spacing determines where segments can start. Audio can be copied, disabled with `-an`, or transcoded. These examples create a rolling TS playlist from stdin and a complete fragmented MP4 presentation from a file.
+
+```sh
+cat input.ts | ./build/blood-media convert -f mpegts -i - -c:v copy -c:a aac \
+  -hls_time 2 -hls_list_size 5 -hls_flags delete_segments+omit_endlist live/index.m3u8
+
+./build/blood-media convert -i input.ts -c:v copy -c:a aac -hls_segment_type fmp4 \
+  -hls_playlist_type vod -hls_segment_filename 'clip_%05d.m4s' vod/index.m3u8
+```
+
+The CLI currently selects one audio stream. Segment filenames accept one `%d` or zero-padded `%0Nd` field. Keep segments beside the playlist or supply `-hls_base_url` for a separate media directory.
+
 ## Apple Silicon on macOS
 
 Build the [optional VideoToolbox CLI](docs/HWACCEL.md#apple-silicon-on-macos) for H.264, HEVC (including alpha), ProRes, Motion JPEG, AV1 and VP9 acceleration. It uses Apple's system frameworks and the same transcode pipeline as the portable CLI.

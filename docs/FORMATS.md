@@ -21,7 +21,7 @@ The single source of truth for per-format status (`planned`, `probe`, `read`, `w
 | RIFF / RF64 | WAV, BWF, RF64/BW64 (ADM `axml`/`chna`), Wave64, AVI/OpenDML | `pkg/media/container/riff/` | W2–W3 | EBU Tech 3306 (RF64), ITU-R BS.2088 (BW64), OpenDML 1.02 | `ffmpeg`, `sox` |
 | Apple Audio | AIFF, AIFC, CAF | `pkg/media/container/caf/` | W2–W3 | Apple CAF spec, EA IFF 85 | `ffmpeg`, `afinfo` |
 | FLV / Broadcast / Legacy | FLV + Enhanced RTMP v2, MXF (OP1a/OPAtom), ASF/WMV/WMA, NUT, GXF, RM, SWF, DV, image2 | `pkg/media/container/{flv,mxf,asf,legacy}/` | W3–W5 | Enhanced RTMP v2, SMPTE ST 377-1 (MXF), ASF 01.20.05 | `ffmpeg` |
-| Raw / Interchange | IVF, YUV4MPEG2 (Y4M), Annex-B, ADTS, LOAS/LATM | `pkg/media/container/legacy/` | W2–W4 | Y4M, ITU-T H.264/H.265/H.266 Annex-B, ISO/IEC 14496-3 | `ffmpeg` |
+| Raw / Interchange | IVF, YUV4MPEG2 (Y4M), Annex-B, ADTS, LOAS/LATM, raw AC-3 and E-AC-3 (demux) | `pkg/media/container/legacy/` | W2–W4 | Y4M, ITU-T H.264/H.265/H.266 Annex-B, ISO/IEC 14496-3, ATSC A/52 | `ffmpeg` |
 | Immersive Audio | IAMF (`.iamf`, Eclipsa Audio) | `pkg/media/spatial/iamf/` | W2 | AOMedia IAMF v1.1.0 & v2.0.0 | `iamf_tools`, `ffmpeg` |
 | Audio-specific | FLAC, MP3 (ID3v1/v2/APEv2/Xing/VBRI), WavPack, APE, TTA, TAK, MPC, DSF, DFF, AU, MIDI | `pkg/media/container/legacy/` | W2–W5 | RFC 9639, ID3v2.3/2.4, DSF/DSDIFF | `ffmpeg`, `flac`, `wvunpack` |
 | Streaming Manifests | HLS (M3U8), MPEG-DASH (MPD), RTSP/RTP/SDP, RTMP, SRT framing | `pkg/media/container/streaming/` | W4–W5 | RFC 8216 (HLS), ISO/IEC 23009-1 (DASH), RFC 3550/8866 (pure parsing/framing; no sockets) | `ffmpeg` |
