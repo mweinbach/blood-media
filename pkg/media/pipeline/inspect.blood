@@ -1552,6 +1552,9 @@ pub fn format_probe_text(info: media.container.Info) -> str {
         match st.params {
             .Video(vp) => {
                 out.push_str(" ${vp.width}x${vp.height} ${vp.format.name()}")
+                if vp.frame_rate.is_positive() {
+                    out.push_str(" ${fmt_fixed(vp.frame_rate.to_f64(), 2)}fps")
+                }
             }
             .Audio(ap) => {
                 out.push_str(" ${ap.sample_rate}Hz ${ap.layout.name()} ${ap.format.name()}")
@@ -1665,6 +1668,9 @@ pub fn format_probe_json(info: media.container.Info) -> str {
                 w.field_u64("color_space", vp.color.space.to_cicp().to_u64())
                 w.field_str("sample_aspect_ratio", "${vp.sample_aspect_ratio.num}:${vp.sample_aspect_ratio.den}")
                 w.field_str("avg_frame_rate", "${vp.frame_rate.num}/${vp.frame_rate.den}")
+                // Both aliases describe the same estimated rate, even on variable-rate input.
+                w.field_str("r_frame_rate", "${vp.frame_rate.num}/${vp.frame_rate.den}")
+                write_json_f64_safe(mut w, "fps", if vp.frame_rate.is_positive() { vp.frame_rate.to_f64() } else { 0.0 })
             }
             .Audio(ap) => {
                 w.field_u64("sample_rate", ap.sample_rate.to_u64())
@@ -1720,4 +1726,493 @@ pub fn format_probe_json(info: media.container.Info) -> str {
     write_side_data_list_json(mut w, info.side_data)
     w.end_object()
     w.finish()
+}
+
+priv struct VideoProbeState {
+    pub have_dims: bool = false
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub pix_fmt: media.core.PixelFormat = .Unknown
+    pub color: media.core.ColorDescriptor = media.core.ColorDescriptor {}
+    pub sar: media.core.Rational = media.core.Rational { num: 1, den: 1 }
+    pub vui_fps: media.core.Rational = media.core.Rational { num: 0, den: 0 }
+    pub vps_fps: media.core.Rational = media.core.Rational { num: 0, den: 0 }
+    pub time_base: media.core.Rational = media.core.Rational { num: 0, den: 1 }
+    pub pts: Vec<i64> = []
+    pub dts: Vec<i64> = []
+}
+
+/// Inspect a bounded MPEG-TS/M2TS prefix for video headers, packet cadence and audio parameters.
+/// Reads at most max_probe_bytes, analyzes at most 384 PES packets and retains up to 64
+/// timestamps per video stream. Incomplete headers may leave fields unknown. Rates are
+/// estimates for constant-cadence streams with one picture per PES.
+pub fn probe_ts_prefix(data: [u8], limits: media.core.Limits) -> media.container.Info fails { media.core.Error } {
+    let size = if data.len() < limits.max_probe_bytes { data.len() } else { limits.max_probe_bytes }
+    media.core.check_byte_limit(size, limits.max_output_bytes)?
+    provide { media.io.Source.Memory(data[0..size].to_vec()) } {
+        probe_ts_headers(limits)?
+    }
+}
+
+priv fn probe_ts_headers(lim: media.core.Limits) -> media.container.Info needs { media.io.Source } fails { media.core.Error } {
+    let demuxer = media.container.StreamMpegTsDemuxer.open_with(
+        media.container.DemuxOptions { limits: lim.clone() },
+        media.container.MpegTsDemuxOptions.resync(),
+    )?
+    let info: media.container.Info = demuxer.info().to_owned()
+    let n = info.streams.len()
+    if n > lim.max_streams.to_u64() {
+        fail .LimitExceeded
+    }
+    let vstates: Vec<VideoProbeState> = Vec.with_capacity(n)
+    let audio_done: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let st = info.streams[i]
+        vstates.push(VideoProbeState { time_base: st.time_base })
+        match st.params {
+            .Audio(ap) => audio_done.push(ap.sample_rate > 0 && ap.layout.channels_checked() > 0)
+            .Video(_) | .Subtitle(_) | .None => audio_done.push(!(st.kind is .Audio))
+        }
+    }
+    let max_pkts = if 384u64 < lim.max_index_entries { 384u64 } else { lim.max_index_entries }
+    let pkts_read: u64 = 0
+    while pkts_read < max_pkts {
+        let pkt_res = try demuxer.read_packet()
+        let pkt = match move pkt_res {
+            .Ok(.Some(p)) => move p
+            .Ok(.None) => break
+            .Err(.Truncated) => break // The probe prefix can end inside a TS packet.
+            .Err(e) => fail e
+        }
+        pkts_read += 1
+        if pkt.corrupt { continue }
+        probe_feed_packet(mut info, mut vstates, mut audio_done, pkt, lim)
+        if probe_all_complete(info, vstates, audio_done) {
+            break
+        }
+    }
+    probe_commit_video_states(mut info, vstates)
+    info
+}
+
+priv fn probe_feed_packet(
+    mut info: media.container.Info,
+    mut vstates: Vec<VideoProbeState>,
+    mut audio_done: Vec<bool>,
+    pkt: media.core.Packet,
+    lim: media.core.Limits,
+) {
+    let si = pkt.stream_index.to_u64()
+    if si >= info.streams.len() {
+        return
+    }
+    let st = info.streams[si]
+    if st.kind is .Video {
+        if !vstates[si].have_dims || !vstates[si].vui_fps.is_positive() {
+            probe_video_packet_headers(st.codec, pkt.data, lim, mut vstates[si])
+        }
+        if pkt.timing.time_base.is_positive() {
+            vstates[si].time_base = pkt.timing.time_base
+        }
+        if pkt.timing.pts is .Some(p) && vstates[si].pts.len() < 64 {
+            vstates[si].pts.push(p)
+        }
+        if pkt.timing.dts is .Some(d) && vstates[si].dts.len() < 64 {
+            vstates[si].dts.push(d)
+        }
+    } else if st.kind is .Audio && !audio_done[si] && !pkt.corrupt && !pkt.data.is_empty() {
+        if probe_audio_packet_params(st, info.format, pkt, lim) is .Some(ap) {
+            info.streams[si].params = .Audio(ap)
+            audio_done[si] = true
+        }
+    }
+}
+
+priv fn probe_all_complete(
+    info: media.container.Info,
+    vstates: [VideoProbeState],
+    audio_done: [bool],
+) -> bool {
+    for i in 0..info.streams.len() {
+        let st = info.streams[i]
+        if st.kind is .Video {
+            if !vstates[i].have_dims {
+                return false
+            }
+            if vstates[i].dts.len() < 16 && vstates[i].pts.len() < 16 {
+                return false
+            }
+        } else if st.kind is .Audio && !audio_done[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn probe_audio_packet_params(
+    st: media.core.StreamInfo,
+    fmt: media.core.ContainerId,
+    pkt: media.core.Packet,
+    lim: media.core.Limits,
+) -> Option<media.core.AudioParams> {
+    if !can_decode_audio(st.codec) {
+        return .None
+    }
+    let dec_res = try AnyAudioDecoder.from_stream_for_container(
+        st,
+        fmt,
+        media.audio.DecodeConfig { limits: lim.clone() },
+    )
+    let .Ok(dec) = move dec_res else { return .None }
+    let frames_res = try dec.decode_packet(pkt)
+    let .Ok(frames) = move frames_res else { return .None }
+    for af in frames {
+        if af.sample_rate > 0 && af.layout.channels_checked() > 0 {
+            return .Some(media.core.AudioParams {
+                sample_rate: af.sample_rate
+                format: af.format
+                layout: af.layout
+                frame_size: af.sample_count
+            })
+        }
+    }
+    .None
+}
+
+priv fn probe_video_packet_headers(
+    codec: media.core.CodecId,
+    data: [u8],
+    lim: media.core.Limits,
+    mut vs: VideoProbeState,
+) {
+    if data.len() < 4 {
+        return
+    }
+    match codec {
+        .H264 => probe_scan_annexb_h264(data, lim, mut vs)
+        .Hevc => probe_scan_annexb_hevc(data, lim, mut vs)
+        .Mpeg1Video | .Mpeg2Video => {
+            if (try media.video.mpeg12_probe(data, lim)) is .Ok(seq) {
+                if (try lim.check_dimensions(seq.width, seq.height)) is .Err(_) { return }
+                vs.have_dims = true
+                vs.width = seq.width
+                vs.height = seq.height
+                vs.pix_fmt = match seq.chroma_format {
+                    .Yuv420 => .Yuv420p
+                    .Yuv422 => .Yuv422p
+                    .Yuv444 => .Yuv444p
+                }
+                vs.color = seq.color
+                if seq.sample_aspect_ratio.is_positive() {
+                    vs.sar = seq.sample_aspect_ratio
+                }
+                if seq.frame_rate.is_positive() {
+                    vs.vui_fps = seq.frame_rate
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Finds the start of the next Annex-B start code (`00 00 01` or `00 00 00 01`) at or after `from`.
+/// Returns `(start_code_pos, nal_payload_pos)`, or `(data.len(), data.len())` if none.
+priv fn probe_find_start_code(data: [u8], from: u64) -> (u64, u64) {
+    let n = data.len()
+    let i = from
+    while i + 3 <= n {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                return (i, i + 3)
+            }
+            if data[i + 2] == 0 && i + 4 <= n && data[i + 3] == 1 {
+                return (i, i + 4)
+            }
+        }
+        i += 1
+    }
+    (n, n)
+}
+
+priv fn probe_scan_annexb_h264(data: [u8], lim: media.core.Limits, mut vs: VideoProbeState) {
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        let (_, nal_start) = probe_find_start_code(data, pos)
+        if nal_start >= n {
+            break
+        }
+        let (next_sc, _) = probe_find_start_code(data, nal_start)
+        let nal_type = data[nal_start] & 0x1Fu8
+        if nal_type == 7u8 && next_sc > nal_start + 1 {
+            let raw_nal = data[nal_start..next_sc]
+            if (try media.video.h264.parse_nal_unit(raw_nal, lim)) is .Ok(nal) {
+                probe_apply_h264_sps(nal.rbsp, lim, mut vs)
+                if vs.have_dims {
+                    return
+                }
+            }
+        }
+        pos = next_sc
+    }
+}
+
+priv fn probe_apply_h264_sps(rbsp: [u8], lim: media.core.Limits, mut vs: VideoProbeState) {
+    let .Ok(sps) = (try media.video.h264.parse_sps(rbsp, lim)) else { return }
+    let .Ok(dims) = (try sps.cropped_dimensions()) else { return }
+    if (try lim.check_dimensions(dims.2, dims.3)) is .Err(_) {
+        return
+    }
+    vs.have_dims = true
+    vs.width = dims.2
+    vs.height = dims.3
+    vs.pix_fmt = (try sps.pixel_format()).ok() ?? .Unknown
+    vs.color = sps.color_descriptor()
+    vs.sar = sps.sample_aspect_ratio()
+    if sps.vui.timing_info_present && sps.vui.num_units_in_tick > 0 && sps.vui.time_scale > 0 {
+        let den = sps.vui.num_units_in_tick.to_i64() * 2i64
+        if (try media.core.Rational.from_pair(sps.vui.time_scale.to_i64(), den)) is .Ok(r) {
+            vs.vui_fps = r
+        }
+    }
+}
+
+priv fn probe_scan_annexb_hevc(data: [u8], lim: media.core.Limits, mut vs: VideoProbeState) {
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        let (_, nal_start) = probe_find_start_code(data, pos)
+        if nal_start + 2 > n {
+            break
+        }
+        let (next_sc, _) = probe_find_start_code(data, nal_start)
+        let nal_type = (data[nal_start] >> 1) & 0x3Fu8
+        if nal_type == 32u8 && !vs.vps_fps.is_positive() && next_sc > nal_start + 2 {
+            if (try media.video.hevc.parse_nal_unit(data[nal_start..next_sc], lim)) is .Ok(nal) {
+                probe_apply_hevc_vps(nal.rbsp, lim, mut vs)
+            }
+        } else if nal_type == 33u8 && !vs.have_dims && next_sc > nal_start + 2 {
+            if (try media.video.hevc.parse_nal_unit(data[nal_start..next_sc], lim)) is .Ok(nal) {
+                probe_apply_hevc_sps(nal.rbsp, lim, mut vs)
+                if vs.have_dims && (vs.vui_fps.is_positive() || vs.vps_fps.is_positive()) {
+                    return
+                }
+            }
+        }
+        pos = next_sc
+    }
+}
+
+priv fn probe_apply_hevc_vps(rbsp: [u8], lim: media.core.Limits, mut vs: VideoProbeState) {
+    let .Ok(vps) = (try media.video.hevc.parse_vps(rbsp, lim)) else { return }
+    if vps.timing_info_present_flag && vps.num_units_in_tick > 0 && vps.time_scale > 0 {
+        if (try media.core.Rational.from_pair(vps.time_scale.to_i64(), vps.num_units_in_tick.to_i64())) is .Ok(r) {
+            vs.vps_fps = r
+        }
+    }
+}
+
+priv fn probe_apply_hevc_sps(rbsp: [u8], lim: media.core.Limits, mut vs: VideoProbeState) {
+    let .Ok(sps) = (try media.video.hevc.parse_sps(rbsp, lim)) else { return }
+    let .Ok(dims) = (try sps.cropped_dimensions()) else { return }
+    if (try lim.check_dimensions(dims.2, dims.3)) is .Err(_) {
+        return
+    }
+    vs.have_dims = true
+    vs.width = dims.2
+    vs.height = dims.3
+    vs.pix_fmt = (try sps.pixel_format()).ok() ?? .Unknown
+    vs.color = sps.color_descriptor()
+    vs.sar = sps.sample_aspect_ratio()
+    if sps.vui.timing_info_present_flag && sps.vui.num_units_in_tick > 0 && sps.vui.time_scale > 0 {
+        let mul: i64 = if sps.vui.field_seq_flag { 2i64 } else { 1i64 }
+        let den = sps.vui.num_units_in_tick.to_i64() * mul
+        if (try media.core.Rational.from_pair(sps.vui.time_scale.to_i64(), den)) is .Ok(r) {
+            vs.vui_fps = r
+        }
+    }
+}
+
+priv fn probe_commit_video_states(mut info: media.container.Info, vstates: [VideoProbeState]) {
+    for i in 0..info.streams.len() {
+        if !(info.streams[i].kind is .Video) {
+            continue
+        }
+        let vs = vstates[i]
+        let header_fps = if vs.vui_fps.is_positive() { vs.vui_fps } else { vs.vps_fps }
+        let pts_fps = probe_estimate_fps_from_timestamps(vs.pts, vs.dts, vs.time_base)
+        let final_fps = probe_reconcile_fps(header_fps, pts_fps)
+        let base_vp = match info.streams[i].params {
+            .Video(existing) => existing
+            .None | .Audio(_) | .Subtitle(_) => media.core.VideoParams {}
+        }
+        if vs.have_dims {
+            base_vp.width = vs.width
+            base_vp.height = vs.height
+            if base_vp.format is .Unknown {
+                base_vp.format = vs.pix_fmt
+            }
+            if base_vp.color == media.core.ColorDescriptor.unspecified() {
+                base_vp.color = vs.color
+            }
+            if vs.sar.is_positive() {
+                base_vp.sample_aspect_ratio = vs.sar
+            }
+        }
+        if final_fps.is_positive() {
+            base_vp.frame_rate = final_fps
+        }
+        if base_vp.width > 0 || base_vp.height > 0 || base_vp.frame_rate.is_positive() {
+            info.streams[i].params = .Video(base_vp)
+        }
+    }
+}
+
+priv fn probe_reconcile_fps(header_fps: media.core.Rational, pts_fps: media.core.Rational) -> media.core.Rational {
+    if header_fps.is_positive() {
+        let hf = header_fps.to_f64()
+        if hf >= 1.0 && hf <= 240.0 {
+            if !pts_fps.is_positive() {
+                return header_fps
+            }
+            let pf = pts_fps.to_f64()
+            if pf >= 1.0 && pf <= 240.0 {
+                if std.f64.abs(hf - pf) / pf <= 0.05 {
+                    return header_fps
+                }
+                // Non-standard H.264 VUI that omitted the 2x tick factor: `hf * 2 == pf`.
+                if std.f64.abs(hf * 2.0 - pf) / pf <= 0.05 {
+                    if (try media.core.Rational.from_pair(header_fps.num * 2i64, header_fps.den)) is .Ok(doubled) {
+                        return doubled
+                    }
+                }
+                return pts_fps
+            }
+            return header_fps
+        }
+    }
+    pts_fps
+}
+
+priv fn probe_estimate_fps_from_timestamps(
+    pts_list: [i64],
+    dts_list: [i64],
+    time_base: media.core.Rational,
+) -> media.core.Rational {
+    if !time_base.is_positive() {
+        return media.core.Rational.unknown()
+    }
+    let tb_hz = time_base.den.to_f64() / time_base.num.to_f64()
+    if tb_hz <= 0.0 || tb_hz > 1e9 || !std.f64.is_finite(tb_hz) {
+        return media.core.Rational.unknown()
+    }
+    let max_delta = (tb_hz * 1.5).to_i64()
+    let deltas = probe_collect_deltas(dts_list, max_delta)
+    if deltas.len() < 3 {
+        let sorted = probe_sort_unique_i64(pts_list)
+        deltas = probe_collect_deltas(sorted, max_delta)
+    }
+    if deltas.len() < 3 {
+        return media.core.Rational.unknown()
+    }
+    let sorted_d = probe_sort_i64(deltas)
+    let med = sorted_d[sorted_d.len() / 2]
+    if med <= 0 {
+        return media.core.Rational.unknown()
+    }
+    let sum: i64 = 0
+    let cnt: i64 = 0
+    let lo = med / 2
+    let hi = med * 2
+    for i in 0..deltas.len() {
+        let d = deltas[i]
+        if d >= lo && d <= hi && d > 0 {
+            sum += d
+            cnt += 1
+        }
+    }
+    if cnt == 0 || sum <= 0 {
+        return media.core.Rational.unknown()
+    }
+    let measured = tb_hz * cnt.to_f64() / sum.to_f64()
+    if measured < 1.0 || measured > 240.0 {
+        return media.core.Rational.unknown()
+    }
+    if probe_snap_broadcast_fps(measured) is .Some(snapped) {
+        return snapped
+    }
+    if time_base.den <= std.i64.MAX / cnt && time_base.num <= std.i64.MAX / sum {
+        if (try media.core.Rational.from_pair(time_base.den * cnt, time_base.num * sum)) is .Ok(r) {
+            return r
+        }
+    }
+    media.core.Rational.unknown()
+}
+
+priv fn probe_collect_deltas(ts: [i64], max_delta: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if ts.len() < 2 {
+        return out
+    }
+    for i in 1..ts.len() {
+        if ts[i] <= ts[i - 1] || (ts[i - 1] < 0 && ts[i] > std.i64.MAX + ts[i - 1]) {
+            continue
+        }
+        let d = ts[i] - ts[i - 1]
+        if d > 0 && (max_delta <= 0 || d <= max_delta) {
+            out.push(d)
+        }
+    }
+    out
+}
+
+priv fn probe_sort_i64(items: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(items[i])
+    }
+    for i in 1..out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0 && out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+    }
+    out
+}
+
+priv fn probe_sort_unique_i64(items: [i64]) -> Vec<i64> {
+    let sorted = probe_sort_i64(items)
+    let out: Vec<i64> = Vec.with_capacity(sorted.len())
+    for i in 0..sorted.len() {
+        if out.is_empty() || out[out.len() - 1] != sorted[i] {
+            out.push(sorted[i])
+        }
+    }
+    out
+}
+
+priv fn probe_snap_broadcast_fps(measured: f64) -> Option<media.core.Rational> {
+    let candidates: [(i64, i64); 13] = [
+        (24_000, 1_001), (24, 1), (25, 1),
+        (30_000, 1_001), (30, 1),
+        (48_000, 1_001), (48, 1), (50, 1),
+        (60_000, 1_001), (60, 1),
+        (120_000, 1_001), (120, 1),
+        (15, 1),
+    ]
+    let best: Option<media.core.Rational> = .None
+    let best_err = 0.00045
+    for i in 0..candidates.len() {
+        let (n, d) = candidates[i]
+        let cand = n.to_f64() / d.to_f64()
+        let rel = std.f64.abs(measured - cand) / cand
+        if rel < best_err {
+            best_err = rel
+            best = .Some(media.core.Rational { num: n, den: d })
+        }
+    }
+    best
 }
