@@ -1,0 +1,633 @@
+/// Measure native-rate RMS across all channels. Uses a continuous sample clock from
+/// the first frame (or packet) and retains the bounded result until EOF. Later PTS
+/// gaps are not filled. This is not an integrated LUFS measurement.
+namespace media.pipeline
+
+/// Configuration for streaming windowed RMS loudness extraction.
+pub struct RmsLoudnessOptions {
+    /// Analysis window duration in milliseconds (1..60000, default 50).
+    pub window_ms: u32 = 50
+    /// When `true`, anchor emitted `pts_time` values to the input stream's first audio packet PTS
+    /// when available. When `false`, start timestamps at `0.0`.
+    pub copyts: bool = true
+    /// Zero-based index among audio streams in the container (`0` selects `0:a:0`).
+    pub audio_stream_index: u32 = 0
+    /// Upper bound on emitted RMS windows to keep output bounded on adversarial inputs.
+    pub max_windows: u64 = 1_000_000
+    /// Safety limits applied to demuxing and audio decoding.
+    pub limits: media.core.Limits = media.core.Limits.default()
+}
+
+/// Default options (50 ms window, `copyts = true`, first audio stream `0:a:0`).
+pub fn RmsLoudnessOptions.default() -> RmsLoudnessOptions {
+    RmsLoudnessOptions {}
+}
+
+/// One measured RMS loudness window.
+@derive(Copy, Show)
+pub struct RmsWindow {
+    /// Zero-based sequential window index (`frame:N`).
+    pub index: u64
+    /// Window start timestamp in 8 kHz ticks (`round(pts_time * 8000)`).
+    pub pts: i64
+    /// Window start timestamp in seconds.
+    pub pts_time: f64
+    /// Overall RMS level in dBFS (`10 * log10(mean_sq)`). Meaningful when `!is_silent`.
+    pub rms_db: f64
+    /// Number of per-channel input PCM samples accumulated into this window.
+    pub sample_count: u32
+    /// True when all accumulated samples were exact zero (digital silence -> `-inf` dB).
+    pub is_silent: bool
+}
+
+/// Extracted windowed RMS loudness time series for one audio stream.
+pub struct RmsLoudnessSeries {
+    pub sample_rate: u32 = 0
+    pub channels: u16 = 0
+    pub codec: media.core.CodecId = .Unknown
+    pub window_ms: u32 = 50
+    pub windows: Vec<RmsWindow> = []
+}
+
+/// Formats `series` in FFmpeg `ametadata=mode=print:key=lavfi.astats.Overall.RMS_level` line format.
+pub fn RmsLoudnessSeries.to_ametadata_text(s: RmsLoudnessSeries) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.windows.len() * 88)
+    for i in 0..s.windows.len() {
+        let w = s.windows[i]
+        out.push_str("frame:${w.index}    pts:${w.pts}   pts_time:${fmt_fixed(w.pts_time, 6)}\n")
+        if w.is_silent {
+            out.push_str("lavfi.astats.Overall.RMS_level=-inf\n")
+        } else {
+            out.push_str("lavfi.astats.Overall.RMS_level=${fmt_fixed(w.rms_db, 6)}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Formats `series` as a structured JSON object (`sample_rate`, `channels`, `codec_name`, `window_ms`, `windows`).
+pub fn RmsLoudnessSeries.to_json(s: RmsLoudnessSeries) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("sample_rate", s.sample_rate.to_u64())
+    w.field_u64("channels", s.channels.to_u64())
+    w.field_str("codec_name", codec_name(s.codec))
+    w.field_u64("window_ms", s.window_ms.to_u64())
+    w.field_u64("window_count", s.windows.len())
+    w.key("windows")
+    w.begin_array()
+    for i in 0..s.windows.len() {
+        let item = s.windows[i]
+        w.begin_object()
+        w.field_u64("frame", item.index)
+        w.field_i64("pts", item.pts)
+        write_json_f64_safe(mut w, "pts_time", item.pts_time)
+        if item.is_silent {
+            w.field_null("rms_db")
+        } else {
+            write_json_f64_safe(mut w, "rms_db", item.rms_db)
+        }
+        w.field_u64("samples", item.sample_count.to_u64())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv struct RmsAccumulator {
+    pub window_ms: u32
+    pub copyts: bool
+    pub max_windows: u64
+    pub sample_rate: u32 = 0
+    pub channels: u16 = 0
+    pub anchored: bool = false
+    pub base_sec: f64 = 0.0
+    pub seg_samples: u64 = 0
+    pub seg_win_index: u64 = 0
+    pub win_start_sample: u64 = 0
+    pub win_target_end: u64 = 0
+    pub win_samples: u64 = 0
+    pub win_sum_sq: f64 = 0.0
+    pub windows: Vec<RmsWindow> = []
+    pub planar_scratch: Vec<Vec<f64>> = []
+}
+
+priv fn rms_acc_new(opts: RmsLoudnessOptions) -> RmsAccumulator fails { media.core.Error } {
+    if opts.window_ms == 0 || opts.window_ms > 60_000 {
+        fail .InvalidArgument
+    }
+    RmsAccumulator {
+        window_ms: opts.window_ms
+        copyts: opts.copyts
+        max_windows: if opts.max_windows < opts.limits.max_output_bytes / 48 { opts.max_windows } else { opts.limits.max_output_bytes / 48 }
+    }
+}
+
+priv fn rms_window_end_sample(win_index: u64, sample_rate: u32, window_ms: u32) -> u64 {
+    let sr = sample_rate.to_u64()
+    let ms = window_ms.to_u64()
+    let next_idx = win_index + 1u64
+    let span = sr * ms
+    let end = next_idx * (span / 1_000u64) + (next_idx * (span % 1_000u64) + 500u64) / 1_000u64
+    if end == 0 { 1u64 } else { end }
+}
+
+priv fn rms_acc_emit_current(mut acc: RmsAccumulator) fails { media.core.Error } {
+    if acc.win_samples == 0 || acc.sample_rate == 0 || acc.channels == 0 {
+        return
+    }
+    if acc.windows.len() >= acc.max_windows {
+        fail .LimitExceeded
+    }
+    let idx = acc.windows.len()
+    let pts_time = acc.base_sec + acc.win_start_sample.to_f64() / acc.sample_rate.to_f64()
+    if !std.f64.is_finite(pts_time) || std.f64.abs(pts_time) >= 1e15 {
+        fail .LimitExceeded
+    }
+    let pts = std.f64.round(pts_time * 8_000.0).to_i64()
+    let denom = acc.win_samples.to_f64() * acc.channels.to_f64()
+    let mean_sq = acc.win_sum_sq / denom
+    if !std.f64.is_finite(mean_sq) { fail .Malformed }
+    let is_silent = mean_sq == 0.0
+    let rms_db = if is_silent { 0.0 } else { 10.0 * std.f64.log10(mean_sq) }
+    acc.windows.push(RmsWindow {
+        index: idx
+        pts
+        pts_time
+        rms_db
+        sample_count: acc.win_samples.to_u32()
+        is_silent
+    })
+    acc.seg_win_index += 1
+    acc.win_start_sample = acc.seg_samples
+    acc.win_target_end = rms_window_end_sample(acc.seg_win_index, acc.sample_rate, acc.window_ms)
+    if acc.win_target_end <= acc.win_start_sample {
+        acc.win_target_end = acc.win_start_sample + 1u64
+    }
+    acc.win_samples = 0
+    acc.win_sum_sq = 0.0
+}
+
+priv fn rms_acc_configure(
+    mut acc: RmsAccumulator,
+    sample_rate: u32,
+    channels: u16,
+    frame_pts_sec: Option<f64>,
+) fails { media.core.Error } {
+    if sample_rate == 0 || channels == 0 {
+        fail .InvalidArgument
+    }
+    if sample_rate.to_u64() * acc.window_ms.to_u64() > std.u32.MAX.to_u64() * 1000u64 {
+        fail .LimitExceeded
+    }
+    if !acc.anchored {
+        acc.anchored = true
+        acc.sample_rate = sample_rate
+        acc.channels = channels
+        acc.base_sec = if acc.copyts { frame_pts_sec ?? 0.0 } else { 0.0 }
+        acc.seg_samples = 0
+        acc.seg_win_index = 0
+        acc.win_start_sample = 0
+        acc.win_target_end = rms_window_end_sample(0, sample_rate, acc.window_ms)
+        acc.win_samples = 0
+        acc.win_sum_sq = 0.0
+        return
+    }
+    if sample_rate != acc.sample_rate || channels != acc.channels {
+        // One result has a single rate and channel count.
+        fail .Unsupported
+    }
+}
+
+priv fn rms_timing_seconds(t: media.core.Timestamp) -> Option<f64> {
+    if t.pts is .Some(p) && t.time_base.is_positive() {
+        let sec = p.to_f64() * t.time_base.num.to_f64() / t.time_base.den.to_f64()
+        if std.f64.is_finite(sec) {
+            return .Some(sec)
+        }
+    }
+    .None
+}
+
+/// Sums `x^2` for sample range `[start..start + count)` across all planar `f32le` channels.
+priv fn rms_sum_sq_f32p(planes: [Vec<u8>], ch: u64, start: u64, count: u64) -> f64 {
+    let total = 0.0
+    let end = start + count
+    for c in 0u64..ch {
+        let src = planes[c].view_of()
+        let s0 = 0.0
+        let s1 = 0.0
+        let s2 = 0.0
+        let s3 = 0.0
+        let i = start
+        while i + 4 <= end {
+            let b = i * 4u64
+            let v0 = std.f32.from_bits(std.bytes.load_u32_le(src, b)).to_f64()
+            let v1 = std.f32.from_bits(std.bytes.load_u32_le(src, b + 4u64)).to_f64()
+            let v2 = std.f32.from_bits(std.bytes.load_u32_le(src, b + 8u64)).to_f64()
+            let v3 = std.f32.from_bits(std.bytes.load_u32_le(src, b + 12u64)).to_f64()
+            s0 += v0 * v0
+            s1 += v1 * v1
+            s2 += v2 * v2
+            s3 += v3 * v3
+            i += 4
+        }
+        while i < end {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(src, i * 4u64)).to_f64()
+            s0 += v * v
+            i += 1
+        }
+        total += (s0 + s1) + (s2 + s3)
+    }
+    total
+}
+
+/// Sums `x^2` for sample range `[start..start + count)` across interleaved `f32le` samples.
+priv fn rms_sum_sq_f32_interleaved(src: [u8], ch: u64, start: u64, count: u64) -> f64 {
+    let idx = start * ch
+    let end = (start + count) * ch
+    let s0 = 0.0
+    let s1 = 0.0
+    let s2 = 0.0
+    let s3 = 0.0
+    let i = idx
+    while i + 4 <= end {
+        let b = i * 4u64
+        let v0 = std.f32.from_bits(std.bytes.load_u32_le(src, b)).to_f64()
+        let v1 = std.f32.from_bits(std.bytes.load_u32_le(src, b + 4u64)).to_f64()
+        let v2 = std.f32.from_bits(std.bytes.load_u32_le(src, b + 8u64)).to_f64()
+        let v3 = std.f32.from_bits(std.bytes.load_u32_le(src, b + 12u64)).to_f64()
+        s0 += v0 * v0
+        s1 += v1 * v1
+        s2 += v2 * v2
+        s3 += v3 * v3
+        i += 4
+    }
+    while i < end {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(src, i * 4u64)).to_f64()
+        s0 += v * v
+        i += 1
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
+/// Sums `x^2` for sample range `[start..start + count)` across interleaved `s16le` samples.
+priv fn rms_sum_sq_s16_interleaved(src: [u8], ch: u64, start: u64, count: u64) -> f64 {
+    let scale = 1.0 / 32_768.0
+    let idx = start * ch
+    let end = (start + count) * ch
+    let s0 = 0.0
+    let s1 = 0.0
+    let i = idx
+    while i + 2 <= end {
+        let b = i * 2u64
+        let v0 = std.bytes.load_i16_le(src, b).to_f64() * scale
+        let v1 = std.bytes.load_i16_le(src, b + 2u64).to_f64() * scale
+        s0 += v0 * v0
+        s1 += v1 * v1
+        i += 2
+    }
+    while i < end {
+        let v = std.bytes.load_i16_le(src, i * 2u64).to_f64() * scale
+        s0 += v * v
+        i += 1
+    }
+    s0 + s1
+}
+
+/// Sums `x^2` for sample range `[start..start + count)` across planar `s16le` channels.
+priv fn rms_sum_sq_s16p(planes: [Vec<u8>], ch: u64, start: u64, count: u64) -> f64 {
+    let scale = 1.0 / 32_768.0
+    let total = 0.0
+    let end = start + count
+    for c in 0u64..ch {
+        let src = planes[c].view_of()
+        let s = 0.0
+        for i in start..end {
+            let v = std.bytes.load_i16_le(src, i * 2u64).to_f64() * scale
+            s += v * v
+        }
+        total += s
+    }
+    total
+}
+
+/// Sums `x^2` for sample range `[start..start + count)` across planar `f64` channels.
+priv fn rms_sum_sq_planar_f64(planar: [Vec<f64>], ch: u64, start: u64, count: u64) -> f64 {
+    let total = 0.0
+    let end = start + count
+    for c in 0u64..ch {
+        let row = planar[c].view_of()
+        let s0 = 0.0
+        let s1 = 0.0
+        let i = start
+        while i + 2 <= end {
+            let v0 = row[i]
+            let v1 = row[i + 1]
+            s0 += v0 * v0
+            s1 += v1 * v1
+            i += 2
+        }
+        while i < end {
+            let v = row[i]
+            s0 += v * v
+            i += 1
+        }
+        total += s0 + s1
+    }
+    total
+}
+
+priv fn rms_acc_feed_frame(
+    mut acc: RmsAccumulator,
+    af: media.core.AudioFrame,
+    pkt_pts_sec: Option<f64>,
+    limits: media.core.Limits,
+) fails { media.core.Error } {
+    let n_samp = af.sample_count.to_u64()
+    if n_samp == 0 {
+        return
+    }
+    let ch_u32 = af.layout.channels_checked()
+    if af.sample_rate == 0 || ch_u32 == 0 || ch_u32 > limits.max_channels.to_u32() {
+        fail .LimitExceeded
+    }
+    if af.sample_rate > limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    let ch = ch_u32.to_u64()
+    let frame_pts: Option<f64> = match rms_timing_seconds(af.timing) {
+        .Some(v) => .Some(v)
+        .None => pkt_pts_sec
+    }
+    rms_acc_configure(mut acc, af.sample_rate, ch_u32.to_u16(), frame_pts)?
+
+    // Fast zero-allocation paths for the formats emitted by AC-3/E-AC-3/AAC/MP2/Opus/WAV.
+    let use_f32p = af.format == .F32p && af.planes.len() == ch
+    let use_f32 = af.format == .F32 && af.planes.len() == 1
+    let use_s16 = af.format == .S16 && af.planes.len() == 1
+    let use_s16p = af.format == .S16p && af.planes.len() == ch
+    if use_f32p {
+        let need = checked_mul_limit_u64(n_samp, 4u64, limits.max_frame_bytes)?
+        for c in 0u64..ch {
+            if af.planes[c].len() < need { fail .Truncated }
+        }
+    } else if use_f32 {
+        let need = checked_mul_limit_u64(checked_mul_limit_u64(n_samp, ch, limits.max_frame_bytes)?, 4u64, limits.max_frame_bytes)?
+        if af.planes[0].len() < need { fail .Truncated }
+    } else if use_s16 {
+        let need = checked_mul_limit_u64(checked_mul_limit_u64(n_samp, ch, limits.max_frame_bytes)?, 2u64, limits.max_frame_bytes)?
+        if af.planes[0].len() < need { fail .Truncated }
+    } else if use_s16p {
+        let need = checked_mul_limit_u64(n_samp, 2u64, limits.max_frame_bytes)?
+        for c in 0u64..ch {
+            if af.planes[c].len() < need { fail .Truncated }
+        }
+    } else {
+        media.resample.frame_to_planar_into(af, .Little, limits, mut acc.planar_scratch)?
+    }
+
+    let pos: u64 = 0
+    while pos < n_samp {
+        let rem_frame = n_samp - pos
+        let rem_win = if acc.win_target_end > acc.seg_samples {
+            acc.win_target_end - acc.seg_samples
+        } else {
+            1u64
+        }
+        let take = if rem_frame < rem_win { rem_frame } else { rem_win }
+        let chunk_sq = if use_f32p {
+            rms_sum_sq_f32p(af.planes, ch, pos, take)
+        } else if use_f32 {
+            rms_sum_sq_f32_interleaved(af.planes[0].view_of(), ch, pos, take)
+        } else if use_s16 {
+            rms_sum_sq_s16_interleaved(af.planes[0].view_of(), ch, pos, take)
+        } else if use_s16p {
+            rms_sum_sq_s16p(af.planes, ch, pos, take)
+        } else {
+            rms_sum_sq_planar_f64(acc.planar_scratch, ch, pos, take)
+        }
+        acc.win_sum_sq += chunk_sq
+        acc.win_samples += take
+        acc.seg_samples += take
+        pos += take
+        if acc.seg_samples >= acc.win_target_end {
+            rms_acc_emit_current(mut acc)?
+        }
+    }
+}
+
+priv fn rms_acc_finish(move acc: RmsAccumulator, codec: media.core.CodecId) -> RmsLoudnessSeries fails { media.core.Error } {
+    // Match `asetnsamples=n=400:p=0`: emit the final unpadded partial window when non-empty.
+    if acc.win_samples > 0 {
+        rms_acc_emit_current(mut acc)?
+    }
+    RmsLoudnessSeries {
+        sample_rate: acc.sample_rate
+        channels: acc.channels
+        codec
+        window_ms: acc.window_ms
+        windows: move acc.windows
+    }
+}
+
+priv fn rms_select_audio_stream(info: media.container.Info, audio_idx: u32) -> media.core.StreamInfo fails { media.core.Error } {
+    let seen: u32 = 0
+    for i in 0..info.streams.len() {
+        if info.streams[i].kind is .Audio {
+            if seen == audio_idx {
+                return info.streams[i].clone()
+            }
+            seen += 1
+        }
+    }
+    fail .NotFound
+}
+
+/// Computes windowed RMS loudness directly on planar `f64` PCM samples.
+pub fn extract_rms_loudness_pcm(
+    planar: Vec<Vec<f64>>,
+    sample_rate: u32,
+    start_sec: f64,
+    window_ms: u32,
+    limits: media.core.Limits,
+) -> RmsLoudnessSeries fails { media.core.Error } {
+    if planar.is_empty() || sample_rate == 0 || sample_rate > limits.max_sample_rate {
+        fail .InvalidArgument
+    }
+    if planar.len() > limits.max_channels.to_u64() {
+        fail .LimitExceeded
+    }
+    let ch = planar.len()
+    let n_samp = planar[0].len()
+    let values = checked_mul_limit_u64(n_samp, ch, limits.max_frame_bytes)?
+    let _ = checked_mul_limit_u64(values, 8, limits.max_frame_bytes)?
+    for c in 1u64..ch {
+        if planar[c].len() != n_samp {
+            fail .InvalidArgument
+        }
+    }
+    let opts = RmsLoudnessOptions {
+        window_ms
+        copyts: true
+        limits: limits.clone()
+    }
+    let acc = rms_acc_new(opts)?
+    if n_samp == 0 {
+        return RmsLoudnessSeries {
+            sample_rate
+            channels: ch.to_u16()
+            codec: .PcmF64Le
+            window_ms
+            windows: []
+        }
+    }
+    rms_acc_configure(mut acc, sample_rate, ch.to_u16(), .Some(start_sec))?
+    let pos: u64 = 0
+    while pos < n_samp {
+        let rem_frame = n_samp - pos
+        let rem_win = if acc.win_target_end > acc.seg_samples {
+            acc.win_target_end - acc.seg_samples
+        } else {
+            1u64
+        }
+        let take = if rem_frame < rem_win { rem_frame } else { rem_win }
+        acc.win_sum_sq += rms_sum_sq_planar_f64(planar, ch, pos, take)
+        acc.win_samples += take
+        acc.seg_samples += take
+        pos += take
+        if acc.seg_samples >= acc.win_target_end {
+            rms_acc_emit_current(mut acc)?
+        }
+    }
+    rms_acc_finish(move acc, .PcmF64Le)?
+}
+
+/// Decodes one audio packet into zero or more `AudioFrame`s, splitting multi-frame MPEG-1/2/3
+/// audio PES payloads (common in MPEG-TS where one PES packet carries 4-6 MP2 frames).
+priv fn rms_decode_audio_packet(
+    mut dec: AnyAudioDecoder,
+    codec: media.core.CodecId,
+    pkt: media.core.Packet,
+    mut acc: RmsAccumulator,
+    lim: media.core.Limits,
+) fails { media.core.Error } {
+    if pkt.corrupt { fail .Malformed }
+    media.core.check_byte_limit(pkt.data.len(), lim.max_packet_bytes)?
+    let pkt_pts = rms_timing_seconds(pkt.timing)
+    if codec is .Mp1 | .Mp2 | .Mp3 {
+        let data = pkt.data.view_of()
+        let n = data.len()
+        let off: u64 = 0
+        let first = true
+        while off < n {
+            let hdr = media.audio.MpegAudioHeader.parse(data[off..n])?
+            let fbytes = hdr.frame_bytes.to_u64()
+            if fbytes < 4u64 || fbytes > n - off {
+                fail .Truncated
+            }
+            let sub_pkt = media.core.Packet {
+                stream_index: pkt.stream_index
+                timing: if first { pkt.timing } else { media.core.Timestamp {} }
+                pos: pkt.pos
+                keyframe: pkt.keyframe
+                corrupt: pkt.corrupt
+                data: data[off..(off + fbytes)].to_vec()
+                side_data: []
+            }
+            let frames = dec.decode_packet(sub_pkt)?
+            for af in move frames {
+                if af.sample_count > 0 {
+                    let pts_arg: Option<f64> = if first { pkt_pts } else { .None }
+                    rms_acc_feed_frame(mut acc, af, pts_arg, lim)?
+                    first = false
+                }
+            }
+            off += fbytes
+        }
+        return
+    }
+    let frames = dec.decode_packet(pkt)?
+    for af in move frames {
+        rms_acc_feed_frame(mut acc, af, pkt_pts, lim)?
+    }
+}
+
+/// Extracts windowed RMS loudness from any `Demuxer` for the selected audio stream.
+pub fn extract_rms_loudness_demuxer<D: media.container.Demuxer>(
+    mut demuxer: D,
+    options: RmsLoudnessOptions,
+) -> RmsLoudnessSeries fails { media.core.Error } {
+    let lim = options.limits
+    let info: media.container.Info = demuxer.info().to_owned()
+    if info.streams.len() > lim.max_streams.to_u64() { fail .LimitExceeded }
+    let target = rms_select_audio_stream(info, options.audio_stream_index)?
+    if !can_decode_audio(target.codec) {
+        fail .Unsupported
+    }
+    let dec = AnyAudioDecoder.from_stream_for_container(
+        target,
+        info.format,
+        media.audio.DecodeConfig { limits: lim.clone() },
+    )?
+    let acc = rms_acc_new(options.clone())?
+    let pkt_count: u64 = 0
+    while demuxer.read_packet()? is .Some(pkt) {
+        if pkt_count >= lim.max_index_entries {
+            fail .LimitExceeded
+        }
+        pkt_count += 1
+        if pkt.stream_index != target.index {
+            continue
+        }
+        rms_decode_audio_packet(mut dec, target.codec, pkt, mut acc, lim)?
+    }
+    let flushed = dec.flush()?
+    for af in move flushed {
+        if af.sample_count > 0 {
+            rms_acc_feed_frame(mut acc, af, .None, lim)?
+        }
+    }
+    if !acc.anchored { fail .Truncated }
+    rms_acc_finish(move acc, target.codec)?
+}
+
+priv fn pstm_extract_rms_as(
+    fmt: media.core.ContainerId,
+    opts: RmsLoudnessOptions,
+) -> RmsLoudnessSeries needs { media.io.Source } fails { media.core.Error } {
+    let lim = opts.limits
+    let dopts = media.container.DemuxOptions { limits: lim.clone() }
+    let demuxer = media.container.AnyStreamDemuxer.open_as(fmt, dopts)?
+    let info: media.container.Info = demuxer.info().to_owned()
+    if info.streams.len() > lim.max_streams.to_u64() { fail .LimitExceeded }
+    let target = rms_select_audio_stream(info, opts.audio_stream_index)?
+    if !can_decode_audio(target.codec) {
+        fail .Unsupported
+    }
+    let dec = AnyAudioDecoder.from_stream_for_container(
+        target,
+        info.format,
+        media.audio.DecodeConfig { limits: lim.clone() },
+    )?
+    let acc = rms_acc_new(opts.clone())?
+    let pkt_count: u64 = 0
+    while demuxer.read_packet()? is .Some(pkt) {
+        if pkt_count >= lim.max_index_entries {
+            fail .LimitExceeded
+        }
+        pkt_count += 1
+        if pkt.stream_index != target.index {
+            continue
+        }
+        rms_decode_audio_packet(mut dec, target.codec, pkt, mut acc, lim)?
+    }
+    let flushed = dec.flush()?
+    for af in move flushed {
+        if af.sample_count > 0 {
+            rms_acc_feed_frame(mut acc, af, .None, lim)?
+        }
+    }
+    if !acc.anchored { fail .Truncated }
+    rms_acc_finish(move acc, target.codec)?
+}
