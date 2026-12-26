@@ -1191,6 +1191,243 @@ priv fn tc_filter_and_shift_input_packets(
 
 // --- Single-image output path ---
 
+/// Where a still-image output looks for its frame. `fast` starts at the last keyframe before the target.
+@derive(Copy)
+priv struct TcStillScan {
+    priv stream_index: u32
+    priv shift_us: i64
+    priv target_us: i64
+    priv end_us: Option<i64>
+    priv fast: bool
+}
+
+/// Presentation time where the input begins. Input `-ss` and `-t` count from here, because an MPEG-TS
+/// recording starts at an arbitrary clock value.
+priv fn tc_input_origin_us(info: media.container.Info) -> i64 fails { media.core.Error } {
+    if info.start_time_us is .Some(v) { return tc_max_i64(v, 0) }
+    let first: Option<i64> = .None
+    for st in info.streams {
+        if !(st.kind is .Video | .Audio) { continue }
+        let us = tc_ts_us_opt(st.start_time, st.time_base, TC_TB_US)? ?? 0
+        if first is .Some(f) && f <= us { continue }
+        first = .Some(us)
+    }
+    tc_max_i64(first ?? 0, 0)
+}
+
+priv fn tc_still_scan(input: InputSpec, info: media.container.Info, stream_index: u32, ss_out: Option<i64>) -> TcStillScan fails { media.core.Error } {
+    let origin = tc_input_origin_us(info)?
+    let ss_in = if input.start_time_us is .Some(ss) && ss > 0 { tc_sat_add_i64(origin, ss) } else { 0 }
+    let target_us = tc_sat_add_i64(ss_in, tc_max_i64(ss_out ?? 0, 0))
+    TcStillScan {
+        stream_index
+        shift_us: ss_in
+        target_us
+        end_us: match input.duration_us {
+            .Some(d) => .Some(tc_sat_add_i64(if ss_in > 0 { ss_in } else { origin }, tc_max_i64(d, 0)))
+            .None => .None
+        }
+        fast: target_us > 0
+    }
+}
+
+priv fn tc_max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// Moves to the last keyframe at or before the target. Containers that cannot seek keep their position.
+priv fn tc_still_seek(mut demuxer: FormatDemuxer, st: media.core.StreamInfo, scan: TcStillScan) fails { media.core.Error } {
+    if !scan.fast || !st.time_base.is_positive() { return }
+    let ts = media.core.rescale_ts(scan.target_us, TC_TB_US, st.time_base, .Down)?
+    let _ = try {
+        demuxer.seek(.Some(scan.stream_index), ts, media.container.SeekFlags.backward())?
+        true
+    } catch {
+        media.core.Error.Unsupported | media.core.Error.NotFound | media.core.Error.InvalidArgument => false
+        e => fail e
+    }
+}
+
+/// Next packet the decoder needs. Packets are read one at a time, so a cover never loads the whole file.
+priv fn tc_still_next_packet(
+    mut demuxer: FormatDemuxer,
+    st: media.core.StreamInfo,
+    stream_count: u32,
+    scan: TcStillScan,
+    mut stats: TranscodeStats,
+    limits: media.core.Limits,
+) -> Option<media.core.Packet> fails { media.core.Error } {
+    let h264 = scan.fast && (st.codec is .H264)
+    // An `avcC` record starts with version 1 and holds the NAL length size; without one the data is Annex B.
+    let nal_len: u64 = if st.extradata.len() >= 7 && st.extradata[0] == 1 { (st.extradata[4] & 3).to_u64() + 1 } else { 0 }
+    while demuxer.read_packet()? is .Some(p) {
+        stats.packets_read += 1
+        media.container.validate_packet(p, stream_count, limits)?
+        if p.stream_index != scan.stream_index { continue }
+        if scan.end_us is .Some(eu) && tc_packet_pts_us_opt(p, st.time_base)? is .Some(pu) && pu >= eu { continue }
+        if h264 && tc_ts_us_opt(p.timing.pts, p.timing.time_base, st.time_base)? is .Some(pu)
+            && pu < scan.target_us && tc_h264_is_disposable(p.data, nal_len)
+        {
+            continue
+        }
+        return .Some(move p)
+    }
+    .None
+}
+
+/// True when an H.264 access unit holds only non-reference slices (`nal_ref_idc == 0`) and no parameter sets,
+/// so no other picture depends on it. `nal_len` is the length-prefix size, or 0 for Annex B.
+priv fn tc_h264_is_disposable(data: [u8], nal_len: u64) -> bool {
+    let n = data.len()
+    let slices = false
+    let i: u64 = 0
+    while i < n {
+        let at: u64 = i
+        if nal_len > 0 {
+            if n - i <= nal_len { return false }
+            let size: u64 = 0
+            for k in 0..nal_len { size = (size << 8) | data[i + k].to_u64() }
+            at = i + nal_len
+            if size == 0 || size > n - at { return false }
+            i = at + size
+        } else {
+            while at + 3 < n && !(data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 1) { at += 1 }
+            if at + 3 >= n { break }
+            at += 3
+            i = at
+        }
+        let kind = data[at] & 31
+        if kind == 1 && (data[at] & 0x60) == 0 {
+            slices = true
+        } else if !(kind == 6 || kind == 9 || kind == 12) {
+            return false
+        }
+    }
+    slices
+}
+
+/// First frame at or after the target, with its timing relative to the input start offset.
+priv fn tc_still_pick(
+    move frames: Vec<media.core.VideoFrame>,
+    st: media.core.StreamInfo,
+    scan: TcStillScan,
+    mut stats: TranscodeStats,
+) -> Option<media.core.VideoFrame> fails { media.core.Error } {
+    for f in move frames {
+        stats.frames_decoded += 1
+        let pts = tc_ts_us_opt(f.timing.pts, f.timing.time_base, st.time_base)?
+        if scan.target_us > 0 && pts is .Some(pu) && pu < scan.target_us { continue }
+        let tb = if f.timing.time_base.is_positive() { f.timing.time_base } else { st.time_base }
+        if scan.shift_us > 0 && tb.is_positive() {
+            let shift = media.core.rescale_ts(scan.shift_us, TC_TB_US, tb, .NearHalfUp)?
+            if f.timing.pts is .Some(v) { f.timing.pts = .Some(tc_sat_sub_i64(v, shift)) }
+            if f.timing.dts is .Some(v) { f.timing.dts = .Some(tc_sat_sub_i64(v, shift)) }
+        }
+        return .Some(move f)
+    }
+    .None
+}
+
+priv fn tc_still_decode(
+    mut demuxer: FormatDemuxer,
+    st: media.core.StreamInfo,
+    stream_count: u32,
+    scan: TcStillScan,
+    mut stats: TranscodeStats,
+    limits: media.core.Limits,
+) -> Option<media.core.VideoFrame> fails { media.core.Error } {
+    tc_still_seek(mut demuxer, st, scan)?
+    let dec = AnyVideoDecoder.from_stream(st, media.video.DecodeConfig { limits: limits.clone() })?
+    while tc_still_next_packet(mut demuxer, st, stream_count, scan, mut stats, limits)? is .Some(p) {
+        let found = tc_still_pick(dec.decode_packet(p)?, st, scan, mut stats)?
+        if found.is_some() { return found }
+    }
+    tc_still_pick(dec.flush()?, st, scan, mut stats)?
+}
+
+/// Finds the frame for a still-image output. A stream that cannot be decoded from its keyframe
+/// (a bad seek index, or a keyframe that is not a clean entry point) is decoded again from the start.
+priv fn tc_still_frame(
+    mut opened: Vec<TcOpenInput>,
+    ii: u64,
+    info: media.container.Info,
+    st: media.core.StreamInfo,
+    input: InputSpec,
+    scan: TcStillScan,
+    mut stats: TranscodeStats,
+    limits: media.core.Limits,
+) -> Option<media.core.VideoFrame> fails { media.core.Error } {
+    let slot = try { std.Vec.replace(mut opened, ii, .Empty)? } catch { std.NotFound => fail .NotFound }
+    let .Container { demuxer, format, .. } = move slot else { fail .InvalidArgument }
+    let count = info.streams.len().to_u32()
+    let retry = scan
+    if scan.fast {
+        let first = stats
+        let found: Option<Option<media.core.VideoFrame>> = try {
+            .Some(tc_still_decode(mut demuxer, st, count, scan, mut stats, limits)?)
+        } catch {
+            e => {
+                if e is .LimitExceeded { fail e }
+                .None
+            }
+        }
+        if move found is .Some(f) { return f }
+        stats = first
+        retry.fast = false
+        demuxer = open_format_bytes_as(format, input.data, media.container.DemuxOptions { limits: limits.clone() })?
+    }
+    tc_still_decode(mut demuxer, st, count, retry, mut stats, limits)?
+}
+
+priv fn tc_still_decode_par(
+    mut demuxer: FormatDemuxer,
+    st: media.core.StreamInfo,
+    stream_count: u32,
+    scan: TcStillScan,
+    mut stats: TranscodeStats,
+    limits: media.core.Limits,
+) -> Option<media.core.VideoFrame> needs { std.tasks.Tasks } fails { media.core.Error } {
+    tc_still_seek(mut demuxer, st, scan)?
+    let dec = AnyVideoDecoder.from_stream(st, media.video.DecodeConfig { limits: limits.clone() })?
+    while tc_still_next_packet(mut demuxer, st, stream_count, scan, mut stats, limits)? is .Some(p) {
+        let found = tc_still_pick(dec.decode_packet_par(p)?, st, scan, mut stats)?
+        if found.is_some() { return found }
+    }
+    tc_still_pick(dec.flush_par()?, st, scan, mut stats)?
+}
+
+/// Finds the frame for a still-image output. A stream that cannot be decoded from its keyframe
+/// (a bad seek index, or a keyframe that is not a clean entry point) is decoded again from the start.
+priv fn tc_still_frame_par(
+    mut opened: Vec<TcOpenInput>,
+    ii: u64,
+    info: media.container.Info,
+    st: media.core.StreamInfo,
+    input: InputSpec,
+    scan: TcStillScan,
+    mut stats: TranscodeStats,
+    limits: media.core.Limits,
+) -> Option<media.core.VideoFrame> needs { std.tasks.Tasks } fails { media.core.Error } {
+    let slot = try { std.Vec.replace(mut opened, ii, .Empty)? } catch { std.NotFound => fail .NotFound }
+    let .Container { demuxer, format, .. } = move slot else { fail .InvalidArgument }
+    let count = info.streams.len().to_u32()
+    let retry = scan
+    if scan.fast {
+        let first = stats
+        let found: Option<Option<media.core.VideoFrame>> = try {
+            .Some(tc_still_decode_par(mut demuxer, st, count, scan, mut stats, limits)?)
+        } catch {
+            e => {
+                if e is .LimitExceeded { fail e }
+                .None
+            }
+        }
+        if move found is .Some(f) { return f }
+        stats = first
+        retry.fast = false
+        demuxer = open_format_bytes_as(format, input.data, media.container.DemuxOptions { limits: limits.clone() })?
+    }
+    tc_still_decode_par(mut demuxer, st, count, retry, mut stats, limits)?
+}
+
 priv fn tc_run_image_output<H: media.filter.Handler>(
     mut opened: Vec<TcOpenInput>,
     infos: [media.container.Info],
@@ -1272,53 +1509,8 @@ priv fn tc_run_image_output<H: media.filter.Handler>(
         other => { opened[ii] = move other }
     }
     if chosen.is_none() && !cached_consumed {
-        let read_bytes: u64 = 0
-        let pkts = tc_read_input_packets(
-            mut opened,
-            ii,
-            infos[ii],
-            config.inputs[ii].start_time_us,
-            config.inputs[ii].duration_us,
-            mut stats,
-            mut read_bytes,
-            limits,
-        )?
-        let dec = AnyVideoDecoder.from_stream(src_stream, media.video.DecodeConfig { limits: limits.clone() })?
-        for p in move pkts {
-            if p.stream_index.to_u64() != si { continue }
-            let frames = dec.decode_packet(p)?
-            for f in move frames {
-                stats.frames_decoded += 1
-                let keep = match ss_out {
-                    .Some(ss) if ss > 0 => match tc_ts_us_opt(f.timing.pts, f.timing.time_base, src_stream.time_base)? {
-                        .Some(pu) => pu >= ss
-                        .None => true
-                    }
-                    _ => true
-                }
-                if keep {
-                    chosen = .Some(move f)
-                    break
-                }
-            }
-            if chosen.is_some() { break }
-        }
-        if chosen.is_none() {
-            for f in move dec.flush()? {
-                stats.frames_decoded += 1
-                let keep = match ss_out {
-                    .Some(ss) if ss > 0 => match tc_ts_us_opt(f.timing.pts, f.timing.time_base, src_stream.time_base)? {
-                        .Some(pu) => pu >= ss
-                        .None => true
-                    }
-                    _ => true
-                }
-                if keep {
-                    chosen = .Some(move f)
-                    break
-                }
-            }
-        }
+        let scan = tc_still_scan(config.inputs[ii], infos[ii], src_stream.index, ss_out)?
+        chosen = tc_still_frame(mut opened, ii, infos[ii], src_stream, config.inputs[ii], scan, mut stats, limits)?
     }
     let .Some(mut_frame) = move chosen else { fail .NotFound }
 
@@ -1429,31 +1621,8 @@ priv fn tc_run_image_output_par(
         other => { opened[ii] = move other }
     }
     if chosen.is_none() && !cached_consumed {
-        let read_bytes: u64 = 0
-        let pkts = tc_read_input_packets(mut opened, ii, infos[ii], config.inputs[ii].start_time_us, config.inputs[ii].duration_us, mut stats, mut read_bytes, limits)?
-        let dec = AnyVideoDecoder.from_stream(src_stream, media.video.DecodeConfig { limits: limits.clone() })?
-        for p in move pkts {
-            if p.stream_index.to_u64() != si { continue }
-            for f in move dec.decode_packet_par(p)? {
-                stats.frames_decoded += 1
-                let keep = match ss_out {
-                    .Some(ss) if ss > 0 => match tc_ts_us_opt(f.timing.pts, f.timing.time_base, src_stream.time_base)? { .Some(pu) => pu >= ss, .None => true }
-                    _ => true
-                }
-                if keep { chosen = .Some(move f); break }
-            }
-            if chosen.is_some() { break }
-        }
-        if chosen.is_none() {
-            for f in move dec.flush_par()? {
-                stats.frames_decoded += 1
-                let keep = match ss_out {
-                    .Some(ss) if ss > 0 => match tc_ts_us_opt(f.timing.pts, f.timing.time_base, src_stream.time_base)? { .Some(pu) => pu >= ss, .None => true }
-                    _ => true
-                }
-                if keep { chosen = .Some(move f); break }
-            }
-        }
+        let scan = tc_still_scan(config.inputs[ii], infos[ii], src_stream.index, ss_out)?
+        chosen = tc_still_frame_par(mut opened, ii, infos[ii], src_stream, config.inputs[ii], scan, mut stats, limits)?
     }
     let .Some(mut_frame) = move chosen else { fail .NotFound }
     if has_filter {
@@ -3565,6 +3734,76 @@ priv fn tc_convert_pixel_format(
     tc_rgba_to_frame(rgba, move frame, w, h, target, limits)?
 }
 
+/// The two source samples around one output sample, and the weight of the second.
+@derive(Copy)
+priv struct TcTap {
+    priv lo: u64
+    priv hi: u64
+    priv frac: f64
+}
+
+priv fn tc_bilinear_taps(src: u64, dst: u64) -> Vec<TcTap> {
+    let out: Vec<TcTap> = Vec.with_capacity(dst)
+    let last = src - 1
+    for i in 0..dst {
+        let at = ((i.to_f64() + 0.5) * src.to_f64() / dst.to_f64()) - 0.5
+        let lo = if at <= 0.0 { 0u64 } else if at >= last.to_f64() { last } else { at.to_u64() }
+        out.push(TcTap {
+            lo
+            hi: if lo < last { lo + 1 } else { lo }
+            frac: if at <= 0.0 || at >= last.to_f64() { 0.0 } else { at - lo.to_f64() }
+        })
+    }
+    out
+}
+
+/// Copies only the pixels `xs` x `ys` sample from an 8-bit planar YUV frame into a 4:4:4 frame of
+/// `2 * xs.len()` by `2 * ys.len()` pixels, so a large downscale converts those instead of the whole frame.
+priv fn tc_gather_yuv8(
+    frame: media.core.VideoFrame,
+    xs: [TcTap],
+    ys: [TcTap],
+    limits: media.core.Limits,
+) -> media.core.VideoFrame fails { media.core.Error } {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    if frame.planes.len() < 3 { fail .Truncated }
+    let gw = xs.len() * 2
+    let gh = ys.len() * 2
+    let size = checked_mul_limit_u64(gw, gh, limits.max_frame_bytes)?
+    let planes: Vec<Vec<u8>> = Vec.with_capacity(3)
+    for i in 0u64..3 {
+        let sx: u64 = if i == 0 || (frame.format is .Yuv444p) { 0 } else { 1 }
+        let sy: u64 = if i > 0 && (frame.format is .Yuv420p) { 1 } else { 0 }
+        let pw = (w + sx) >> sx
+        let stride = if frame.strides.len() > i && frame.strides[i] > 0 { frame.strides[i] } else { pw }
+        let src = frame.planes[i].view_of()
+        if stride < pw || stride > src.len() || (h + sy) >> sy > src.len() / stride { fail .Truncated }
+        let out = std.bytes.Bytes.with_capacity(size)
+        for y in ys {
+            for at in [y.lo, y.hi] {
+                let base = (at >> sy) * stride
+                let row = src[base..base + pw]
+                for x in xs {
+                    out.push_byte(row[x.lo >> sx])
+                    out.push_byte(row[x.hi >> sx])
+                }
+            }
+        }
+        planes.push(std.bytes.Bytes.into_vec(move out))
+    }
+    media.core.VideoFrame {
+        width: gw.to_u32()
+        height: gh.to_u32()
+        format: .Yuv444p
+        color: frame.color
+        planes: move planes
+        strides: [gw, gw, gw]
+        timing: media.core.Timestamp {}
+        side_data: []
+    }
+}
+
 priv fn tc_resize_video_frame(
     move frame: media.core.VideoFrame,
     dst_w: u32,
@@ -3574,28 +3813,35 @@ priv fn tc_resize_video_frame(
     if frame.width == dst_w && frame.height == dst_h {
         return frame
     }
+    let _ = limits.check_dimensions(frame.width, frame.height)?
     let _ = limits.check_dimensions(dst_w, dst_h)?
     let sw = frame.width.to_u64()
     let sh = frame.height.to_u64()
     let dw = dst_w.to_u64()
     let dh = dst_h.to_u64()
-    let rgba = tc_frame_to_rgba(frame, limits)?
+    let xs = tc_bilinear_taps(sw, dw)
+    let ys = tc_bilinear_taps(sh, dh)
+    let gather = (frame.format is .Yuv420p | .Yuv422p | .Yuv444p) && dw * 2 <= sw && dh * 2 <= sh
+    let rgba = if gather {
+        tc_frame_to_rgba(tc_gather_yuv8(frame, xs, ys, limits)?, limits)?
+    } else {
+        tc_frame_to_rgba(frame, limits)?
+    }
+    let row_w = if gather { dw * 2 } else { sw }
     let total = checked_mul_limit_u64(dw * dh, 4, limits.max_frame_bytes)?
     let scaled = std.bytes.Bytes.with_capacity(total)
     for y in 0..dh {
-        let sy_f = ((y.to_f64() + 0.5) * sh.to_f64() / dh.to_f64()) - 0.5
-        let sy0 = if sy_f <= 0.0 { 0u64 } else if sy_f >= (sh - 1).to_f64() { sh - 1 } else { sy_f.to_u64() }
-        let sy1 = if sy0 + 1 < sh { sy0 + 1 } else { sy0 }
-        let fy = if sy_f <= 0.0 { 0.0 } else if sy_f >= (sh - 1).to_f64() { 0.0 } else { sy_f - sy0.to_f64() }
+        let fy = ys[y].frac
+        let r0 = (if gather { y * 2 } else { ys[y].lo }) * row_w
+        let r1 = (if gather { y * 2 + 1 } else { ys[y].hi }) * row_w
         for x in 0..dw {
-            let sx_f = ((x.to_f64() + 0.5) * sw.to_f64() / dw.to_f64()) - 0.5
-            let sx0 = if sx_f <= 0.0 { 0u64 } else if sx_f >= (sw - 1).to_f64() { sw - 1 } else { sx_f.to_u64() }
-            let sx1 = if sx0 + 1 < sw { sx0 + 1 } else { sx0 }
-            let fx = if sx_f <= 0.0 { 0.0 } else if sx_f >= (sw - 1).to_f64() { 0.0 } else { sx_f - sx0.to_f64() }
-            let o00 = (sy0 * sw + sx0) * 4
-            let o10 = (sy0 * sw + sx1) * 4
-            let o01 = (sy1 * sw + sx0) * 4
-            let o11 = (sy1 * sw + sx1) * 4
+            let fx = xs[x].frac
+            let x0 = if gather { x * 2 } else { xs[x].lo }
+            let x1 = if gather { x * 2 + 1 } else { xs[x].hi }
+            let o00 = (r0 + x0) * 4
+            let o10 = (r0 + x1) * 4
+            let o01 = (r1 + x0) * 4
+            let o11 = (r1 + x1) * 4
             for c in 0..4u64 {
                 let top = rgba[o00 + c].to_f64() * (1.0 - fx) + rgba[o10 + c].to_f64() * fx
                 let bot = rgba[o01 + c].to_f64() * (1.0 - fx) + rgba[o11 + c].to_f64() * fx
