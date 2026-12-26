@@ -1,0 +1,174 @@
+/// Streaming execution for a single video overlay with two Y4M file inputs.
+namespace blood_media
+
+priv struct OverlayInput {
+    demux: media.container.StreamY4mDemuxer
+    sizes: Vec<u64>
+    strides: Vec<u64>
+    rows: Vec<u64>
+    rate: media.core.Rational
+}
+
+priv fn OverlayInput.open(limits: media.core.Limits) -> OverlayInput
+    needs { media.io.Source } fails { media.core.Error } {
+    let demux = media.container.StreamY4mDemuxer.open(media.container.DemuxOptions { limits: limits.clone() })?
+    let .Video(params) = demux.info().streams[0].params else { fail .Unsupported }
+    let layout = media.video.raw_video_plane_layout(params.width, params.height, params.format, limits)?
+    let sizes: Vec<u64> = []
+    let strides: Vec<u64> = []
+    let rows: Vec<u64> = []
+    for plane in layout {
+        sizes.push(plane.size_bytes)
+        strides.push(plane.row_bytes)
+        rows.push(plane.rows)
+    }
+    let rate = params.frame_rate
+    OverlayInput { demux: move demux, sizes: move sizes, strides: move strides, rows: move rows, rate }
+}
+
+priv fn OverlayInput.next_frame(mut input: OverlayInput) -> Option<media.core.VideoFrame>
+    needs { media.io.Source } fails { media.core.Error } {
+    input.demux.read_video_frame(input.sizes, input.strides)?
+}
+
+// Bind the foreground reader to its own Source before opening the main input.
+priv service Foreground {
+    fn read_frame(mut input: OverlayInput) -> Option<media.core.VideoFrame> fails { media.core.Error }
+}
+
+priv layer Foreground.Y4m: Foreground needs { media.io.Source } {
+    fn read_frame(mut input: OverlayInput) -> Option<media.core.VideoFrame> fails { media.core.Error } {
+        input.next_frame()?
+    }
+}
+
+// Keep the CLI's atomic replacement semantics, including on a truncated input.
+priv layer OverlaySink(file: std.sys.AtomicFile): media.io.Sink needs { std.sys.Fs } {
+    fn write_all(bytes: [u8]) fails { media.core.Error } {
+        file.write_all(bytes) catch { e => fail media.io.fs.map_io_error(e) }
+    }
+    fn seek(_pos: media.io.SeekFrom) -> u64 fails { media.core.Error } { fail .Unsupported }
+    fn flush() {}
+}
+
+priv fn overlay_frames(
+    mut base: OverlayInput,
+    mut top: OverlayInput,
+    options: media.filter.OverlayOptions,
+    limits: media.core.Limits,
+    mut summary: ConvertReport,
+) -> u64 needs { media.io.Source, Foreground, media.io.Sink } fails { media.core.Error } {
+    let mux = media.container.StreamY4mMuxer.from_options(media.container.MuxOptions { limits: limits.clone() })?
+    mux.write_header(base.demux.info())?
+    let last: Option<media.core.VideoFrame> = .None
+    let ended = false
+    while base.next_frame()? is .Some(frame) {
+        summary.decoded += 1
+        if !ended {
+            if Foreground.read_frame(mut top)? is .Some(next) {
+                last = .Some(move next)
+                summary.decoded += 1
+            } else {
+                ended = true
+                if options.shortest || options.eof_action == .EndAll { break }
+                if !options.repeatlast || options.eof_action == .Pass {
+                    last = .None
+                } else if last.is_none() {
+                    // As in the graph handler, repeat needs a previous foreground.
+                    break
+                }
+            }
+        }
+        if last is .Some(overlay) {
+            media.filter.apply_overlay_in_place(mut frame, overlay, options, limits)?
+        }
+        mux.write_raw_frame(frame, base.strides, base.rows, frame.side_data)?
+        media.core.check_byte_limit(mux.bytes_written(), limits.max_output_bytes)?
+        summary.encoded += 1
+        summary.packets += 1
+    }
+    mux.write_trailer()?
+    summary.streams = 1
+    mux.bytes_written()
+}
+
+priv fn overlay_to_file(
+    path: str,
+    mut base: OverlayInput,
+    mut top: OverlayInput,
+    options: media.filter.OverlayOptions,
+    limits: media.core.Limits,
+    mut summary: ConvertReport,
+) -> u64 needs { std.sys.Fs, media.io.Source, Foreground } fails { media.core.Error } {
+    let file = std.sys.AtomicFile.create(path, 0o644) catch { e => fail media.io.fs.map_io_error(e) }
+    let size = try {
+        provide { OverlaySink(file) } {
+            overlay_frames(mut base, mut top, options, limits, mut summary)?
+        }
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        }
+    }
+    std.sys.AtomicFile.commit(move file) catch { e => fail media.io.fs.map_io_error(e) }
+    size
+}
+
+priv fn overlay_is_y4m(input: ConvertInputArg) -> bool needs { std.sys.Fs } fails { media.core.Error } {
+    if input.path == "-" || input.path == "pipe:0" || input.start_time_us.is_some() || input.duration_us.is_some()
+        || !(input.hwaccel is .None) {
+        return false
+    }
+    let stat = std.sys.Fs.stat(input.path) catch { e => fail media.io.fs.map_io_error(e) }
+    if !(stat.kind is .File) { return false }
+    if !input.format.is_empty() { return media.pipeline.parse_container_id(input.format) is .Y4m }
+    media.probe_bytes(media.io.fs.read_head(input.path, media.container.RECOMMENDED_PROBE_BYTES)?.bytes).container is .Y4m
+}
+
+/// Only equal-rate Y4M has one frame per tick and a common zero origin. Leave
+/// other graphs, time windows, conversions and mapping to the general pipeline.
+priv fn try_stream_overlay(ca: ConvertArgs, mut summary: ConvertReport) -> Option<u64>
+    needs { std.sys.Fs } fails { media.core.Error } {
+    if ca.inputs.len() != 2 || ca.maps.len() != 1 || ca.filter_complex.is_empty()
+        || !ca.codecs.is_empty() || ca.disable_video || !ca.video_filter.is_empty()
+        || !ca.audio_filter.is_empty() || !ca.bsf_bindings.is_empty()
+        || ca.start_time_us.is_some() || ca.duration_us.is_some() || ca.max_video_frames.is_some()
+        || !(ca.side_data is .PreserveBestEffort) || ca.audio_bitrate.is_some()
+        || !ca.metadata.is_empty() || !ca.init_hw_devices.is_empty() || !ca.filter_hw_device.is_empty()
+        || ca.fast_start || ca.fragmented || ca.gop_size.is_some() || !ca.video_tag.is_empty()
+        || ca.video_bitrate.is_some() || ca.crf_q100.is_some() || ca.qp.is_some()
+        || ca.video_quality.is_some() || ca.compression_level.is_some() || ca.prores_profile.is_some() {
+        return .None
+    }
+    let .FilterLabel(label) = ca.maps[0] else { return .None }
+    let limits = media.core.Limits.default()
+    let parsed = media.filter.parse_filter_graph(ca.filter_complex, limits)?
+    if parsed.filter_count() != 1 { return .None }
+    let spec = parsed.chains[0].filters[0]
+    if spec.name != "overlay" || spec.input_labels.len() != 2
+        || spec.output_labels.len() != 1 || spec.output_labels[0] != label { return .None }
+    let graph = parsed.resolve(limits)?
+    if graph.inputs.len() != 2 || graph.outputs.len() != 1 { return .None }
+    let indices: Vec<u64> = []
+    for name in spec.input_labels {
+        let sm = media.pipeline.parse_stream_map(name)?
+        if sm.input_index > 1 || !(sm.stream_spec == "v" || sm.stream_spec == "v:0"
+            || sm.stream_spec == "0" || sm.stream_spec == "*") { return .None }
+        indices.push(sm.input_index.to_u64())
+    }
+    if indices[0] == indices[1] || !overlay_is_y4m(ca.inputs[0])? || !overlay_is_y4m(ca.inputs[1])? {
+        return .None
+    }
+    let options = media.filter.parse_overlay_args(spec.args)?
+    provide { media.io.fs.Source.File(ca.inputs[indices[1]].path) } {
+        let top = OverlayInput.open(limits)?
+        provide { Foreground.Y4m } {
+            provide { media.io.fs.Source.File(ca.inputs[indices[0]].path) } {
+                let base = OverlayInput.open(limits)?
+                if !base.rate.is_positive() || base.rate != top.rate { return .None }
+                .Some(overlay_to_file(ca.output_path, mut base, mut top, options, limits, mut summary)?)
+            }
+        }
+    }
+}
