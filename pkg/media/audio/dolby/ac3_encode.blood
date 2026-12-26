@@ -1,0 +1,1613 @@
+/// Clean-room ATSC A/52:2018 Dolby Digital (AC-3, `bsid == 8`) audio encoder
+/// (`caps: []`, zero `unsafe`, zero C/FFI).
+///
+/// Supports:
+/// - All three ATSC A/52 sample rates: 48 kHz (`fscod=0`), 44.1 kHz (`fscod=1`, with exact
+///   Bresenham frame-size padding), and 32 kHz (`fscod=2`).
+/// - Channel modes: Mono (`1/0`), Stereo (`2/0`, with adaptive per-band M/S rematrixing),
+///   2.1 (`2/0+LFE`), 3.0 (`3/0`), 3.1 (`3/0+LFE`), 4.0 (`3/1`), Quad (`2/2`), 5.0 (`3/2`),
+///   and 5.1 Surround (`3/2+LFE`, mapping canonical SMPTE `FL, FR, FC, LFE, SL/BL, SR/BR`
+///   to ATSC A/52 bitstream order `FL, FC, FR, SL, SR + LFE`).
+/// - Standard ATSC A/52 bitrates subject to channel-count minima (`32..=640` kbps, including 96k/192k stereo and
+///   384k/448k/640k 5.1).
+/// - Encoder pipeline: 6 × 256-sample blocks = 1536 samples/frame, 512-point KBD-windowed
+///   forward MDCT (`f32x8` FMA), adaptive exponent strategies (`D15`/`D25`/
+///   `D45`/`EXP_REUSE`) with bounded differential exponent clamping, exact ATSC A/52
+///   §7.2 parametric bit-allocation model with a warm-started galloping search on `csnroffst`/`fsnroffst`,
+///   byte-lane table-lookup bit counting, grouped (`bap` 1/2/4 across channels) + symmetric/asymmetric
+///   (`bap` 3/5..15) mantissa quantization, 64-bit buffered MSB bitstream packing, and normative
+///   CRC-1 (first 5/8) + CRC-2 (full frame).
+namespace media.audio.dolby
+
+/// Algorithmic MDCT overlap-add priming delay in samples (1 audio block = 256 samples).
+pub const AC3_ENCODER_INITIAL_PADDING: u32 = 256
+
+/// Standard ATSC A/52 default bit allocation parameters (A/52 §7.2.2).
+priv const AC3_ENC_SDCYCOD: u8 = 2
+priv const AC3_ENC_FDCYCOD: u8 = 1
+priv const AC3_ENC_SGAINCOD: u8 = 1
+priv const AC3_ENC_DBPBCOD: u8 = 3
+priv const AC3_ENC_FLOORCOD: u8 = 7
+priv const AC3_ENC_FGAINCOD: u8 = 4
+
+/// Samples of the previous frame kept in front of each channel plane for the overlapped transform.
+priv const AC3_ENC_HISTORY: u64 = 256
+/// Distance between channel planes in the PCM buffer: overlap history plus one frame.
+priv const AC3_ENC_CH_STRIDE: u64 = 1792
+/// Most exponent sets in one frame: six channels with six blocks each.
+priv const AC3_ENC_MAX_SETS: u64 = 36
+/// Exponent (under -108 dBFS, inaudible above 10 kHz even in quiet passages) from which a bin above
+/// `AC3_ENC_TRIM_FLOOR` counts as empty.
+priv const AC3_ENC_EMPTY_EXP: u8 = 18
+/// Bandwidth trimming never goes below this bin (10 kHz at 48 kHz).
+priv const AC3_ENC_TRIM_FLOOR: u64 = 109
+/// Mean exponent change per bin, in 6 dB steps, that starts a new exponent set.
+priv const AC3_ENC_EXP_DRIFT: u32 = 2
+/// Bins that must rise by six exponent steps together to count as an onset. Single bins fluctuate that much in
+/// steady noise, and resending exponents for them starves the mantissas.
+priv const AC3_ENC_ONSET_BINS: u32 = 8
+/// Energy ratio (6 dB) by which sum/difference coding must beat left/right. Smaller gains cost more in the quieter
+/// channel, which receives the noise of both, than they save in bits.
+priv const AC3_ENC_REMATRIX_GAIN: f32 = 4.0
+/// Passes over the channels when leftover mantissa bits are handed out.
+priv const AC3_ENC_REFINE_ROUNDS: u64 = 4
+/// Largest PCM magnitude the transform accepts; larger or non-finite samples are clamped.
+priv const AC3_ENC_PCM_CEILING: f32 = 1.0e6
+
+/// Configuration options for opening an `Ac3Encoder`.
+@derive(Copy, Eq, Show)
+pub struct Ac3EncodeOptions {
+    pub sample_rate: u32 = 48_000
+    pub layout: media.core.ChannelLayout = .Stereo
+    /// Target bitrate in bits per second (`0` selects layout-appropriate broadcast default:
+    /// 96 kbps mono, 192 kbps stereo, 384 kbps 5.0, 448 kbps 5.1).
+    pub bitrate_bps: u32 = 0
+    /// Dialogue normalization (`1..=31`, default `31` = -31 dB / 0 dB reference gain).
+    pub dialnorm: u8 = 31
+    /// Bitstream mode (`0` = complete main).
+    pub bsmod: u8 = 0
+    /// Center downmix level (`0` = -3.0 dB).
+    pub cmixlev: u8 = 0
+    /// Surround downmix level (`0` = -3.0 dB).
+    pub surmixlev: u8 = 0
+    /// Dolby Surround mode (`0` = not indicated).
+    pub dsurmod: u8 = 0
+    pub copyright: bool = false
+    pub original: bool = true
+    /// Enables adaptive 4-band stereo rematrixing (`acmod == 2`).
+    pub use_rematrixing: bool = true
+    /// Sets `dithflag` on full-bandwidth channels (recommended per ATSC A/52 §7.3.4).
+    pub use_dither: bool = true
+}
+
+/// Returns default `Ac3EncodeOptions` (48 kHz, stereo, 192 kbps).
+pub fn Ac3EncodeOptions.default() -> Ac3EncodeOptions { Ac3EncodeOptions {} }
+
+/// Maps a canonical `ChannelLayout` to `(acmod, lfeon, ac3_from_smpte[6])` where
+/// `ac3_from_smpte[ac3_idx]` is the input SMPTE channel index for AC-3 channel `ac3_idx`
+/// (`0..nfch` full-bandwidth channels followed by LFE at `nfch` if `lfeon`).
+priv fn ac3_encode_layout_map(layout: media.core.ChannelLayout) -> (u8, bool, [u64; 6]) fails { media.core.Error } {
+    match layout {
+        .Mono => (1u8, false, [0, 0, 0, 0, 0, 0])
+        .Stereo => (2u8, false, [0, 1, 0, 0, 0, 0])
+        .Surround21 => (2u8, true, [0, 1, 2, 0, 0, 0])
+        .Surround30 => (3u8, false, [0, 2, 1, 0, 0, 0])
+        .Surround31 => (3u8, true, [0, 2, 1, 3, 0, 0])
+        .Surround40 => (5u8, false, [0, 2, 1, 3, 0, 0])
+        .Quad => (6u8, false, [0, 1, 2, 3, 0, 0])
+        .Surround50 => (7u8, false, [0, 2, 1, 3, 4, 0])
+        .Surround51 | .Surround51Side => (7u8, true, [0, 2, 1, 4, 5, 3])
+        .Unspecified { channels } => match channels {
+            1 => (1u8, false, [0, 0, 0, 0, 0, 0])
+            2 => (2u8, false, [0, 1, 0, 0, 0, 0])
+            3 => (3u8, false, [0, 2, 1, 0, 0, 0])
+            4 => (6u8, false, [0, 1, 2, 3, 0, 0])
+            5 => (7u8, false, [0, 2, 1, 3, 4, 0])
+            6 => (7u8, true, [0, 2, 1, 4, 5, 3])
+            _ => fail .Unsupported
+        }
+        .Mask { channels, mask } => {
+            let has_lfe = (mask & 0x08u64) != 0
+            match channels {
+                1 => (1u8, false, [0, 0, 0, 0, 0, 0])
+                2 => if has_lfe { (1u8, true, [0, 1, 0, 0, 0, 0]) } else { (2u8, false, [0, 1, 0, 0, 0, 0]) }
+                3 => if has_lfe { (2u8, true, [0, 1, 2, 0, 0, 0]) } else { (3u8, false, [0, 2, 1, 0, 0, 0]) }
+                4 => if has_lfe { (3u8, true, [0, 2, 1, 3, 0, 0]) } else if (mask & 0x04u64) != 0 { (5u8, false, [0, 2, 1, 3, 0, 0]) } else { (6u8, false, [0, 1, 2, 3, 0, 0]) }
+                5 => if has_lfe { (6u8, true, [0, 1, 3, 4, 2, 0]) } else { (7u8, false, [0, 2, 1, 3, 4, 0]) }
+                6 => (7u8, true, [0, 2, 1, 4, 5, 3])
+                _ => fail .Unsupported
+            }
+        }
+        _ => fail .Unsupported
+    }
+}
+
+/// Maps sampling rate in Hz to ATSC A/52 `fscod` (`0`=48 kHz, `1`=44.1 kHz, `2`=32 kHz).
+pub fn ac3_fscod_for_sample_rate(sample_rate: u32) -> u8 fails { media.core.Error } {
+    match sample_rate {
+        48_000 => 0u8
+        44_100 => 1u8
+        32_000 => 2u8
+        _ => fail .Unsupported
+    }
+}
+
+/// Snaps `bitrate_bps` (or `0` for broadcast defaults) to a valid ATSC A/52 `bit_rate_code` (`0..=18`).
+pub fn ac3_snap_bitrate_code(bitrate_bps: u32, nfch: u8, lfeon: bool) -> u8 {
+    let target_kbps: u32 = if bitrate_bps == 0 {
+        match nfch {
+            1 => if lfeon { 128 } else { 96 }
+            2 => if lfeon { 224 } else { 192 }
+            3 => if lfeon { 320 } else { 256 }
+            4 => if lfeon { 384 } else { 320 }
+            _ => if lfeon { 448 } else { 384 }
+        }
+    } else {
+        ((bitrate_bps.to_u64() + 500u64) / 1000u64).to_u32()
+    }
+    let min_code: u8 = match nfch {
+        1 => 0u8
+        2 => 3u8
+        3 => 6u8
+        4 => 7u8
+        _ => 8u8
+    }
+    let best: u8 = min_code
+    let best_diff: u32 = std.u32.MAX
+    for code in min_code..19u8 {
+        let br = media.bitstream.ac3_bitrate_kbps(code)
+        let diff = if br >= target_kbps { br - target_kbps } else { target_kbps - br }
+        if diff < best_diff {
+            best_diff = diff
+            best = code
+        }
+    }
+    best
+}
+
+/// Selects an appropriate ATSC A/52 `chbwcod` (`0..=60`) for `(bitrate_kbps, nfch, sample_rate)`.
+priv fn ac3_choose_chbwcod(bitrate_kbps: u32, nfch: u8, sample_rate: u32) -> u8 {
+    let kbps_per_ch = bitrate_kbps / nfch.to_u32()
+    let base_48k: u32 = if kbps_per_ch >= 112 {
+        54
+    } else if kbps_per_ch >= 88 {
+        48
+    } else if kbps_per_ch >= 72 {
+        42
+    } else if kbps_per_ch >= 56 {
+        34
+    } else if kbps_per_ch >= 44 {
+        26
+    } else if kbps_per_ch >= 32 {
+        18
+    } else {
+        10
+    }
+    let endmant_48k = (base_48k + 12) * 3 + 37
+    let scaled_endmant = (endmant_48k * 48_000u32 + sample_rate / 2) / sample_rate
+    let clamped = if scaled_endmant < 73 { 73u32 } else if scaled_endmant > 253 { 253u32 } else { scaled_endmant }
+    let bw = ((clamped - 37) / 3) - 12
+    if bw > 60 { 60u8 } else { bw.to_u8() }
+}
+
+/// Builds the 3-byte ISOBMFF `dac3` (`AC3SpecificBox`) payload per ETSI TS 102 366 Annex F.4.1.
+pub fn ac3_encode_dac3(
+    fscod: u8,
+    bsid: u8,
+    bsmod: u8,
+    acmod: u8,
+    lfeon: bool,
+    bit_rate_code: u8,
+) -> Vec<u8> {
+    let bits: u32 = ((fscod & 3u8).to_u32() << 22)
+        | ((bsid & 0x1Fu8).to_u32() << 17)
+        | ((bsmod & 7u8).to_u32() << 14)
+        | ((acmod & 7u8).to_u32() << 11)
+        | ((if lfeon { 1u32 } else { 0u32 }) << 10)
+        | ((bit_rate_code & 0x1Fu8).to_u32() << 5)
+    [((bits >> 16) & 0xFFu32).to_u8(), ((bits >> 8) & 0xFFu32).to_u8(), (bits & 0xFFu32).to_u8()]
+}
+
+// ---------------------------------------------------------------------------
+// Fast GF(2)[x] / (x^16 + x^15 + x^2 + 1) CRC-1 inverse & 64-bit MSB bit writer
+// ---------------------------------------------------------------------------
+
+/// Multiplies `a` and `b` in `GF(2)[x] / (x^16 + x^15 + x^2 + 1)` (`0x18005`).
+@inline
+@overflow(wrap)
+priv fn ac3_crc16_gf2_mul(a_in: u16, b_in: u16) -> u16 {
+    let a = a_in
+    let b = b_in
+    let res: u16 = 0
+    for _ in 0..16u64 {
+        if (b & 1u16) != 0 {
+            res = res ^ a
+        }
+        let hi = (a & 0x8000u16) != 0
+        a = a << 1
+        if hi {
+            a = a ^ 0x8005u16
+        }
+        b = b >> 1
+    }
+    res
+}
+
+/// Computes `x^(-(16 + 8 * payload_bytes)) mod (x^16 + x^15 + x^2 + 1)`.
+@overflow(wrap)
+priv fn ac3_crc16_inv_for_bytes(payload_bytes: u64) -> u16 {
+    let exp = 16u64 + (payload_bytes << 3)
+    let base: u16 = 0xC002u16
+    let res: u16 = 1u16
+    let e = exp
+    while e > 0 {
+        if (e & 1u64) != 0 {
+            res = ac3_crc16_gf2_mul(res, base)
+        }
+        base = ac3_crc16_gf2_mul(base, base)
+        e = e >> 1
+    }
+    res
+}
+
+/// Computes `crc1` (bytes `2..4`, first 5/8) and `crc2` (last 2 bytes, full frame) in place.
+priv fn ac3_write_crc1_crc2(mut frame: [u8], crc1_inv: u16) {
+    let fbytes = frame.len()
+    let fwords = fbytes >> 1
+    let crc1_bytes = ((fwords >> 1) + (fwords >> 3)) * 2
+    let r1 = media.bitstream.crc16_flac(frame[4..crc1_bytes])
+    let crc1 = ac3_crc16_gf2_mul(r1, crc1_inv)
+    frame[2] = (crc1 >> 8).to_u8()
+    frame[3] = (crc1 & 0xFFu16).to_u8()
+    let crc2 = media.bitstream.crc16_flac(frame[crc1_bytes..fbytes - 2])
+    frame[fbytes - 2] = (crc2 >> 8).to_u8()
+    frame[fbytes - 1] = (crc2 & 0xFFu16).to_u8()
+}
+
+/// MSB-first bit writer for a zeroed AC-3 frame buffer. `acc` holds `bits < 8` pending bits, left-aligned.
+/// Every write stores eight bytes, so the buffer needs eight spare bytes after the frame.
+@derive(Copy)
+priv struct Ac3BitWriter {
+    pub acc: u64
+    pub bits: u64
+    pub byte_pos: u64
+}
+
+@inline
+priv fn ac3_bw_new() -> Ac3BitWriter {
+    Ac3BitWriter { acc: 0, bits: 0, byte_pos: 0 }
+}
+
+// Proof: `bw.byte_pos` is bounded by AC-3 frame size (`<= 3840`), so `(byte_pos << 3) + bits` cannot overflow.
+@inline
+@overflow(wrap)
+priv fn ac3_bw_bit_pos(bw: Ac3BitWriter) -> u64 {
+    (bw.byte_pos << 3) + bw.bits
+}
+
+/// Appends the low `n <= 56` bits of `val`, whose higher bits must be zero.
+// Proof: `bits < 8` and `n <= 56`, so `64 - bits - n` is in `1..=64`; a shift by 64 masks to zero only when
+// `n == 0`, where `val == 0`. The store is skipped when fewer than eight bytes remain.
+@inline(always)
+@overflow(wrap)
+priv fn ac3_bw_write(mut dst: [u8], mut bw: Ac3BitWriter, val: u64, n: u64) {
+    let acc = bw.acc | (val << ((64 - bw.bits - n) & 63))
+    if bw.byte_pos + 8 <= dst.len() {
+        std.bytes.store_u64_be_slice(mut dst, bw.byte_pos, acc)
+    }
+    let bits = bw.bits + n
+    bw.byte_pos += bits >> 3
+    bw.acc = acc << (bits & 56)
+    bw.bits = bits & 7
+}
+
+@inline
+priv fn ac3_bw_write_bit(mut dst: [u8], mut bw: Ac3BitWriter, flag: bool) {
+    ac3_bw_write(mut dst, mut bw, if flag { 1u64 } else { 0u64 }, 1)
+}
+
+/// Appends `n` variable-width codes (`codes[i]` in `widths[i] <= 16` bits), four at a time.
+/// `n` is rounded up to a multiple of four; unused slots have zero width and a zero code.
+// Proof: entry guard checks `n <= 256` and both lengths; four widths sum to at most 64.
+@overflow(wrap)
+priv fn ac3_bw_write_codes(mut dst: [u8], mut bw_io: Ac3BitWriter, codes_in: [u32], widths_in: [u8], n: u64) {
+    if codes_in.len() < 256 || widths_in.len() < 256 || n > 256 {
+        return
+    }
+    let codes = codes_in[0..256]
+    let widths = widths_in[0..256]
+    let bw = bw_io
+    let i: u64 = 0
+    while i < n {
+        let w1 = widths[i + 1].to_u64()
+        let w3 = widths[i + 3].to_u64()
+        let hi = (codes[i].to_u64() << (w1 & 63)) | codes[i + 1].to_u64()
+        let lo = (codes[i + 2].to_u64() << (w3 & 63)) | codes[i + 3].to_u64()
+        let nh = widths[i].to_u64() + w1
+        let nl = widths[i + 2].to_u64() + w3
+        if nh + nl <= 56 {
+            ac3_bw_write(mut dst, mut bw, (hi << (nl & 63)) | lo, nh + nl)
+        } else {
+            ac3_bw_write(mut dst, mut bw, hi, nh)
+            ac3_bw_write(mut dst, mut bw, lo, nl)
+        }
+        i += 4
+    }
+    bw_io = bw
+}
+
+// ---------------------------------------------------------------------------
+// Exponent grouping, clamping, and parametric bit-allocation helpers
+// ---------------------------------------------------------------------------
+
+/// Computes number of 7-bit differential exponent groups for `endmant` and strategy `expstr` (`1..=3`).
+// Proof: `expstr` is in `1..=3` (`gs` in `{1, 2, 4}`) and `endmant` is in `7..=253`, so arithmetic cannot overflow.
+@inline
+@overflow(wrap)
+priv fn ac3_enc_exp_ngrps(endmant: u64, expstr: u8) -> u64 {
+    let gs = 1u64 << (expstr - 1)
+    (endmant + gs * 3 - 4) / (3 * gs)
+}
+
+/// Groups per-bin minimum exponents for strategy `expstr`, limits them to the A/52 differential range
+/// (`-2..=2`, `0..=24`, first entry `<= 15`) without ever raising one, writes the per-bin exponents the decoder
+/// will reconstruct into `coded[0..256]` (`24` past `endmant`), and packs 7-bit group codes into `out_grps`.
+// Proof: `ngrps * 3 + 1 <= 253` for every `endmant <= 253`, `mins` and `coded` hold 256 entries, and `out_grps`
+// holds 84; deltas are limited to `-2..=2`, so group codes are in `0..=124`.
+@overflow(wrap)
+priv fn ac3_enc_code_exps(
+    mins: [u8],
+    endmant: u64,
+    expstr: u8,
+    mut coded: [u8],
+    mut out_grps: [u8],
+) {
+    let ngrps = ac3_enc_exp_ngrps(endmant, expstr)
+    if mins.len() < 256 || coded.len() < 256 || out_grps.len() < 84 || endmant == 0 || endmant > 253 || ngrps > 84 {
+        return
+    }
+    let count = 1 + ngrps * 3
+    // Entries `0..count` start at 32; the padding never lowers a neighbour.
+    let g: [u8; 320] = [64u8; 320]
+    let gs = 1u64 << (expstr - 1)
+    g[32] = if mins[0] > 15 { 15u8 } else { mins[0] }
+    let idx: u64 = 1
+    for ti in 1..count {
+        if idx >= endmant {
+            g[32 + ti] = g[31 + ti]
+        } else {
+            let mn = mins[idx]
+            for k in 1..gs {
+                if idx + k < endmant && mins[idx + k] < mn { mn = mins[idx + k] }
+            }
+            g[32 + ti] = mn
+        }
+        idx += gs
+    }
+    ac3_enc_limit_exp_slope_simd(mut g, count)
+
+    for gi in 0..ngrps {
+        let at = 32 + gi * 3
+        let d0 = g[at + 1].to_i32() - g[at].to_i32() + 2
+        let d1 = g[at + 2].to_i32() - g[at + 1].to_i32() + 2
+        let d2 = g[at + 3].to_i32() - g[at + 2].to_i32() + 2
+        out_grps[gi] = (d0 * 25 + d1 * 5 + d2).to_u8()
+    }
+    coded[0] = g[32]
+    for k in 1..endmant { coded[k] = g[33 + ((k - 1) >> (expstr - 1).to_u64())] }
+    for k in endmant..256 { coded[k] = 24 }
+}
+
+/// Computes PSD levels (`160 - 4 * exp`, `0` past `end`) and the 50 band masks (ATSC A/52 §7.2) of one coded
+/// exponent set.
+// Proof: entry guard checks `end <= 253` and all lengths; PSD values stay in `0..=3072 + 64 * 8`.
+@overflow(wrap)
+priv fn ac3_enc_compute_levels_mask(
+    fscod: u8,
+    exps_in: [u8],
+    end: u64,
+    is_lfe: bool,
+    mut level: [u8],
+    mut mask: [i16],
+) {
+    if end == 0 || end > 253 || exps_in.len() < 256 || level.len() < 256 || mask.len() < 64 {
+        return
+    }
+    let sdecay = AC3_SLOW_DECAY[AC3_ENC_SDCYCOD.to_u64()]
+    let fdecay = AC3_FAST_DECAY[AC3_ENC_FDCYCOD.to_u64()]
+    let sgain = AC3_SLOW_GAIN[AC3_ENC_SGAINCOD.to_u64()]
+    let dbknee = AC3_DB_PER_BIT[AC3_ENC_DBPBCOD.to_u64()]
+    let fgain = AC3_FAST_GAIN[AC3_ENC_FGAINCOD.to_u64()]
+
+    let exps = exps_in[0..256]
+    for i in 0..256u64 { level[i] = 160u8 - (exps[i] << 2) }
+    for i in end..256 { level[i] = 0 }
+
+    let bndend = ac3_bin_to_band(end - 1) + 1
+    let bndpsd: [i32; 64] = [0i32; 64]
+    let bin: u64 = 0
+    for j in 0..bndend {
+        let bs_next = AC3_BAND_START[j + 1].to_u64()
+        let lastbin = if bs_next < end { bs_next } else { end }
+        let v = 3072 - (exps[bin].to_i32() << 7)
+        bin += 1
+        while bin < lastbin {
+            v = ac3_logadd(v, 3072 - (exps[bin].to_i32() << 7))
+            bin += 1
+        }
+        bndpsd[j] = v
+    }
+
+    let excite: [i32; 64] = [0i32; 64]
+    let lowcomp: i32 = 0
+    lowcomp = ac3_calc_lowcomp(lowcomp, bndpsd[0], bndpsd[1], 0)
+    excite[0] = bndpsd[0] - fgain - lowcomp
+    lowcomp = ac3_calc_lowcomp(lowcomp, bndpsd[1], bndpsd[2], 1)
+    excite[1] = bndpsd[1] - fgain - lowcomp
+    let fastleak: i32 = 0
+    let slowleak: i32 = 0
+    let begin: u64 = 7
+    for b in 2..7u64 {
+        if !(is_lfe && b == 6) {
+            lowcomp = ac3_calc_lowcomp(lowcomp, bndpsd[b], bndpsd[b + 1], b)
+        }
+        fastleak = bndpsd[b] - fgain
+        slowleak = bndpsd[b] - sgain
+        excite[b] = fastleak - lowcomp
+        if !(is_lfe && b == 6) && bndpsd[b] <= bndpsd[b + 1] {
+            begin = b + 1
+            break
+        }
+    }
+    let end1 = if bndend < 22 { bndend } else { 22 }
+    for b in begin..end1 {
+        if !(is_lfe && b == 6) {
+            lowcomp = ac3_calc_lowcomp(lowcomp, bndpsd[b], bndpsd[b + 1], b)
+        }
+        fastleak = ac3_max_i32(fastleak - fdecay, bndpsd[b] - fgain)
+        slowleak = ac3_max_i32(slowleak - sdecay, bndpsd[b] - sgain)
+        excite[b] = ac3_max_i32(fastleak - lowcomp, slowleak)
+    }
+    for b in 22..bndend {
+        fastleak = ac3_max_i32(fastleak - fdecay, bndpsd[b] - fgain)
+        slowleak = ac3_max_i32(slowleak - sdecay, bndpsd[b] - sgain)
+        excite[b] = ac3_max_i32(fastleak, slowleak)
+    }
+
+    let fsc = fscod.to_u64()
+    for b in 0..bndend {
+        if bndpsd[b] < dbknee {
+            excite[b] += (dbknee - bndpsd[b]) >> 2
+        }
+        mask[b] = ac3_max_i32(excite[b], AC3_HEARING_THRESHOLD[b * 3 + fsc]).to_i16()
+    }
+    for b in bndend..64 { mask[b] = 0 }
+}
+
+/// Exponent sets of one frame: which set each channel block uses and how many bins each set covers.
+priv struct Ac3FrameSets {
+    pub count: u64
+    /// Set index per `channel * 6 + block`; channels `0..nch` include LFE last.
+    pub of_block: [u64; 36]
+    pub end: [u64; 36]
+    pub channel: [u64; 36]
+}
+
+/// Mantissa counts per exponent set at some SNR offset: `bap` 1, 2, and 4 bins and ungrouped bits.
+priv struct Ac3SetCounts {
+    pub ones: [u32; 36]
+    pub twos: [u32; 36]
+    pub fours: [u32; 36]
+    pub direct: [u32; 36]
+}
+
+priv fn ac3_enc_set_counts_new() -> Ac3SetCounts {
+    Ac3SetCounts { ones: [0u32; 36], twos: [0u32; 36], fours: [0u32; 36], direct: [0u32; 36] }
+}
+
+/// Counts set `s` at `snr_idx` into `counts`.
+priv fn ac3_enc_count_set(mut counts: Ac3SetCounts, levels: [u8], masks: [i16], sets: Ac3FrameSets, s: u64, snr_idx: i32) {
+    let (n1, n2, n4, direct) = ac3_enc_count_set_bits_simd(
+        levels[s * 256..s * 256 + 256], masks[s * 64..s * 64 + 64], sets.end[s], snr_idx,
+    )
+    counts.ones[s] = n1
+    counts.twos[s] = n2
+    counts.fours[s] = n4
+    counts.direct[s] = direct
+}
+
+/// Total mantissa bits of the frame; groups are shared by all channels of a block.
+// Proof: every set index is below 36 and one block holds fewer than 1300 mantissas.
+@overflow(wrap)
+priv fn ac3_enc_total_mant_bits(counts: Ac3SetCounts, sets: Ac3FrameSets, nch: u64) -> u64 {
+    let total: u32 = 0
+    for blk in 0..6u64 {
+        let n1: u32 = 0
+        let n2: u32 = 0
+        let n4: u32 = 0
+        for c in 0..nch {
+            let s = sets.of_block[c * 6 + blk]
+            n1 += counts.ones[s]
+            n2 += counts.twos[s]
+            n4 += counts.fours[s]
+            total += counts.direct[s]
+        }
+        total += ((n1 + 2) / 3) * 5 + ((n2 + 2) / 3) * 7 + ((n4 + 1) / 2) * 7
+    }
+    total.to_u64()
+}
+
+/// Finds the largest `snr_idx` in `0..=1023` whose mantissas fit `budget`, galloping outward from `guess`
+/// (the previous frame's result) before bisecting.
+// Proof: `lo`, `hi`, and probes stay in `-1..=1024`.
+@overflow(wrap)
+priv fn ac3_enc_search_snr(levels: [u8], masks: [i16], sets: Ac3FrameSets, nch: u64, budget: u64, guess: i32) -> i32 {
+    // Invariant: `lo` fits and `hi` does not.
+    let lo: i32 = 0
+    let hi: i32 = 1024
+    let probe = if guess < 1 { 1i32 } else if guess > 1023 { 1023i32 } else { guess }
+    let step: i32 = 4
+    let counts = ac3_enc_set_counts_new()
+    while hi - lo > 1 {
+        for s in 0..sets.count { ac3_enc_count_set(mut counts, levels, masks, sets, s, probe) }
+        if ac3_enc_total_mant_bits(counts, sets, nch) <= budget {
+            lo = probe
+            probe = lo + step
+        } else {
+            hi = probe
+            probe = hi - step
+        }
+        step = step << 1
+        if probe <= lo || probe >= hi || (lo > 0 && hi < 1024) {
+            probe = (lo + hi) >> 1
+        }
+    }
+    lo
+}
+
+/// Spends bits left over at the common offset `base` by raising the fine SNR offset of single channels, one step
+/// per channel and round, and returns the offset of every channel. All offsets keep the coarse part of `base`.
+// Proof: offsets stay at or below `base | 15 <= 1023`.
+@overflow(wrap)
+priv fn ac3_enc_refine_snr(levels: [u8], masks: [i16], sets: Ac3FrameSets, nch: u64, budget: u64, base: i32) -> [i32; 6] {
+    let snr: [i32; 6] = [base; 6]
+    if base <= 0 {
+        return snr
+    }
+    let counts = ac3_enc_set_counts_new()
+    for s in 0..sets.count { ac3_enc_count_set(mut counts, levels, masks, sets, s, base) }
+    let open: [bool; 6] = [true; 6]
+    for _ in 0..AC3_ENC_REFINE_ROUNDS {
+        for c in 0..nch {
+            if open[c] && (snr[c] & 15) != 15 {
+                let trial = counts.clone()
+                for s in sets.of_block[c * 6]..sets.of_block[c * 6 + 5] + 1 {
+                    ac3_enc_count_set(mut trial, levels, masks, sets, s, snr[c] + 1)
+                }
+                if ac3_enc_total_mant_bits(trial, sets, nch) <= budget {
+                    snr[c] += 1
+                    counts = trial
+                } else {
+                    open[c] = false
+                }
+            }
+        }
+    }
+    snr
+}
+
+/// Mantissa layout of one audio block: code widths per bin and the bins sharing grouped codes, in stream order.
+/// Channel `c` occupies slots `c * 256 ..`. Each list has `AC3_ENC_BLOCK_SLOTS` entries of capacity.
+priv struct Ac3BlockLayout {
+    pub widths: Vec<u8>
+    pub ones: Vec<u16>
+    pub twos: Vec<u16>
+    pub fours: Vec<u16>
+    /// List lengths including padding slots.
+    pub one_count: u64
+    pub two_count: u64
+    pub four_count: u64
+}
+
+/// Slots holding the padding codes that complete the last partial `bap` 1, 2, and 4 groups of a block.
+priv const AC3_ENC_PAD_ONE: u16 = 1536
+priv const AC3_ENC_PAD_TWO: u16 = 1537
+priv const AC3_ENC_PAD_FOUR: u16 = 1538
+/// Room for six channel slots, the padding slots, and branch-free list appends.
+priv const AC3_ENC_BLOCK_SLOTS: u64 = 2048
+
+/// Builds `layout` for block `blk` from the final `bap` of its exponent sets.
+// Proof: six channels of at most 253 bins plus two padding slots stay below `AC3_ENC_BLOCK_SLOTS` entries; every
+// bin is written to all three lists, but a list only advances for its own `bap`.
+@overflow(wrap)
+priv fn ac3_enc_build_layout(mut layout: Ac3BlockLayout, baps: [u8], sets: Ac3FrameSets, nch: u64, blk: u64) {
+    let ones = layout.ones.view_of_mut()
+    let twos = layout.twos.view_of_mut()
+    let fours = layout.fours.view_of_mut()
+    let widths = layout.widths.view_of_mut()
+    if ones.len() < 2048 || twos.len() < 2048 || fours.len() < 2048 {
+        return
+    }
+    let n1: u64 = 0
+    let n2: u64 = 0
+    let n4: u64 = 0
+    for c in 0..nch {
+        let s = sets.of_block[c * 6 + blk]
+        let bap = baps[s * 256..s * 256 + 256]
+        ac3_enc_single_widths_simd(bap, mut widths[c * 256..c * 256 + 256])
+        let slot = (c * 256).to_u16()
+        let end = if sets.end[s] < 256 { sets.end[s] } else { 256u64 }
+        for k in 0..end {
+            let bp = bap[k]
+            ones[n1 & 2047] = slot
+            twos[n2 & 2047] = slot
+            fours[n4 & 2047] = slot
+            n1 += if bp == 1 { 1u64 } else { 0u64 }
+            n2 += if bp == 2 { 1u64 } else { 0u64 }
+            n4 += if bp == 4 { 1u64 } else { 0u64 }
+            slot += 1
+        }
+    }
+    while n1 % 3 != 0 { ones[n1 & 2047] = AC3_ENC_PAD_ONE; n1 += 1 }
+    while n2 % 3 != 0 { twos[n2 & 2047] = AC3_ENC_PAD_TWO; n2 += 1 }
+    if (n4 & 1) != 0 { fours[n4 & 2047] = AC3_ENC_PAD_FOUR; n4 += 1 }
+    // A group's code goes out at its first bin; the other bins write nothing.
+    let g: u64 = 0
+    while g < n1 { widths[ones[g].to_u64()] = 5; g += 3 }
+    g = 0
+    while g < n2 { widths[twos[g].to_u64()] = 7; g += 3 }
+    g = 0
+    while g < n4 { widths[fours[g].to_u64()] = 7; g += 2 }
+    layout.one_count = n1
+    layout.two_count = n2
+    layout.four_count = n4
+}
+
+/// Folds grouped mantissas into the code of each group's first bin and clears the others.
+// Proof: every slot is below `AC3_ENC_BLOCK_SLOTS`, so masking with 2047 keeps it; codes are at most 124.
+@overflow(wrap)
+priv fn ac3_enc_merge_groups(layout: Ac3BlockLayout, mut codes: [u32; 2048]) {
+    codes[AC3_ENC_PAD_ONE.to_u64()] = 1
+    codes[AC3_ENC_PAD_TWO.to_u64()] = 2
+    codes[AC3_ENC_PAD_FOUR.to_u64()] = 5
+    let ones = layout.ones.view_of()[0..layout.one_count]
+    let i: u64 = 0
+    while i + 3 <= ones.len() {
+        let a = (ones[i] & 2047).to_u64(); let b = (ones[i + 1] & 2047).to_u64(); let c = (ones[i + 2] & 2047).to_u64()
+        codes[a] = codes[a] * 9 + codes[b] * 3 + codes[c]
+        codes[b] = 0; codes[c] = 0
+        i += 3
+    }
+    let twos = layout.twos.view_of()[0..layout.two_count]
+    i = 0
+    while i + 3 <= twos.len() {
+        let a = (twos[i] & 2047).to_u64(); let b = (twos[i + 1] & 2047).to_u64(); let c = (twos[i + 2] & 2047).to_u64()
+        codes[a] = codes[a] * 25 + codes[b] * 5 + codes[c]
+        codes[b] = 0; codes[c] = 0
+        i += 3
+    }
+    let fours = layout.fours.view_of()[0..layout.four_count]
+    i = 0
+    while i + 2 <= fours.len() {
+        let a = (fours[i] & 2047).to_u64(); let b = (fours[i + 1] & 2047).to_u64()
+        codes[a] = codes[a] * 11 + codes[b]
+        codes[b] = 0
+        i += 2
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Stateful AC-3 Encoder
+// ---------------------------------------------------------------------------
+
+/// Stateful pure-Blood ATSC A/52 (AC-3, `bsid == 8`) audio encoder with zero per-frame scratch
+/// heap allocations, reusable work buffers, and AVX2+FMA SIMD acceleration.
+pub struct Ac3Encoder {
+    priv fscod: u8
+    priv bit_rate_code: u8
+    priv acmod: u8
+    priv lfeon: bool
+    priv nfch: u8
+    priv total_ch: u8
+    priv sample_rate: u32
+    priv bitrate_kbps: u32
+    priv default_chbwcod: u8
+    priv dialnorm: u8
+    priv bsmod: u8
+    priv cmixlev: u8
+    priv surmixlev: u8
+    priv dsurmod: u8
+    priv copyright: bool
+    priv original: bool
+    priv use_rematrixing: bool
+    priv use_dither: bool
+    priv layout: media.core.ChannelLayout
+    priv limits: media.core.Limits
+    priv ac3_from_smpte: [u64; 6]
+    priv mdct_table: Vec<f32>
+    priv crc1_inv_even: u16
+    priv crc1_inv_odd: u16
+    priv pad44_rem: u32
+    priv pad44_acc: u32
+    /// One plane per AC-3 channel: 256 samples of history, then the current 1536.
+    priv pcm: Vec<f32>
+    priv spec: Vec<f32>
+    priv raw_exps: Vec<u8>
+    priv exp_groups: Vec<u8>
+    /// Per exponent set: coded exponents, PSD levels, band masks, and bit allocation.
+    priv set_exps: Vec<u8>
+    priv set_levels: Vec<u8>
+    priv set_masks: Vec<i16>
+    priv set_baps: Vec<u8>
+    /// Per exponent set and bin: quantizer gain (including the exponent shift), center, top, and flip.
+    priv set_gain: Vec<f32>
+    priv set_center: Vec<f32>
+    priv set_top: Vec<f32>
+    priv set_flip: Vec<u32>
+    priv block_layout: Ac3BlockLayout
+    priv last_snr_idx: i32
+    priv fed: bool
+}
+
+/// Opens a new `Ac3Encoder` for `options` validated against `limits`.
+pub fn Ac3Encoder.new(
+    options: Ac3EncodeOptions,
+    limits: media.core.Limits,
+) -> Ac3Encoder fails { media.core.Error } {
+    let fscod = ac3_fscod_for_sample_rate(options.sample_rate)?
+    let (acmod, lfeon, ac3_from_smpte) = ac3_encode_layout_map(options.layout)?
+    let nfch = ac3_nfchans(acmod)
+    let total_ch = nfch + (if lfeon { 1u8 } else { 0u8 })
+    dolby_check_audio_limits(options.sample_rate, total_ch.to_u16(), limits)?
+
+    let bit_rate_code = ac3_snap_bitrate_code(options.bitrate_bps, nfch, lfeon)
+    let bitrate_kbps = media.bitstream.ac3_bitrate_kbps(bit_rate_code)
+    let default_chbwcod = ac3_choose_chbwcod(bitrate_kbps, nfch, options.sample_rate)
+
+    let lim = dolby_clone_limits(limits)
+    let raw_win = ac3_build_kbd_window(lim)?
+    let mdct_table = ac3_enc_mdct_table(raw_win.view_of())?
+
+    let fbytes_even = media.bitstream.ac3_frame_size_bytes(fscod, bit_rate_code << 1)
+    let fbytes_odd = media.bitstream.ac3_frame_size_bytes(fscod, (bit_rate_code << 1) | 1u8)
+    let fwords_even = fbytes_even >> 1
+    let crc1_bytes_even = ((fwords_even >> 1) + (fwords_even >> 3)) * 2
+    let fwords_odd = fbytes_odd >> 1
+    let crc1_bytes_odd = ((fwords_odd >> 1) + (fwords_odd >> 3)) * 2
+    let crc1_inv_even = ac3_crc16_inv_for_bytes(crc1_bytes_even - 4)
+    let crc1_inv_odd = ac3_crc16_inv_for_bytes(crc1_bytes_odd - 4)
+    let pad44_rem: u32 = if fscod == 1 { (bitrate_kbps * 320u32) % 147u32 } else { 0u32 }
+
+    let dn = if options.dialnorm == 0 || options.dialnorm > 31 { 31u8 } else { options.dialnorm }
+    Ac3Encoder {
+        fscod
+        bit_rate_code
+        acmod
+        lfeon
+        nfch
+        total_ch
+        sample_rate: options.sample_rate
+        bitrate_kbps
+        default_chbwcod
+        dialnorm: dn
+        bsmod: options.bsmod & 7u8
+        cmixlev: options.cmixlev & 3u8
+        surmixlev: options.surmixlev & 3u8
+        dsurmod: options.dsurmod & 3u8
+        copyright: options.copyright
+        original: options.original
+        use_rematrixing: options.use_rematrixing
+        use_dither: options.use_dither
+        layout: options.layout
+        limits: lim
+        ac3_from_smpte
+        mdct_table: move mdct_table
+        crc1_inv_even
+        crc1_inv_odd
+        pad44_rem
+        pad44_acc: 0u32
+        pcm: Vec.filled<f32>(6 * AC3_ENC_CH_STRIDE, 0.0)
+        spec: Vec.filled<f32>(36 * 256, 0.0)
+        raw_exps: Vec.zeroed_u8(36 * 256)
+        exp_groups: Vec.zeroed_u8(36 * 84)
+        set_exps: Vec.zeroed_u8(AC3_ENC_MAX_SETS * 256)
+        set_levels: Vec.zeroed_u8(AC3_ENC_MAX_SETS * 256)
+        set_masks: Vec.filled<i16>(AC3_ENC_MAX_SETS * 64, 0)
+        set_baps: Vec.zeroed_u8(AC3_ENC_MAX_SETS * 256)
+        set_gain: Vec.filled<f32>(AC3_ENC_MAX_SETS * 256, 0.0)
+        set_center: Vec.filled<f32>(AC3_ENC_MAX_SETS * 256, 0.0)
+        set_top: Vec.filled<f32>(AC3_ENC_MAX_SETS * 256, 0.0)
+        set_flip: Vec.filled<u32>(AC3_ENC_MAX_SETS * 256, 0)
+        block_layout: Ac3BlockLayout {
+            widths: Vec.zeroed_u8(AC3_ENC_BLOCK_SLOTS)
+            ones: Vec.filled<u16>(AC3_ENC_BLOCK_SLOTS, 0)
+            twos: Vec.filled<u16>(AC3_ENC_BLOCK_SLOTS, 0)
+            fours: Vec.filled<u16>(AC3_ENC_BLOCK_SLOTS, 0)
+            one_count: 0
+            two_count: 0
+            four_count: 0
+        }
+        last_snr_idx: 512i32
+        fed: false
+    }
+}
+
+/// Sampling rate in Hz (`48000`, `44100`, or `32000`).
+pub fn Ac3Encoder.sample_rate(e: Ac3Encoder) -> u32 { e.sample_rate }
+
+/// Total encoded channel count including LFE (`1..=6`).
+pub fn Ac3Encoder.channels(e: Ac3Encoder) -> u8 { e.total_ch }
+
+/// Configured canonical channel layout.
+pub fn Ac3Encoder.layout(e: Ac3Encoder) -> media.core.ChannelLayout { e.layout }
+
+/// Nominal encoded bitrate in kbps (`32..=640`).
+pub fn Ac3Encoder.bitrate_kbps(e: Ac3Encoder) -> u32 { e.bitrate_kbps }
+
+/// ATSC A/52 `acmod` (`1..=7`).
+pub fn Ac3Encoder.acmod(e: Ac3Encoder) -> u8 { e.acmod }
+
+/// True when the LFE channel is active.
+pub fn Ac3Encoder.lfeon(e: Ac3Encoder) -> bool { e.lfeon }
+
+/// Fixed samples per AC-3 syncframe (`1536`).
+pub fn Ac3Encoder.frame_samples(e: Ac3Encoder) -> u32 {
+    let _ = e.sample_rate
+    AC3_FRAME_SAMPLES.to_u32()
+}
+
+/// Algorithmic priming delay in samples (`256`).
+pub fn Ac3Encoder.initial_padding(e: Ac3Encoder) -> u32 {
+    let _ = e.sample_rate
+    AC3_ENCODER_INITIAL_PADDING
+}
+
+/// Returns the 3-byte `dac3` (`AC3SpecificBox`) extradata payload for ISOBMFF/MP4 muxing.
+pub fn Ac3Encoder.dac3_bytes(e: Ac3Encoder) -> Vec<u8> {
+    ac3_encode_dac3(e.fscod, 8u8, e.bsmod, e.acmod, e.lfeon, e.bit_rate_code)
+}
+
+/// Resets overlap history and 44.1 kHz frame-padding accumulator.
+pub fn Ac3Encoder.reset(mut e: Ac3Encoder) {
+    for x in mut e.pcm { x = 0.0 }
+    e.pad44_acc = 0
+    e.last_snr_idx = 512
+    e.fed = false
+}
+
+/// Encodes one 1536-sample interleaved `F32` little-endian buffer (`1536 * channels * 4` bytes)
+/// directly into an AC-3 syncframe without intermediate `AudioFrame` allocations.
+pub fn Ac3Encoder.encode_interleaved_f32le(
+    mut e: Ac3Encoder,
+    bytes: [u8],
+) -> Vec<u8> fails { media.core.Error } {
+    let nch = e.total_ch.to_u64()
+    let need = AC3_FRAME_SAMPLES * nch * 4
+    if bytes.len() < need {
+        fail .Truncated
+    }
+    let pcm = e.pcm.view_of_mut()
+    if nch == 2 && e.ac3_from_smpte[0] == 0 && e.ac3_from_smpte[1] == 1 {
+        ac3_enc_unpack_f32le_stereo_simd(bytes, AC3_FRAME_SAMPLES, mut pcm)
+    } else if nch == 6 && e.acmod == 7 && e.lfeon {
+        ac3_enc_unpack_f32le_51_simd(bytes, AC3_FRAME_SAMPLES, mut pcm)
+    } else {
+        for i in 0..AC3_FRAME_SAMPLES {
+            let row = i * nch * 4
+            for ac in 0..nch {
+                let sc = e.ac3_from_smpte[ac]
+                pcm[ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY + i] = std.f32.from_bits(std.bytes.load_u32_le(bytes, row + sc * 4))
+            }
+        }
+    }
+    e.fed = true
+    ac3_encode_scratch_frame(mut e)?
+}
+
+/// Encodes one planar `f64` frame in canonical SMPTE channel order (`planes.len() == channels`,
+/// each plane having `<= 1536` samples, zero-padded to 1536 when shorter).
+pub fn Ac3Encoder.encode_planar_f64(
+    mut e: Ac3Encoder,
+    planes: [Vec<f64>],
+) -> Vec<u8> fails { media.core.Error } {
+    let nch = e.total_ch.to_u64()
+    if planes.len() != nch {
+        fail .InvalidArgument
+    }
+    let pcm = e.pcm.view_of_mut()
+    for ac in 0..nch {
+        let sc = e.ac3_from_smpte[ac]
+        let src = planes[sc].view_of()
+        let copy_n = if src.len() > AC3_FRAME_SAMPLES { AC3_FRAME_SAMPLES } else { src.len() }
+        let dst_off = ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY
+        for i in 0..copy_n { pcm[dst_off + i] = src[i].to_f32() }
+        for i in copy_n..AC3_FRAME_SAMPLES { pcm[dst_off + i] = 0.0 }
+    }
+    e.fed = true
+    ac3_encode_scratch_frame(mut e)?
+}
+
+/// Encodes one `media.core.AudioFrame` (up to `1536` samples; shorter frames are zero-padded)
+/// into a single AC-3 syncframe byte vector.
+pub fn Ac3Encoder.encode_frame_bytes(
+    mut e: Ac3Encoder,
+    frame: media.core.AudioFrame,
+) -> Vec<u8> fails { media.core.Error } {
+    let nch = e.total_ch.to_u64()
+    if frame.sample_rate != e.sample_rate || frame.layout.channels_checked().to_u64() != nch {
+        fail .InvalidArgument
+    }
+    let nsamples = frame.sample_count.to_u64()
+    if nsamples > AC3_FRAME_SAMPLES {
+        fail .InvalidArgument
+    }
+    let pcm = e.pcm.view_of_mut()
+    ac3_unpack_audio_frame(frame, nch, nsamples, e.acmod, e.lfeon, e.ac3_from_smpte, mut pcm)?
+    if nsamples < AC3_FRAME_SAMPLES {
+        for ac in 0..nch {
+            let dst_off = ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY
+            for i in nsamples..AC3_FRAME_SAMPLES { pcm[dst_off + i] = 0.0 }
+        }
+    }
+    e.fed = true
+    ac3_encode_scratch_frame(mut e)?
+}
+
+/// Encodes one `media.core.AudioFrame` into a `media.core.Packet` preserving timing and `SideData`.
+pub fn Ac3Encoder.encode_packet(
+    mut e: Ac3Encoder,
+    stream_index: u32,
+    frame: media.core.AudioFrame,
+) -> media.core.Packet fails { media.core.Error } {
+    let sd = dolby_clone_side_data(frame.side_data.view_of(), e.limits)?
+    let timing = dolby_default_timing(frame.timing, AC3_FRAME_SAMPLES, e.sample_rate)
+    let data = e.encode_frame_bytes(frame)?
+    media.core.Packet {
+        stream_index
+        timing
+        keyframe: true
+        data: move data
+        side_data: move sd
+    }
+}
+
+/// Flushes the 256-sample MDCT overlap-add tail by emitting one trailing zero-padded syncframe
+/// when at least one frame has been encoded.
+pub fn Ac3Encoder.flush_bytes(mut e: Ac3Encoder) -> Vec<Vec<u8>> fails { media.core.Error } {
+    if !e.fed {
+        return []
+    }
+    let nch = e.total_ch.to_u64()
+    let pcm = e.pcm.view_of_mut()
+    for ac in 0..nch {
+        let dst_off = ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY
+        for i in 0..AC3_FRAME_SAMPLES { pcm[dst_off + i] = 0.0 }
+    }
+    let tail = ac3_encode_scratch_frame(mut e)?
+    e.fed = false
+    [move tail]
+}
+
+// ---------------------------------------------------------------------------
+// Input unpacking & core per-frame encoder
+// ---------------------------------------------------------------------------
+
+priv fn ac3_unpack_audio_frame(
+    frame: media.core.AudioFrame,
+    nch: u64,
+    nsamples: u64,
+    acmod: u8,
+    lfeon: bool,
+    ac3_from_smpte: [u64; 6],
+    mut pcm: [f32],
+) fails { media.core.Error } {
+    if nsamples == 0 {
+        return
+    }
+    match frame.format {
+        .F32 => {
+            let need = nsamples * nch * 4
+            if frame.planes.is_empty() || frame.planes[0].len() < need { fail .Truncated }
+            let src = frame.planes[0].view_of()
+            if nch == 2 && ac3_from_smpte[0] == 0 && ac3_from_smpte[1] == 1 {
+                ac3_enc_unpack_f32le_stereo_simd(src, nsamples, mut pcm)
+            } else if nch == 6 && acmod == 7 && lfeon {
+                ac3_enc_unpack_f32le_51_simd(src, nsamples, mut pcm)
+            } else {
+                for i in 0..nsamples {
+                    let row = i * nch * 4
+                    for ac in 0..nch {
+                        let sc = ac3_from_smpte[ac]
+                        pcm[ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY + i] = std.f32.from_bits(std.bytes.load_u32_le(src, row + sc * 4))
+                    }
+                }
+            }
+        }
+        .F32p => {
+            if frame.planes.len() < nch { fail .Truncated }
+            let need = nsamples * 4
+            for ac in 0..nch {
+                let sc = ac3_from_smpte[ac]
+                let src = frame.planes[sc].view_of()
+                if src.len() < need { fail .Truncated }
+                let dst_off = ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY
+                for i in 0..nsamples {
+                    pcm[dst_off + i] = std.f32.from_bits(std.bytes.load_u32_le(src, i << 2))
+                }
+            }
+        }
+        .S16 => {
+            let need = nsamples * nch * 2
+            if frame.planes.is_empty() || frame.planes[0].len() < need { fail .Truncated }
+            let src = frame.planes[0].view_of()
+            for i in 0..nsamples {
+                let row = i * nch * 2
+                for ac in 0..nch {
+                    let sc = ac3_from_smpte[ac]
+                    let u = std.bytes.load_u16_le(src, row + sc * 2)
+                    let v = if u >= 32_768u16 { u.to_i32() - 65_536i32 } else { u.to_i32() }
+                    pcm[ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY + i] = v.to_f32() * (1.0 / 32_768.0)
+                }
+            }
+        }
+        .S16p => {
+            if frame.planes.len() < nch { fail .Truncated }
+            let need = nsamples * 2
+            for ac in 0..nch {
+                let sc = ac3_from_smpte[ac]
+                let src = frame.planes[sc].view_of()
+                if src.len() < need { fail .Truncated }
+                let dst_off = ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY
+                for i in 0..nsamples {
+                    let u = std.bytes.load_u16_le(src, i << 1)
+                    let v = if u >= 32_768u16 { u.to_i32() - 65_536i32 } else { u.to_i32() }
+                    pcm[dst_off + i] = v.to_f32() * (1.0 / 32_768.0)
+                }
+            }
+        }
+        .S32 => {
+            let need = nsamples * nch * 4
+            if frame.planes.is_empty() || frame.planes[0].len() < need { fail .Truncated }
+            let src = frame.planes[0].view_of()
+            for i in 0..nsamples {
+                let row = i * nch * 4
+                for ac in 0..nch {
+                    let sc = ac3_from_smpte[ac]
+                    let v = std.bytes.load_u32_le(src, row + sc * 4).cast_signed()
+                    pcm[ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY + i] = v.to_f32() * (1.0 / 2_147_483_648.0)
+                }
+            }
+        }
+        .S32p => {
+            if frame.planes.len() < nch { fail .Truncated }
+            let need = nsamples * 4
+            for ac in 0..nch {
+                let sc = ac3_from_smpte[ac]
+                let src = frame.planes[sc].view_of()
+                if src.len() < need { fail .Truncated }
+                let dst_off = ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY
+                for i in 0..nsamples {
+                    let v = std.bytes.load_u32_le(src, i << 2).cast_signed()
+                    pcm[dst_off + i] = v.to_f32() * (1.0 / 2_147_483_648.0)
+                }
+            }
+        }
+        .F64 => {
+            let need = nsamples * nch * 8
+            if frame.planes.is_empty() || frame.planes[0].len() < need { fail .Truncated }
+            let src = frame.planes[0].view_of()
+            for i in 0..nsamples {
+                let row = i * nch * 8
+                for ac in 0..nch {
+                    let sc = ac3_from_smpte[ac]
+                    pcm[ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY + i] = std.f64.from_bits(std.bytes.load_u64_le(src, row + sc * 8)).to_f32()
+                }
+            }
+        }
+        .F64p => {
+            if frame.planes.len() < nch { fail .Truncated }
+            let need = nsamples * 8
+            for ac in 0..nch {
+                let sc = ac3_from_smpte[ac]
+                let src = frame.planes[sc].view_of()
+                if src.len() < need { fail .Truncated }
+                let dst_off = ac * AC3_ENC_CH_STRIDE + AC3_ENC_HISTORY
+                for i in 0..nsamples {
+                    pcm[dst_off + i] = std.f64.from_bits(std.bytes.load_u64_le(src, i << 3)).to_f32()
+                }
+            }
+        }
+        _ => fail .Unsupported
+    }
+}
+
+/// Computes exact fixed + exponent bit cost for the chosen strategies and channel bandwidths.
+priv fn ac3_enc_calc_overhead_bits(
+    acmod: u8,
+    nfch: u64,
+    lfeon: bool,
+    ch_end: [u64; 5],
+    chexpstr: [u8; 30],
+    lfeexpstr: [bool; 6],
+    rematstr: [bool; 6],
+) -> u64 {
+    let bits: u64 = 65
+    if (acmod & 1u8) != 0 && acmod != 1 { bits += 2 }
+    if (acmod & 4u8) != 0 { bits += 2 }
+    if acmod == 2 { bits += 2 }
+
+    for blk in 0..6u64 {
+        bits += nfch * 2 + 2
+        if blk == 0 { bits += 1 }
+        if acmod == 2 {
+            bits += 1
+            if rematstr[blk] { bits += 4 }
+        }
+        bits += nfch * 2 + (if lfeon { 1u64 } else { 0u64 })
+        for c in 0..nfch {
+            let st = chexpstr[c * 6 + blk]
+            if st != EXP_REUSE {
+                bits += 12 + ac3_enc_exp_ngrps(ch_end[c], st) * 7
+            }
+        }
+        if lfeon && lfeexpstr[blk] {
+            bits += 18
+        }
+        bits += 4
+        if blk == 0 {
+            bits += 17 + (nfch + (if lfeon { 1u64 } else { 0u64 })) * 7
+        }
+    }
+    bits
+}
+
+/// Replaces NaN with silence and clamps extreme samples so every coefficient stays finite.
+priv fn ac3_enc_sanitize_pcm(mut pcm: [f32]) {
+    if ac3_enc_peak_simd(pcm) <= AC3_ENC_PCM_CEILING {
+        return
+    }
+    for v in mut pcm {
+        v = if v > AC3_ENC_PCM_CEILING {
+            AC3_ENC_PCM_CEILING
+        } else if v >= -AC3_ENC_PCM_CEILING {
+            v
+        } else if v < 0.0 {
+            -AC3_ENC_PCM_CEILING
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Transforms six blocks of each channel into `spec[(ch * 6 + blk) * 256 ..]` and keeps the last 256 samples
+/// of every channel as overlap history.
+priv fn ac3_enc_transform_frame(mut pcm: [f32], table: [f32], total_ch: u64, mut spec: [f32]) {
+    for ch in 0..total_ch {
+        let base = ch * AC3_ENC_CH_STRIDE
+        ac3_enc_sanitize_pcm(mut pcm[base..base + AC3_ENC_CH_STRIDE])
+        for blk in 0..6u64 {
+            let at = (ch * 6 + blk) * 256
+            let from = base + blk * 256
+            ac3_enc_mdct512_simd(pcm[from..from + 512], table, mut spec[at..at + 256])
+        }
+        for i in 0..AC3_ENC_HISTORY { pcm[base + i] = pcm[base + AC3_FRAME_SAMPLES + i] }
+    }
+}
+
+/// Chooses per-band stereo rematrixing for block `blk` and applies it to `spec` in place.
+priv fn ac3_enc_rematrix_block(mut spec: [f32], blk: u64, endmant: u64) -> [bool; 4] {
+    let flags: [bool; 4] = [false; 4]
+    let bounds: [u64; 5] = [13, 25, 37, 61, 253]
+    let l = blk * 256
+    let r = (6 + blk) * 256
+    for rb in 0..4u64 {
+        let a = bounds[rb]
+        let b = if bounds[rb + 1] < endmant { bounds[rb + 1] } else { endmant }
+        if a < b {
+            let (el, er, em, es) = ac3_enc_rematrix_band_energy_simd(spec, l, r, a, b)
+            let min_lr = if el < er { el } else { er }
+            let min_ms = if em < es { em } else { es }
+            if min_ms * AC3_ENC_REMATRIX_GAIN < min_lr {
+                flags[rb] = true
+                ac3_enc_rematrix_apply_simd(mut spec, l, r, a, b)
+            }
+        }
+    }
+    flags
+}
+
+/// Returns the smallest coded bandwidth `37 + 3 * n >= AC3_ENC_TRIM_FLOOR` that keeps every non-empty bin of six
+/// consecutive exponent blocks, or `endmant` when that is lower.
+priv fn ac3_enc_used_bandwidth(raw_exps: [u8], endmant: u64) -> u64 {
+    if raw_exps.len() < 6 * 256 || endmant > 253 {
+        return endmant
+    }
+    let end = endmant
+    while end >= AC3_ENC_TRIM_FLOOR + 3 {
+        let empty = for blk in 0..6u64 {
+            let top = blk * 256 + end
+            if raw_exps[top - 1] < AC3_ENC_EMPTY_EXP || raw_exps[top - 2] < AC3_ENC_EMPTY_EXP || raw_exps[top - 3] < AC3_ENC_EMPTY_EXP {
+                break false
+            }
+        } else {
+            true
+        }
+        if !empty { break }
+        end -= 3
+    }
+    end
+}
+
+/// Fills the per-bin quantizer parameters of one exponent set from its final `bap` and coded exponents.
+// Proof: all slices hold 256 entries (checked), `bap & 15` and the clamped exponent index stay in table range.
+@overflow(wrap)
+priv fn ac3_enc_set_quantizers(
+    baps_in: [u8],
+    exps_in: [u8],
+    n: u64,
+    mut gain: [f32],
+    mut center: [f32],
+    mut top: [f32],
+    mut flip: [u32],
+) {
+    if n > 256 || baps_in.len() < 256 || exps_in.len() < 256 || gain.len() < 256 || center.len() < 256
+        || top.len() < 256 || flip.len() < 256
+    {
+        return
+    }
+    let baps = baps_in[0..256]
+    let exps = exps_in[0..256]
+    for k in 0..n {
+        let bp = (baps[k] & 15).to_u64()
+        gain[k] = AC3_ENC_QUANT_GAIN[bp] * (1u32 << (exps[k] & 31).to_u32()).to_f32()
+        center[k] = AC3_ENC_QUANT_CENTER[bp]
+        top[k] = AC3_ENC_QUANT_TOP[bp]
+        flip[k] = AC3_ENC_QUANT_FLIP[bp]
+    }
+}
+
+/// Encodes the PCM planes in `e.pcm` (6 blocks × `total_ch` channels in AC-3 order) into one ATSC A/52 syncframe.
+// Proof: reusable buffers on `Ac3Encoder` cover six channels × six blocks × 256 bins and 36 exponent sets;
+// `total_ch <= 6`, `blk < 6`, and `endmant <= 253` bound every index.
+@overflow(wrap)
+priv fn ac3_encode_scratch_frame(mut e: Ac3Encoder) -> Vec<u8> fails { media.core.Error } {
+    let nfch = e.nfch.to_u64()
+    let total_ch = e.total_ch.to_u64()
+    let lfeon = e.lfeon
+
+    // Step 1: 44.1 kHz Bresenham frame size padding.
+    let pad: u8 = 0
+    if e.fscod == 1 {
+        e.pad44_acc += e.pad44_rem
+        if e.pad44_acc >= 147u32 {
+            e.pad44_acc -= 147u32
+            pad = 1u8
+        }
+    }
+    let frmsizecod = (e.bit_rate_code << 1) | pad
+    let fbytes = media.bitstream.ac3_frame_size_bytes(e.fscod, frmsizecod)
+    let crc1_inv = if pad == 0 { e.crc1_inv_even } else { e.crc1_inv_odd }
+    let frame_bits = fbytes * 8
+
+    // Step 2: KBD windowing + forward MDCT-512.
+    let pcm = e.pcm.view_of_mut()
+    let spec = e.spec.view_of_mut()
+    ac3_enc_transform_frame(mut pcm, e.mdct_table.view_of(), total_ch, mut spec)
+
+    let chbwcod = e.default_chbwcod
+    let endmant = (chbwcod.to_u64() + 12) * 3 + 37
+
+    // Step 3: Optional adaptive 4-band stereo rematrixing (`acmod == 2`).
+    let rematstr: [bool; 6] = [false; 6]
+    let rematflg: [bool; 24] = [false; 24]
+    if e.acmod == 2 {
+        for blk in 0..6u64 {
+            let changed = blk == 0
+            if e.use_rematrixing {
+                let flags = ac3_enc_rematrix_block(mut spec, blk, endmant)
+                for rb in 0..4u64 {
+                    rematflg[blk * 4 + rb] = flags[rb]
+                    if blk > 0 && flags[rb] != rematflg[(blk - 1) * 4 + rb] {
+                        changed = true
+                    }
+                }
+            }
+            rematstr[blk] = changed
+        }
+    }
+
+    // Step 4: Extract raw exponents; LFE is the last channel with seven bins.
+    let raw_exps = e.raw_exps.view_of_mut()
+    for c in 0..total_ch {
+        let bins = if c < nfch { endmant } else { 7u64 }
+        for blk in 0..6u64 {
+            let at = (c * 6 + blk) * 256
+            ac3_enc_extract_exps_simd(spec[at..at + 256], bins, mut raw_exps[at..at + 256])
+        }
+    }
+
+    // Step 4b: Drop empty top bins, whose exponents would only cost mantissa bits. A stereo pair shares one
+    // bandwidth because rematrixing mixes its channels.
+    let ch_end: [u64; 5] = [endmant; 5]
+    for c in 0..nfch { ch_end[c] = ac3_enc_used_bandwidth(raw_exps[c * 6 * 256..(c * 6 + 6) * 256], endmant) }
+    if e.acmod == 2 {
+        let widest = if ch_end[0] > ch_end[1] { ch_end[0] } else { ch_end[1] }
+        ch_end[0] = widest
+        ch_end[1] = widest
+    }
+
+    // Step 5: Adaptive exponent strategy selection per channel across the 6 blocks.
+    let chexpstr: [u8; 30] = [EXP_REUSE; 30]
+    // Measured over the full bandwidth, so that trimming empty bins does not make a channel resend more often.
+    let diff_thresh = endmant.to_u32() * AC3_ENC_EXP_DRIFT
+    for c in 0..nfch {
+        let anchor = c * 6 * 256
+        let is_new: [bool; 6] = [true, false, false, false, false, false]
+        for blk in 1..6u64 {
+            let at = (c * 6 + blk) * 256
+            let (diff_sum, onsets) = ac3_enc_exp_distance_simd(
+                raw_exps[anchor..anchor + 256], raw_exps[at..at + 256],
+            )
+            if diff_sum > diff_thresh || onsets >= AC3_ENC_ONSET_BINS {
+                is_new[blk] = true
+                anchor = at
+            }
+        }
+        let b: u64 = 0
+        while b < 6 {
+            let run: u64 = 1
+            while b + run < 6 && !is_new[b + run] {
+                run += 1
+            }
+            chexpstr[c * 6 + b] = if run >= 4 {
+                EXP_D15
+            } else if run >= 2 {
+                EXP_D25
+            } else {
+                EXP_D45
+            }
+            b += run
+        }
+    }
+
+    // Adaptive LFE exponent reuse (costs only 18 bits per recoded block for high LFE fidelity).
+    let lfeexpstr: [bool; 6] = [true, false, false, false, false, false]
+    if lfeon {
+        let anchor = nfch * 6 * 256
+        for blk in 1..6u64 {
+            let at = (nfch * 6 + blk) * 256
+            let changed = for k in 0..7u64 {
+                let d = raw_exps[anchor + k].to_i32() - raw_exps[at + k].to_i32()
+                if d >= 2 || d <= -2 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if changed {
+                lfeexpstr[blk] = true
+                anchor = at
+            }
+        }
+    }
+
+    // Step 5b: Guarantee overhead leaves comfortable mantissa budget even at low bitrates.
+    let max_overhead = if frame_bits > 400 { frame_bits - 400 } else { frame_bits - 18 }
+    let overhead = ac3_enc_calc_overhead_bits(e.acmod, nfch, lfeon, ch_end, chexpstr, lfeexpstr, rematstr)
+    if overhead > max_overhead {
+        for c in 0..nfch {
+            chexpstr[c * 6] = EXP_D25
+            for blk in 1..6u64 { chexpstr[c * 6 + blk] = EXP_REUSE }
+        }
+        for blk in 1..6u64 { lfeexpstr[blk] = false }
+        overhead = ac3_enc_calc_overhead_bits(e.acmod, nfch, lfeon, ch_end, chexpstr, lfeexpstr, rematstr)
+    }
+    if overhead > max_overhead {
+        for c in 0..nfch {
+            chexpstr[c * 6] = EXP_D45
+        }
+        overhead = ac3_enc_calc_overhead_bits(e.acmod, nfch, lfeon, ch_end, chexpstr, lfeexpstr, rematstr)
+    }
+    while overhead + 18 > frame_bits && chbwcod > 0 {
+        chbwcod = if chbwcod >= 6 { chbwcod - 6 } else { 0u8 }
+        endmant = (chbwcod.to_u64() + 12) * 3 + 37
+        for c in 0..nfch {
+            if ch_end[c] > endmant { ch_end[c] = endmant }
+        }
+        overhead = ac3_enc_calc_overhead_bits(e.acmod, nfch, lfeon, ch_end, chexpstr, lfeexpstr, rematstr)
+    }
+
+    // Step 6: Code each exponent set once and precompute its PSD levels and masks.
+    let exp_groups = e.exp_groups.view_of_mut()
+    let set_exps = e.set_exps.view_of_mut()
+    let levels = e.set_levels.view_of_mut()
+    let masks = e.set_masks.view_of_mut()
+    let sets = Ac3FrameSets { count: 0, of_block: [0u64; 36], end: [0u64; 36], channel: [0u64; 36] }
+    for c in 0..total_ch {
+        let is_lfe = c >= nfch
+        let bins = if is_lfe { 7u64 } else { ch_end[c] }
+        let b: u64 = 0
+        while b < 6 {
+            let slot = c * 6 + b
+            let run: u64 = 1
+            while b + run < 6 && (if is_lfe { !lfeexpstr[b + run] } else { chexpstr[slot + run] == EXP_REUSE }) {
+                run += 1
+            }
+            let mins: [u8; 256] = [24u8; 256]
+            for r in 0..run {
+                ac3_enc_min_exps_simd(raw_exps[(slot + r) * 256..(slot + r) * 256 + 256], mut mins)
+            }
+            let sid = sets.count
+            let at = sid * 256
+            ac3_enc_code_exps(
+                mins, bins, if is_lfe { EXP_D15 } else { chexpstr[slot] },
+                mut set_exps[at..at + 256], mut exp_groups[slot * 84..slot * 84 + 84],
+            )
+            ac3_enc_compute_levels_mask(
+                e.fscod, set_exps[at..at + 256], bins, is_lfe,
+                mut levels[at..at + 256], mut masks[sid * 64..sid * 64 + 64],
+            )
+            for r in 0..run { sets.of_block[slot + r] = sid }
+            sets.end[sid] = bins
+            sets.channel[sid] = c
+            sets.count = sid + 1
+            b += run
+        }
+    }
+
+    // Step 7: Largest SNR offset whose mantissas fit, then the final bit allocation and quantizers.
+    let mant_budget = if frame_bits > overhead + 18 { frame_bits - overhead - 18 } else { 0u64 }
+    let best_snr = ac3_enc_search_snr(levels, masks, sets, total_ch, mant_budget, e.last_snr_idx)
+    e.last_snr_idx = best_snr
+    let channel_snr = ac3_enc_refine_snr(levels, masks, sets, total_ch, mant_budget, best_snr)
+    let csnroffst = (best_snr >> 4).to_u8()
+
+    let set_baps = e.set_baps.view_of_mut()
+    let gain = e.set_gain.view_of_mut()
+    let center = e.set_center.view_of_mut()
+    let top = e.set_top.view_of_mut()
+    let flip = e.set_flip.view_of_mut()
+    for s in 0..sets.count {
+        let at = s * 256
+        let snr = channel_snr[sets.channel[s]]
+        ac3_enc_fill_bap_simd(levels[at..at + 256], masks[s * 64..s * 64 + 64], snr, mut set_baps[at..at + 256])
+        let n = (sets.end[s] + 7) & ~7u64
+        ac3_enc_set_quantizers(
+            set_baps[at..at + 256], set_exps[at..at + 256], n,
+            mut gain[at..at + 256], mut center[at..at + 256], mut top[at..at + 256], mut flip[at..at + 256],
+        )
+    }
+
+    // Step 8: Pack syncinfo, BSI, and 6 audio blocks. The writer stores whole words, hence eight spare bytes.
+    let frame = Vec.zeroed_u8(fbytes + 8)
+    let out = frame.view_of_mut()
+    let bw = ac3_bw_new()
+
+    ac3_bw_write(mut out, mut bw, AC3_SYNC_WORD.to_u64(), 16)
+    ac3_bw_write(mut out, mut bw, 0u64, 16)
+    ac3_bw_write(mut out, mut bw, e.fscod.to_u64(), 2)
+    ac3_bw_write(mut out, mut bw, frmsizecod.to_u64(), 6)
+
+    ac3_bw_write(mut out, mut bw, 8u64, 5)
+    ac3_bw_write(mut out, mut bw, e.bsmod.to_u64(), 3)
+    ac3_bw_write(mut out, mut bw, e.acmod.to_u64(), 3)
+    if (e.acmod & 1u8) != 0 && e.acmod != 1 {
+        ac3_bw_write(mut out, mut bw, e.cmixlev.to_u64(), 2)
+    }
+    if (e.acmod & 4u8) != 0 {
+        ac3_bw_write(mut out, mut bw, e.surmixlev.to_u64(), 2)
+    }
+    if e.acmod == 2 {
+        ac3_bw_write(mut out, mut bw, e.dsurmod.to_u64(), 2)
+    }
+    ac3_bw_write_bit(mut out, mut bw, lfeon)
+    ac3_bw_write(mut out, mut bw, e.dialnorm.to_u64(), 5)
+    ac3_bw_write(mut out, mut bw, 0u64, 3)
+    ac3_bw_write_bit(mut out, mut bw, e.copyright)
+    ac3_bw_write_bit(mut out, mut bw, e.original)
+    ac3_bw_write(mut out, mut bw, 0u64, 3)
+
+    let codes: [u32; 2048] = [0u32; 2048]
+    for blk in 0..6u64 {
+        for _ in 0..nfch { ac3_bw_write_bit(mut out, mut bw, false) }
+        for _ in 0..nfch { ac3_bw_write_bit(mut out, mut bw, e.use_dither) }
+        ac3_bw_write_bit(mut out, mut bw, false)
+
+        if blk == 0 {
+            ac3_bw_write(mut out, mut bw, 2u64, 2)
+        } else {
+            ac3_bw_write_bit(mut out, mut bw, false)
+        }
+
+        if e.acmod == 2 {
+            ac3_bw_write_bit(mut out, mut bw, rematstr[blk])
+            if rematstr[blk] {
+                for rb in 0..4u64 {
+                    ac3_bw_write_bit(mut out, mut bw, rematflg[blk * 4 + rb])
+                }
+            }
+        }
+
+        for c in 0..nfch {
+            ac3_bw_write(mut out, mut bw, chexpstr[c * 6 + blk].to_u64(), 2)
+        }
+        if lfeon {
+            ac3_bw_write_bit(mut out, mut bw, lfeexpstr[blk])
+        }
+
+        for c in 0..nfch {
+            if chexpstr[c * 6 + blk] != EXP_REUSE {
+                ac3_bw_write(mut out, mut bw, (ch_end[c] - 37) / 3 - 12, 6)
+            }
+        }
+
+        for c in 0..total_ch {
+            let slot = c * 6 + blk
+            let st = if c < nfch { chexpstr[slot] } else if lfeexpstr[blk] { EXP_D15 } else { EXP_REUSE }
+            if st != EXP_REUSE {
+                let sid = sets.of_block[slot]
+                ac3_bw_write(mut out, mut bw, set_exps[sid * 256].to_u64(), 4)
+                for gi in 0..ac3_enc_exp_ngrps(sets.end[sid], st) {
+                    ac3_bw_write(mut out, mut bw, exp_groups[slot * 84 + gi].to_u64(), 7)
+                }
+                if c < nfch {
+                    ac3_bw_write(mut out, mut bw, 0u64, 2)
+                }
+            }
+        }
+
+        if blk == 0 {
+            ac3_bw_write_bit(mut out, mut bw, true)
+            ac3_bw_write(mut out, mut bw, AC3_ENC_SDCYCOD.to_u64(), 2)
+            ac3_bw_write(mut out, mut bw, AC3_ENC_FDCYCOD.to_u64(), 2)
+            ac3_bw_write(mut out, mut bw, AC3_ENC_SGAINCOD.to_u64(), 2)
+            ac3_bw_write(mut out, mut bw, AC3_ENC_DBPBCOD.to_u64(), 2)
+            ac3_bw_write(mut out, mut bw, AC3_ENC_FLOORCOD.to_u64(), 3)
+
+            ac3_bw_write_bit(mut out, mut bw, true)
+            ac3_bw_write(mut out, mut bw, csnroffst.to_u64(), 6)
+            for c in 0..total_ch {
+                ac3_bw_write(mut out, mut bw, (channel_snr[c] & 15).to_u64(), 4)
+                ac3_bw_write(mut out, mut bw, AC3_ENC_FGAINCOD.to_u64(), 3)
+            }
+        } else {
+            ac3_bw_write(mut out, mut bw, 0u64, 2)
+        }
+        ac3_bw_write(mut out, mut bw, 0u64, 2)
+
+        // Mantissas: quantize every channel, fold shared codes, then write in stream order.
+        // Blocks that reuse all exponent sets of the previous block also reuse its layout.
+        let same_layout = blk > 0
+        for c in 0..total_ch {
+            let sid = sets.of_block[c * 6 + blk]
+            if blk > 0 && sid != sets.of_block[c * 6 + blk - 1] {
+                same_layout = false
+            }
+            let at = sid * 256
+            let src = (c * 6 + blk) * 256
+            ac3_enc_quantize_simd(
+                spec[src..src + 256], gain[at..at + 256], center[at..at + 256], top[at..at + 256],
+                flip[at..at + 256], sets.end[sid], mut codes[c * 256..c * 256 + 256],
+            )
+        }
+        if !same_layout {
+            ac3_enc_build_layout(mut e.block_layout, set_baps, sets, total_ch, blk)
+        }
+        ac3_enc_merge_groups(e.block_layout, mut codes)
+        for c in 0..total_ch {
+            ac3_bw_write_codes(
+                mut out, mut bw, codes[c * 256..c * 256 + 256],
+                e.block_layout.widths.view_of()[c * 256..c * 256 + 256], sets.end[sets.of_block[c * 6 + blk]],
+            )
+        }
+    }
+
+    if ac3_bw_bit_pos(bw) > frame_bits - 18 {
+        fail .Malformed
+    }
+    frame.truncate(fbytes)
+    let sealed = frame.view_of_mut()
+    ac3_write_crc1_crc2(mut sealed, crc1_inv)
+    frame
+}
