@@ -1,0 +1,289 @@
+// Kernel: H.264 encoder 16x16 SATD, half-pel search grid (6-tap b/h/j planes), and 16x16 SSE using u16x16/i32x8 SIMD.
+// Reference: pkg/media/video/h264/predict.blood#mc_luma_block
+// Test: pkg/media/video/h264/encode/kernels_tests.blood#encoder search kernels match scalar reference
+namespace media.video.h264
+
+/// Row stride of every plane in the sub-pel search grid.
+priv const ENC_GRID_STRIDE: u64 = 32
+/// Samples per grid plane: 18 rows (`-1..=16`) of `ENC_GRID_STRIDE`.
+priv const ENC_GRID_PLANE: u64 = 576
+/// Bias keeping raw 6-tap sums (`-10 * 1023 ..= 42 * 1023`) non-negative in `u16`.
+priv const ENC_TAP_BIAS: u16 = 10_240
+
+/// Reusable motion-search scratch, allocated once per slice.
+priv struct EncMeScratch {
+    /// Integer, `b` (horizontal), `h` (vertical), and `j` (center) planes covering `-1..=16` on both axes.
+    pub grid: Vec<u16>
+    /// Raw horizontal 6-tap sums plus `ENC_TAP_BIAS` for rows `-3..=19` (24 columns per row).
+    pub raw: Vec<i32>
+    /// Edge-replicated `23x23` source patch for blocks near a picture border.
+    pub patch: Vec<u16>
+    /// Prediction of the best motion vector found by the last list search.
+    pub pred: Vec<u16>
+}
+
+priv fn enc_me_scratch_new() -> EncMeScratch {
+    EncMeScratch {
+        grid: Vec.filled(ENC_GRID_PLANE * 4, 0u16)
+        raw: Vec.filled(23 * 24, 0i32)
+        patch: Vec.filled(23 * 32, 0u16)
+        pred: Vec.filled(256, 0u16)
+    }
+}
+
+@inline(always)
+priv fn enc_min_u16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> {
+    std.simd.u16x16.select(a < b, a, b)
+}
+
+@inline(always)
+priv fn enc_max_u16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> {
+    std.simd.u16x16.select(a > b, a, b)
+}
+
+@inline(always)
+priv fn enc_swap_adjacent(v: simd<u16, 16>) -> simd<u16, 16> {
+    let a = std.simd.u16x16.to_array(v)
+    std.simd.u16x16.from_array([a[1], a[0], a[3], a[2], a[5], a[4], a[7], a[6], a[9], a[8], a[11], a[10], a[13], a[12], a[15], a[14]])
+}
+
+@inline(always)
+priv fn enc_swap_pairs(v: simd<u16, 16>) -> simd<u16, 16> {
+    let a = std.simd.u16x16.to_array(v)
+    std.simd.u16x16.from_array([a[2], a[3], a[0], a[1], a[6], a[7], a[4], a[5], a[10], a[11], a[8], a[9], a[14], a[15], a[12], a[13]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_abs_diff_wrap(v: simd<u16, 16>) -> simd<u16, 16> {
+    enc_min_u16(v, std.simd.u16x16.splat(0u16) - v)
+}
+
+/// Finishes the horizontal Hadamard of one vertically transformed row of four 4x4 blocks and returns
+/// `2 * max(|a|, |b|) = |a + b| + |a - b|` split over both lanes of each final butterfly.
+@inline(always)
+@overflow(wrap)
+priv fn enc_satd_row(v: simd<u16, 16>, neg: simd<u16, 16>) -> simd<u16, 16> {
+    let h = enc_abs_diff_wrap(enc_swap_adjacent(v) + ((v ^ neg) - neg))
+    enc_max_u16(h, enc_swap_pairs(h))
+}
+
+/// Sum of the sixteen 4x4 SATDs of `src` against `(pred[ao] + pred[bo] + 1) >> 1` (equal offsets give a plain compare).
+// Proof: samples are at most 10-bit, so `|h| <= 8 * 1023 = 8184` and four rows sum to `<= 32736`; each byte
+// half then adds `<= 4 * 255` per lane, `<= 16320` over 16 lanes. A 4x4 Hadamard's absolute sum is even
+// (coefficients sum to `16 * d00`), so halving the total equals the per-block `(sum + 1) >> 1`.
+@overflow(wrap)
+priv fn enc_satd_16x16_avg(src: [u16], ss: u64, so: u64, pred: [u16], ps: u64, ao: u64, bo: u64) -> u64 {
+    if !rect_fits(src.len(), so, ss, 16, 16) || !rect_fits(pred.len(), ao, ps, 16, 16) || !rect_fits(pred.len(), bo, ps, 16, 16) {
+        return 0
+    }
+    let neg = std.simd.u16x16.from_array([0u16, 0xFFFFu16, 0u16, 0xFFFFu16, 0u16, 0xFFFFu16, 0u16, 0xFFFFu16, 0u16, 0xFFFFu16, 0u16, 0xFFFFu16, 0u16, 0xFFFFu16, 0u16, 0xFFFFu16])
+    let one = std.simd.u16x16.splat(1u16)
+    let low = std.simd.u16x16.splat(0x00FFu16)
+    let eight = std.simd.u16x16.splat(8u16)
+    let acc_lo = std.simd.u16x16.splat(0u16)
+    let acc_hi = std.simd.u16x16.splat(0u16)
+    let s = so
+    let a = ao
+    let b = bo
+    for _ in 0u64..4u64 {
+        let d0 = std.simd.u16x16.load_slice(src, s + ss * 0) - ((std.simd.u16x16.load_slice(pred, a + ps * 0) + std.simd.u16x16.load_slice(pred, b + ps * 0) + one) >> one)
+        let d1 = std.simd.u16x16.load_slice(src, s + ss * 1) - ((std.simd.u16x16.load_slice(pred, a + ps * 1) + std.simd.u16x16.load_slice(pred, b + ps * 1) + one) >> one)
+        let d2 = std.simd.u16x16.load_slice(src, s + ss * 2) - ((std.simd.u16x16.load_slice(pred, a + ps * 2) + std.simd.u16x16.load_slice(pred, b + ps * 2) + one) >> one)
+        let d3 = std.simd.u16x16.load_slice(src, s + ss * 3) - ((std.simd.u16x16.load_slice(pred, a + ps * 3) + std.simd.u16x16.load_slice(pred, b + ps * 3) + one) >> one)
+        let e0 = d0 + d1
+        let e1 = d0 - d1
+        let e2 = d2 + d3
+        let e3 = d2 - d3
+        let t = enc_satd_row(e0 + e2, neg) + enc_satd_row(e0 - e2, neg) + enc_satd_row(e1 + e3, neg) + enc_satd_row(e1 - e3, neg)
+        acc_lo = acc_lo + (t & low)
+        acc_hi = acc_hi + (t >> eight)
+        s += ss * 4
+        a += ps * 4
+        b += ps * 4
+    }
+    (std.simd.u16x16.reduce_add(acc_lo).to_u64() + (std.simd.u16x16.reduce_add(acc_hi).to_u64() << 8)) >> 1
+}
+
+/// Biased 6-tap sum `s0 - 5 * s1 + 20 * s2 + 20 * s3 - 5 * s4 + s5 + ENC_TAP_BIAS + 16`.
+// Proof: with 10-bit samples the biased value lies in `26..=53222`, so wrapping `u16` steps end exact.
+@inline(always)
+@overflow(wrap)
+priv fn enc_tap6(p: [u16], o: u64, st: u64) -> simd<u16, 16> {
+    let two = std.simd.u16x16.splat(2u16)
+    let outer = std.simd.u16x16.load_slice(p, o) + std.simd.u16x16.load_slice(p, o + st * 5)
+    let near = std.simd.u16x16.load_slice(p, o + st) + std.simd.u16x16.load_slice(p, o + st * 4)
+    let mid = std.simd.u16x16.load_slice(p, o + st * 2) + std.simd.u16x16.load_slice(p, o + st * 3)
+    let t = (mid << two) - near
+    outer + t + (t << two) + std.simd.u16x16.splat(ENC_TAP_BIAS + 16u16)
+}
+
+@inline(always)
+priv fn enc_tap6_clip(raw: simd<u16, 16>, maxv: simd<u16, 16>) -> simd<u16, 16> {
+    enc_min_u16(std.simd.u16x16.sat_sub(raw, std.simd.u16x16.splat(ENC_TAP_BIAS)) >> std.simd.u16x16.splat(5u16), maxv)
+}
+
+@inline(always)
+priv fn enc_widen_lo(v: simd<u16, 16>) -> simd<i32, 8> {
+    let a = std.simd.u16x16.to_array(v)
+    std.simd.i32x8.from_array([a[0].to_i32(), a[1].to_i32(), a[2].to_i32(), a[3].to_i32(), a[4].to_i32(), a[5].to_i32(), a[6].to_i32(), a[7].to_i32()])
+}
+
+@inline(always)
+priv fn enc_widen_hi(v: simd<u16, 16>) -> simd<i32, 8> {
+    let a = std.simd.u16x16.to_array(v)
+    std.simd.i32x8.from_array([a[8].to_i32(), a[9].to_i32(), a[10].to_i32(), a[11].to_i32(), a[12].to_i32(), a[13].to_i32(), a[14].to_i32(), a[15].to_i32()])
+}
+
+@inline(always)
+priv fn enc_narrow(lo: simd<i32, 8>, hi: simd<i32, 8>) -> simd<u16, 16> {
+    let a = std.simd.i32x8.to_array(lo)
+    let b = std.simd.i32x8.to_array(hi)
+    std.simd.u16x16.from_array([a[0].to_u16(), a[1].to_u16(), a[2].to_u16(), a[3].to_u16(), a[4].to_u16(), a[5].to_u16(), a[6].to_u16(), a[7].to_u16(), b[0].to_u16(), b[1].to_u16(), b[2].to_u16(), b[3].to_u16(), b[4].to_u16(), b[5].to_u16(), b[6].to_u16(), b[7].to_u16()])
+}
+
+/// Center half-pel (`j`) from six rows of biased horizontal sums.
+// Proof: the taps sum to 32, so the bias contributes `32 * (ENC_TAP_BIAS + 16)`; `|sum| <= 52 * 53222 << 2^31`.
+@inline(always)
+@overflow(wrap)
+priv fn enc_tap6_center(raw: [i32], o: u64, max_val: i32) -> simd<i32, 8> {
+    let two = std.simd.i32x8.splat(2)
+    let outer = std.simd.i32x8.load_slice(raw, o) + std.simd.i32x8.load_slice(raw, o + 120)
+    let near = std.simd.i32x8.load_slice(raw, o + 24) + std.simd.i32x8.load_slice(raw, o + 96)
+    let mid = std.simd.i32x8.load_slice(raw, o + 48) + std.simd.i32x8.load_slice(raw, o + 72)
+    let t = (mid << two) - near
+    let s = outer + t + (t << two) + std.simd.i32x8.splat(512 - 32 * 10_256)
+    std.simd.i32x8.clamp(s >> std.simd.i32x8.splat(10), 0, max_val)
+}
+
+/// Fills the requested grid planes around the 16x16 block whose integer origin is `(x, y)`, clamping
+/// reference coordinates to the picture (ITU-T H.264 §8.4.2.2.1).
+@overflow(wrap)
+priv fn enc_grid_build(
+    ref_y: [u16],
+    rw: i32,
+    rh: i32,
+    x: i32,
+    y: i32,
+    max_val: i32,
+    need_b: bool,
+    need_h: bool,
+    need_j: bool,
+    mut sc: EncMeScratch,
+) {
+    if rw < 1 || rh < 1 || !rect_fits(ref_y.len(), 0, rw.to_u64(), rw.to_u64(), rh.to_u64()) {
+        return
+    }
+    let patch = std.mem.take(mut sc.patch)
+    if x >= 3 && y >= 3 && x + 20 <= rw && y + 20 <= rh {
+        let st = rw.to_u64()
+        enc_grid_fill(ref_y, st, (y - 3).to_u64() * st + (x - 3).to_u64(), max_val, need_b, need_h, need_j, mut sc)
+    } else {
+        for r in 0i32..23i32 {
+            let row = clip3(0, rh - 1, y - 3 + r).to_u64() * rw.to_u64()
+            let dst = r.to_u64() * 32
+            for c in 0i32..23i32 {
+                patch[dst + c.to_u64()] = ref_y[row + clip3(0, rw - 1, x - 3 + c).to_u64()]
+            }
+        }
+        enc_grid_fill(patch.view_of(), 32, 0, max_val, need_b, need_h, need_j, mut sc)
+    }
+    sc.patch = move patch
+}
+
+/// Grid kernel over a `23x23` source whose top-left sample `(-3, -3)` is at `o`.
+// Proof: every load stays inside the checked `23x23` rectangle (`3 + 16 + 3 + 1` columns and rows); grid rows
+// `0..18` write columns `0..18` of a 32-sample stride, and raw rows `0..23` hold 24 `i32` columns.
+@overflow(wrap)
+priv fn enc_grid_fill(src: [u16], st: u64, o: u64, max_val: i32, need_b: bool, need_h: bool, need_j: bool, mut sc: EncMeScratch) {
+    if !rect_fits(src.len(), o, st, 23, 23) || sc.grid.len() < ENC_GRID_PLANE * 4 || sc.raw.len() < 23 * 24 {
+        return
+    }
+    let maxv = std.simd.u16x16.splat(max_val.to_u16())
+    let g = sc.grid.view_of_mut()
+    let raw = sc.raw.view_of_mut()
+    for r in 0u64..18u64 {
+        let s = o + (r + 2) * st + 2
+        let d = r * ENC_GRID_STRIDE
+        // Columns 2..18 first so the overlapping 0..16 store settles the rest.
+        std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(src, s + 2), mut g, d + 2)
+        std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(src, s), mut g, d)
+        if need_h {
+            let v = s - st * 2
+            std.simd.u16x16.store_slice(enc_tap6_clip(enc_tap6(src, v + 2, st), maxv), mut g, d + ENC_GRID_PLANE * 2 + 2)
+            std.simd.u16x16.store_slice(enc_tap6_clip(enc_tap6(src, v, st), maxv), mut g, d + ENC_GRID_PLANE * 2)
+        }
+        if need_b && !need_j {
+            std.simd.u16x16.store_slice(enc_tap6_clip(enc_tap6(src, s, 1), maxv), mut g, d + ENC_GRID_PLANE + 2)
+            std.simd.u16x16.store_slice(enc_tap6_clip(enc_tap6(src, s - 2, 1), maxv), mut g, d + ENC_GRID_PLANE)
+        }
+    }
+    if !need_j {
+        return
+    }
+    for r in 0u64..23u64 {
+        let s = o + r * st
+        let t0 = enc_tap6(src, s, 1)
+        let t1 = enc_tap6(src, s + 2, 1)
+        let d = r * 24
+        std.simd.i32x8.store_slice(enc_widen_lo(t0), mut raw, d)
+        std.simd.i32x8.store_slice(enc_widen_hi(t0), mut raw, d + 8)
+        std.simd.i32x8.store_slice(enc_widen_hi(t1), mut raw, d + 10)
+        if need_b && r >= 2 && r < 20 {
+            let e = (r - 2) * ENC_GRID_STRIDE + ENC_GRID_PLANE
+            std.simd.u16x16.store_slice(enc_tap6_clip(t1, maxv), mut g, e + 2)
+            std.simd.u16x16.store_slice(enc_tap6_clip(t0, maxv), mut g, e)
+        }
+    }
+    for r in 0u64..18u64 {
+        let i = r * 24
+        let d = r * ENC_GRID_STRIDE + ENC_GRID_PLANE * 3
+        let v0 = enc_tap6_center(raw, i, max_val)
+        let v1 = enc_tap6_center(raw, i + 8, max_val)
+        let v2 = std.simd.i32x8.to_array(enc_tap6_center(raw, i + 10, max_val))
+        std.simd.u16x16.store_slice(enc_narrow(v0, v1), mut g, d)
+        g[d + 16] = v2[6].to_u16()
+        g[d + 17] = v2[7].to_u16()
+    }
+}
+
+/// Grid offsets of the two samples averaged for quarter-pel displacement `(rx, ry)` in `-4..=3` from the
+/// grid origin (ITU-T H.264 Table 8-12). Equal offsets mean no averaging.
+@overflow(wrap)
+priv fn enc_grid_offsets(rx: i32, ry: i32) -> (u64, u64) {
+    let dx = rx & 3
+    let dy = ry & 3
+    let base = (((ry >> 2) + 1) * 32 + (rx >> 2) + 1).to_u64()
+    let right: u64 = if dx == 3 { 1 } else { 0 }
+    let down: u64 = if dy == 3 { ENC_GRID_STRIDE } else { 0 }
+    let g = base
+    let b = base + ENC_GRID_PLANE
+    let h = base + ENC_GRID_PLANE * 2
+    let j = base + ENC_GRID_PLANE * 3
+    if dx == 0 && dy == 0 {
+        (g, g)
+    } else if dy == 0 {
+        if dx == 2 { (b, b) } else { (g + right, b) }
+    } else if dx == 0 {
+        if dy == 2 { (h, h) } else { (g + down, h) }
+    } else if dx == 2 {
+        if dy == 2 { (j, j) } else { (b + down, j) }
+    } else if dy == 2 {
+        (h + right, j)
+    } else {
+        (b + down, h + right)
+    }
+}
+
+/// Writes the 16x16 prediction described by grid offsets `(ao, bo)` into `dst`.
+@overflow(wrap)
+priv fn enc_grid_copy(grid: [u16], ao: u64, bo: u64, mut dst: [u16], ds: u64, doff: u64) {
+    if !rect_fits(grid.len(), ao, ENC_GRID_STRIDE, 16, 16) || !rect_fits(grid.len(), bo, ENC_GRID_STRIDE, 16, 16) || !rect_fits(dst.len(), doff, ds, 16, 16) {
+        return
+    }
+    let one = std.simd.u16x16.splat(1u16)
+    for r in 0u64..16u64 {
+        let v = (std.simd.u16x16.load_slice(grid, ao + r * ENC_GRID_STRIDE) + std.simd.u16x16.load_slice(grid, bo + r * ENC_GRID_STRIDE) + one) >> one
+        std.simd.u16x16.store_slice(v, mut dst, doff + r * ds)
+    }
+}

@@ -1,0 +1,538 @@
+// Kernel: H.264 encoder paired 4x4 forward DCT, quantization, dequantization, inverse DCT, SSE, and 8-wide chroma MC using i32x8/u16x16 SIMD.
+// Reference: pkg/media/video/h264/encode/transform.blood#enc_quant_4x4
+// Test: pkg/media/video/h264/encode/kernels_tests.blood#encoder transform kernels match scalar reference
+namespace media.video.h264
+
+/// Four rows of two side-by-side 4x4 blocks (lanes `0..4` and `4..8`).
+///
+/// Coefficients and levels are held transposed: row `r`, lane `c` is raster `c * 4 + r`.
+priv struct EncRows {
+    pub r0: simd<i32, 8>
+    pub r1: simd<i32, 8>
+    pub r2: simd<i32, 8>
+    pub r3: simd<i32, 8>
+}
+
+/// Per-plane quantizer constants for AC and inter levels at one `QP'` (flat scaling lists).
+priv struct EncTq {
+    pub mf_even: simd<i32, 8>
+    pub mf_odd: simd<i32, 8>
+    pub ls_even: simd<i32, 8>
+    pub ls_odd: simd<i32, 8>
+    pub dz: simd<i32, 8>
+    pub qbits: simd<i32, 8>
+    pub keep_dc: simd<i32, 8>
+    pub max_val: i32
+}
+
+/// Transposed lane of each zig-zag position (`raster % 4 * 8 + raster / 4`).
+priv const ENC_ZIGZAG_LANE: [u8; 16] = [
+    0, 8, 1, 2, 9, 16, 24, 17, 10, 3, 11, 18, 25, 26, 19, 27,
+]
+
+/// Z-order index of the 4x4 block at raster `(ly * 4 + lx)`.
+priv const ENC_RASTER_TO_Z: [u8; 16] = [
+    0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15,
+]
+
+// Proof: `qp_prime in 0..=63`, so `qp_div <= 10`, `qbits <= 25`, and every table index is `< 18`.
+@overflow(wrap)
+priv fn enc_tq_new(qp_prime: i32, bit_depth: u8, is_intra: bool, skip_dc: bool) -> EncTq {
+    let qp = clip3(0, 63, qp_prime)
+    let div = qp / 6
+    let rem = qp % 6
+    let mb = rem.to_u64() * 3
+    let m0 = ENC_QUANT_MF_4X4[mb].to_i32()
+    let m1 = ENC_QUANT_MF_4X4[mb + 1].to_i32()
+    let m2 = ENC_QUANT_MF_4X4[mb + 2].to_i32()
+    let l0 = tx_level_scale_4x4(rem, 0, 1u8) << div
+    let l1 = tx_level_scale_4x4(rem, 5, 1u8) << div
+    let l2 = tx_level_scale_4x4(rem, 1, 1u8) << div
+    let dz = if is_intra { ENC_DZ_INTRA[div.to_u64()] } else { ENC_DZ_INTER[div.to_u64()] }
+    let dc: i32 = if skip_dc { 0 } else { -1 }
+    EncTq {
+        mf_even: std.simd.i32x8.from_array([m0, m2, m0, m2, m0, m2, m0, m2])
+        mf_odd: std.simd.i32x8.from_array([m2, m1, m2, m1, m2, m1, m2, m1])
+        ls_even: std.simd.i32x8.from_array([l0, l2, l0, l2, l0, l2, l0, l2])
+        ls_odd: std.simd.i32x8.from_array([l2, l1, l2, l1, l2, l1, l2, l1])
+        dz: std.simd.i32x8.splat(dz.to_i32())
+        qbits: std.simd.i32x8.splat(15 + div)
+        keep_dc: std.simd.i32x8.from_array([dc, -1, -1, -1, dc, -1, -1, -1])
+        max_val: (1i32 << bit_depth.to_i32()) - 1
+    }
+}
+
+/// Transposes both 4x4 halves in place.
+@inline(always)
+priv fn enc_rows_transpose(m: EncRows) -> EncRows {
+    let a = std.simd.i32x8.to_array(m.r0)
+    let b = std.simd.i32x8.to_array(m.r1)
+    let c = std.simd.i32x8.to_array(m.r2)
+    let d = std.simd.i32x8.to_array(m.r3)
+    EncRows {
+        r0: std.simd.i32x8.from_array([a[0], b[0], c[0], d[0], a[4], b[4], c[4], d[4]])
+        r1: std.simd.i32x8.from_array([a[1], b[1], c[1], d[1], a[5], b[5], c[5], d[5]])
+        r2: std.simd.i32x8.from_array([a[2], b[2], c[2], d[2], a[6], b[6], c[6], d[6]])
+        r3: std.simd.i32x8.from_array([a[3], b[3], c[3], d[3], a[7], b[7], c[7], d[7]])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_fdct_pass(d: EncRows) -> EncRows {
+    let one = std.simd.i32x8.splat(1)
+    let s0 = d.r0 + d.r3
+    let s3 = d.r0 - d.r3
+    let s1 = d.r1 + d.r2
+    let s2 = d.r1 - d.r2
+    EncRows { r0: s0 + s1, r1: s2 + (s3 << one), r2: s0 - s1, r3: s3 - (s2 << one) }
+}
+
+/// Forward 4x4 core transform of two residual blocks into transposed coefficients.
+// Proof: 10-bit residuals give `|coeff| <= 36 * 1023 = 36828`.
+@inline(always)
+priv fn enc_fdct_pair(diff: EncRows) -> EncRows {
+    enc_fdct_pass(enc_rows_transpose(enc_fdct_pass(diff)))
+}
+
+// Proof: `36828 * 13107 + 2^25 / 3 < 2^31`, and the largest level `36828 * 13107 >> 15 = 14731` never
+// reaches the 32767 clamp of the scalar quantizer.
+@inline(always)
+@overflow(wrap)
+priv fn enc_quant_row(w: simd<i32, 8>, mf: simd<i32, 8>, tq: EncTq) -> simd<i32, 8> {
+    let s = w >> std.simd.i32x8.splat(31)
+    let q = (((w ^ s) - s) * mf + tq.dz) >> tq.qbits
+    (q ^ s) - s
+}
+
+@inline(always)
+priv fn enc_quant_pair(w: EncRows, tq: EncTq) -> EncRows {
+    EncRows {
+        r0: enc_quant_row(w.r0, tq.mf_even, tq) & tq.keep_dc
+        r1: enc_quant_row(w.r1, tq.mf_odd, tq)
+        r2: enc_quant_row(w.r2, tq.mf_even, tq)
+        r3: enc_quant_row(w.r3, tq.mf_odd, tq)
+    }
+}
+
+/// One bit per nonzero lane, row `r` in bits `r * 8 .. r * 8 + 8`.
+@inline(always)
+priv fn enc_rows_nonzero(q: EncRows) -> u32 {
+    let z = std.simd.i32x8.splat(0)
+    std.simd.boolx8.bitmask(q.r0 != z)
+        | (std.simd.boolx8.bitmask(q.r1 != z) << 8u32)
+        | (std.simd.boolx8.bitmask(q.r2 != z) << 16u32)
+        | (std.simd.boolx8.bitmask(q.r3 != z) << 24u32)
+}
+
+@inline(always)
+priv fn enc_rows_to_array(q: EncRows) -> [i32; 32] {
+    let out: [i32; 32] = [0i32; 32]
+    std.simd.i32x8.store_slice(q.r0, mut out, 0)
+    std.simd.i32x8.store_slice(q.r1, mut out, 8)
+    std.simd.i32x8.store_slice(q.r2, mut out, 16)
+    std.simd.i32x8.store_slice(q.r3, mut out, 24)
+    out
+}
+
+/// Scales levels and replaces both DC lanes by the already scaled `dc_a` / `dc_b` when nonzero levels skip DC.
+// Proof: with a flat list the decoder's `(level * 16 * V + round) >> (4 - div)` is exactly `level * V << div`.
+@inline(always)
+@overflow(wrap)
+priv fn enc_dequant_pair(q: EncRows, dc_a: i32, dc_b: i32, tq: EncTq) -> EncRows {
+    EncRows {
+        r0: q.r0 * tq.ls_even + std.simd.i32x8.from_array([dc_a, 0, 0, 0, dc_b, 0, 0, 0])
+        r1: q.r1 * tq.ls_odd
+        r2: q.r2 * tq.ls_even
+        r3: q.r3 * tq.ls_odd
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_idct_pass(d: EncRows) -> EncRows {
+    let one = std.simd.i32x8.splat(1)
+    let e0 = d.r0 + d.r2
+    let e1 = d.r0 - d.r2
+    let e2 = (d.r1 >> one) - d.r3
+    let e3 = d.r1 + (d.r3 >> one)
+    EncRows { r0: e0 + e3, r1: e1 + e2, r2: e1 - e2, r3: e0 - e3 }
+}
+
+/// Inverse 4x4 core transform of two transposed blocks, rounded to residual samples in raster rows.
+@inline(always)
+@overflow(wrap)
+priv fn enc_idct_pair(d: EncRows) -> EncRows {
+    let t = enc_idct_pass(enc_rows_transpose(enc_idct_pass(d)))
+    let rnd = std.simd.i32x8.splat(32)
+    let six = std.simd.i32x8.splat(6)
+    EncRows { r0: (t.r0 + rnd) >> six, r1: (t.r1 + rnd) >> six, r2: (t.r2 + rnd) >> six, r3: (t.r3 + rnd) >> six }
+}
+
+@inline(always)
+priv fn enc_rows_zero() -> EncRows {
+    let z = std.simd.i32x8.splat(0)
+    EncRows { r0: z, r1: z, r2: z, r3: z }
+}
+
+/// Bits estimated by `enc_approx_block_bits` for the nonzero lanes selected by `mask`.
+// Proof: every set bit of `mask` is `< 32`, and at most 16 levels of `<= 16` magnitude bits are summed.
+@inline(always)
+@overflow(wrap)
+priv fn enc_masked_level_bits(q: [i32; 32], mask: u32) -> u64 {
+    let bits: u64 = 1
+    let m = mask
+    while m != 0u32 {
+        let k = (m.trailing_zeros()).to_u64() & 31u64
+        bits += 2 + (32 - abs_i32(q[k]).to_u32().leading_zeros()).to_u64() * 2
+        m &= m - 1u32
+    }
+    bits
+}
+
+/// Stores the zig-zag scan of one block (`lane0` = 0 or 4) at `out[blk * 16 ..]`, starting at scan position `first`.
+@inline(always)
+@overflow(wrap)
+priv fn enc_store_lane_scan(q: [i32; 32], lane0: u64, first: u64, mut out: [i32], blk: u64) {
+    let base = blk * 16
+    if blk > 15 || base + 16 > out.len() {
+        return
+    }
+    for k in first..16u64 {
+        out[base + k - first] = q[(ENC_ZIGZAG_LANE[k].to_u64() + lane0) & 31u64]
+    }
+}
+
+/// Zero-extends 8 samples at `o`, reading 16 whenever the slice allows it.
+@inline(always)
+priv fn enc_load8(p: [u16], o: u64) -> simd<i32, 8> {
+    if o < p.len() && p.len() - o >= 16 {
+        return enc_widen_lo(std.simd.u16x16.load_slice(p, o))
+    }
+    std.simd.i32x8.from_array([
+        p[o].to_i32(), p[o + 1].to_i32(), p[o + 2].to_i32(), p[o + 3].to_i32(),
+        p[o + 4].to_i32(), p[o + 5].to_i32(), p[o + 6].to_i32(), p[o + 7].to_i32(),
+    ])
+}
+
+/// Coded levels and side results of one plane kernel call.
+@derive(Copy)
+priv struct EncPlaneStats {
+    /// Bit `i` is set when 4x4 block `i` (Z-order) has a nonzero level.
+    pub nz: u32
+    pub bits: u64
+}
+
+/// Transforms, quantizes, and reconstructs a 16x16 inter plane whose prediction is in `rec` (stride 16).
+// Proof: `rect_fits` covers all 16 rows of `src`; `rec` holds 256 samples; block indices are `< 16`.
+@overflow(wrap)
+priv fn enc_tq_inter_16x16(src: [u16], ss: u64, so: u64, mut rec: [u16], tq: EncTq, mut out: [i32]) -> EncPlaneStats {
+    let st = EncPlaneStats { nz: 0, bits: 0 }
+    if !rect_fits(src.len(), so, ss, 16, 16) || rec.len() < 256 {
+        return st
+    }
+    let z = std.simd.i32x8.splat(0)
+    let maxv = std.simd.i32x8.splat(tq.max_val)
+    for by in 0u64..4u64 {
+        let s = so + by * 4 * ss
+        let p = by * 64
+        let s0 = std.simd.u16x16.load_slice(src, s)
+        let s1 = std.simd.u16x16.load_slice(src, s + ss)
+        let s2 = std.simd.u16x16.load_slice(src, s + ss * 2)
+        let s3 = std.simd.u16x16.load_slice(src, s + ss * 3)
+        let p0 = std.simd.u16x16.load_slice(rec, p)
+        let p1 = std.simd.u16x16.load_slice(rec, p + 16)
+        let p2 = std.simd.u16x16.load_slice(rec, p + 32)
+        let p3 = std.simd.u16x16.load_slice(rec, p + 48)
+        let pl = EncRows { r0: enc_widen_lo(p0), r1: enc_widen_lo(p1), r2: enc_widen_lo(p2), r3: enc_widen_lo(p3) }
+        let ph = EncRows { r0: enc_widen_hi(p0), r1: enc_widen_hi(p1), r2: enc_widen_hi(p2), r3: enc_widen_hi(p3) }
+        let dl = EncRows { r0: enc_widen_lo(s0) - pl.r0, r1: enc_widen_lo(s1) - pl.r1, r2: enc_widen_lo(s2) - pl.r2, r3: enc_widen_lo(s3) - pl.r3 }
+        let dh = EncRows { r0: enc_widen_hi(s0) - ph.r0, r1: enc_widen_hi(s1) - ph.r1, r2: enc_widen_hi(s2) - ph.r2, r3: enc_widen_hi(s3) - ph.r3 }
+        let ql = enc_quant_pair(enc_fdct_pair(dl), tq)
+        let qh = enc_quant_pair(enc_fdct_pair(dh), tq)
+        let ml = enc_rows_nonzero(ql)
+        let mh = enc_rows_nonzero(qh)
+        if (ml | mh) == 0u32 {
+            continue
+        }
+        let rl = enc_rows_zero()
+        let rh = enc_rows_zero()
+        if ml != 0u32 {
+            enc_store_pair_levels(ql, ml, by * 4, 0, mut st, mut out)
+            rl = enc_idct_pair(enc_dequant_pair(ql, 0, 0, tq))
+        }
+        if mh != 0u32 {
+            enc_store_pair_levels(qh, mh, by * 4 + 2, 0, mut st, mut out)
+            rh = enc_idct_pair(enc_dequant_pair(qh, 0, 0, tq))
+        }
+        enc_store_rec16(rl, rh, pl, ph, z, maxv, mut rec, p)
+    }
+    st
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_store_rec16(rl: EncRows, rh: EncRows, pl: EncRows, ph: EncRows, z: simd<i32, 8>, maxv: simd<i32, 8>, mut rec: [u16], p: u64) {
+    std.simd.u16x16.store_slice(enc_narrow(enc_clamp_add(rl.r0, pl.r0, z, maxv), enc_clamp_add(rh.r0, ph.r0, z, maxv)), mut rec, p)
+    std.simd.u16x16.store_slice(enc_narrow(enc_clamp_add(rl.r1, pl.r1, z, maxv), enc_clamp_add(rh.r1, ph.r1, z, maxv)), mut rec, p + 16)
+    std.simd.u16x16.store_slice(enc_narrow(enc_clamp_add(rl.r2, pl.r2, z, maxv), enc_clamp_add(rh.r2, ph.r2, z, maxv)), mut rec, p + 32)
+    std.simd.u16x16.store_slice(enc_narrow(enc_clamp_add(rl.r3, pl.r3, z, maxv), enc_clamp_add(rh.r3, ph.r3, z, maxv)), mut rec, p + 48)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn enc_clamp_add(r: simd<i32, 8>, p: simd<i32, 8>, z: simd<i32, 8>, maxv: simd<i32, 8>) -> simd<i32, 8> {
+    std.simd.i32x8.min(std.simd.i32x8.max(r + p, z), maxv)
+}
+
+/// Stores the levels of the nonzero blocks of a pair at raster block `rb` and accumulates `st`.
+@inline(always)
+@overflow(wrap)
+priv fn enc_store_pair_levels(q: EncRows, mask: u32, rb: u64, first: u64, mut st: EncPlaneStats, mut out: [i32]) {
+    let a = enc_rows_to_array(q)
+    for h in 0u64..2u64 {
+        let m = mask & (0x0F0F_0F0Fu32 << (h * 4).to_u32())
+        if m != 0u32 {
+            let i4 = ENC_RASTER_TO_Z[(rb + h) & 15u64].to_u64()
+            st.nz |= 1u32 << i4.to_u32()
+            st.bits += enc_masked_level_bits(a, m)
+            enc_store_lane_scan(a, h * 4, first, mut out, i4)
+        }
+    }
+}
+
+/// `I_16x16` forward pass: quantizes AC levels of every 4x4 block and returns raw DC coefficients (raster).
+/// Levels are kept transposed in `levels` (32 per block pair) for [`enc_tq_i16_inverse`].
+// Proof: as `enc_tq_inter_16x16`; `levels` has 256 entries and `pair < 8`.
+@overflow(wrap)
+priv fn enc_tq_i16_forward(src: [u16], ss: u64, so: u64, rec: [u16], tq: EncTq, mut dc: [i32; 16], mut levels: [i32; 256], mut out: [i32]) -> EncPlaneStats {
+    let st = EncPlaneStats { nz: 0, bits: 0 }
+    if !rect_fits(src.len(), so, ss, 16, 16) || rec.len() < 256 {
+        return st
+    }
+    for by in 0u64..4u64 {
+        let s = so + by * 4 * ss
+        let p = by * 64
+        let s0 = std.simd.u16x16.load_slice(src, s)
+        let s1 = std.simd.u16x16.load_slice(src, s + ss)
+        let s2 = std.simd.u16x16.load_slice(src, s + ss * 2)
+        let s3 = std.simd.u16x16.load_slice(src, s + ss * 3)
+        let p0 = std.simd.u16x16.load_slice(rec, p)
+        let p1 = std.simd.u16x16.load_slice(rec, p + 16)
+        let p2 = std.simd.u16x16.load_slice(rec, p + 32)
+        let p3 = std.simd.u16x16.load_slice(rec, p + 48)
+        for h in 0u64..2u64 {
+            let d = if h == 0 {
+                EncRows { r0: enc_widen_lo(s0) - enc_widen_lo(p0), r1: enc_widen_lo(s1) - enc_widen_lo(p1), r2: enc_widen_lo(s2) - enc_widen_lo(p2), r3: enc_widen_lo(s3) - enc_widen_lo(p3) }
+            } else {
+                EncRows { r0: enc_widen_hi(s0) - enc_widen_hi(p0), r1: enc_widen_hi(s1) - enc_widen_hi(p1), r2: enc_widen_hi(s2) - enc_widen_hi(p2), r3: enc_widen_hi(s3) - enc_widen_hi(p3) }
+            }
+            let w = enc_fdct_pair(d)
+            let rb = by * 4 + h * 2
+            dc[rb] = std.simd.i32x8.lane(w.r0, 0)
+            dc[rb + 1] = std.simd.i32x8.lane(w.r0, 4)
+            let q = enc_quant_pair(w, tq)
+            let m = enc_rows_nonzero(q)
+            if m != 0u32 {
+                let l = rb * 16
+                std.simd.i32x8.store_slice(q.r0, mut levels, l)
+                std.simd.i32x8.store_slice(q.r1, mut levels, l + 8)
+                std.simd.i32x8.store_slice(q.r2, mut levels, l + 16)
+                std.simd.i32x8.store_slice(q.r3, mut levels, l + 24)
+                enc_store_pair_levels(q, m, rb, 1, mut st, mut out)
+            }
+        }
+    }
+    st
+}
+
+/// Loads a transposed level pair stored by the forward passes.
+// Proof: callers pass `l <= 224`, so `l + 24` cannot wrap; each load is bounds-checked.
+@inline(always)
+@overflow(wrap)
+priv fn enc_load_levels(levels: [i32], l: u64) -> EncRows {
+    EncRows {
+        r0: std.simd.i32x8.load_slice(levels, l)
+        r1: std.simd.i32x8.load_slice(levels, l + 8)
+        r2: std.simd.i32x8.load_slice(levels, l + 16)
+        r3: std.simd.i32x8.load_slice(levels, l + 24)
+    }
+}
+
+/// `I_16x16` inverse pass: reconstructs into `rec` from AC `levels` and scaled `dc` (raster).
+@overflow(wrap)
+priv fn enc_tq_i16_inverse(levels: [i32; 256], dc: [i32; 16], tq: EncTq, mut rec: [u16]) {
+    if rec.len() < 256 {
+        return
+    }
+    let z = std.simd.i32x8.splat(0)
+    let maxv = std.simd.i32x8.splat(tq.max_val)
+    for by in 0u64..4u64 {
+        let p = by * 64
+        let rb = by * 4
+        let rl = enc_idct_pair(enc_dequant_pair(enc_load_levels(levels, rb * 16), dc[rb], dc[rb + 1], tq))
+        let rh = enc_idct_pair(enc_dequant_pair(enc_load_levels(levels, rb * 16 + 32), dc[rb + 2], dc[rb + 3], tq))
+        let p0 = std.simd.u16x16.load_slice(rec, p)
+        let p1 = std.simd.u16x16.load_slice(rec, p + 16)
+        let p2 = std.simd.u16x16.load_slice(rec, p + 32)
+        let p3 = std.simd.u16x16.load_slice(rec, p + 48)
+        let pl = EncRows { r0: enc_widen_lo(p0), r1: enc_widen_lo(p1), r2: enc_widen_lo(p2), r3: enc_widen_lo(p3) }
+        let ph = EncRows { r0: enc_widen_hi(p0), r1: enc_widen_hi(p1), r2: enc_widen_hi(p2), r3: enc_widen_hi(p3) }
+        enc_store_rec16(rl, rh, pl, ph, z, maxv, mut rec, p)
+    }
+}
+
+/// Chroma forward pass over `rows4` rows of two 4x4 blocks (`rec` stride 8), as [`enc_tq_i16_forward`];
+/// `nz` bits and `out` blocks use the chroma raster order.
+// Proof: `rect_fits` covers `8 x rows4 * 4` in `src`; `rows4 <= 4`, so `rec` needs 128 samples and `levels` 128.
+@overflow(wrap)
+priv fn enc_tq_chroma_forward(src: [u16], ss: u64, so: u64, rec: [u16], rows4: u64, tq: EncTq, mut dc: [i32; 8], mut levels: [i32; 256], mut out: [i32]) -> EncPlaneStats {
+    let st = EncPlaneStats { nz: 0, bits: 0 }
+    if rows4 > 4 || !rect_fits(src.len(), so, ss, 8, rows4 * 4) || rec.len() < 128 {
+        return st
+    }
+    for by in 0..rows4 {
+        let s = so + by * 4 * ss
+        let p = by * 32
+        let p01 = std.simd.u16x16.load_slice(rec, p)
+        let p23 = std.simd.u16x16.load_slice(rec, p + 16)
+        let w = enc_fdct_pair(EncRows {
+            r0: enc_load8(src, s) - enc_widen_lo(p01)
+            r1: enc_load8(src, s + ss) - enc_widen_hi(p01)
+            r2: enc_load8(src, s + ss * 2) - enc_widen_lo(p23)
+            r3: enc_load8(src, s + ss * 3) - enc_widen_hi(p23)
+        })
+        dc[by * 2] = std.simd.i32x8.lane(w.r0, 0)
+        dc[by * 2 + 1] = std.simd.i32x8.lane(w.r0, 4)
+        let q = enc_quant_pair(w, tq)
+        let m = enc_rows_nonzero(q)
+        if m != 0u32 {
+            let a = enc_rows_to_array(q)
+            let l = by * 32
+            for k in 0u64..32u64 {
+                levels[l + k] = a[k]
+            }
+            for h in 0u64..2u64 {
+                let mh = m & (0x0F0F_0F0Fu32 << (h * 4).to_u32())
+                if mh != 0u32 {
+                    let b = by * 2 + h
+                    st.nz |= 1u32 << b.to_u32()
+                    st.bits += enc_masked_level_bits(a, mh)
+                    enc_store_lane_scan(a, h * 4, 1, mut out, b)
+                }
+            }
+        }
+    }
+    st
+}
+
+/// Chroma inverse pass matching [`enc_tq_chroma_forward`].
+@overflow(wrap)
+priv fn enc_tq_chroma_inverse(levels: [i32; 256], dc: [i32; 8], rows4: u64, tq: EncTq, mut rec: [u16]) {
+    if rows4 > 4 || rec.len() < 128 {
+        return
+    }
+    let z = std.simd.i32x8.splat(0)
+    let maxv = std.simd.i32x8.splat(tq.max_val)
+    for by in 0..rows4 {
+        let p = by * 32
+        let r = enc_idct_pair(enc_dequant_pair(enc_load_levels(levels, p), dc[by * 2], dc[by * 2 + 1], tq))
+        let p01 = std.simd.u16x16.load_slice(rec, p)
+        let p23 = std.simd.u16x16.load_slice(rec, p + 16)
+        std.simd.u16x16.store_slice(enc_narrow(enc_clamp_add(r.r0, enc_widen_lo(p01), z, maxv), enc_clamp_add(r.r1, enc_widen_hi(p01), z, maxv)), mut rec, p)
+        std.simd.u16x16.store_slice(enc_narrow(enc_clamp_add(r.r2, enc_widen_lo(p23), z, maxv), enc_clamp_add(r.r3, enc_widen_hi(p23), z, maxv)), mut rec, p + 16)
+    }
+}
+
+/// Squared error of a 16-wide or 8-wide block against contiguous `rec` (stride = `bw`).
+// Proof: 10-bit differences square to `<= 1046529`; 32 terms per lane stay below `2^25`.
+@overflow(wrap)
+priv fn enc_sse_rec(src: [u16], ss: u64, so: u64, rec: [u16], bw: u64, bh: u64) -> u64 {
+    if !rect_fits(src.len(), so, ss, bw, bh) || rec.len() < bw * bh {
+        return 0
+    }
+    let acc = std.simd.i32x8.splat(0)
+    let s = so
+    if bw == 16 {
+        for r in 0..bh {
+            let a = std.simd.u16x16.load_slice(src, s)
+            let b = std.simd.u16x16.load_slice(rec, r * 16)
+            let d = std.simd.u16x16.sat_sub(a, b) | std.simd.u16x16.sat_sub(b, a)
+            let lo = enc_widen_lo(d)
+            let hi = enc_widen_hi(d)
+            acc = acc + lo * lo + hi * hi
+            s += ss
+        }
+    } else if bw == 8 && bh % 2 == 0 {
+        for r in 0..bh / 2 {
+            let b = std.simd.u16x16.load_slice(rec, r * 16)
+            let d0 = enc_load8(src, s) - enc_widen_lo(b)
+            let d1 = enc_load8(src, s + ss) - enc_widen_hi(b)
+            acc = acc + d0 * d0 + d1 * d1
+            s += ss * 2
+        }
+    } else {
+        return enc_sse_block_inner(src, ss, so, rec, bw, 0, bw, bh)
+    }
+    std.simd.i32x8.reduce_add(acc).to_u64()
+}
+
+/// Bilinear 1/8-pel chroma prediction of an `8 x bh` block into contiguous `out` (stride 8, at least
+/// 8 spare samples). Returns `false` when the block needs edge clamping or lies too close to the plane end.
+// Proof: weights sum to 64 and samples are at most 10-bit, so `64 * 1023 + 32 <= 65535`; the last row
+// touched is `bh` and reads 16 samples from column `ix + 1`, checked against the slice length.
+@overflow(wrap)
+priv fn enc_mc_chroma8(plane: [u16], pw: i32, ph: i32, ix: i32, iy: i32, dx: i32, dy: i32, bh: u64, mut out: [u16]) -> bool {
+    let h = bh.to_i32()
+    if ix < 0 || iy < 0 || ix + 9 > pw || iy + h + 1 > ph || bh > 16 || out.len() < bh * 8 + 8 {
+        return false
+    }
+    let st = pw.to_u64()
+    let o = iy.to_u64() * st + ix.to_u64()
+    if o + bh * st + 17 > plane.len() {
+        return false
+    }
+    let w00 = std.simd.u16x16.splat(((8 - dx) * (8 - dy)).to_u16())
+    let w01 = std.simd.u16x16.splat((dx * (8 - dy)).to_u16())
+    let w10 = std.simd.u16x16.splat(((8 - dx) * dy).to_u16())
+    let w11 = std.simd.u16x16.splat((dx * dy).to_u16())
+    let rnd = std.simd.u16x16.splat(32u16)
+    let six = std.simd.u16x16.splat(6u16)
+    let a = std.simd.u16x16.load_slice(plane, o)
+    let b = std.simd.u16x16.load_slice(plane, o + 1)
+    for r in 0..bh {
+        let n = o + (r + 1) * st
+        let c = std.simd.u16x16.load_slice(plane, n)
+        let d = std.simd.u16x16.load_slice(plane, n + 1)
+        // Only the low 8 lanes are the block; the next row's store overwrites the rest.
+        std.simd.u16x16.store_slice((a * w00 + b * w01 + c * w10 + d * w11 + rnd) >> six, mut out, r * 8)
+        a = c
+        b = d
+    }
+    true
+}
+
+/// Transforms, quantizes, and reconstructs one 4x4 block. Returns the level bit estimate, or 0 when all levels are zero
+/// (leaving `rec` untouched).
+@overflow(wrap)
+priv fn enc_tq_4x4(diff: [i32; 16], pred: [u16; 16], tq: EncTq, mut rec: [u16; 16], mut out: [i32], blk: u64) -> u64 {
+    let q = enc_quant_pair(enc_fdct_pair(EncRows {
+        r0: std.simd.i32x8.from_array([diff[0], diff[1], diff[2], diff[3], 0, 0, 0, 0])
+        r1: std.simd.i32x8.from_array([diff[4], diff[5], diff[6], diff[7], 0, 0, 0, 0])
+        r2: std.simd.i32x8.from_array([diff[8], diff[9], diff[10], diff[11], 0, 0, 0, 0])
+        r3: std.simd.i32x8.from_array([diff[12], diff[13], diff[14], diff[15], 0, 0, 0, 0])
+    }), tq)
+    let m = enc_rows_nonzero(q)
+    if m == 0u32 {
+        return 0
+    }
+    let a = enc_rows_to_array(q)
+    enc_store_lane_scan(a, 0, 0, mut out, blk)
+    let r = enc_rows_to_array(enc_idct_pair(enc_dequant_pair(q, 0, 0, tq)))
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            rec[y * 4 + x] = clip_sample(pred[y * 4 + x].to_i32() + r[y * 8 + x], tq.max_val)
+        }
+    }
+    enc_masked_level_bits(a, m)
+}
