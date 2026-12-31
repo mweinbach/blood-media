@@ -1,0 +1,602 @@
+/// Deterministic multi-slice parallel H.264 / AVC encoding over `std.tasks.Tasks`
+/// (ITU-T H.264 §7.3.3, §7.3.4, §7.4.2.10, §8.7).
+///
+/// Each eligible frame (`Tasks.width() > 1` and `mb_h >= 2 * ENC_PAR_MIN_ROWS_PER_SLICE`) is
+/// partitioned into contiguous, balanced horizontal macroblock-row slices. Frame QP and reference
+/// lists are resolved once before forking so rate control is deterministic; slice NAL units are
+/// concatenated in ascending slice order `0..num_slices`, and rate control is updated once with
+/// the exact final packet bit count.
+///
+/// - `disable_deblocking_filter_idc = 2` (when deblocking is enabled and non-lossless; `1` when
+///   disabled/lossless) disables cross-slice filtering so every slice deblocks independently in
+///   parallel with exact closed-loop parity against decoders.
+/// - I and P slices encode into band-sized `Picture` and `FrameState` buffers (so row `0` is the
+///   slice boundary and `enc_deblock_frame`'s u16x16 SIMD path stays active), while ME/MC reads the
+///   immutable full-frame DPB references and source plane via `mby_off`.
+/// - Non-reference B slices encode into full-frame scratch pictures (with fresh `FrameState`
+///   marking rows above `start_mby` unavailable) so shared `mv_derive_b_direct` / `mb_mc_*`
+///   helpers operate unmodified; deblocking and band merging are skipped because B slices are not
+///   stored in the DPB.
+namespace media.video.h264
+
+/// Minimum macroblock rows per slice in parallel encoding (`4` MB rows / `64` px minimum height).
+priv const ENC_PAR_MIN_ROWS_PER_SLICE: u64 = 2u64
+
+/// Maximum horizontal slices per frame in parallel encoding.
+priv const ENC_PAR_MAX_SLICES: u64 = 16u64
+
+/// Per-slice job/result slot owned exclusively by one `par_for_chunks_mut` worker.
+priv enum EncParSliceJob {
+    Empty
+    Ready {
+        start_mby: u64
+        rows: u64
+        nal: Vec<u8>
+        band_pic: Option<Picture>
+        err: Option<media.core.Error>
+    }
+}
+
+/// Returns the deterministic horizontal slice count for `task_width` and `mb_h`.
+/// Returns `1` when `task_width <= 1` or `mb_h < 2 * ENC_PAR_MIN_ROWS_PER_SLICE`.
+priv fn enc_par_slice_count(task_width: u64, mb_h: u64) -> u64 {
+    if task_width <= 1u64 || mb_h < ENC_PAR_MIN_ROWS_PER_SLICE * 2u64 {
+        return 1u64
+    }
+    let by_rows = mb_h / ENC_PAR_MIN_ROWS_PER_SLICE
+    let max_slices = if by_rows < ENC_PAR_MAX_SLICES { by_rows } else { ENC_PAR_MAX_SLICES }
+    if task_width < max_slices { task_width } else { max_slices }
+}
+
+/// Builds a band-height copy of `sps` (with cropping cleared so `pic_alloc` accepts the band)
+/// for local `FrameState`, `Picture`, and in-slice SIMD deblocking.
+priv fn enc_make_band_sps(sps: Sps, rows: u32) -> Sps {
+    let band = sps.clone()
+    band.pic_height_in_map_units_minus1 = rows - 1u32
+    band.frame_cropping_flag = false
+    band.crop_left = 0u32
+    band.crop_right = 0u32
+    band.crop_top = 0u32
+    band.crop_bottom = 0u32
+    band
+}
+
+/// Copies a deblocked band-sized `Picture` for rows `start_mby..start_mby + rows` (plus its
+/// 16-entry per-slice reference list snapshot) into the full-frame reference `pic`.
+priv fn enc_merge_band_into_pic(
+    mut pic: Picture,
+    band: Picture,
+    params: EncParams,
+    slice_idx: u64,
+    start_mby: u64,
+    rows: u64,
+    copy_mvs: bool,
+) {
+    let y_row_elems = params.coded_w.to_u64() * 16u64
+    let y_cnt = rows * y_row_elems
+    if y_cnt > 0u64 {
+        pic.y.items.copy_from_slice(start_mby * y_row_elems, band.y.view_of(), 0u64, y_cnt)
+    }
+    if params.chroma_format_idc != 0u8 {
+        let mb_h_c: u64 = if params.chroma_format_idc == 1u8 { 8u64 } else { 16u64 }
+        let c_row_elems = params.chroma_w.to_u64() * mb_h_c
+        let c_cnt = rows * c_row_elems
+        if c_cnt > 0u64 {
+            pic.cb.items.copy_from_slice(start_mby * c_row_elems, band.cb.view_of(), 0u64, c_cnt)
+            pic.cr.items.copy_from_slice(start_mby * c_row_elems, band.cr.view_of(), 0u64, c_cnt)
+        }
+    }
+    let mb_w_u = params.mb_w.to_u64()
+    let mb_off = start_mby * mb_w_u
+    let mb_cnt = rows * mb_w_u
+    if mb_cnt > 0u64 {
+        pic.mb_is_intra.items.copy_from_slice(mb_off, band.mb_is_intra.view_of(), 0u64, mb_cnt)
+        let sid_u16 = slice_idx.to_u16()
+        if sid_u16 != 0u16 {
+            for k in mb_off..mb_off + mb_cnt {
+                pic.mb_slice_id[k] = sid_u16
+            }
+        }
+    }
+    if copy_mvs && mb_cnt > 0u64 {
+        let b4_off = mb_off * 16u64
+        let b4_cnt = mb_cnt * 16u64
+        pic.ref_l0.items.copy_from_slice(b4_off, band.ref_l0.view_of(), 0u64, b4_cnt)
+        pic.ref_l1.items.copy_from_slice(b4_off, band.ref_l1.view_of(), 0u64, b4_cnt)
+        pic.mv_l0_x.items.copy_from_slice(b4_off, band.mv_l0_x.view_of(), 0u64, b4_cnt)
+        pic.mv_l0_y.items.copy_from_slice(b4_off, band.mv_l0_y.view_of(), 0u64, b4_cnt)
+        pic.mv_l1_x.items.copy_from_slice(b4_off, band.mv_l1_x.view_of(), 0u64, b4_cnt)
+        pic.mv_l1_y.items.copy_from_slice(b4_off, band.mv_l1_y.view_of(), 0u64, b4_cnt)
+    }
+    for r in 0u64..16u64 {
+        pic.slice_ref_pic_id_l0.push(band.slice_ref_pic_id_l0[r])
+        pic.slice_ref_poc_l0.push(band.slice_ref_poc_l0[r])
+        pic.slice_ref_lt_l0.push(band.slice_ref_lt_l0[r])
+        pic.slice_ref_pic_id_l1.push(band.slice_ref_pic_id_l1[r])
+        pic.slice_ref_poc_l1.push(band.slice_ref_poc_l1[r])
+        pic.slice_ref_lt_l1.push(band.slice_ref_lt_l1[r])
+    }
+}
+
+/// Encodes one frame across `num_slices` parallel horizontal slices, returning the assembled
+/// slice NAL units in ascending order `0..num_slices` and optionally populating `dst_pic`.
+priv fn enc_encode_slices_par(
+    src_y: [u16],
+    src_cb: [u16],
+    src_cr: [u16],
+    mut dst_pic: Option<Picture>,
+    dpb: Dpb,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    hdr: SliceHeader,
+    sps: Sps,
+    pps: Pps,
+    params: EncParams,
+    tbl: EncCavlcTables,
+    pid: u64,
+    seq: u64,
+    timing: media.core.Timestamp,
+    color: media.core.ColorDescriptor,
+    lim: media.core.Limits,
+    num_slices: u64,
+    use_band_mode: bool,
+    keep_rec: bool,
+    per_slice_cap: u64,
+) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { media.core.Error } {
+    let mb_w_u = params.mb_w.to_u64()
+    let mb_h_u = params.mb_h.to_u64()
+    let y_row_elems = params.coded_w.to_u64() * 16u64
+    let c_row_elems: u64 = if params.chroma_format_idc == 0u8 {
+        0u64
+    } else {
+        let mb_h_c: u64 = if params.chroma_format_idc == 1u8 { 8u64 } else { 16u64 }
+        params.chroma_w.to_u64() * mb_h_c
+    }
+
+    let base = mb_h_u / num_slices
+    let rem = mb_h_u % num_slices
+    let jobs: Vec<EncParSliceJob> = Vec.with_capacity(num_slices)
+    for s in 0u64..num_slices {
+        let start_mby = s * base + (if s < rem { s } else { rem })
+        let rows = base + (if s < rem { 1u64 } else { 0u64 })
+        jobs.push(.Ready { start_mby, rows, nal: [], band_pic: .None, err: .None })
+    }
+
+    let jv = jobs.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut jv, 1u64) { _si, mut chunk =>
+        match std.mem.replace(mut chunk[0], .Empty) {
+            .Ready { start_mby, rows, nal: _, band_pic: _, err: _ } => {
+                let res: Result<(Vec<u8>, Option<Picture>), media.core.Error> = try {
+                    let shdr = hdr.clone()
+                    shdr.first_mb_in_slice = (start_mby * mb_w_u).to_u32()
+                    let band_sps = if use_band_mode {
+                        enc_make_band_sps(sps, rows.to_u32())
+                    } else {
+                        sps.clone()
+                    }
+                    let bpic = pic_alloc(band_sps, pid, seq, timing, color, [], 0u64, lim)?
+                    bpic.frame_num = shdr.frame_num
+                    bpic.pic_num = shdr.frame_num.to_i32()
+                    bpic.poc = shdr.poc
+                    bpic.keyframe = shdr.idr_pic_flag
+                    let encoded = if use_band_mode {
+                        let y_off = start_mby * y_row_elems
+                        let y_len = rows * y_row_elems
+                        let c_off = start_mby * c_row_elems
+                        let c_len = rows * c_row_elems
+                        let sy = src_y[y_off..y_off + y_len]
+                        let scb = if c_row_elems == 0u64 { src_cb } else { src_cb[c_off..c_off + c_len] }
+                        let scr = if c_row_elems == 0u64 { src_cr } else { src_cr[c_off..c_off + c_len] }
+                        enc_encode_slice_range(
+                            src_y, sy, scb, scr,
+                            mut bpic, dpb, ref_l0, ref_l1,
+                            shdr, sps, band_sps, pps, params, tbl,
+                            0u64, rows, start_mby.to_i32(), keep_rec, per_slice_cap,
+                        )?
+                    } else {
+                        enc_encode_slice_range(
+                            src_y, src_y, src_cb, src_cr,
+                            mut bpic, dpb, ref_l0, ref_l1,
+                            shdr, sps, band_sps, pps, params, tbl,
+                            start_mby, start_mby + rows, 0i32, false, per_slice_cap,
+                        )?
+                    }
+                    let out_pic: Option<Picture> = if keep_rec { .Some(move bpic) } else { .None }
+                    (move encoded, move out_pic)
+                }
+                match move res {
+                    .Ok(pair) => {
+                        chunk[0] = .Ready {
+                            start_mby
+                            rows
+                            nal: move pair.0
+                            band_pic: move pair.1
+                            err: .None
+                        }
+                    }
+                    .Err(e) => {
+                        chunk[0] = .Ready { start_mby, rows, nal: [], band_pic: .None, err: .Some(e) }
+                    }
+                }
+            }
+            .Empty => {}
+        }
+    }
+
+    let copy_mvs = !(hdr.slice_type is .I | .Si)
+    let first_err: Option<media.core.Error> = .None
+    let nals: Vec<Vec<u8>> = Vec.with_capacity(num_slices)
+    let slice_idx: u64 = 0u64
+    let merged_opt = std.mem.take(mut dst_pic)
+    for job in move jobs {
+        match move job {
+            .Ready { start_mby, rows, nal, band_pic, err } => {
+                if first_err.is_none() {
+                    if err is .Some(e) {
+                        first_err = .Some(e)
+                    } else {
+                        nals.push(move nal)
+                        if keep_rec {
+                            if std.mem.take(mut merged_opt) is .Some(mp) {
+                                if move band_pic is .Some(bp) {
+                                    enc_merge_band_into_pic(mut mp, bp, params, slice_idx, start_mby, rows, copy_mvs)
+                                }
+                                merged_opt = .Some(move mp)
+                            }
+                        }
+                    }
+                }
+            }
+            .Empty => {}
+        }
+        slice_idx += 1u64
+    }
+    dst_pic = move merged_opt
+    if first_err is .Some(e) {
+        fail e
+    }
+    nals
+}
+
+/// Parallel variant of `enc_emit_mini_gop`: emits `items[count - 1]` as a `P` anchor followed by
+/// `items[0..count - 1]` as non-ref `B` frames across `num_slices` slices.
+priv fn enc_emit_mini_gop_par(
+    mut dpb: Dpb,
+    mut undo: EncDpbUndo,
+    items: [EncPendingFrame],
+    count: u64,
+    live_pending_bytes: u64,
+    options: EncodeOptions,
+    params: EncParams,
+    sps: Sps,
+    pps: Pps,
+    sps_nal: [u8],
+    pps_nal: [u8],
+    tbl: EncCavlcTables,
+    mut rc: EncRcState,
+    mut next_ref_fn: u32,
+    mut idr_pic_id: u32,
+    mut emitted_bytes: u64,
+    mut dts_queue: Vec<Option<i64>>,
+    mut out: Vec<media.core.Packet>,
+    num_slices: u64,
+) needs { std.tasks.Tasks } fails { media.core.Error } {
+    if count == 0u64 {
+        return
+    }
+    enc_emit_one_frame_par(
+        mut dpb, mut undo, items[count - 1u64], .P, false, live_pending_bytes,
+        options, params, sps, pps, sps_nal, pps_nal, tbl,
+        mut rc, mut next_ref_fn, mut idr_pic_id, mut emitted_bytes, mut dts_queue, mut out,
+        num_slices,
+    )?
+    for i in 0u64..count - 1u64 {
+        enc_emit_one_frame_par(
+            mut dpb, mut undo, items[i], .B, false, live_pending_bytes,
+            options, params, sps, pps, sps_nal, pps_nal, tbl,
+            mut rc, mut next_ref_fn, mut idr_pic_id, mut emitted_bytes, mut dts_queue, mut out,
+            num_slices,
+        )?
+    }
+}
+
+/// Parallel variant of `enc_emit_one_frame`, falling back deterministically to the single-slice
+/// encoder when `num_slices <= 1` or when tight `Limits.max_output_bytes` cannot hold the parallel
+/// working buffers without exceeding the budget.
+priv fn enc_emit_one_frame_par(
+    mut dpb: Dpb,
+    mut undo: EncDpbUndo,
+    item: EncPendingFrame,
+    slice_type: SliceType,
+    is_idr: bool,
+    live_pending_bytes: u64,
+    options: EncodeOptions,
+    params: EncParams,
+    sps: Sps,
+    pps: Pps,
+    sps_nal: [u8],
+    pps_nal: [u8],
+    tbl: EncCavlcTables,
+    mut rc: EncRcState,
+    mut next_ref_fn: u32,
+    mut idr_pic_id: u32,
+    mut emitted_bytes: u64,
+    mut dts_queue: Vec<Option<i64>>,
+    mut out: Vec<media.core.Packet>,
+    num_slices: u64,
+) needs { std.tasks.Tasks } fails { media.core.Error } {
+    let mb_w_u = params.mb_w.to_u64()
+    let mb_h_u = params.mb_h.to_u64()
+    if num_slices <= 1u64 || mb_h_u < num_slices || (mb_h_u - 1u64) * mb_w_u > std.u32.MAX.to_u64() {
+        enc_emit_one_frame(
+            mut dpb, mut undo, item, slice_type, is_idr, live_pending_bytes,
+            options, params, sps, pps, sps_nal, pps_nal, tbl,
+            mut rc, mut next_ref_fn, mut idr_pic_id, mut emitted_bytes, mut dts_queue, mut out,
+        )?
+        return
+    }
+    let lim = options.limits
+    let avail_refs = enc_count_refs(dpb)
+    let eff_is_b = (slice_type is .B) && avail_refs > 0u8
+    let use_band_mode = !eff_is_b
+    let is_ref = is_idr || !(slice_type is .B)
+    let live_dpb = checked_add_u64(dpb_live_bytes(dpb), undo.evicted_bytes)?
+    let live_buf = checked_add_u64(live_dpb, live_pending_bytes)?
+    let fp = pic_memory_footprint(sps, 0u64)?
+    let pic_bytes = fp.0
+    let snap_extra = num_slices * 416u64
+    let max_ob = lim.max_output_bytes
+    let can_par = if live_buf > max_ob {
+        false
+    } else if use_band_mode {
+        let rem = max_ob - live_buf
+        if is_ref {
+            pic_bytes <= rem && pic_bytes <= rem - pic_bytes && snap_extra <= rem - pic_bytes - pic_bytes
+        } else {
+            pic_bytes <= rem && snap_extra <= rem - pic_bytes
+        }
+    } else {
+        fp.1 <= (max_ob - live_buf) / num_slices
+    }
+    if !can_par {
+        enc_emit_one_frame(
+            mut dpb, mut undo, item, slice_type, is_idr, live_pending_bytes,
+            options, params, sps, pps, sps_nal, pps_nal, tbl,
+            mut rc, mut next_ref_fn, mut idr_pic_id, mut emitted_bytes, mut dts_queue, mut out,
+        )?
+        return
+    }
+
+    let (hdr, _, frame_num, max_fn) = enc_build_slice_header(
+        dpb, item, slice_type, is_idr, options, params, sps, pps, rc, next_ref_fn, idr_pic_id, true,
+    )
+    let (pkt_buf, pkt_budget, rem_sd_bytes) = enc_open_packet_buffer(
+        item, is_idr, options, sps_nal, pps_nal, emitted_bytes,
+    )?
+    let framing_overhead = checked_mul_u64(num_slices, 4u64)?
+    let min_slice_bytes = checked_mul_u64(num_slices, 2u64)?
+    let prefix_and_hdr = checked_add_u64(pkt_buf.len(), framing_overhead)?
+    if prefix_and_hdr > pkt_budget || min_slice_bytes > pkt_budget - prefix_and_hdr {
+        fail .LimitExceeded
+    }
+    let total_slice_budget = pkt_budget - prefix_and_hdr
+    let per_slice_cap = total_slice_budget - (num_slices - 1u64) * 2u64
+
+    let pid = dpb.next_pic_id
+    dpb.next_pic_id += 1u64
+    let seq = dpb.next_seq_order
+    dpb.next_seq_order += 1u64
+    let merged_opt: Option<Picture> = if use_band_mode && is_ref {
+        let p = pic_alloc(sps, pid, seq, item.timing, options.color, [], live_buf, lim)?
+        p.frame_num = frame_num
+        p.pic_num = frame_num.to_i32()
+        p.poc = hdr.poc
+        p.keyframe = is_idr
+        .Some(move p)
+    } else {
+        let _ = pic_check_sps_limits(sps, 0u64, lim)?
+        .None
+    }
+
+    let lists = dpb_build_ref_lists(mut dpb, hdr, sps)
+    let ref_l0 = lists.0
+    let ref_l1 = lists.1
+
+    let slice_nals = enc_encode_slices_par(
+        item.y.view_of(), item.cb.view_of(), item.cr.view_of(),
+        mut merged_opt, dpb, ref_l0.view_of(), ref_l1.view_of(),
+        hdr, sps, pps, params, tbl,
+        pid, seq, item.timing, options.color, lim,
+        num_slices, use_band_mode, use_band_mode && is_ref, per_slice_cap,
+    )?
+
+    for s in 0u64..slice_nals.len() {
+        enc_append_framed_nal(mut pkt_buf, slice_nals[s].view_of(), options.avcc_framing, pkt_budget)?
+    }
+
+    enc_finalize_packet(
+        mut dpb, mut undo, move merged_opt, hdr, sps, item, options,
+        move pkt_buf, rem_sd_bytes, is_idr, is_ref, frame_num, max_fn,
+        mut rc, mut next_ref_fn, mut idr_pic_id, mut emitted_bytes, mut dts_queue, mut out,
+    )?
+}
+
+/// Core implementation of [`Encoder.encode_frame_par`] for `num_slices >= 2`.
+priv fn enc_encode_frame_par_impl(
+    mut enc: Encoder,
+    frame: media.core.VideoFrame,
+    num_slices: u64,
+) -> Vec<media.core.Packet> needs { std.tasks.Tasks } fails { media.core.Error } {
+    if enc.flushed {
+        fail .Eof
+    }
+    let lim = enc.options.limits
+    enc_validate_frame_layout(frame, enc.options, enc.params)?
+    let in_sd = frame.side_data.view_of()
+    let in_sd_items = checked_add_u64(enc.emitted_sd_items, in_sd.len())?
+    if in_sd_items > lim.max_side_data_items {
+        fail .LimitExceeded
+    }
+    let rem_sd_budget = if enc.emitted_sd_bytes >= lim.max_side_data_bytes {
+        0u64
+    } else {
+        lim.max_side_data_bytes - enc.emitted_sd_bytes
+    }
+    let in_sd_bytes = side_data_used_bytes(in_sd, rem_sd_budget)?
+    let src_bytes = enc_src_plane_bytes(enc.params)?
+    let dpb_bytes = dpb_live_bytes(enc.dpb)
+    let base_live = checked_add_u64(dpb_bytes, enc.pending_bytes)?
+    let min_next_live = checked_add_u64(checked_add_u64(base_live, src_bytes)?, in_sd_bytes)?
+    media.core.check_byte_limit(min_next_live, lim.max_output_bytes)?
+    let pending_item = enc_ingest_frame(frame, enc.options, enc.params, enc.gop_pos, src_bytes, base_live)?
+    let next_pending_bytes = checked_add_u64(enc.pending_bytes, pending_item.mem_bytes)?
+    media.core.check_byte_limit(checked_add_u64(dpb_bytes, next_pending_bytes)?, lim.max_output_bytes)?
+
+    let staged_dts = enc.dts_queue.clone()
+    if enc.params.has_reorder && enc.input_count == 0u64 {
+        if frame.timing.pts is .Some(p0) {
+            let step = enc_estimate_frame_step(frame.timing, enc.options.frame_rate)
+            staged_dts.push(.Some(enc_sat_sub_i64(p0, step)))
+        } else {
+            staged_dts.push(.None)
+        }
+    }
+    staged_dts.push(frame.timing.pts)
+
+    let is_idr = enc.gop_pos == 0u64 || frame.keyframe
+    if is_idr {
+        pending_item.gop_poc = 0i32
+    }
+    let gop_size = enc.options.gop_size.to_u64()
+    let max_b = enc.options.max_b_frames.to_u64()
+
+    if !is_idr && enc.params.has_reorder && enc.pending.len() < max_b && enc.gop_pos + 1u64 < gop_size {
+        enc.pending_bytes = next_pending_bytes
+        enc.pending.push(move pending_item)
+        enc.dts_queue = move staged_dts
+        enc.input_count += 1u64
+        enc.gop_pos += 1u64
+        enc.emitted_sd_items = in_sd_items
+        enc.emitted_sd_bytes += in_sd_bytes
+        return []
+    }
+
+    let undo = enc_dpb_begin(enc.dpb)
+    let staged_rc = enc.rc
+    let staged_fn = enc.next_ref_frame_num
+    let staged_idr_id = enc.idr_pic_id
+    let staged_bytes = enc.emitted_bytes
+    let out: Vec<media.core.Packet> = []
+    let batch_res = try {
+        if is_idr {
+            if !enc.pending.is_empty() {
+                enc_emit_mini_gop_par(
+                    mut enc.dpb, mut undo, enc.pending.view_of(), enc.pending.len(), next_pending_bytes,
+                    enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+                    enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+                    mut staged_dts, mut out, num_slices,
+                )?
+            }
+            enc_emit_one_frame_par(
+                mut enc.dpb, mut undo, pending_item, .I, true, next_pending_bytes,
+                enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+                enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+                mut staged_dts, mut out, num_slices,
+            )?
+        } else if enc.pending.is_empty() {
+            enc_emit_one_frame_par(
+                mut enc.dpb, mut undo, pending_item, .P, false, next_pending_bytes,
+                enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+                enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+                mut staged_dts, mut out, num_slices,
+            )?
+        } else {
+            enc_emit_one_frame_par(
+                mut enc.dpb, mut undo, pending_item, .P, false, next_pending_bytes,
+                enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+                enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+                mut staged_dts, mut out, num_slices,
+            )?
+            for i in 0u64..enc.pending.len() {
+                enc_emit_one_frame_par(
+                    mut enc.dpb, mut undo, enc.pending[i], .B, false, next_pending_bytes,
+                    enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+                    enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+                    mut staged_dts, mut out, num_slices,
+                )?
+            }
+        }
+    }
+    match batch_res {
+        .Ok(_) => {
+            enc.pending.clear()
+            enc.pending_bytes = 0u64
+            enc.dts_queue = move staged_dts
+            enc.rc = staged_rc
+            enc.next_ref_frame_num = staged_fn
+            enc.idr_pic_id = staged_idr_id
+            enc.emitted_bytes = staged_bytes
+            enc.emitted_sd_items = in_sd_items
+            enc.emitted_sd_bytes += in_sd_bytes
+            enc.input_count += 1u64
+            if is_idr {
+                enc.gop_pos = if gop_size == 1u64 { 0u64 } else { 1u64 }
+            } else {
+                let next_pos = enc.gop_pos + 1u64
+                enc.gop_pos = if next_pos >= gop_size { 0u64 } else { next_pos }
+            }
+            out
+        }
+        .Err(e) => {
+            enc_dpb_rollback(mut enc.dpb, move undo)
+            fail e
+        }
+    }
+}
+
+/// Core implementation of [`Encoder.flush_par`] for `num_slices >= 2`.
+priv fn enc_flush_par_impl(
+    mut enc: Encoder,
+    num_slices: u64,
+) -> Vec<media.core.Packet> needs { std.tasks.Tasks } fails { media.core.Error } {
+    if enc.flushed {
+        return []
+    }
+    if enc.pending.is_empty() {
+        enc.dts_queue.clear()
+        enc.flushed = true
+        return []
+    }
+    let undo = enc_dpb_begin(enc.dpb)
+    let staged_rc = enc.rc
+    let staged_fn = enc.next_ref_frame_num
+    let staged_idr_id = enc.idr_pic_id
+    let staged_bytes = enc.emitted_bytes
+    let staged_dts = enc.dts_queue.clone()
+    let out: Vec<media.core.Packet> = []
+    let res = try {
+        enc_emit_mini_gop_par(
+            mut enc.dpb, mut undo, enc.pending.view_of(), enc.pending.len(), enc.pending_bytes,
+            enc.options, enc.params, enc.sps, enc.pps, enc.sps_nal.view_of(), enc.pps_nal.view_of(),
+            enc.cavlc_tbl, mut staged_rc, mut staged_fn, mut staged_idr_id, mut staged_bytes,
+            mut staged_dts, mut out, num_slices,
+        )?
+    }
+    match res {
+        .Ok(_) => {
+            enc.pending.clear()
+            enc.pending_bytes = 0u64
+            enc.dts_queue.clear()
+            enc.rc = staged_rc
+            enc.next_ref_frame_num = staged_fn
+            enc.idr_pic_id = staged_idr_id
+            enc.emitted_bytes = staged_bytes
+            enc.flushed = true
+            out
+        }
+        .Err(e) => {
+            enc_dpb_rollback(mut enc.dpb, move undo)
+            fail e
+        }
+    }
+}
