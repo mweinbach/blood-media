@@ -1,0 +1,816 @@
+/// Pure-Blood MPEG-1 Audio Layer II (MP2) CBR encoder (ISO/IEC 11172-3).
+/// Supports 32/44.1/48 kHz mono and stereo across standard MPEG-1 Layer II bitrates (32..=384 kbps),
+/// reusing the 32-band SIMD PQMF analysis filterbank, allocation tables B.2a-d, SCFSI selection,
+/// iterative RD-greedy bit allocation, grouped 3/5/9-level triplet packing, and optional CRC-16.
+namespace media.audio
+
+/// Number of PCM samples per channel in one MPEG-1 Layer II frame (36 subband samples x 32 bands).
+pub const MP2_FRAME_SAMPLES: u32 = 1_152
+
+/// Algorithmic encoder delay in samples of the ISO/IEC 11172-3 32-band analysis PQMF filterbank.
+/// Combined with the 241-sample synthesis filterbank delay, total round-trip latency is 481 samples.
+pub const MP2_ENCODER_DELAY: u32 = 240
+
+priv const MP2_FRAME_LEN: u64 = 1_152
+priv const MP2_SUBBANDS: u64 = 32
+priv const MP2_SUBBAND_LEN: u64 = 36
+priv const MP2_GRANULES: u64 = 12
+priv const MP2_PARTS: u64 = 3
+
+/// ISO/IEC 11172-3 §2.4.2.3 allowed MPEG-1 Layer II bitrates (kbps) for mono (`SingleChannel`).
+priv const MP2_MONO_BITRATES: [u16; 10] = [32, 48, 56, 64, 80, 96, 112, 128, 160, 192]
+/// ISO/IEC 11172-3 §2.4.2.3 allowed MPEG-1 Layer II bitrates (kbps) for 2-channel (`Stereo`).
+priv const MP2_STEREO_BITRATES: [u16; 10] = [64, 96, 112, 128, 160, 192, 224, 256, 320, 384]
+
+/// Configuration options for opening an [`Mp2Encoder`].
+@derive(Eq, Show)
+pub struct Mp2EncodeOptions {
+    /// Output sampling rate in Hz: `32_000`, `44_100`, or `48_000` (MPEG-1).
+    pub sample_rate: u32 = 48_000
+    /// Channel count: `1` (mono) or `2` (stereo).
+    pub channels: u8 = 2
+    /// Target CBR bitrate in kbps (`0` selects `128` mono / `192` stereo; other values snap to
+    /// the nearest ISO/IEC 11172-3 allowed MPEG-1 Layer II bitrate for `channels`).
+    pub bitrate_kbps: u16 = 192
+    /// Emits an ISO/IEC 11172-3 CRC-16 checksum after the 4-byte frame header.
+    pub crc: bool = false
+    /// Resource bounds enforced across input PCM, packets, output bytes, and side data.
+    pub limits: media.core.Limits = media.core.Limits {}
+}
+
+/// Returns default [`Mp2EncodeOptions`] (48 kHz, stereo, 192 kbps, no CRC).
+pub fn Mp2EncodeOptions.default() -> Mp2EncodeOptions {
+    Mp2EncodeOptions {}
+}
+
+/// Snaps a target bitrate in bits/sec to the nearest ISO/IEC 11172-3 MPEG-1 Layer II bitrate
+/// (kbps) allowed for `channels` (`1` = mono `32..=192`, `2` = stereo `64, 96..=384`).
+/// Passing `0` returns `128` for mono and `192` for stereo; ties pick the higher bitrate.
+pub fn mp2_snap_bitrate_kbps(bitrate_bps: u32, channels: u8) -> u16 {
+    if bitrate_bps == 0u32 {
+        return if channels == 1u8 { 128u16 } else { 192u16 }
+    }
+    let kbps = bitrate_bps / 1_000u32
+    let target = if kbps > 384u32 { 384u16 } else { kbps.to_u16() }
+    mp2_snap_kbps(target, channels)
+}
+
+priv fn mp2_snap_kbps(bitrate_kbps: u16, channels: u8) -> u16 {
+    if bitrate_kbps == 0u16 {
+        return if channels == 1u8 { 128u16 } else { 192u16 }
+    }
+    let table: [u16] = if channels == 1u8 { MP2_MONO_BITRATES } else { MP2_STEREO_BITRATES }
+    let best = table[0]
+    let best_diff = if bitrate_kbps >= best { bitrate_kbps - best } else { best - bitrate_kbps }
+    for i in 1u64..10u64 {
+        let cand = table[i]
+        let diff = if bitrate_kbps >= cand { bitrate_kbps - cand } else { cand - bitrate_kbps }
+        if diff <= best_diff {
+            best_diff = diff
+            best = cand
+        }
+    }
+    best
+}
+
+/// Compact validated format descriptor shared across frames (`<= 64` bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct Mp2FormatInfo {
+    priv sample_rate: u32
+    priv bitrate_kbps: u16
+    priv bitrate_bps: u32
+    priv channels: u8
+    priv sr_index: u8
+    priv br_index: u8
+    priv crc: bool
+    priv sblimit: u8
+    priv alloc_bits: u16
+    priv base_frame_bytes: u16
+    priv pad_rem_step: u32
+}
+
+/// Precomputed PQMF, scalefactor, and allocation tables for [`Mp2Encoder`].
+priv struct Mp2Tables {
+    priv ana_win: Vec<f64>
+    priv ana_cos_t: Vec<f64>
+    /// ISO/IEC 11172-3 Table 3-B.1 scalefactors `2^((3 - i) / 3)` for `i in 0..63` (63 is illegal).
+    priv sf: Vec<f64>
+    priv sf_inv: Vec<f64>
+    priv sf_sq: Vec<f64>
+    /// Mild Terhardt ATH perceptual weights per subband (`0..32`).
+    priv sb_weight: Vec<f64>
+    priv nbal: [u8; 32]
+    priv pat_row: [u8; 32]
+    priv max_alloc: [u8; 32]
+    /// Total sample bits per frame (`12` granules) for quantization class `0..18`.
+    priv qc_frame_bits: [u16; 18]
+    /// Normalized uniform quantization variance factor `1 / (3 * steps^2)` for class `0..18`.
+    priv qc_inv_var: [f64; 18]
+}
+
+/// Reusable scratch buffers eliminating per-frame heap allocations inside [`Mp2Encoder`].
+priv struct Mp2Scratch {
+    priv clean_pcm: Vec<Vec<f64>>
+    priv sb: Vec<Vec<f64>>
+    priv sf_idx: [u8; 192]
+    priv scfsi: [u8; 64]
+    priv scfsi_bits: [u8; 64]
+    priv alloc: [u8; 64]
+    priv sig_e: [f64; 64]
+    priv mean_sf_sq: [f64; 64]
+    priv cur_dist: [f64; 64]
+    priv frame_buf: std.bytes.Bytes
+}
+
+/// Stateful pure-Blood MPEG-1 Audio Layer II (MP2) CBR encoder (no bit reservoir; 1 frame in, 1 out).
+pub struct Mp2Encoder {
+    priv fmt: Mp2FormatInfo
+    priv limits: media.core.Limits
+    priv tbl: Mp2Tables
+    priv x_fifo: Vec<Vec<f64>>
+    priv x_pos: [u64; 2]
+    priv pad_rem: u64
+    priv frames_emitted: u64
+    priv bytes_emitted: u64
+    priv has_input: bool
+    priv scratch: Mp2Scratch
+}
+
+priv fn mp2_select_table_id(sample_rate: u32, bitrate_kbps: u16, channels: u8) -> u8 {
+    let br_ch = bitrate_kbps.to_u32() / channels.to_u32()
+    if br_ch <= 48u32 {
+        if sample_rate == 32_000u32 { 3u8 } else { 2u8 }
+    } else if br_ch <= 80u32 || sample_rate == 48_000u32 {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+priv fn mp2_validate_options(options: Mp2EncodeOptions) -> (Mp2FormatInfo, u8) fails { media.core.Error } {
+    let sr_index: u8 = if options.sample_rate == 44_100u32 {
+        0u8
+    } else if options.sample_rate == 48_000u32 {
+        1u8
+    } else if options.sample_rate == 32_000u32 {
+        2u8
+    } else {
+        fail .Unsupported
+    }
+    if options.sample_rate > options.limits.max_sample_rate {
+        fail .LimitExceeded
+    }
+    if options.channels != 1u8 && options.channels != 2u8 {
+        fail .Unsupported
+    }
+    if options.channels.to_u16() > options.limits.max_channels {
+        fail .LimitExceeded
+    }
+    let bitrate_kbps = mp2_snap_kbps(options.bitrate_kbps, options.channels)
+    let br_index = for i in 1u64..15u64 {
+        if AMPG_BITRATES_KBPS[16u64 + i] == bitrate_kbps {
+            break i.to_u8()
+        }
+    } else {
+        0u8
+    }
+    if br_index == 0u8 {
+        fail .Unsupported
+    }
+    let frame_pcm_bytes = mpe_checked_mul(mpe_checked_mul(options.channels.to_u64(), MP2_FRAME_LEN)?, 8u64)?
+    media.core.check_byte_limit(frame_pcm_bytes, options.limits.max_frame_bytes)?
+
+    let table_id = mp2_select_table_id(options.sample_rate, bitrate_kbps, options.channels)
+    let sblimit = ampg_l2_sblimit(table_id)
+    let alloc_bits: u64 = 0u64
+    let n_ch = options.channels.to_u64()
+    for sb in 0u64..sblimit {
+        let (nbal, _) = ampg_l2_band_info(table_id, sb)
+        alloc_bits += nbal.to_u64() * n_ch
+    }
+    let bitrate_bps = bitrate_kbps.to_u32() * 1_000u32
+    let num = 144u64 * bitrate_bps.to_u64()
+    let sr64 = options.sample_rate.to_u64()
+    let base_frame_bytes = (num / sr64).to_u16()
+    let pad_rem_step = (num % sr64).to_u32()
+    let fmt = Mp2FormatInfo {
+        sample_rate: options.sample_rate
+        bitrate_kbps
+        bitrate_bps
+        channels: options.channels
+        sr_index
+        br_index
+        crc: options.crc
+        sblimit: sblimit.to_u8()
+        alloc_bits: alloc_bits.to_u16()
+        base_frame_bytes
+        pad_rem_step
+    }
+    (fmt, table_id)
+}
+
+priv fn mp2_build_tables(sample_rate: u32, table_id: u8, sblimit: u8) -> Mp2Tables {
+    let (ana_win, ana_cos_t) = ampg_build_ana_tables()
+    let sf = Vec.with_capacity<f64>(63)
+    let sf_inv = Vec.with_capacity<f64>(63)
+    let sf_sq = Vec.with_capacity<f64>(63)
+    for i in 0u64..63u64 {
+        let v = std.f64.exp2((3.0 - i.to_f64()) / 3.0)
+        sf.push(v)
+        sf_inv.push(1.0 / v)
+        sf_sq.push(v * v)
+    }
+    let sb_weight = Vec.with_capacity<f64>(32)
+    let sr_f = sample_rate.to_f64()
+    for sb in 0u64..32u64 {
+        let freq_hz = (sb.to_f64() + 0.5) * sr_f / 64.0
+        let f_khz = std.f64.clamp(freq_hz, 20.0, 22_000.0) * 0.001
+        let ath_db = 3.64 * std.f64.pow(f_khz, -0.8)
+            - 6.5 * std.f64.exp(-0.6 * (f_khz - 3.3) * (f_khz - 3.3))
+            + 0.001 * f_khz * f_khz * f_khz * f_khz
+        let pen_db = std.f64.clamp(ath_db * 0.25, 0.0, 12.0)
+        sb_weight.push(std.f64.pow(10.0, -pen_db * 0.1))
+    }
+    let nbal: [u8; 32] = [0u8; 32]
+    let pat_row: [u8; 32] = [0u8; 32]
+    let max_alloc: [u8; 32] = [0u8; 32]
+    let lim = sblimit.to_u64()
+    for sb in 0u64..lim {
+        let (nb, pr) = ampg_l2_band_info(table_id, sb)
+        nbal[sb] = nb
+        pat_row[sb] = pr.to_u8()
+        max_alloc[sb] = ((1u32 << nb.to_u32()) - 1u32).to_u8()
+    }
+    let qc_frame_bits: [u16; 18] = [0u16; 18]
+    let qc_inv_var: [f64; 18] = [0.0; 18]
+    for qc in 1u64..18u64 {
+        let b = AMPG_L2_BITS[qc].to_u16()
+        let per_gr = if AMPG_L2_GROUPED[qc] { b } else { b * 3u16 }
+        qc_frame_bits[qc] = per_gr * MP2_GRANULES.to_u16()
+        let st = AMPG_L2_STEPS[qc].to_f64()
+        qc_inv_var[qc] = 1.0 / (3.0 * st * st)
+    }
+    Mp2Tables {
+        ana_win: move ana_win
+        ana_cos_t: move ana_cos_t
+        sf: move sf
+        sf_inv: move sf_inv
+        sf_sq: move sf_sq
+        sb_weight: move sb_weight
+        nbal
+        pat_row
+        max_alloc
+        qc_frame_bits
+        qc_inv_var
+    }
+}
+
+priv fn mp2_scratch_new(channels: u8) -> Mp2Scratch {
+    let n_ch = channels.to_u64()
+    let clean_pcm = Vec.with_capacity<Vec<f64>>(n_ch)
+    let sb = Vec.with_capacity<Vec<f64>>(n_ch)
+    for _ in 0u64..n_ch {
+        clean_pcm.push(ampg_zeros_f64(MP2_FRAME_LEN))
+        sb.push(ampg_zeros_f64(MP2_FRAME_LEN))
+    }
+    Mp2Scratch {
+        clean_pcm: move clean_pcm
+        sb: move sb
+        sf_idx: [62u8; 192]
+        scfsi: [2u8; 64]
+        scfsi_bits: [8u8; 64]
+        alloc: [0u8; 64]
+        sig_e: [0.0; 64]
+        mean_sf_sq: [0.0; 64]
+        cur_dist: [0.0; 64]
+        frame_buf: std.bytes.Bytes.with_capacity(2_048u64)
+    }
+}
+
+/// Opens a new [`Mp2Encoder`] after validating `options` against ISO/IEC 11172-3 and `options.limits`.
+/// Fails with `.Unsupported` for sample rates outside `{32_000, 44_100, 48_000}` or channels outside `{1, 2}`.
+pub fn Mp2Encoder.new(options: Mp2EncodeOptions) -> Mp2Encoder fails { media.core.Error } {
+    let (fmt, table_id) = mp2_validate_options(options)?
+    let tbl = mp2_build_tables(fmt.sample_rate, table_id, fmt.sblimit)
+    let n_ch = fmt.channels.to_u64()
+    let x_fifo = Vec.with_capacity<Vec<f64>>(n_ch)
+    for _ in 0u64..n_ch {
+        x_fifo.push(ampg_zeros_f64(512u64))
+    }
+    Mp2Encoder {
+        fmt
+        limits: ampg_copy_limits(options.limits)
+        tbl: move tbl
+        x_fifo: move x_fifo
+        x_pos: [0u64; 2]
+        pad_rem: 0u64
+        frames_emitted: 0u64
+        bytes_emitted: 0u64
+        has_input: false
+        scratch: mp2_scratch_new(fmt.channels)
+    }
+}
+
+/// Returns the PCM frame size per channel in samples (`1152`).
+pub fn Mp2Encoder.frame_samples(_enc: Mp2Encoder) -> u32 { MP2_FRAME_SAMPLES }
+
+/// Returns the algorithmic analysis filterbank delay in samples (`240`).
+pub fn Mp2Encoder.encoder_delay_samples(_enc: Mp2Encoder) -> u32 { MP2_ENCODER_DELAY }
+
+/// Returns the configured sampling rate in Hz.
+pub fn Mp2Encoder.sample_rate(enc: Mp2Encoder) -> u32 { enc.fmt.sample_rate }
+
+/// Returns the configured channel count (`1` or `2`).
+pub fn Mp2Encoder.channels(enc: Mp2Encoder) -> u8 { enc.fmt.channels }
+
+/// Returns the effective snapped MPEG-1 Layer II CBR bitrate in kbps.
+pub fn Mp2Encoder.bitrate_kbps(enc: Mp2Encoder) -> u16 { enc.fmt.bitrate_kbps }
+
+/// Returns the total number of MP2 audio frames emitted so far.
+pub fn Mp2Encoder.frames_emitted(enc: Mp2Encoder) -> u64 { enc.frames_emitted }
+
+/// Returns the total number of MP2 audio frame bytes emitted so far.
+pub fn Mp2Encoder.bytes_emitted(enc: Mp2Encoder) -> u64 { enc.bytes_emitted }
+
+/// Resets filterbank FIFOs, padding accumulator, and counters.
+pub fn Mp2Encoder.reset(mut enc: Mp2Encoder) {
+    mp2_clear_filterbank(mut enc)
+    enc.frames_emitted = 0u64
+    enc.bytes_emitted = 0u64
+}
+
+priv fn mp2_clear_filterbank(mut enc: Mp2Encoder) {
+    for c in 0u64..enc.x_fifo.len() {
+        let s = enc.x_fifo[c].slice_mut(0, 512)
+        std.slice.fill(mut s, 0.0)
+    }
+    enc.x_pos = [0u64; 2]
+    enc.pad_rem = 0u64
+    enc.has_input = false
+}
+
+priv fn mp2_next_frame_info(fmt: Mp2FormatInfo, pad_rem: u64) -> (bool, u64) {
+    let padded = fmt.pad_rem_step > 0u32
+        && pad_rem + fmt.pad_rem_step.to_u64() >= fmt.sample_rate.to_u64()
+    let frame_bytes = fmt.base_frame_bytes.to_u64() + (if padded { 1u64 } else { 0u64 })
+    (padded, frame_bytes)
+}
+
+/// Picks the largest scalefactor index `i in 0..=62` such that `sf[i] >= peak` (`0` if `peak > 2.0`).
+@inline(always)
+priv fn mp2_pick_sf(peak: f64, sf: [f64]) -> u8 {
+    if peak <= sf[62] {
+        return 62u8
+    }
+    if peak >= sf[0] {
+        return 0u8
+    }
+    let est = std.f64.floor(3.0 * (1.0 - std.f64.log2(peak))).to_i32_sat()
+    let idx = std.num.clamp(est, 0, 62).to_u64()
+    while idx > 0u64 && sf[idx] < peak {
+        idx -= 1u64
+    }
+    while idx < 62u64 && sf[idx + 1u64] >= peak {
+        idx += 1u64
+    }
+    idx.to_u8()
+}
+
+@inline(always)
+priv fn mp2_abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+@inline(always)
+priv fn mp2_min_u8(a: u8, b: u8) -> u8 {
+    if a <= b { a } else { b }
+}
+
+@inline(always)
+priv fn mp2_max_u8(a: u8, b: u8) -> u8 {
+    if a >= b { a } else { b }
+}
+
+/// Selects ISO/IEC 11172-3 SCFSI (`0..=3`) and returns `(scfsi, n_transmitted_sf, e0, e1, e2)`
+/// where merged parts use the smaller index (larger scalefactor) so peaks never clip.
+@inline(always)
+priv fn mp2_choose_scfsi(s0: u8, s1: u8, s2: u8, thresh: u8) -> (u8, u8, u8, u8, u8) {
+    let mn = mp2_min_u8(mp2_min_u8(s0, s1), s2)
+    let mx = mp2_max_u8(mp2_max_u8(s0, s1), s2)
+    if mx - mn <= thresh {
+        return (2u8, 1u8, mn, mn, mn)
+    }
+    let d01 = mp2_abs_diff_u8(s0, s1)
+    let d12 = mp2_abs_diff_u8(s1, s2)
+    if d01 <= thresh && (d01 <= d12 || d12 > thresh) {
+        let m01 = mp2_min_u8(s0, s1)
+        return (1u8, 2u8, m01, m01, s2)
+    }
+    if d12 <= thresh {
+        let m12 = mp2_min_u8(s1, s2)
+        return (3u8, 2u8, s0, m12, m12)
+    }
+    (0u8, 3u8, s0, s1, s2)
+}
+
+/// Quantizes `sample * inv_scale` to `0..=steps-1` (never emitting forbidden all-ones `steps`).
+@inline(always)
+priv fn mp2_quant_sample(sample: f64, inv_scale: f64, steps: u32, half_f: f64, scale_f: f64) -> u32 {
+    let x = std.f64.clamp(sample * inv_scale, -1.0, 1.0)
+    let q = std.f64.floor(x * scale_f + half_f + 0.5).to_i32_sat()
+    std.num.clamp(q, 0, steps.to_i32() - 1).cast_unsigned()
+}
+
+/// Encodes validated `pcm[0..n_ch][0..1152]` into one exact MP2 frame byte vector.
+/// Caller must verify all limits before calling; this routine is infallible.
+priv fn mp2_encode_core(
+    fmt: Mp2FormatInfo,
+    tbl: Mp2Tables,
+    mut x_fifo: Vec<Vec<f64>>,
+    mut x_pos: [u64; 2],
+    padded: bool,
+    frame_bytes: u64,
+    pcm: [Vec<f64>],
+    mut sc: Mp2Scratch,
+) -> Vec<u8> {
+    let n_ch = fmt.channels.to_u64()
+    let sblimit = fmt.sblimit.to_u64()
+    let ana_win = tbl.ana_win.view_of()
+    let ana_cos_t = tbl.ana_cos_t.view_of()
+
+    // 1. 32-band PQMF analysis filterbank (36 steps x 32 PCM samples, no frequency inversion).
+    for c in 0u64..n_ch {
+        let pos = x_pos[c]
+        let p_in = pcm[c].view_of()
+        let sb_out = sc.sb[c].slice_mut(0, MP2_FRAME_LEN)
+        for s in 0u64..MP2_SUBBAND_LEN {
+            pos = (pos + 480u64) & 511u64
+            let p_off = s * MP2_SUBBANDS
+            for j in 0u64..MP2_SUBBANDS {
+                x_fifo[c][(pos + 31u64 - j) & 511u64] = p_in[p_off + j]
+            }
+            mp2_pqmf_step_t_simd(ana_win, ana_cos_t, x_fifo[c].view_of(), pos, s, mut sb_out)
+        }
+        x_pos[c] = pos
+    }
+
+    // 2. Per-(channel, subband) scalefactors, SCFSI merging, and initial distortion.
+    let sf_tbl = tbl.sf.view_of()
+    let sf_sq = tbl.sf_sq.view_of()
+    let br_ch = fmt.bitrate_kbps / fmt.channels.to_u16()
+    let scfsi_thresh: u8 = if br_ch <= 64u16 { 2u8 } else { 1u8 }
+    for c in 0u64..n_ch {
+        let sb_v = sc.sb[c].view_of()
+        for sb in 0u64..sblimit {
+            let slot = c * 32u64 + sb
+            let row = sb * MP2_SUBBAND_LEN
+            let energy = 0.0
+            let raw_sf: [u8; 3] = [62u8; 3]
+            for part in 0u64..MP2_PARTS {
+                let p_off = row + part * 12u64
+                let peak = 0.0
+                for j in 0u64..12u64 {
+                    let v = sb_v[p_off + j]
+                    let a = std.f64.abs(v)
+                    if a > peak { peak = a }
+                    energy += v * v
+                }
+                raw_sf[part] = mp2_pick_sf(peak, sf_tbl)
+            }
+            let (si, n_sf, e0, e1, e2) = mp2_choose_scfsi(raw_sf[0], raw_sf[1], raw_sf[2], scfsi_thresh)
+            let sf_base = c * 96u64 + sb * 3u64
+            sc.sf_idx[sf_base] = e0
+            sc.sf_idx[sf_base + 1u64] = e1
+            sc.sf_idx[sf_base + 2u64] = e2
+            sc.scfsi[slot] = si
+            sc.scfsi_bits[slot] = 2u8 + n_sf * 6u8
+            sc.alloc[slot] = 0u8
+            let mean_e = energy / 36.0
+            sc.sig_e[slot] = mean_e
+            sc.cur_dist[slot] = mean_e
+            sc.mean_sf_sq[slot] = (sf_sq[e0.to_u64()] + sf_sq[e1.to_u64()] + sf_sq[e2.to_u64()]) / 3.0
+        }
+    }
+
+    // 3. Iterative RD-greedy bit allocation (maximizing weighted delta-MSE per bit).
+    let header_bits: u64 = 32u64 + (if fmt.crc { 16u64 } else { 0u64 }) + fmt.alloc_bits.to_u64()
+    let total_bits = frame_bytes * 8u64
+    let rem_bits = if total_bits > header_bits { total_bits - header_bits } else { 0u64 }
+    let pats = AMPG_L2_PATTERNS
+    let sb_w = tbl.sb_weight.view_of()
+    while rem_bits >= 24u64 {
+        let best_gain = 0.0
+        let best_slot: u64 = 64u64
+        let best_next: u8 = 0u8
+        let best_delta: u64 = 0u64
+        let best_dist = 0.0
+        for c in 0u64..n_ch {
+            for sb in 0u64..sblimit {
+                let slot = c * 32u64 + sb
+                if sc.sig_e[slot] <= 1.0e-20 {
+                    continue
+                }
+                let cur = sc.alloc[slot]
+                let mx = tbl.max_alloc[sb]
+                if cur >= mx {
+                    continue
+                }
+                let pr_base = tbl.pat_row[sb].to_u64() * 16u64
+                let cur_qc = pats[pr_base + cur.to_u64()].to_u64()
+                let cur_bits = tbl.qc_frame_bits[cur_qc].to_u64()
+                let overhead = if cur == 0u8 { sc.scfsi_bits[slot].to_u64() } else { 0u64 }
+                let look: u8 = if cur == 0u8 { 4u8 } else { 2u8 }
+                let end_cand = if cur + look < mx { cur + look } else { mx }
+                let cd = sc.cur_dist[slot]
+                let msq = sc.mean_sf_sq[slot]
+                let w = sb_w[sb]
+                let cand = cur + 1u8
+                while cand <= end_cand {
+                    let n_qc = pats[pr_base + cand.to_u64()].to_u64()
+                    let delta = overhead + tbl.qc_frame_bits[n_qc].to_u64() - cur_bits
+                    if delta > rem_bits {
+                        break
+                    }
+                    let nd = msq * tbl.qc_inv_var[n_qc]
+                    if nd < cd {
+                        let gain = w * (cd - nd) / delta.to_f64()
+                        if gain > best_gain {
+                            best_gain = gain
+                            best_slot = slot
+                            best_next = cand
+                            best_delta = delta
+                            best_dist = nd
+                        }
+                    }
+                    if cand == 255u8 { break }
+                    cand += 1u8
+                }
+            }
+        }
+        if best_slot >= 64u64 {
+            break
+        }
+        sc.alloc[best_slot] = best_next
+        sc.cur_dist[best_slot] = best_dist
+        rem_bits -= best_delta
+    }
+
+    // 4. Pack 4-byte header, optional CRC-16, bit allocations, SCFSI, scalefactors, and 12 granules.
+    sc.frame_buf.clear()
+    sc.frame_buf.reserve(frame_bytes)
+    let prot_bit: u32 = if fmt.crc { 0u32 } else { 1u32 }
+    let pad_bit: u32 = if padded { 1u32 } else { 0u32 }
+    let mode_bits: u32 = if fmt.channels == 1u8 { 3u32 } else { 0u32 }
+    let hdr_word: u32 = 0xFFE0_0000u32
+        | (3u32 << 19)
+        | (2u32 << 17)
+        | (prot_bit << 16)
+        | (fmt.br_index.to_u32() << 12)
+        | (fmt.sr_index.to_u32() << 10)
+        | (pad_bit << 9)
+        | (mode_bits << 6)
+        | (1u32 << 2)
+    sc.frame_buf.push_u32_be(hdr_word)
+
+    if fmt.crc {
+        let crc = ampg_crc16_header_seed(sc.frame_buf.view_of()[0..4])
+        for sb in 0u64..sblimit {
+            let nb = tbl.nbal[sb]
+            for c in 0u64..n_ch {
+                crc = ampg_crc16_update_bits(crc, sc.alloc[c * 32u64 + sb].to_u32(), nb)
+            }
+        }
+        for sb in 0u64..sblimit {
+            for c in 0u64..n_ch {
+                let slot = c * 32u64 + sb
+                if sc.alloc[slot] != 0u8 {
+                    crc = ampg_crc16_update_bits(crc, sc.scfsi[slot].to_u32(), 2u8)
+                }
+            }
+        }
+        sc.frame_buf.push_u16_be(crc)
+    }
+
+    let acc: u64 = 0u64
+    let nbits: u64 = 0u64
+    for sb in 0u64..sblimit {
+        let nb = tbl.nbal[sb].to_u64()
+        for c in 0u64..n_ch {
+            aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, sc.alloc[c * 32u64 + sb].to_u64(), nb)
+        }
+    }
+    for sb in 0u64..sblimit {
+        for c in 0u64..n_ch {
+            let slot = c * 32u64 + sb
+            if sc.alloc[slot] != 0u8 {
+                aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, sc.scfsi[slot].to_u64(), 2u64)
+            }
+        }
+    }
+    for sb in 0u64..sblimit {
+        for c in 0u64..n_ch {
+            let slot = c * 32u64 + sb
+            if sc.alloc[slot] != 0u8 {
+                let base = c * 96u64 + sb * 3u64
+                match sc.scfsi[slot] {
+                    0u8 => {
+                        aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, sc.sf_idx[base].to_u64(), 6u64)
+                        aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, sc.sf_idx[base + 1u64].to_u64(), 6u64)
+                        aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, sc.sf_idx[base + 2u64].to_u64(), 6u64)
+                    }
+                    1u8 => {
+                        aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, sc.sf_idx[base].to_u64(), 6u64)
+                        aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, sc.sf_idx[base + 2u64].to_u64(), 6u64)
+                    }
+                    2u8 => {
+                        aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, sc.sf_idx[base].to_u64(), 6u64)
+                    }
+                    _ => {
+                        aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, sc.sf_idx[base].to_u64(), 6u64)
+                        aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, sc.sf_idx[base + 1u64].to_u64(), 6u64)
+                    }
+                }
+            }
+        }
+    }
+
+    let sf_inv = tbl.sf_inv.view_of()
+    for gr in 0u64..MP2_GRANULES {
+        let sf_part = gr / 4u64
+        let t0 = gr * 3u64
+        for sb in 0u64..sblimit {
+            let pr_base = tbl.pat_row[sb].to_u64() * 16u64
+            let row_t = sb * MP2_SUBBAND_LEN + t0
+            for c in 0u64..n_ch {
+                let slot = c * 32u64 + sb
+                let a = sc.alloc[slot]
+                if a == 0u8 {
+                    continue
+                }
+                let qc = pats[pr_base + a.to_u64()].to_u64()
+                let steps = AMPG_L2_STEPS[qc]
+                let bits = AMPG_L2_BITS[qc].to_u64()
+                let half_f = (steps / 2u32).to_f64()
+                let scale_f = steps.to_f64() * 0.5
+                let inv_s = sf_inv[sc.sf_idx[c * 96u64 + sb * 3u64 + sf_part].to_u64()]
+                let s0 = sc.sb[c][row_t]
+                let s1 = sc.sb[c][row_t + 1u64]
+                let s2 = sc.sb[c][row_t + 2u64]
+                let q0 = mp2_quant_sample(s0, inv_s, steps, half_f, scale_f)
+                let q1 = mp2_quant_sample(s1, inv_s, steps, half_f, scale_f)
+                let q2 = mp2_quant_sample(s2, inv_s, steps, half_f, scale_f)
+                if AMPG_L2_GROUPED[qc] {
+                    let cw = (q0 + steps * (q1 + steps * q2)).to_u64()
+                    aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, cw, bits)
+                } else {
+                    aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, q0.to_u64(), bits)
+                    aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, q1.to_u64(), bits)
+                    aflac_bit_write(mut sc.frame_buf, mut acc, mut nbits, q2.to_u64(), bits)
+                }
+            }
+        }
+    }
+    aflac_bit_flush_zero(mut sc.frame_buf, mut acc, mut nbits)
+    let cur_len = sc.frame_buf.len()
+    if cur_len < frame_bytes {
+        let pad_n = frame_bytes - cur_len
+        for _ in 0u64..pad_n {
+            sc.frame_buf.push_byte(0u8)
+        }
+    }
+    mpe_clone_u8(sc.frame_buf.view_of()[0..frame_bytes])
+}
+
+priv fn mp2_commit_frame(
+    mut enc: Mp2Encoder,
+    pcm: [Vec<f64>],
+    padded: bool,
+    frame_bytes: u64,
+    is_flush: bool,
+) -> Vec<u8> {
+    let data = mp2_encode_core(
+        enc.fmt, enc.tbl, mut enc.x_fifo, mut enc.x_pos, padded, frame_bytes, pcm, mut enc.scratch,
+    )
+    if enc.fmt.pad_rem_step > 0u32 {
+        enc.pad_rem += enc.fmt.pad_rem_step.to_u64()
+        if padded {
+            enc.pad_rem -= enc.fmt.sample_rate.to_u64()
+        }
+    }
+    enc.frames_emitted += 1u64
+    enc.bytes_emitted += frame_bytes
+    if !is_flush {
+        enc.has_input = true
+    }
+    data
+}
+
+/// Encodes one 1152-sample planar `f64` PCM frame (normalized `[-1.0, 1.0]`) into one MP2 frame.
+/// Rejects `NaN`/`Inf` samples and leaves encoder state unchanged on any error.
+pub fn Mp2Encoder.encode_frame(
+    mut enc: Mp2Encoder,
+    pcm: Vec<Vec<f64>>,
+) -> Vec<u8> fails { media.core.Error } {
+    let (padded, frame_bytes) = mp2_next_frame_info(enc.fmt, enc.pad_rem)
+    media.core.check_byte_limit(frame_bytes, enc.limits.max_packet_bytes)?
+    media.core.check_byte_limit(frame_bytes, enc.limits.max_output_bytes)?
+    let clean = std.mem.replace(mut enc.scratch.clean_pcm, [])
+    let san_res = try mpe_sanitize_pcm_into(pcm.view_of(), enc.fmt.channels, enc.limits, mut clean)
+    if san_res is .Err(err) {
+        enc.scratch.clean_pcm = move clean
+        fail err
+    }
+    let data = mp2_commit_frame(mut enc, clean.view_of(), padded, frame_bytes, false)
+    enc.scratch.clean_pcm = move clean
+    data
+}
+
+/// Encodes one 1152-sample `media.core.AudioFrame` (`.F32`, `.F32p`, `.S16`, `.S16p`, `.F64p`, etc.),
+/// returning a single MP2 `Packet` with original `timing` and `SideData` preserved.
+/// Leaves encoder state unchanged on any error.
+pub fn Mp2Encoder.encode_audio_frame(
+    mut enc: Mp2Encoder,
+    frame: media.core.AudioFrame,
+) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if frame.sample_rate != enc.fmt.sample_rate || frame.sample_count != MP2_FRAME_SAMPLES {
+        fail .InvalidArgument
+    }
+    if frame.layout.channels_checked() != enc.fmt.channels.to_u32() {
+        fail .InvalidArgument
+    }
+    let n_ch = enc.fmt.channels.to_u64()
+    let pcm_bytes = mpe_checked_mul(mpe_checked_mul(n_ch, MP2_FRAME_LEN)?, 8u64)?
+    media.core.check_byte_limit(pcm_bytes, enc.limits.max_frame_bytes)?
+    let (_, sd_bytes) = mpe_measure_sd(frame.side_data, 0u64, 0u64, enc.limits)?
+    let (padded, frame_bytes) = mp2_next_frame_info(enc.fmt, enc.pad_rem)
+    media.core.check_byte_limit(frame_bytes, enc.limits.max_packet_bytes)?
+    let _ = mpe_checked_add(frame_bytes, sd_bytes, enc.limits.max_output_bytes)?
+    let sd_clone = if frame.side_data.is_empty() { [] } else { mpe_clone_sd_list(frame.side_data) }
+
+    let clean = std.mem.replace(mut enc.scratch.clean_pcm, [])
+    let unpack_res = try mpe_unpack_audio_frame_into(frame, n_ch, mut clean)
+    let handled = match move unpack_res {
+        .Ok(h) => h
+        .Err(err) => {
+            enc.scratch.clean_pcm = move clean
+            fail err
+        }
+    }
+    if !handled {
+        let fb_res: Result<(), media.core.Error> = try {
+            let planar = media.resample.frame_to_planar(frame, .Little, enc.limits)?
+            mpe_sanitize_pcm_into(planar.view_of(), enc.fmt.channels, enc.limits, mut clean)?
+        }
+        if fb_res is .Err(err) {
+            enc.scratch.clean_pcm = move clean
+            fail err
+        }
+    }
+    let data = mp2_commit_frame(mut enc, clean.view_of(), padded, frame_bytes, false)
+    enc.scratch.clean_pcm = move clean
+    [media.core.Packet {
+        stream_index: 0u32
+        timing: frame.timing
+        keyframe: true
+        data: move data
+        side_data: move sd_clone
+    }]
+}
+
+/// Flushes the 240-sample analysis PQMF delay line with one trailing zero frame (if audio was fed),
+/// returning the packet and clearing filterbank state while preserving emitted counters.
+/// Leaves encoder state unchanged on any error.
+pub fn Mp2Encoder.flush_packets(mut enc: Mp2Encoder) -> Vec<media.core.Packet> fails { media.core.Error } {
+    if !enc.has_input {
+        return []
+    }
+    let (padded, frame_bytes) = mp2_next_frame_info(enc.fmt, enc.pad_rem)
+    media.core.check_byte_limit(frame_bytes, enc.limits.max_packet_bytes)?
+    media.core.check_byte_limit(frame_bytes, enc.limits.max_output_bytes)?
+    let clean = std.mem.replace(mut enc.scratch.clean_pcm, [])
+    for c in 0u64..clean.len() {
+        let s = clean[c].slice_mut(0, MP2_FRAME_LEN)
+        std.slice.fill(mut s, 0.0)
+    }
+    let data = mp2_commit_frame(mut enc, clean.view_of(), padded, frame_bytes, true)
+    enc.scratch.clean_pcm = move clean
+    mp2_clear_filterbank(mut enc)
+    [media.core.Packet {
+        stream_index: 0u32
+        timing: media.core.Timestamp {}
+        keyframe: true
+        data: move data
+        side_data: []
+    }]
+}
+
+/// Flushes the analysis PQMF delay line with one trailing zero frame (if audio was fed),
+/// returning the raw MP2 frame(s). Leaves encoder state unchanged on any error.
+pub fn Mp2Encoder.flush(mut enc: Mp2Encoder) -> Vec<Vec<u8>> fails { media.core.Error } {
+    let pkts = enc.flush_packets()?
+    let out = Vec.with_capacity<Vec<u8>>(pkts.len())
+    for pkt in move pkts {
+        out.push(move pkt.data)
+    }
+    out
+}

@@ -1,4 +1,4 @@
-// Kernel: audio_autocorr_lag_simd / audio_autocorr_batch_simd (f64x4.fma), aflac_lpc_residuals_i32_simd (i32x8), and aflac_lpc_residuals_f64_simd (f64x4.fma exact for |sum| < 2^50).
+// Kernel: audio_autocorr_lag_simd / audio_autocorr_batch_simd (f64x4.fma), aflac_lpc_residuals_i32_simd (i32x8), aflac_lpc_residuals_f64_simd (f64x4.fma), aflac_restore_lpc{8,12}_hybrid_simd (f64x4.fma), and aflac_pack_stereo16_simd (i16x8).
 // Reference: pkg/media/audio/flac/flac_tests.blood#ref_autocorr_lag
 // Test: pkg/media/audio/flac/flac_tests.blood#SIMD autocorrelation matches scalar reference
 namespace media.audio
@@ -418,11 +418,13 @@ priv fn aflac_lpc_emit4(
 ) {
     // Proof: caller guarantees `i + 4 <= s.len()`, `o + 4 <= res.len()`, `o + 5 <= prefix.len()`,
     // and every lane of `sum_v` is an exact integer with `|lane| < 2^50 < 2^53`.
-    let arr = std.simd.f64x4.to_array(sum_v)
-    let r0 = s[i] - (arr[0].to_i64() >> shift_i)
-    let r1 = s[i + 1u64] - (arr[1].to_i64() >> shift_i)
-    let r2 = s[i + 2u64] - (arr[2].to_i64() >> shift_i)
-    let r3 = s[i + 3u64] - (arr[3].to_i64() >> shift_i)
+    let magic_v = std.simd.f64x4.splat(6_755_399_441_055_744.0)
+    let magic_i = 0x4338_0000_0000_0000u64
+    let arr = std.simd.f64x4.to_array(sum_v + magic_v)
+    let r0 = s[i] - ((std.f64.to_bits(arr[0]) - magic_i).cast_signed() >> shift_i)
+    let r1 = s[i + 1u64] - ((std.f64.to_bits(arr[1]) - magic_i).cast_signed() >> shift_i)
+    let r2 = s[i + 2u64] - ((std.f64.to_bits(arr[2]) - magic_i).cast_signed() >> shift_i)
+    let r3 = s[i + 3u64] - ((std.f64.to_bits(arr[3]) - magic_i).cast_signed() >> shift_i)
     let bias = 1_073_741_824i64
     oob |= ((r0 + bias) | (r1 + bias) | (r2 + bias) | (r3 + bias)).cast_unsigned()
     res[o] = r0
@@ -626,4 +628,378 @@ priv fn aflac_lpc_residuals_f64_simd(
     } else {
         (true, max_u)
     }
+}
+
+/// Converts an IEEE-754 `f64` equal to `x + 1.5 * 2^52` (for integer `x` with `|x| < 2^51`)
+/// directly to exact `i64` without saturating `vcvttsd2si` / NaN guards.
+@inline(always)
+@overflow(wrap)
+priv fn aflac_f64_unmagic(x_plus_magic: f64) -> i64 {
+    (std.f64.to_bits(x_plus_magic) - 0x4338_0000_0000_0000u64).cast_signed()
+}
+
+/// Restores a single FLAC LPC subframe of `order in 4..=8` using a 4-sample hybrid
+/// scalar (`c0..c2`) + `f64x4.fma` (`c3..c7`) pipeline.
+/// Keeps lags 1..3 in scalar `i64` (3 `imul`/sample, 6-cycle critical path) so LLVM cannot
+/// SLP-vectorize `c0 * s0` into high-latency AVX-512 `vpmullq` + horizontal reductions,
+/// while hiding `f64x4` latency across the 4-sample lookahead.
+/// Bit-exact for all `sub_bps <= 33` (`|sample| <= 2^32`, `|coeff| <= 2^14`, partial sums `<= 5 * 2^46 << 2^51`).
+@inline(never)
+@overflow(wrap)
+priv fn aflac_restore_lpc8_hybrid_simd(
+    mut out: [i64],
+    coeffs: [i64; 32],
+    order: u64,
+    sh: i64,
+    residuals: [i64],
+    rlen: u64,
+    min_v: i64,
+    span: u64,
+) -> bool {
+    // Proof: upfront guard enforces `order in 4..=8`, `rlen <= residuals.len()`, and `order + rlen <= out.len()`.
+    // Every restored sample is validated inside `[min_v, min_v + span]` before entering future products.
+    if order < 4u64 || order > 8u64 || rlen > residuals.len() || order > out.len() || rlen > out.len() - order {
+        return false
+    }
+    let c0 = coeffs[0]
+    let c1 = coeffs[1]
+    let c2 = coeffs[2]
+    let c3 = coeffs[3]
+    let c4 = if order > 4u64 { coeffs[4] } else { 0i64 }
+    let c5 = if order > 5u64 { coeffs[5] } else { 0i64 }
+    let c6 = if order > 6u64 { coeffs[6] } else { 0i64 }
+    let c7 = if order > 7u64 { coeffs[7] } else { 0i64 }
+    let n = order + rlen
+    let idx: u64 = 0u64
+    let t = order
+    // Scalar warm-up until `t == 8` so 8 prior samples exist.
+    while t < 8u64 && t < n {
+        let sum = c0 * out[t - 1u64] + c1 * out[t - 2u64] + c2 * out[t - 3u64] + c3 * out[t - 4u64]
+        if order > 4u64 { sum += c4 * out[t - 5u64] }
+        if order > 5u64 { sum += c5 * out[t - 6u64] }
+        if order > 6u64 { sum += c6 * out[t - 7u64] }
+        let sample = (sum >> sh) + residuals[idx]
+        if (sample - min_v).cast_unsigned() > span { return false }
+        out[t] = sample
+        t += 1u64
+        idx += 1u64
+    }
+    if t + 4u64 <= n {
+        let rem_n = n - t
+        let rem_r = rlen - idx
+        if rem_n != rem_r { return false }
+        let rs = residuals[idx..rlen]
+        let x0 = out[0]; let x1 = out[1]; let x2 = out[2]; let x3 = out[3]
+        let x4 = out[4]; let u0 = out[5]; let u1 = out[6]; let u2 = out[7]
+        let q0 = c7 * x0 + c6 * x1 + c5 * x2 + c4 * x3 + c3 * x4
+        let q1 = c7 * x1 + c6 * x2 + c5 * x3 + c4 * x4 + c3 * u0
+        let q2 = c7 * x2 + c6 * x3 + c5 * x4 + c4 * u0 + c3 * u1
+        let q3 = c7 * x3 + c6 * x4 + c5 * u0 + c4 * u1 + c3 * u2
+        let magic = 6_755_399_441_055_744.0
+        let v_magic = std.simd.f64x4.splat(magic)
+        let p_hi = std.simd.f64x4.from_array([
+            (c7 * x4 + c6 * u0 + c5 * u1 + c4 * u2).to_f64() + magic,
+            (c7 * u0 + c6 * u1 + c5 * u2).to_f64() + magic,
+            (c7 * u1 + c6 * u2).to_f64() + magic,
+            (c7 * u2).to_f64() + magic,
+        ])
+        let fc3 = c3.to_f64(); let fc4 = c4.to_f64(); let fc5 = c5.to_f64()
+        let fc6 = c6.to_f64(); let fc7 = c7.to_f64()
+        let k_hi0 = std.simd.f64x4.from_array([fc3, fc4, fc5, fc6])
+        let k_hi1 = std.simd.f64x4.from_array([0.0, fc3, fc4, fc5])
+        let k_hi2 = std.simd.f64x4.from_array([0.0, 0.0, fc3, fc4])
+        let k_nx0 = std.simd.f64x4.from_array([fc7, 0.0, 0.0, 0.0])
+        let k_nx1 = std.simd.f64x4.from_array([fc6, fc7, 0.0, 0.0])
+        let k_nx2 = std.simd.f64x4.from_array([fc5, fc6, fc7, 0.0])
+        let k_nx3 = std.simd.f64x4.from_array([fc4, fc5, fc6, fc7])
+        if t != 8u64 { return false }
+        let n_blk = rem_n >> 2u64
+        let bulk = n_blk << 2u64
+        if rs.len() < bulk || out.len() < t + bulk { return false }
+        for blk in 0u64..n_blk {
+            let k = blk << 2u64
+            let pre0 = q0 + (c2 * u0 + c1 * u1)
+            let s0 = ((pre0 + c0 * u2) >> sh) + rs[k]
+            if (s0 - min_v).cast_unsigned() > span { return false }
+            out[k + 8u64] = s0
+            let f0 = std.simd.f64x4.splat(s0.to_f64())
+            p_hi = std.simd.f64x4.fma(f0, k_hi0, p_hi)
+            let nq0 = aflac_f64_unmagic(std.simd.f64x4.lane(p_hi, 0u64))
+            let p_nxt = std.simd.f64x4.fma(f0, k_nx0, v_magic)
+
+            let pre1 = q1 + (c2 * u1 + c1 * u2)
+            let s1 = ((pre1 + c0 * s0) >> sh) + rs[k + 1u64]
+            if (s1 - min_v).cast_unsigned() > span { return false }
+            out[k + 9u64] = s1
+            let f1 = std.simd.f64x4.splat(s1.to_f64())
+            p_hi = std.simd.f64x4.fma(f1, k_hi1, p_hi)
+            let nq1 = aflac_f64_unmagic(std.simd.f64x4.lane(p_hi, 1u64))
+            p_nxt = std.simd.f64x4.fma(f1, k_nx1, p_nxt)
+
+            let pre2 = q2 + (c2 * u2 + c1 * s0)
+            let s2 = ((pre2 + c0 * s1) >> sh) + rs[k + 2u64]
+            if (s2 - min_v).cast_unsigned() > span { return false }
+            out[k + 10u64] = s2
+            let f2 = std.simd.f64x4.splat(s2.to_f64())
+            p_hi = std.simd.f64x4.fma(f2, k_hi2, p_hi)
+            let nq2 = aflac_f64_unmagic(std.simd.f64x4.lane(p_hi, 2u64))
+            p_nxt = std.simd.f64x4.fma(f2, k_nx2, p_nxt)
+
+            let pre3 = q3 + (c2 * s0 + c1 * s1)
+            let s3 = ((pre3 + c0 * s2) >> sh) + rs[k + 3u64]
+            if (s3 - min_v).cast_unsigned() > span { return false }
+            let f3 = std.simd.f64x4.splat(s3.to_f64())
+            let nq3 = aflac_f64_unmagic(std.simd.f64x4.lane(p_hi, 3u64)) + c3 * s3
+            p_nxt = std.simd.f64x4.fma(f3, k_nx3, p_nxt)
+
+            out[k + 11u64] = s3
+            u0 = s1; u1 = s2; u2 = s3
+            q0 = nq0; q1 = nq1; q2 = nq2; q3 = nq3
+            p_hi = p_nxt
+
+        }
+        t += bulk
+        idx += bulk
+    }
+    while t < n {
+        let tail = c7 * out[t - 8u64] + c6 * out[t - 7u64] + c5 * out[t - 6u64] + c4 * out[t - 5u64]
+            + c3 * out[t - 4u64] + c2 * out[t - 3u64] + c1 * out[t - 2u64]
+        let sample = ((tail + c0 * out[t - 1u64]) >> sh) + residuals[idx]
+        if (sample - min_v).cast_unsigned() > span { return false }
+        out[t] = sample
+        t += 1u64
+        idx += 1u64
+    }
+    true
+}
+
+/// Restores a single FLAC LPC subframe of `order in 9..=12` using the same 4-sample hybrid
+/// scalar (`c0..c2`) + `f64x4.fma` (`c3..c11`) pipeline (exact for all `sub_bps <= 33`).
+@inline(never)
+@overflow(wrap)
+priv fn aflac_restore_lpc12_hybrid_simd(
+    mut out: [i64],
+    coeffs: [i64; 32],
+    order: u64,
+    sh: i64,
+    residuals: [i64],
+    rlen: u64,
+    min_v: i64,
+    span: u64,
+) -> bool {
+    // Proof: upfront guard enforces `order in 9..=12`, `rlen <= residuals.len()`, and `order + rlen <= out.len()`.
+    if order < 9u64 || order > 12u64 || rlen > residuals.len() || order > out.len() || rlen > out.len() - order {
+        return false
+    }
+    let c: [i64; 12] = [
+        coeffs[0], coeffs[1], coeffs[2], coeffs[3],
+        coeffs[4], coeffs[5], coeffs[6], coeffs[7],
+        coeffs[8],
+        if order > 9u64 { coeffs[9] } else { 0i64 },
+        if order > 10u64 { coeffs[10] } else { 0i64 },
+        if order > 11u64 { coeffs[11] } else { 0i64 },
+    ]
+    let c0 = c[0]; let c1 = c[1]; let c2 = c[2]; let c3 = c[3]
+    let n = order + rlen
+    let idx: u64 = 0u64
+    let t = order
+    while t < 12u64 && t < n {
+        let sum: i64 = 0i64
+        for j in 0u64..order { sum += c[j] * out[t - 1u64 - j] }
+        let sample = (sum >> sh) + residuals[idx]
+        if (sample - min_v).cast_unsigned() > span { return false }
+        out[t] = sample
+        t += 1u64
+        idx += 1u64
+    }
+    if t + 4u64 <= n {
+        let rem_n = n - t
+        let rem_r = rlen - idx
+        if rem_n != rem_r { return false }
+        let rs = residuals[idx..rlen]
+        let q: [i64; 4] = [0i64; 4]
+        let h: [i64; 4] = [0i64; 4]
+        let md: [i64; 4] = [0i64; 4]
+        for k in 0u64..4u64 {
+            let acc_q: i64 = 0i64
+            let acc_h: i64 = 0i64
+            let acc_m: i64 = 0i64
+            for m in 0u64..12u64 {
+                let xm = out[m]
+                let jq = 11u64 + k - m
+                if jq >= 3u64 && jq < 12u64 { acc_q += c[jq] * xm }
+                let jh = 15u64 + k - m
+                if jh >= 3u64 && jh < 12u64 { acc_h += c[jh] * xm }
+                let jm = 19u64 + k - m
+                if jm >= 3u64 && jm < 12u64 { acc_m += c[jm] * xm }
+            }
+            q[k] = acc_q; h[k] = acc_h; md[k] = acc_m
+        }
+        let u0 = out[9]; let u1 = out[10]; let u2 = out[11]
+        let q0 = q[0]; let q1 = q[1]; let q2 = q[2]; let q3 = q[3]
+        let magic = 6_755_399_441_055_744.0
+        let v_magic = std.simd.f64x4.splat(magic)
+        let p_hi = std.simd.f64x4.from_array([
+            h[0].to_f64() + magic, h[1].to_f64() + magic, h[2].to_f64() + magic, h[3].to_f64() + magic,
+        ])
+        let p_mid = std.simd.f64x4.from_array([
+            md[0].to_f64() + magic, md[1].to_f64() + magic, md[2].to_f64() + magic, md[3].to_f64() + magic,
+        ])
+        let fc: [f64; 12] = [0.0; 12]
+        for j in 0u64..12u64 { fc[j] = c[j].to_f64() }
+        let k_hi0 = std.simd.f64x4.from_array([fc[3], fc[4], fc[5], fc[6]])
+        let k_hi1 = std.simd.f64x4.from_array([0.0, fc[3], fc[4], fc[5]])
+        let k_hi2 = std.simd.f64x4.from_array([0.0, 0.0, fc[3], fc[4]])
+        let k_md0 = std.simd.f64x4.from_array([fc[7], fc[8], fc[9], fc[10]])
+        let k_md1 = std.simd.f64x4.from_array([fc[6], fc[7], fc[8], fc[9]])
+        let k_md2 = std.simd.f64x4.from_array([fc[5], fc[6], fc[7], fc[8]])
+        let k_md3 = std.simd.f64x4.from_array([fc[4], fc[5], fc[6], fc[7]])
+        let k_nx0 = std.simd.f64x4.from_array([fc[11], 0.0, 0.0, 0.0])
+        let k_nx1 = std.simd.f64x4.from_array([fc[10], fc[11], 0.0, 0.0])
+        let k_nx2 = std.simd.f64x4.from_array([fc[9], fc[10], fc[11], 0.0])
+        let k_nx3 = std.simd.f64x4.from_array([fc[8], fc[9], fc[10], fc[11]])
+        if t != 12u64 { return false }
+        let n_blk = rem_n >> 2u64
+        let bulk = n_blk << 2u64
+        if rs.len() < bulk || out.len() < t + bulk { return false }
+        for blk in 0u64..n_blk {
+            let k = blk << 2u64
+            let s0 = ((q0 + (c2 * u0 + c1 * u1) + c0 * u2) >> sh) + rs[k]
+            if (s0 - min_v).cast_unsigned() > span { return false }
+            out[k + 12u64] = s0
+            let f0 = std.simd.f64x4.splat(s0.to_f64())
+            p_hi = std.simd.f64x4.fma(f0, k_hi0, p_hi)
+            let nq0 = aflac_f64_unmagic(std.simd.f64x4.lane(p_hi, 0u64))
+            p_mid = std.simd.f64x4.fma(f0, k_md0, p_mid)
+            let p_nxt = std.simd.f64x4.fma(f0, k_nx0, v_magic)
+
+            let s1 = ((q1 + (c2 * u1 + c1 * u2) + c0 * s0) >> sh) + rs[k + 1u64]
+            if (s1 - min_v).cast_unsigned() > span { return false }
+            out[k + 13u64] = s1
+            let f1 = std.simd.f64x4.splat(s1.to_f64())
+            p_hi = std.simd.f64x4.fma(f1, k_hi1, p_hi)
+            let nq1 = aflac_f64_unmagic(std.simd.f64x4.lane(p_hi, 1u64))
+            p_mid = std.simd.f64x4.fma(f1, k_md1, p_mid)
+            p_nxt = std.simd.f64x4.fma(f1, k_nx1, p_nxt)
+
+            let s2 = ((q2 + (c2 * u2 + c1 * s0) + c0 * s1) >> sh) + rs[k + 2u64]
+            if (s2 - min_v).cast_unsigned() > span { return false }
+            out[k + 14u64] = s2
+            let f2 = std.simd.f64x4.splat(s2.to_f64())
+            p_hi = std.simd.f64x4.fma(f2, k_hi2, p_hi)
+            let nq2 = aflac_f64_unmagic(std.simd.f64x4.lane(p_hi, 2u64))
+            p_mid = std.simd.f64x4.fma(f2, k_md2, p_mid)
+            p_nxt = std.simd.f64x4.fma(f2, k_nx2, p_nxt)
+
+            let s3 = ((q3 + (c2 * s0 + c1 * s1) + c0 * s2) >> sh) + rs[k + 3u64]
+            if (s3 - min_v).cast_unsigned() > span { return false }
+            let f3 = std.simd.f64x4.splat(s3.to_f64())
+            let nq3 = aflac_f64_unmagic(std.simd.f64x4.lane(p_hi, 3u64)) + c3 * s3
+            p_mid = std.simd.f64x4.fma(f3, k_md3, p_mid)
+            p_nxt = std.simd.f64x4.fma(f3, k_nx3, p_nxt)
+
+            out[k + 15u64] = s3
+            u0 = s1; u1 = s2; u2 = s3
+            q0 = nq0; q1 = nq1; q2 = nq2; q3 = nq3
+            p_hi = p_mid; p_mid = p_nxt
+        }
+        t += bulk; idx += bulk
+    }
+    while t < n {
+        let sum: i64 = 0i64
+        for j in 0u64..order { sum += c[j] * out[t - 1u64 - j] }
+        let sample = (sum >> sh) + residuals[idx]
+        if (sample - min_v).cast_unsigned() > span { return false }
+        out[t] = sample
+        t += 1u64; idx += 1u64
+    }
+    true
+}
+
+
+
+/// Undecorrelates and packs `bs` stereo 16-bit FLAC samples from `a`/`b` into little-endian `dst[0..bs*4]`
+/// using `i16x8.store` (4 stereo frames = 16 bytes per iteration). Returns `false` if any sample overflows `i16`.
+/// `mode`: 0 = Independent, 1 = LeftSide, 2 = RightSide, 3 = MidSide.
+@overflow(wrap)
+priv fn aflac_pack_stereo16_simd(a: [i64], b: [i64], mode: u8, bs: u64, mut dst: [u8]) -> bool {
+    // Proof: upfront guards check `a/b.len() >= bs` and `dst.len() >= bs * 4`; `i + 3 < bs` and `(i << 2) + 16 <= dst.len()`.
+    if a.len() < bs || b.len() < bs || dst.len() < (bs << 2u64) {
+        return false
+    }
+    let n4 = bs >> 2u64
+    let bulk = n4 << 2u64
+    let oob: u64 = 0u64
+    if mode == 0u8 {
+        for j in 0u64..n4 {
+            let i = j << 2u64
+            let l0 = a[i]; let r0 = b[i]
+            let l1 = a[i + 1u64]; let r1 = b[i + 1u64]
+            let l2 = a[i + 2u64]; let r2 = b[i + 2u64]
+            let l3 = a[i + 3u64]; let r3 = b[i + 3u64]
+            oob |= ((l0 + 32_768i64) | (r0 + 32_768i64) | (l1 + 32_768i64) | (r1 + 32_768i64)
+                | (l2 + 32_768i64) | (r2 + 32_768i64) | (l3 + 32_768i64) | (r3 + 32_768i64)).cast_unsigned()
+            let v = std.simd.i16x8.from_array([
+                l0.to_i16(), r0.to_i16(), l1.to_i16(), r1.to_i16(),
+                l2.to_i16(), r2.to_i16(), l3.to_i16(), r3.to_i16(),
+            ])
+            std.simd.i16x8.store(v, mut dst, i << 2u64)
+        }
+    } else if mode == 3u8 {
+        for j in 0u64..n4 {
+            let i = j << 2u64
+            let s0 = b[i]; let m0 = (a[i] << 1) | (s0 & 1); let l0 = (m0 + s0) >> 1; let r0 = (m0 - s0) >> 1
+            let s1 = b[i + 1u64]; let m1 = (a[i + 1u64] << 1) | (s1 & 1); let l1 = (m1 + s1) >> 1; let r1 = (m1 - s1) >> 1
+            let s2 = b[i + 2u64]; let m2 = (a[i + 2u64] << 1) | (s2 & 1); let l2 = (m2 + s2) >> 1; let r2 = (m2 - s2) >> 1
+            let s3 = b[i + 3u64]; let m3 = (a[i + 3u64] << 1) | (s3 & 1); let l3 = (m3 + s3) >> 1; let r3 = (m3 - s3) >> 1
+            oob |= ((l0 + 32_768i64) | (r0 + 32_768i64) | (l1 + 32_768i64) | (r1 + 32_768i64)
+                | (l2 + 32_768i64) | (r2 + 32_768i64) | (l3 + 32_768i64) | (r3 + 32_768i64)).cast_unsigned()
+            let v = std.simd.i16x8.from_array([
+                l0.to_i16(), r0.to_i16(), l1.to_i16(), r1.to_i16(),
+                l2.to_i16(), r2.to_i16(), l3.to_i16(), r3.to_i16(),
+            ])
+            std.simd.i16x8.store(v, mut dst, i << 2u64)
+        }
+    } else if mode == 1u8 {
+        for j in 0u64..n4 {
+            let i = j << 2u64
+            let l0 = a[i]; let r0 = l0 - b[i]
+            let l1 = a[i + 1u64]; let r1 = l1 - b[i + 1u64]
+            let l2 = a[i + 2u64]; let r2 = l2 - b[i + 2u64]
+            let l3 = a[i + 3u64]; let r3 = l3 - b[i + 3u64]
+            oob |= ((l0 + 32_768i64) | (r0 + 32_768i64) | (l1 + 32_768i64) | (r1 + 32_768i64)
+                | (l2 + 32_768i64) | (r2 + 32_768i64) | (l3 + 32_768i64) | (r3 + 32_768i64)).cast_unsigned()
+            let v = std.simd.i16x8.from_array([
+                l0.to_i16(), r0.to_i16(), l1.to_i16(), r1.to_i16(),
+                l2.to_i16(), r2.to_i16(), l3.to_i16(), r3.to_i16(),
+            ])
+            std.simd.i16x8.store(v, mut dst, i << 2u64)
+        }
+    } else {
+        for j in 0u64..n4 {
+            let i = j << 2u64
+            let r0 = b[i]; let l0 = r0 + a[i]
+            let r1 = b[i + 1u64]; let l1 = r1 + a[i + 1u64]
+            let r2 = b[i + 2u64]; let l2 = r2 + a[i + 2u64]
+            let r3 = b[i + 3u64]; let l3 = r3 + a[i + 3u64]
+            oob |= ((l0 + 32_768i64) | (r0 + 32_768i64) | (l1 + 32_768i64) | (r1 + 32_768i64)
+                | (l2 + 32_768i64) | (r2 + 32_768i64) | (l3 + 32_768i64) | (r3 + 32_768i64)).cast_unsigned()
+            let v = std.simd.i16x8.from_array([
+                l0.to_i16(), r0.to_i16(), l1.to_i16(), r1.to_i16(),
+                l2.to_i16(), r2.to_i16(), l3.to_i16(), r3.to_i16(),
+            ])
+            std.simd.i16x8.store(v, mut dst, i << 2u64)
+        }
+    }
+    for i in bulk..bs {
+        let va = a[i]; let vb = b[i]
+        let (l, r): (i64, i64) = if mode == 0u8 { (va, vb) }
+            else if mode == 1u8 { (va, va - vb) }
+            else if mode == 2u8 { (vb + va, vb) }
+            else { let m = (va << 1) | (vb & 1); ((m + vb) >> 1, (m - vb) >> 1) }
+        oob |= ((l + 32_768i64) | (r + 32_768i64)).cast_unsigned()
+        let p = (l.cast_unsigned().to_u32() & 0xFFFFu32) | ((r.cast_unsigned().to_u32() & 0xFFFFu32) << 16u32)
+        std.bytes.store_u32_le_slice(mut dst, i << 2u64, p)
+    }
+    (oob >> 16u64) == 0u64
 }

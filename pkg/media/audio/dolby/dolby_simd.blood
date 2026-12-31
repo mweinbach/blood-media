@@ -1,7 +1,713 @@
-// Kernel: dolby_window_ola_256_simd, dolby_scale_12_f64x4_simd, and dolby_pack_f64_to_f32le_simd accelerate AC-3/E-AC-3 synthesis via f64x4 FMA / f32x4.
+// Kernel: dolby_imdct512_ola_f32le_simd, dolby_fill_bap_simd, dolby_read_mantissas_simd, dolby_*_f32_simd, dolby_window_ola_256_simd, dolby_scale_12_f64x4_simd, and dolby_pack_f64_to_f32le_simd accelerate AC-3/E-AC-3 synthesis and bit allocation via f32x8/f64x4 FMA and u8x16 swizzle.
 // Reference: pkg/media/audio/dolby/ac3.blood#ac3_window_ola_256_scalar
 // Test: pkg/media/audio/dolby/dolby_tests.blood#SIMD dolby window OLA, decoupling scale, and f32p pack match scalar reference
 namespace media.audio.dolby
+
+/// Number of `f32` entries in the packed IMDCT-512 table built by `dolby_imdct512_table`:
+/// 512 signed/scaled window values, 128 + 128 pre/post rotation, and 128 + 128 inter-pass twiddles.
+priv const DOLBY_IMDCT512_TABLE_LEN: u64 = 1024
+
+/// Builds the packed window, rotation, and twiddle table used by `dolby_imdct512_ola_f32le_simd`.
+/// Folds the `1 / 128` IMDCT-512 normalization and `-256` A/52 synthesis scale into `[-2*w[0..128], +2*w[128..512]]`.
+priv fn dolby_imdct512_table(window: [f64]) -> Vec<f32> fails { media.core.Error } {
+    if window.len() < 512 {
+        fail .InvalidArgument
+    }
+    let t = Vec.with_capacity<f32>(DOLBY_IMDCT512_TABLE_LEN)
+    for i in 0..128u64 { t.push((-2.0 * window[i]).to_f32()) }
+    for i in 128..512u64 { t.push((2.0 * window[i]).to_f32()) }
+    for j in 0..128u64 { t.push(std.f64.cos(std.f64.PI * (8 * j + 1).to_f64() / 2_048.0).to_f32()) }
+    for j in 0..128u64 { t.push((-std.f64.sin(std.f64.PI * (8 * j + 1).to_f64() / 2_048.0)).to_f32()) }
+    for row in 0..16u64 {
+        for lane in 0..8u64 { t.push(std.f64.cos(std.f64.TAU * (row * lane).to_f64() / 128.0).to_f32()) }
+    }
+    for row in 0..16u64 {
+        for lane in 0..8u64 { t.push((-std.f64.sin(std.f64.TAU * (row * lane).to_f64() / 128.0)).to_f32()) }
+    }
+    t
+}
+
+/// Computes a 512-point AC-3/E-AC-3 IMDCT via one 128-point complex FFT (16x8 six-step in `f32x8`),
+/// applies the KBD synthesis window and overlap-add against `delay[delay_off..delay_off + 256]`,
+/// writes 256 little-endian `f32` samples directly into `out_u8[out_byte_off..out_byte_off + 1024]`,
+/// and stores the next 256-sample overlap tail back into `delay[delay_off..delay_off + 256]`.
+// Proof: entry guard fixes `spec.len() == 256`, `table.len() == 1024`,
+// `delay_off + 256 <= delay.len()`, and `out_byte_off + 1024 <= out_u8.len()`;
+// all loop bounds are compile-time constants strictly inside those ranges.
+@overflow(wrap)
+priv fn dolby_imdct512_ola_f32le_simd(
+    spec_in: [f32],
+    table_in: [f32],
+    mut delay: [f32],
+    delay_off: u64,
+    mut out_u8: [u8],
+    out_byte_off: u64,
+) {
+    if spec_in.len() < 256 || table_in.len() < DOLBY_IMDCT512_TABLE_LEN
+        || delay_off > delay.len() || delay.len() - delay_off < 256
+        || out_byte_off > out_u8.len() || out_u8.len() - out_byte_off < 1024
+    {
+        return
+    }
+    let sp = spec_in[0..256]
+    let tab = table_in[0..DOLBY_IMDCT512_TABLE_LEN]
+    let w = tab[0..512]
+    let rot_re = tab[512..640]
+    let rot_im = tab[640..768]
+    let tw_re = tab[768..896]
+    let tw_im = tab[896..1024]
+
+    // Pre-rotation: z[j] = (sp[2*j] + i * sp[255 - 2*j]) * rot[j], packed into 16 f32x8 rows.
+    let zr: [simd<f32, 8>; 16] = [std.simd.f32x8.splat(0.0); 16]
+    let zi: [simd<f32, 8>; 16] = [std.simd.f32x8.splat(0.0); 16]
+    for g in 0..16u64 {
+        let j = g * 8
+        let j2 = j * 2
+        let a = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(sp, j2))
+        let b = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(sp, j2 + 8))
+        let c = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(sp, 240 - j2))
+        let d = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(sp, 248 - j2))
+        let pr = std.simd.f32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]])
+        let pi = std.simd.f32x8.from_array([d[7], d[5], d[3], d[1], c[7], c[5], c[3], c[1]])
+        let rr = std.simd.f32x8.load_slice(rot_re, j)
+        let ri = std.simd.f32x8.load_slice(rot_im, j)
+        zr[g] = std.simd.f32x8.fma(-pi, ri, pr * rr)
+        zi[g] = std.simd.f32x8.fma(pr, ri, pi * rr)
+    }
+
+    // 16-point pass (radix 4 x 4) across the 16 rows; each SIMD lane is one column.
+    for a in 0..4u64 {
+        ac3_enc_dft4(mut zr, mut zi, a, 4)
+        if a > 0 {
+            for q in 1..4u64 {
+                let c = std.simd.f32x8.splat(AC3_ENC_W16_RE[a * q])
+                let s = std.simd.f32x8.splat(AC3_ENC_W16_IM[a * q])
+                let r = zr[a + q * 4]
+                let m = zi[a + q * 4]
+                zr[a + q * 4] = std.simd.f32x8.fma(-m, s, r * c)
+                zi[a + q * 4] = std.simd.f32x8.fma(r, s, m * c)
+            }
+        }
+    }
+    for q in 0..4u64 {
+        ac3_enc_dft4(mut zr, mut zi, q * 4, 1)
+    }
+
+    // Inter-pass twiddle, 8x8 transpose, 8-point pass, and post-rotation into `even` / `odd`.
+    let even: [f32; 128] = [0.0; 128]
+    let odd: [f32; 128] = [0.0; 128]
+    let h = std.simd.f32x8.splat(0.7071067811865476)
+    for half in 0..2u64 {
+        let ar: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+        let ai: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+        for i in 0..8u64 {
+            let row = half * 8 + i
+            let at = ((row & 3) << 2) | (row >> 2)
+            let c = std.simd.f32x8.load_slice(tw_re, row * 8)
+            let s = std.simd.f32x8.load_slice(tw_im, row * 8)
+            ar[i] = std.simd.f32x8.fma(-zi[at], s, zr[at] * c)
+            ai[i] = std.simd.f32x8.fma(zr[at], s, zi[at] * c)
+        }
+        let br = ac3_enc_transpose8(ar)
+        let bi = ac3_enc_transpose8(ai)
+        let vr: [simd<f32, 8>; 16] = [std.simd.f32x8.splat(0.0); 16]
+        let vi: [simd<f32, 8>; 16] = [std.simd.f32x8.splat(0.0); 16]
+        for i in 0..4u64 {
+            vr[i] = br[i * 2]; vi[i] = bi[i * 2]
+            vr[i + 4] = br[i * 2 + 1]; vi[i + 4] = bi[i * 2 + 1]
+        }
+        ac3_enc_dft4(mut vr, mut vi, 0, 1)
+        ac3_enc_dft4(mut vr, mut vi, 4, 1)
+        let o1r = (vr[5] + vi[5]) * h; let o1i = (vi[5] - vr[5]) * h
+        let o3r = (vi[7] - vr[7]) * h; let o3i = -(vi[7] + vr[7]) * h
+        let wr: [simd<f32, 8>; 4] = [vr[4], o1r, vi[6], o3r]
+        let wi: [simd<f32, 8>; 4] = [vi[4], o1i, -vr[6], o3i]
+        for k in 0..8u64 {
+            let e = k & 3
+            let xr = if k < 4 { vr[e] + wr[e] } else { vr[e] - wr[e] }
+            let xi = if k < 4 { vi[e] + wi[e] } else { vi[e] - wi[e] }
+            let p = k * 16 + half * 8
+            let rr = std.simd.f32x8.load_slice(rot_re, p)
+            let ri = std.simd.f32x8.load_slice(rot_im, p)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(-xi, ri, xr * rr), mut even, p)
+            std.simd.f32x8.store_slice(-std.simd.f32x8.fma(xr, ri, xi * rr), mut odd, p)
+        }
+    }
+
+    // Fused unfold + KBD window + overlap-add: upper half `u[128..256]` emits `out[0..256]`.
+    for g in 0..8u64 {
+        let p = 64 + g * 8
+        let n = g * 16
+        let a = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(even, p))
+        let b = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(odd, 120 - p))
+        let u0 = std.simd.f32x8.from_array([a[0], b[7], a[1], b[6], a[2], b[5], a[3], b[4]])
+        let u1 = std.simd.f32x8.from_array([a[4], b[3], a[5], b[2], a[6], b[1], a[7], b[0]])
+        let u0r = std.simd.f32x8.from_array([b[4], a[3], b[5], a[2], b[6], a[1], b[7], a[0]])
+        let u1r = std.simd.f32x8.from_array([b[0], a[7], b[1], a[6], b[2], a[5], b[3], a[4]])
+
+        let y0 = std.simd.f32x8.fma(u0, std.simd.f32x8.load_slice(w, n), std.simd.f32x8.load_slice(delay, delay_off + n))
+        let y1 = std.simd.f32x8.fma(u1, std.simd.f32x8.load_slice(w, n + 8), std.simd.f32x8.load_slice(delay, delay_off + n + 8))
+        let yr0 = std.simd.f32x8.fma(u0r, std.simd.f32x8.load_slice(w, 248 - n), std.simd.f32x8.load_slice(delay, delay_off + 248 - n))
+        let yr1 = std.simd.f32x8.fma(u1r, std.simd.f32x8.load_slice(w, 240 - n), std.simd.f32x8.load_slice(delay, delay_off + 240 - n))
+
+        std.simd.f32x8.store(y0, mut out_u8, out_byte_off + (n << 2))
+        std.simd.f32x8.store(y1, mut out_u8, out_byte_off + ((n + 8) << 2))
+        std.simd.f32x8.store(yr0, mut out_u8, out_byte_off + ((248 - n) << 2))
+        std.simd.f32x8.store(yr1, mut out_u8, out_byte_off + ((240 - n) << 2))
+    }
+
+    // Lower half `u[0..128]` fills the next 256-sample `delay` tail (safe after all delay reads above).
+    for g in 0..8u64 {
+        let p = g * 8
+        let n = g * 16
+        let a = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(even, p))
+        let b = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(odd, 120 - p))
+        let u0 = std.simd.f32x8.from_array([a[0], b[7], a[1], b[6], a[2], b[5], a[3], b[4]])
+        let u1 = std.simd.f32x8.from_array([a[4], b[3], a[5], b[2], a[6], b[1], a[7], b[0]])
+        let u0r = std.simd.f32x8.from_array([b[4], a[3], b[5], a[2], b[6], a[1], b[7], a[0]])
+        let u1r = std.simd.f32x8.from_array([b[0], a[7], b[1], a[6], b[2], a[5], b[3], a[4]])
+
+        std.simd.f32x8.store_slice(u0 * std.simd.f32x8.load_slice(w, 384 + n), mut delay, delay_off + 128 + n)
+        std.simd.f32x8.store_slice(u1 * std.simd.f32x8.load_slice(w, 392 + n), mut delay, delay_off + 136 + n)
+        std.simd.f32x8.store_slice(u0r * std.simd.f32x8.load_slice(w, 376 - n), mut delay, delay_off + 120 - n)
+        std.simd.f32x8.store_slice(u1r * std.simd.f32x8.load_slice(w, 368 - n), mut delay, delay_off + 112 - n)
+    }
+}
+
+/// Fills `bap[bap_base + start .. bap_base + end]` from `exps[exp_base + ..]` (`0..=24`) and
+/// pre-shifted critical-band mask levels `band_level[0..64]` (`clamp(((m + 31) >> 5) + 64, 0, 255)`)
+/// using 16-wide `u8x16.swizzle` over full aligned 16-bin blocks with scalar head/tail handling.
+// Proof: entry guard confirms `start < end <= 253`, `exp_base + end <= exps.len()`,
+// `bap_base + end <= bap.len()`, and `band_level` has 64 entries (`AC3_ENC_HALF_BAND_BASE[g] <= 48`).
+// Exponents are in `0..=24`, so `4 * e <= 96 <= 160` and `160 - 4 * e` never wraps.
+@overflow(wrap)
+priv fn dolby_fill_bap_simd(
+    exps: [u8],
+    exp_base: u64,
+    band_level: [u8; 64],
+    start: u64,
+    end: u64,
+    mut bap: [u8],
+    bap_base: u64,
+) {
+    if start >= end || end > 253
+        || exp_base > exps.len() || end > exps.len() - exp_base
+        || bap_base > bap.len() || end > bap.len() - bap_base
+    {
+        return
+    }
+    let vec_start = (start + 15) & (std.u64.MAX - 15)
+    let head_end = if vec_start < end { vec_start } else { end }
+    let i = start
+    while i < head_end {
+        let g = i >> 4
+        let bi = AC3_ENC_HALF_BAND_BASE[g].to_u64() + AC3_ENC_HALF_BAND_IDX[i].to_u64()
+        let lvl = 160i32 - (exps[exp_base + i].to_i32() << 2)
+        let d = lvl - band_level[bi].to_i32()
+        let cl = if d < 0 { 0u64 } else if d > 63 { 63u64 } else { d.to_u64() }
+        bap[bap_base + i] = AC3_BAP_TAB[cl]
+        i += 1
+    }
+    let t0_v = std.simd.u8x16.load_slice(AC3_BAP_TAB, 0)
+    let t1_v = std.simd.u8x16.load_slice(AC3_BAP_TAB, 16)
+    let t2_v = std.simd.u8x16.load_slice(AC3_BAP_TAB, 32)
+    let t3_v = std.simd.u8x16.load_slice(AC3_BAP_TAB, 48)
+    let c160 = std.simd.u8x16.splat(160)
+    let c63 = std.simd.u8x16.splat(63)
+    let c16 = std.simd.u8x16.splat(16)
+    let c32 = std.simd.u8x16.splat(32)
+    let c48 = std.simd.u8x16.splat(48)
+    while i + 16 <= end {
+        let g = i >> 4
+        let ev = std.simd.u8x16.load_slice(exps, exp_base + i)
+        let e2 = ev + ev
+        let lvl = c160 - (e2 + e2)
+        let bands = std.simd.u8x16.load_slice(band_level, AC3_ENC_HALF_BAND_BASE[g].to_u64())
+        let mv = std.simd.u8x16.swizzle(bands, std.simd.u8x16.load_slice(AC3_ENC_HALF_BAND_IDX, i))
+        let addr = std.simd.u8x16.min(std.simd.u8x16.sat_sub(lvl, mv), c63)
+        let r0 = std.simd.u8x16.swizzle(t0_v, addr)
+        let r1 = std.simd.u8x16.swizzle(t1_v, addr - c16)
+        let r2 = std.simd.u8x16.swizzle(t2_v, addr - c32)
+        let r3 = std.simd.u8x16.swizzle(t3_v, addr - c48)
+        std.simd.u8x16.store_slice((r0 | r1) | (r2 | r3), mut bap, bap_base + i)
+        i += 16
+    }
+    while i < end {
+        let g = i >> 4
+        let bi = AC3_ENC_HALF_BAND_BASE[g].to_u64() + AC3_ENC_HALF_BAND_IDX[i].to_u64()
+        let lvl = 160i32 - (exps[exp_base + i].to_i32() << 2)
+        let d = lvl - band_level[bi].to_i32()
+        let cl = if d < 0 { 0u64 } else if d > 63 { 63u64 } else { d.to_u64() }
+        bap[bap_base + i] = AC3_BAP_TAB[cl]
+        i += 1
+    }
+}
+
+/// Scratch workspace reused across channels/blocks in a frame by `dolby_read_mantissas_simd`.
+priv struct Ac3MantScratch {
+    pub bit_off: [i16; 256]
+    pub idx1: [u8; 272]
+    pub idx2: [u8; 272]
+    pub idx4: [u8; 272]
+}
+
+priv fn ac3_mant_scratch_new() -> Ac3MantScratch {
+    Ac3MantScratch {
+        bit_off: [0i16; 256]
+        idx1: [0u8; 272]
+        idx2: [0u8; 272]
+        idx4: [0u8; 272]
+    }
+}
+
+/// Modulo-3 lookup table padded to 32 entries for branch-free masked updates of 3-element group phases.
+priv const DOLBY_MOD3: [u8; 32] = [
+    0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
+    1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1,
+]
+
+/// Inclusive wrapping prefix sum across 16 `u8` lanes via 4-step `alignr` doubling.
+// Proof: wrapping `u8` addition is intentional; callers read `p - x <= 240` or `p <= 16`.
+@inline(always)
+@overflow(wrap)
+priv fn dolby_prefix_sum_u8x16(x: simd<u8, 16>) -> simd<u8, 16> {
+    let z = std.simd.u8x16.splat(0u8)
+    let p0 = x + std.simd.u8x16.alignr(z, x, 15)
+    let p1 = p0 + std.simd.u8x16.alignr(z, p0, 14)
+    let p2 = p1 + std.simd.u8x16.alignr(z, p1, 12)
+    p2 + std.simd.u8x16.alignr(z, p2, 8)
+}
+
+/// SIMD-planned AC-3/E-AC-3 mantissa decoder (no per-bin `bap` switch or group-counter branches).
+///
+/// Phase 1 scans `bp_256[0..n]` (`16 <= n <= 253`) in 16-bin `u8x16` chunks using Hillis-Steele
+/// prefix sums to compute absolute bit offsets `bit_off[0..n]`, total bit count, compressed
+/// index lists `idx1`/`idx2`/`idx4` for grouped `bap 1/2/4`, and 4x64-bit masks `m0/m3/m5/m6` for
+/// `bap 0, 3, 5, 6..15`. If `bit_pos0 + total_bits` fits inside `end_bit` with 8 readable trailing
+/// bytes and `<= 32767`, Phase 2 decodes each `bap` class in its own tight, branch-free loop using
+/// single-load packed tables `AC3_BAP{1,2,4}_PACK` and pre-scaled `AC3_BAP_EXP_SCALE_F32`.
+// Proof: entry guard fixes `bp_256.len() >= 256`, `ex_256.len() >= 256`, `out_off + 256 <= dst.len()`,
+// and `16 <= n <= 256`. `n1/n2/n4 <= n <= 256` keeps `idx*[0..272]` valid (256 + 16 slack).
+// Before any `load_u64_be`, the guard checks `data_len >= 8`, `end_pos <= end_bit`,
+// `end_pos <= 32767`, and `(end_pos >> 3) <= data_len - 8`; every `bit_off[k]` is in `bit_pos0..=end_pos`.
+@overflow(wrap)
+priv fn dolby_read_mantissas_simd(
+    data: [u8],
+    bit_pos0: u64,
+    end_bit: u64,
+    bp_in: [u8],
+    ex_in: [u8],
+    n: u64,
+    use_dither: bool,
+    mut lfsr: Ac3DitherLfsr,
+    mut grp: Ac3MantissaGroup,
+    mut sc: Ac3MantScratch,
+    mut dst: [f32],
+    out_off: u64,
+) -> (bool, u64) fails { media.core.Error } {
+    if n < 16 || n > 256 || bp_in.len() < 256 || ex_in.len() < 256
+        || out_off > dst.len() || dst.len() - out_off < 256
+    {
+        return (false, bit_pos0)
+    }
+    let bp_256 = bp_in[0..256]
+    let ex_256 = ex_in[0..256]
+    let bp_s = bp_256[0..n]
+    let z = std.simd.u8x16.splat(0u8)
+    let c1 = std.simd.u8x16.splat(1u8)
+    let c2 = std.simd.u8x16.splat(2u8)
+    let c3 = std.simd.u8x16.splat(3u8)
+    let c4 = std.simd.u8x16.splat(4u8)
+    let c5 = std.simd.u8x16.splat(5u8)
+    let c7 = std.simd.u8x16.splat(7u8)
+    let c15 = std.simd.u8x16.splat(15u8)
+    let mod3_tbl = std.simd.u8x16.from_array([0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0])
+    let dir_tbl = std.simd.u8x16.from_array([0, 0, 0, 3, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16])
+    let lane_base = std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+
+    let c1_rem = grp.b1_cnt & 3u8
+    let c2_rem = grp.b2_cnt & 3u8
+    let c4_rem = grp.b4_cnt & 1u8
+    let cur_off: u64 = 0
+    let n1: u64 = 0
+    let n2: u64 = 0
+    let n4: u64 = 0
+    let m0: [u64; 4] = [0u64; 4]
+    let m3: [u64; 4] = [0u64; 4]
+    let m5: [u64; 4] = [0u64; 4]
+    let m6: [u64; 4] = [0u64; 4]
+
+    let base: u64 = 0
+    while base < n {
+        let rem = n - base
+        let (v_raw, vmask) = if rem >= 16 {
+            (std.simd.u8x16.load_slice(bp_s, base), 0xFFFFu32)
+        } else {
+            (std.simd.u8x16.load_tail(bp_s, base, 0u8), (1u32 << rem.to_u32()) - 1u32)
+        }
+        let v = v_raw & c15
+        let is1_m = v == c1
+        let is2_m = v == c2
+        let is4_m = v == c4
+
+        let x1 = std.simd.u8x16.select(is1_m, c1, z)
+        let p1 = dolby_prefix_sum_u8x16(x1)
+        let ep1 = p1 - x1
+        let f1_m = is1_m & (std.simd.u8x16.swizzle(mod3_tbl, ep1) == std.simd.u8x16.splat(c1_rem))
+        let tot1 = std.simd.u8x16.lane(p1, 15).to_u64() & 31u64
+        c1_rem = DOLBY_MOD3[(c1_rem.to_u64() + 3 - DOLBY_MOD3[tot1].to_u64()) & 31u64]
+
+        let x2 = std.simd.u8x16.select(is2_m, c1, z)
+        let p2 = dolby_prefix_sum_u8x16(x2)
+        let ep2 = p2 - x2
+        let f2_m = is2_m & (std.simd.u8x16.swizzle(mod3_tbl, ep2) == std.simd.u8x16.splat(c2_rem))
+        let tot2 = std.simd.u8x16.lane(p2, 15).to_u64() & 31u64
+        c2_rem = DOLBY_MOD3[(c2_rem.to_u64() + 3 - DOLBY_MOD3[tot2].to_u64()) & 31u64]
+
+        let x4 = std.simd.u8x16.select(is4_m, c1, z)
+        let p4 = dolby_prefix_sum_u8x16(x4)
+        let ep4 = p4 - x4
+        let f4_m = is4_m & ((ep4 & c1) == std.simd.u8x16.splat(c4_rem))
+        let tot4 = std.simd.u8x16.lane(p4, 15).to_u64() & 31u64
+        c4_rem = (c4_rem ^ tot4.to_u8()) & 1u8
+
+        let nb = std.simd.u8x16.swizzle(dir_tbl, v)
+            + std.simd.u8x16.select(f1_m, c5, z)
+            + std.simd.u8x16.select(f2_m | f4_m, c7, z)
+        let p_nb = dolby_prefix_sum_u8x16(nb)
+        let ep_nb = p_nb - nb
+        let abs_base = ((bit_pos0 + cur_off) & 0x7FFFu64).to_i16()
+        let off_v = std.simd.i16x16.splat(abs_base) + std.simd.i16x16.widen_u8(ep_nb)
+        std.simd.i16x16.store_slice(off_v, mut sc.bit_off, base)
+        cur_off += std.simd.u8x16.lane(ep_nb, 15).to_u64() + std.simd.u8x16.lane(nb, 15).to_u64()
+
+        let lanes = lane_base + std.simd.u8x16.splat(base.to_u8())
+        std.simd.u8x16.store_slice(std.simd.u8x16.compress(lanes, is1_m), mut sc.idx1, n1 & 255u64)
+        n1 += tot1
+        std.simd.u8x16.store_slice(std.simd.u8x16.compress(lanes, is2_m), mut sc.idx2, n2 & 255u64)
+        n2 += tot2
+        std.simd.u8x16.store_slice(std.simd.u8x16.compress(lanes, is4_m), mut sc.idx4, n4 & 255u64)
+        n4 += tot4
+
+        let wi = base >> 6
+        let ws = base & 48u64
+        m0[wi] = m0[wi] | ((std.simd.boolx16.bitmask(v == z) & vmask).to_u64() << ws)
+        m3[wi] = m3[wi] | (std.simd.boolx16.bitmask(v == c3).to_u64() << ws)
+        m5[wi] = m5[wi] | (std.simd.boolx16.bitmask(v == c5).to_u64() << ws)
+        m6[wi] = m6[wi] | (std.simd.boolx16.bitmask(std.simd.u8x16.in_range(v, 6u8, 15u8)).to_u64() << ws)
+        base += 16
+    }
+
+    let data_len = data.len()
+    let end_pos = bit_pos0 + cur_off
+    if n1 > 256 || n2 > 256 || n4 > 256
+        || bit_pos0 > end_bit || cur_off > end_bit - bit_pos0
+        || end_pos > 32_767
+        || data_len < 8 || (end_pos >> 3) > data_len - 8
+    {
+        return (false, bit_pos0)
+    }
+
+    let bad: u32 = 0
+
+    // bap == 1 (5-bit triples, scale table slice 32..64).
+    if n1 > 0 {
+        let t: u64 = 0
+        let cnt = grp.b1_cnt
+        let sr = grp.b1_sr
+        while cnt > 0 && t < n1 {
+            let k = sc.idx1[t & 255u64].to_u64()
+            dst[out_off + k] = ac3_sext8(sr).to_f32() * AC3_BAP_EXP_SCALE_F32[32 + (ex_256[k] & 31u8).to_u64()]
+            sr = sr >> 8
+            cnt -= 1
+            t += 1
+        }
+        while t + 3 <= n1 {
+            let k0 = sc.idx1[t & 255u64].to_u64()
+            let k1 = sc.idx1[(t + 1) & 255u64].to_u64()
+            let k2 = sc.idx1[(t + 2) & 255u64].to_u64()
+            let bp = sc.bit_off[k0].to_u64()
+            let g = (std.bytes.load_u64_be(data, bp >> 3) << (bp & 7u64)) >> 59
+            let p = AC3_BAP1_PACK[g]
+            bad = bad | p
+            dst[out_off + k0] = ac3_sext8(p).to_f32() * AC3_BAP_EXP_SCALE_F32[32 + (ex_256[k0] & 31u8).to_u64()]
+            dst[out_off + k1] = ac3_sext8(p >> 8).to_f32() * AC3_BAP_EXP_SCALE_F32[32 + (ex_256[k1] & 31u8).to_u64()]
+            dst[out_off + k2] = ac3_sext8(p >> 16).to_f32() * AC3_BAP_EXP_SCALE_F32[32 + (ex_256[k2] & 31u8).to_u64()]
+            t += 3
+        }
+        if t < n1 {
+            let k0 = sc.idx1[t & 255u64].to_u64()
+            let bp = sc.bit_off[k0].to_u64()
+            let g = (std.bytes.load_u64_be(data, bp >> 3) << (bp & 7u64)) >> 59
+            let p = AC3_BAP1_PACK[g]
+            bad = bad | p
+            dst[out_off + k0] = ac3_sext8(p).to_f32() * AC3_BAP_EXP_SCALE_F32[32 + (ex_256[k0] & 31u8).to_u64()]
+            if t + 1 < n1 {
+                let k1 = sc.idx1[(t + 1) & 255u64].to_u64()
+                dst[out_off + k1] = ac3_sext8(p >> 8).to_f32() * AC3_BAP_EXP_SCALE_F32[32 + (ex_256[k1] & 31u8).to_u64()]
+                sr = p >> 16
+                cnt = 1
+            } else {
+                sr = p >> 8
+                cnt = 2
+            }
+        }
+        grp.b1_cnt = cnt
+        grp.b1_sr = sr
+    }
+
+    // bap == 2 (7-bit triples, scale table slice 64..96).
+    if n2 > 0 {
+        let t: u64 = 0
+        let cnt = grp.b2_cnt
+        let sr = grp.b2_sr
+        while cnt > 0 && t < n2 {
+            let k = sc.idx2[t & 255u64].to_u64()
+            dst[out_off + k] = ac3_sext8(sr).to_f32() * AC3_BAP_EXP_SCALE_F32[64 + (ex_256[k] & 31u8).to_u64()]
+            sr = sr >> 8
+            cnt -= 1
+            t += 1
+        }
+        while t + 3 <= n2 {
+            let k0 = sc.idx2[t & 255u64].to_u64()
+            let k1 = sc.idx2[(t + 1) & 255u64].to_u64()
+            let k2 = sc.idx2[(t + 2) & 255u64].to_u64()
+            let bp = sc.bit_off[k0].to_u64()
+            let g = (std.bytes.load_u64_be(data, bp >> 3) << (bp & 7u64)) >> 57
+            let p = AC3_BAP2_PACK[g]
+            bad = bad | p
+            dst[out_off + k0] = ac3_sext8(p).to_f32() * AC3_BAP_EXP_SCALE_F32[64 + (ex_256[k0] & 31u8).to_u64()]
+            dst[out_off + k1] = ac3_sext8(p >> 8).to_f32() * AC3_BAP_EXP_SCALE_F32[64 + (ex_256[k1] & 31u8).to_u64()]
+            dst[out_off + k2] = ac3_sext8(p >> 16).to_f32() * AC3_BAP_EXP_SCALE_F32[64 + (ex_256[k2] & 31u8).to_u64()]
+            t += 3
+        }
+        if t < n2 {
+            let k0 = sc.idx2[t & 255u64].to_u64()
+            let bp = sc.bit_off[k0].to_u64()
+            let g = (std.bytes.load_u64_be(data, bp >> 3) << (bp & 7u64)) >> 57
+            let p = AC3_BAP2_PACK[g]
+            bad = bad | p
+            dst[out_off + k0] = ac3_sext8(p).to_f32() * AC3_BAP_EXP_SCALE_F32[64 + (ex_256[k0] & 31u8).to_u64()]
+            if t + 1 < n2 {
+                let k1 = sc.idx2[(t + 1) & 255u64].to_u64()
+                dst[out_off + k1] = ac3_sext8(p >> 8).to_f32() * AC3_BAP_EXP_SCALE_F32[64 + (ex_256[k1] & 31u8).to_u64()]
+                sr = p >> 16
+                cnt = 1
+            } else {
+                sr = p >> 8
+                cnt = 2
+            }
+        }
+        grp.b2_cnt = cnt
+        grp.b2_sr = sr
+    }
+
+    // bap == 4 (7-bit pairs, scale table slice 128..160).
+    if n4 > 0 {
+        let t: u64 = 0
+        let cnt = grp.b4_cnt
+        let sr = grp.b4_sr
+        if cnt > 0 {
+            let k = sc.idx4[0].to_u64()
+            dst[out_off + k] = ac3_sext8(sr).to_f32() * AC3_BAP_EXP_SCALE_F32[128 + (ex_256[k] & 31u8).to_u64()]
+            sr = 0
+            cnt = 0
+            t = 1
+        }
+        while t + 2 <= n4 {
+            let k0 = sc.idx4[t & 255u64].to_u64()
+            let k1 = sc.idx4[(t + 1) & 255u64].to_u64()
+            let bp = sc.bit_off[k0].to_u64()
+            let g = (std.bytes.load_u64_be(data, bp >> 3) << (bp & 7u64)) >> 57
+            let p = AC3_BAP4_PACK[g]
+            bad = bad | p
+            dst[out_off + k0] = ac3_sext8(p).to_f32() * AC3_BAP_EXP_SCALE_F32[128 + (ex_256[k0] & 31u8).to_u64()]
+            dst[out_off + k1] = ac3_sext8(p >> 8).to_f32() * AC3_BAP_EXP_SCALE_F32[128 + (ex_256[k1] & 31u8).to_u64()]
+            t += 2
+        }
+        if t < n4 {
+            let k0 = sc.idx4[t & 255u64].to_u64()
+            let bp = sc.bit_off[k0].to_u64()
+            let g = (std.bytes.load_u64_be(data, bp >> 3) << (bp & 7u64)) >> 57
+            let p = AC3_BAP4_PACK[g]
+            bad = bad | p
+            dst[out_off + k0] = ac3_sext8(p).to_f32() * AC3_BAP_EXP_SCALE_F32[128 + (ex_256[k0] & 31u8).to_u64()]
+            sr = p >> 8
+            cnt = 1
+        }
+        grp.b4_cnt = cnt
+        grp.b4_sr = sr
+    }
+
+    let nwords = (n + 63) >> 6
+    // bap == 3 (3-bit symmetric, scale slice 96..128).
+    for wi in 0..nwords {
+        let w = m3[wi]
+        if w != 0 {
+            let wb = wi << 6
+            while w != 0 {
+                let k = (wb + w.trailing_zeros()) & 255u64
+                w = w & (w - 1u64)
+                let bp = sc.bit_off[k].to_u64()
+                let g = (std.bytes.load_u64_be(data, bp >> 3) << (bp & 7u64)) >> 61
+                if g == 7 { bad = bad | 0x8000_0000u32 }
+                dst[out_off + k] = (g.to_i32() - 3i32).to_f32() * AC3_BAP_EXP_SCALE_F32[96 + (ex_256[k] & 31u8).to_u64()]
+            }
+        }
+    }
+
+    // bap == 5 (4-bit symmetric, scale slice 160..192).
+    for wi in 0..nwords {
+        let w = m5[wi]
+        if w != 0 {
+            let wb = wi << 6
+            while w != 0 {
+                let k = (wb + w.trailing_zeros()) & 255u64
+                w = w & (w - 1u64)
+                let bp = sc.bit_off[k].to_u64()
+                let g = (std.bytes.load_u64_be(data, bp >> 3) << (bp & 7u64)) >> 60
+                if g == 15 { bad = bad | 0x8000_0000u32 }
+                dst[out_off + k] = (g.to_i32() - 7i32).to_f32() * AC3_BAP_EXP_SCALE_F32[160 + (ex_256[k] & 31u8).to_u64()]
+            }
+        }
+    }
+
+    // bap >= 6 (asymmetric two's complement, 5..=16 bits).
+    for wi in 0..nwords {
+        let w = m6[wi]
+        if w != 0 {
+            let wb = wi << 6
+            while w != 0 {
+                let k = (wb + w.trailing_zeros()) & 255u64
+                w = w & (w - 1u64)
+                let bpi = (bp_256[k] & 15u8).to_u64()
+                let nb = AC3_QUANT_BITS[bpi].to_u64()
+                let bp = sc.bit_off[k].to_u64()
+                let bits = std.bytes.load_u64_be(data, bp >> 3) << (bp & 7u64)
+                let sv = (bits.cast_signed() >> (64u64 - nb).cast_signed()).to_i32()
+                dst[out_off + k] = sv.to_f32() * AC3_BAP_EXP_SCALE_F32[(bpi << 5) | (ex_256[k] & 31u8).to_u64()]
+            }
+        }
+    }
+
+    // bap == 0 (ascending order preserves exact Galois LFSR dither sequence).
+    if use_dither {
+        let lfsr_s = lfsr.state
+        for wi in 0..nwords {
+            let w = m0[wi]
+            if w != 0 {
+                let wb = wi << 6
+                while w != 0 {
+                    let k = (wb + w.trailing_zeros()) & 255u64
+                    w = w & (w - 1u64)
+                    lfsr_s = (lfsr_s >> 1) ^ ((0u16 - (lfsr_s & 1u16)) & 0xB400u16)
+                    dst[out_off + k] = ac3_sext16(lfsr_s).to_f32() * AC3_BAP_EXP_SCALE_F32[(ex_256[k] & 31u8).to_u64()]
+                }
+            }
+        }
+        lfsr.state = lfsr_s
+    } else {
+        for wi in 0..nwords {
+            let w = m0[wi]
+            if w != 0 {
+                let wb = wi << 6
+                while w != 0 {
+                    let k = (wb + w.trailing_zeros()) & 255u64
+                    w = w & (w - 1u64)
+                    dst[out_off + k] = 0.0
+                }
+            }
+        }
+    }
+
+    if (bad >> 31) != 0 {
+        fail .Malformed
+    }
+    (true, end_pos)
+}
+
+/// Scales one 12-bin AC-3/E-AC-3 coupling subband `dst[dst_off..dst_off+12] = src[src_off..src_off+12] * gain`
+/// using one `f32x8` and one `f32x4` vector multiply.
+// Proof: entry guard confirms `src_off + 12 <= src.len()` and `dst_off + 12 <= dst.len()`.
+@inline
+@overflow(wrap)
+priv fn dolby_scale_12_f32_simd(
+    src: [f32],
+    src_off: u64,
+    gain: f32,
+    mut dst: [f32],
+    dst_off: u64,
+) {
+    if src_off > src.len() || src.len() - src_off < 12
+        || dst_off > dst.len() || dst.len() - dst_off < 12
+    {
+        return
+    }
+    let v0 = std.simd.f32x8.load_slice(src, src_off) * std.simd.f32x8.splat(gain)
+    let v1 = std.simd.f32x4.load_slice(src, src_off + 8) * std.simd.f32x4.splat(gain)
+    std.simd.f32x8.store_slice(v0, mut dst, dst_off)
+    std.simd.f32x4.store_slice(v1, mut dst, dst_off + 8)
+}
+
+/// Scales `buf[off..off + len]` in place by `gain` using `f32x8`.
+// Proof: entry guard confirms `off + len <= buf.len()`.
+@overflow(wrap)
+priv fn dolby_scale_f32_simd(mut buf: [f32], off: u64, len: u64, gain: f32) {
+    if off > buf.len() || len > buf.len() - off {
+        return
+    }
+    let gv = std.simd.f32x8.splat(gain)
+    let i: u64 = 0
+    while i + 8 <= len {
+        let v = std.simd.f32x8.load_slice(buf, off + i) * gv
+        std.simd.f32x8.store_slice(v, mut buf, off + i)
+        i += 8
+    }
+    while i < len {
+        buf[off + i] = buf[off + i] * gain
+        i += 1
+    }
+}
+
+/// Copies `len` floats from `src[src_off..src_off + len]` to `dst[dst_off..dst_off + len]` via `f32x8`.
+// Proof: entry guard verifies `src_off + len <= src.len()` and `dst_off + len <= dst.len()`.
+@overflow(wrap)
+priv fn dolby_copy_f32_simd(src: [f32], src_off: u64, mut dst: [f32], dst_off: u64, len: u64) {
+    if src_off > src.len() || len > src.len() - src_off
+        || dst_off > dst.len() || len > dst.len() - dst_off
+    {
+        return
+    }
+    let i: u64 = 0
+    while i + 8 <= len {
+        let v = std.simd.f32x8.load_slice(src, src_off + i)
+        std.simd.f32x8.store_slice(v, mut dst, dst_off + i)
+        i += 8
+    }
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1
+    }
+}
+
+/// Zeroes `dst[off..off + len]` using `f32x8` stores.
+// Proof: entry guard verifies `off + len <= dst.len()`.
+@overflow(wrap)
+priv fn dolby_zero_f32_simd(mut dst: [f32], off: u64, len: u64) {
+    if off > dst.len() || len > dst.len() - off {
+        return
+    }
+    let z = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= len {
+        std.simd.f32x8.store_slice(z, mut dst, off + i)
+        i += 8
+    }
+    while i < len {
+        dst[off + i] = 0.0
+        i += 1
+    }
+}
 
 /// Applies pre-scaled 512-sample KBD window `win_scaled` (`-256 * window` for long blocks) to
 /// 512-point IMDCT output `inv[0..512]`, overlap-adds with `delay[delay_off..delay_off + 256]`,
@@ -63,66 +769,6 @@ priv fn dolby_scale_12_f64x4_simd(
     std.simd.f64x4.store_slice(v0, mut dst, dst_off)
     std.simd.f64x4.store_slice(v1, mut dst, dst_off + 4)
     std.simd.f64x4.store_slice(v2, mut dst, dst_off + 8)
-}
-
-/// Scales `buf[off..off + len]` in place by `gain` using `f64x4`.
-// Proof: entry guard confirms `off + len <= buf.len()`.
-@overflow(wrap)
-priv fn dolby_scale_f64_simd(mut buf: [f64], off: u64, len: u64, gain: f64) {
-    if off > buf.len() || len > buf.len() - off {
-        return
-    }
-    let gv = std.simd.f64x4.splat(gain)
-    let i: u64 = 0
-    while i + 4 <= len {
-        let v = std.simd.f64x4.load_slice(buf, off + i) * gv
-        std.simd.f64x4.store_slice(v, mut buf, off + i)
-        i += 4
-    }
-    while i < len {
-        buf[off + i] = buf[off + i] * gain
-        i += 1
-    }
-}
-
-/// Copies `len` doubles from `src[src_off..src_off + len]` to `dst[dst_off..dst_off + len]` via `f64x4`.
-// Proof: entry guard verifies `src_off + len <= src.len()` and `dst_off + len <= dst.len()`.
-@overflow(wrap)
-priv fn dolby_copy_f64_simd(src: [f64], src_off: u64, mut dst: [f64], dst_off: u64, len: u64) {
-    if src_off > src.len() || len > src.len() - src_off
-        || dst_off > dst.len() || len > dst.len() - dst_off
-    {
-        return
-    }
-    let i: u64 = 0
-    while i + 4 <= len {
-        let v = std.simd.f64x4.load_slice(src, src_off + i)
-        std.simd.f64x4.store_slice(v, mut dst, dst_off + i)
-        i += 4
-    }
-    while i < len {
-        dst[dst_off + i] = src[src_off + i]
-        i += 1
-    }
-}
-
-/// Zeroes `dst[off..off + len]` using `f64x4` stores.
-// Proof: entry guard verifies `off + len <= dst.len()`.
-@overflow(wrap)
-priv fn dolby_zero_f64_simd(mut dst: [f64], off: u64, len: u64) {
-    if off > dst.len() || len > dst.len() - off {
-        return
-    }
-    let z = std.simd.f64x4.splat(0.0)
-    let i: u64 = 0
-    while i + 4 <= len {
-        std.simd.f64x4.store_slice(z, mut dst, off + i)
-        i += 4
-    }
-    while i < len {
-        dst[off + i] = 0.0
-        i += 1
-    }
 }
 
 /// Packs `count` normalized `f64` samples from `src[0..count]` into little-endian `f32` bytes
