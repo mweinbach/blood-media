@@ -94,6 +94,8 @@ pub struct Ffv1Decoder {
     priv config: Ffv1Config
     priv one_state: [u8; 256]
     priv zero_state: [u8; 256]
+    priv states_closed: bool
+    priv crc_table: Vec<u32>
     priv has_frame: bool
     priv saved_slices: Vec<Ffv1SliceState>
 }
@@ -107,6 +109,7 @@ pub struct Ffv1Encoder {
     priv config: Ffv1Config
     priv one_state: [u8; 256]
     priv zero_state: [u8; 256]
+    priv crc_table: Vec<u32>
     priv cached_extradata: Vec<u8>
 }
 
@@ -777,6 +780,351 @@ priv fn ffv1_get_context(
     c0 + c1 + c2 + c3 + c4
 }
 
+/// Checks whether `qt` uses only the first 3 context inputs (`qt[768..1280] == 0`) with
+/// `|q0| + |q1| + |q2| < ctx_count <= 32768`, and returns those 3 tables shifted left by `shift`.
+// Proof: `ctx_count <= 32768` and `shift <= 5`, so `|v << shift| <= 1_048_576 << 2^31`.
+@overflow(wrap)
+priv fn ffv1_build_qt3_scaled(qt: [i32], ctx_count: u64, shift: u32) -> (bool, [i32; 768]) {
+    let out: [i32; 768] = [0i32; 768]
+    if qt.len() != 1280u64 || ctx_count == 0u64 || ctx_count > FFV1_MAX_CONTEXTS || shift > 5u32 {
+        return (false, out)
+    }
+    for i in 768u64..1280u64 {
+        if qt[i] != 0i32 {
+            return (false, out)
+        }
+    }
+    let max_sum: u64 = 0u64
+    for t in 0u64..3u64 {
+        let base = t * 256u64
+        let mx: u64 = 0u64
+        for i in 0u64..256u64 {
+            let v = qt[base + i]
+            let av: u64 = if v < 0i32 { (-v.to_i64()).to_u64() } else { v.to_u64() }
+            if av > mx {
+                mx = av
+            }
+            out[base + i] = v << shift.to_i32()
+        }
+        max_sum += mx
+    }
+    if max_sum >= ctx_count {
+        return (false, out)
+    }
+    (true, out)
+}
+
+/// Decodes one 8-bit 3-context range-coded slice plane directly into `dst` without row buffers.
+// Proof: upfront guards check `dst`, `states`, and `data` bounds; `qt3` is verified `< ctx_count` pre-shifted by 5;
+// `safe_pos = end_pos - 64` keeps `ffv1_rac_dec_sym_signed_fast` strictly in bounds with `states` closed in `1..=254`.
+@overflow(wrap)
+priv fn ffv1_decode_plane_rac_u8_3ctx(
+    mut rac: Ffv1RacDec,
+    data: [u8],
+    spw: u64,
+    sph: u64,
+    px0: u64,
+    py0: u64,
+    fpw: u64,
+    fph: u64,
+    qt3: [i32; 768],
+    ctx_count: u64,
+    mut states: [u8],
+    mut dst: [u8]
+) fails { media.core.Error } {
+    if spw == 0u64 || sph == 0u64 || px0 + spw > fpw || py0 + sph > fph || fpw * fph > dst.len() {
+        fail .Malformed
+    }
+    if rac.end_pos > data.len() || states.len() < ctx_count * FFV1_CONTEXT_SIZE {
+        fail .Malformed
+    }
+    let sdata = data[0u64..rac.end_pos]
+    let safe_pos: u64 = if rac.end_pos >= 64u64 { rac.end_pos - 64u64 } else { 0u64 }
+    let one = rac.one_state
+    let zero = rac.zero_state
+    let pos = rac.pos
+    let low = rac.low
+    let range = rac.range
+    let at_end = rac.at_end
+    let last = spw - 1u64
+    let prev_top0: i32 = 0i32
+    let qt_z = qt3[256] + qt3[512]
+
+    for y in 0u64..sph {
+        let cur_base = (py0 + y) * fpw + px0
+        if y == 0u64 {
+            let l: i32 = 0i32
+            for x in 0u64..spw {
+                let ctx_raw = qt3[(l & 0xFFi32).to_u64()] + qt_z
+                let neg = ctx_raw < 0i32
+                let base = (if neg { -ctx_raw } else { ctx_raw }).to_u64()
+                let diff: i32 = if !at_end && pos < safe_pos {
+                    let r = ffv1_rac_dec_sym_signed_fast(sdata, mut pos, mut low, mut range, one, zero, mut states, base)
+                    if !r.1 {
+                        rac.pos = pos
+                        rac.low = low
+                        rac.range = range
+                        fail .Malformed
+                    }
+                    r.0
+                } else {
+                    rac.pos = pos
+                    rac.low = low
+                    rac.range = range
+                    let d = ffv1_rac_dec_sym(mut rac, data, mut states, base, true)?
+                    pos = rac.pos
+                    low = rac.low
+                    range = rac.range
+                    at_end = rac.at_end
+                    d
+                }
+                let signed_diff = if neg { -diff } else { diff }
+                let cur = (l + signed_diff) & 0xFFi32
+                dst[cur_base + x] = cur.to_u8()
+                l = cur
+            }
+        } else {
+            let prev_base = cur_base - fpw
+            let tl = prev_top0
+            let l = dst[prev_base].to_i32()
+            let t = l
+            prev_top0 = l
+            let q1 = qt3[256u64 + ((tl - t) & 0xFFi32).to_u64()]
+            for x in 0u64..spw {
+                let tr = if x < last { dst[prev_base + x + 1u64].to_i32() } else { t }
+                let dt = (t - tr) & 0xFFi32
+                let ctx_raw = qt3[((l - tl) & 0xFFi32).to_u64()] + q1 + qt3[512u64 + dt.to_u64()]
+                let neg = ctx_raw < 0i32
+                let base = (if neg { -ctx_raw } else { ctx_raw }).to_u64()
+                let diff: i32 = if !at_end && pos < safe_pos {
+                    let r = ffv1_rac_dec_sym_signed_fast(sdata, mut pos, mut low, mut range, one, zero, mut states, base)
+                    if !r.1 {
+                        rac.pos = pos
+                        rac.low = low
+                        rac.range = range
+                        fail .Malformed
+                    }
+                    r.0
+                } else {
+                    rac.pos = pos
+                    rac.low = low
+                    rac.range = range
+                    let d = ffv1_rac_dec_sym(mut rac, data, mut states, base, true)?
+                    pos = rac.pos
+                    low = rac.low
+                    range = rac.range
+                    at_end = rac.at_end
+                    d
+                }
+                let signed_diff = if neg { -diff } else { diff }
+                let pred = ffv1_median3(l, t, l + t - tl)
+                let cur = (pred + signed_diff) & 0xFFi32
+                dst[cur_base + x] = cur.to_u8()
+                l = cur
+                tl = t
+                t = tr
+                q1 = qt3[256u64 + dt.to_u64()]
+            }
+        }
+    }
+    rac.pos = pos
+    rac.low = low
+    rac.range = range
+    rac.at_end = at_end
+}
+
+/// Decodes one 8-bit 3-context Golomb-Rice slice plane directly into `dst` without row buffers.
+// Proof: upfront guards check `dst`, `states`, and `data` bounds; `qt3` is verified `< ctx_count` with `shift = 0`.
+@overflow(wrap)
+priv fn ffv1_decode_plane_gr_u8_3ctx(
+    mut gr: Ffv1GrDec,
+    data: [u8],
+    spw: u64,
+    sph: u64,
+    px0: u64,
+    py0: u64,
+    fpw: u64,
+    fph: u64,
+    qt3: [i32; 768],
+    ctx_count: u64,
+    mut states: [Ffv1VlcState],
+    mut run_index: u64,
+    mut dst: [u8]
+) fails { media.core.Error } {
+    if spw == 0u64 || sph == 0u64 || px0 + spw > fpw || py0 + sph > fph || fpw * fph > dst.len() {
+        fail .Malformed
+    }
+    if gr.end_pos > data.len() || states.len() < ctx_count {
+        fail .Malformed
+    }
+    let last = spw - 1u64
+    let prev_top0: i32 = 0i32
+    for y in 0u64..sph {
+        let cur_base = (py0 + y) * fpw + px0
+        let prev_base = if y == 0u64 { 0u64 } else { cur_base - fpw }
+        let tl = if y == 0u64 { 0i32 } else { prev_top0 }
+        let l = if y == 0u64 { 0i32 } else { dst[prev_base].to_i32() }
+        let t = l
+        if y > 0u64 {
+            prev_top0 = l
+        }
+        let run_mode: u8 = 0u8
+        let run_count: u64 = 0u64
+        let x: u64 = 0u64
+        while x < spw {
+            let tr = if y == 0u64 { 0i32 } else if x < last { dst[prev_base + x + 1u64].to_i32() } else { t }
+            if run_mode == 0u8 {
+                let ctx_raw = qt3[((l - tl) & 0xFFi32).to_u64()]
+                    + qt3[256u64 + ((tl - t) & 0xFFi32).to_u64()]
+                    + qt3[512u64 + ((t - tr) & 0xFFi32).to_u64()]
+                if ctx_raw == 0i32 {
+                    run_mode = 1u8
+                } else {
+                    let neg = ctx_raw < 0i32
+                    let ctx = (if neg { -ctx_raw } else { ctx_raw }).to_u64()
+                    let diff = ffv1_gr_dec_vlc_u8(mut gr, data, mut states, ctx)?
+                    let signed_diff = if neg { -diff } else { diff }
+                    let cur = (ffv1_median3(l, t, l + t - tl) + signed_diff) & 0xFFi32
+                    dst[cur_base + x] = cur.to_u8()
+                    l = cur
+                    tl = t
+                    t = tr
+                    x += 1u64
+                    continue
+                }
+            }
+            if run_count == 0u64 && run_mode == 1u8 {
+                if ffv1_gr_dec_bits(mut gr, data, 1u8)? == 1u32 {
+                    let r_idx = if run_index < 40u64 { run_index } else { 40u64 }
+                    run_count = 1u64 << FFV1_LOG2_RUN[r_idx].to_u64()
+                    if x + run_count <= spw && run_index < 40u64 {
+                        run_index += 1u64
+                    }
+                } else {
+                    let r_idx = if run_index < 40u64 { run_index } else { 40u64 }
+                    let r_bits = FFV1_LOG2_RUN[r_idx]
+                    run_count = if r_bits > 0u8 { ffv1_gr_dec_bits(mut gr, data, r_bits)?.to_u64() } else { 0u64 }
+                    if run_index > 0u64 {
+                        run_index -= 1u64
+                    }
+                    run_mode = 2u8
+                }
+            }
+            if run_count > 0u64 {
+                let rem = spw - x
+                let take = if run_count < rem { run_count } else { rem }
+                run_count -= take
+                let stop = x + take
+                if y == 0u64 {
+                    let lb = l.to_u8()
+                    while x < stop {
+                        dst[cur_base + x] = lb
+                        x += 1u64
+                    }
+                } else {
+                    while x < stop {
+                        let cur = ffv1_median3(l, t, l + t - tl) & 0xFFi32
+                        dst[cur_base + x] = cur.to_u8()
+                        l = cur
+                        tl = t
+                        t = if x < last { dst[prev_base + x + 1u64].to_i32() } else { t }
+                        x += 1u64
+                    }
+                }
+            } else {
+                let ctx_raw = qt3[((l - tl) & 0xFFi32).to_u64()]
+                    + qt3[256u64 + ((tl - t) & 0xFFi32).to_u64()]
+                    + qt3[512u64 + ((t - tr) & 0xFFi32).to_u64()]
+                let neg = ctx_raw < 0i32
+                let ctx = (if neg { -ctx_raw } else { ctx_raw }).to_u64()
+                let pred = ffv1_median3(l, t, l + t - tl)
+                let diff = ffv1_gr_dec_vlc_u8(mut gr, data, mut states, ctx)?
+                let adj = if diff >= 0i32 { diff + 1i32 } else { diff }
+                let signed_diff = if neg { -adj } else { adj }
+                let cur = (pred + signed_diff) & 0xFFi32
+                dst[cur_base + x] = cur.to_u8()
+                l = cur
+                tl = t
+                t = tr
+                run_mode = 0u8
+                x += 1u64
+            }
+        }
+    }
+}
+
+/// Encodes one 8-bit 3-context range-coded slice plane directly from `src` without widening or row buffers.
+// Proof: caller validated `src` bounds with `ffv1_check_plane_buf` and `qt3` is verified `< ctx_count` pre-shifted by 5.
+@overflow(wrap)
+priv fn ffv1_encode_plane_rac_u8_3ctx(
+    mut rac: Ffv1RacEnc,
+    src: [u8],
+    stride: u64,
+    spw: u64,
+    sph: u64,
+    px0: u64,
+    py0: u64,
+    qt3: [i32; 768],
+    ctx_count: u64,
+    mut states: [u8]
+) {
+    if spw == 0u64 || sph == 0u64 || states.len() < ctx_count * FFV1_CONTEXT_SIZE {
+        return
+    }
+    let low = rac.low
+    let range = rac.range
+    let last = spw - 1u64
+    let prev_top0: i32 = 0i32
+    let qt_z = qt3[256] + qt3[512]
+
+    for y in 0u64..sph {
+        let cur_base = (py0 + y) * stride + px0
+        if y == 0u64 {
+            let cur_row = src[cur_base..(cur_base + spw)]
+            let l: i32 = 0i32
+            for x in 0u64..spw {
+                let ctx_raw = qt3[(l & 0xFFi32).to_u64()] + qt_z
+                let neg = ctx_raw < 0i32
+                let base = (if neg { -ctx_raw } else { ctx_raw }).to_u64()
+                let cur = cur_row[x].to_i32()
+                let raw_diff = cur - l
+                let flipped = if neg { -raw_diff } else { raw_diff }
+                let diff = ((flipped & 0xFFi32) ^ 0x80i32) - 0x80i32
+                ffv1_rac_enc_sym_signed_u8(mut rac, mut low, mut range, mut states, base, diff)
+                l = cur
+            }
+        } else {
+            let prev_base = cur_base - stride
+            let cur_row = src[cur_base..(cur_base + spw)]
+            let top_row = src[prev_base..(prev_base + spw)]
+            let tl = prev_top0
+            let l = top_row[0].to_i32()
+            let t = l
+            prev_top0 = l
+            let q1 = qt3[256u64 + ((tl - t) & 0xFFi32).to_u64()]
+            for x in 0u64..spw {
+                let tr = if x < last { top_row[x + 1u64].to_i32() } else { t }
+                let dt = (t - tr) & 0xFFi32
+                let ctx_raw = qt3[((l - tl) & 0xFFi32).to_u64()] + q1 + qt3[512u64 + dt.to_u64()]
+                let neg = ctx_raw < 0i32
+                let base = (if neg { -ctx_raw } else { ctx_raw }).to_u64()
+                let cur = cur_row[x].to_i32()
+                let pred = ffv1_median3(l, t, l + t - tl)
+                let raw_diff = cur - pred
+                let flipped = if neg { -raw_diff } else { raw_diff }
+                let diff = ((flipped & 0xFFi32) ^ 0x80i32) - 0x80i32
+                ffv1_rac_enc_sym_signed_u8(mut rac, mut low, mut range, mut states, base, diff)
+                l = cur
+                tl = t
+                t = tr
+                q1 = qt3[256u64 + dt.to_u64()]
+            }
+        }
+    }
+    rac.low = low
+    rac.range = range
+}
+
 // ---------------------------------------------------------------------------
 // Line buffer & decoding/encoding a single line
 // ---------------------------------------------------------------------------
@@ -830,6 +1178,8 @@ priv fn ffv1_decode_line_rac(
     row_c[w + 2u64] = l
 }
 
+// Proof: FFV1 samples `<= 131072`, `pred` fits in `i32`, `ffv1_sign_extend` extracts the low `bits` bits identically.
+@overflow(wrap)
 priv fn ffv1_encode_line_rac(
     mut rac: Ffv1RacEnc,
     w: u64,
@@ -841,24 +1191,32 @@ priv fn ffv1_encode_line_rac(
     row_t: [i32],
     mut row_c: [i32]
 ) {
+    if qt.len() < 1280u64 || row_tt.len() < w + 3u64 || row_t.len() < w + 3u64 || row_c.len() < w + 3u64 {
+        return
+    }
     row_c[0] = 0i32
-    row_c[1] = row_t[2]
+    let l = row_t[2]
+    row_c[1] = l
     row_c[w + 2u64] = row_c[w + 1u64]
+    let ll = 0i32
+    let tl = row_t[1]
+    let t = l
     for x in 0u64..w {
-        let ll = row_c[x]
-        let l = row_c[x + 1u64]
-        let tl = row_t[x + 1u64]
-        let t = row_t[x + 2u64]
         let tr = row_t[x + 3u64]
         let tt = row_tt[x + 2u64]
         let ctx_raw = ffv1_get_context(qt, ll, l, tl, t, tr, tt)
         let neg = ctx_raw < 0i32
         let ctx = (if neg { -ctx_raw } else { ctx_raw }).to_u64()
+        let cur = row_c[x + 2u64]
         let pred = ffv1_predict(l, t, tl, signed16)
-        let raw_diff = row_c[x + 2u64] - pred
+        let raw_diff = cur - pred
         let flipped = if neg { -raw_diff } else { raw_diff }
         let diff = ffv1_sign_extend(flipped, bits)
         ffv1_rac_enc_sym(mut rac, mut states, ctx * FFV1_CONTEXT_SIZE, diff, true)
+        ll = l
+        l = cur
+        tl = t
+        t = tr
     }
 }
 
@@ -1156,6 +1514,8 @@ pub fn Ffv1Decoder.new(
 ) -> Ffv1Decoder fails { media.core.Error } {
     let _ = decode_config.limits.check_dimensions(width, height)?
     let pair = ffv1_build_transition_pair(FFV1_DEFAULT_STATE_TRANSITION)?
+    let crc_table = ffv1_build_crc32_table()
+    let states_closed = ffv1_states_are_closed(pair.0, pair.1, [])
     Ffv1Decoder {
         width
         height
@@ -1166,6 +1526,8 @@ pub fn Ffv1Decoder.new(
         config: ffv1_empty_config()
         one_state: pair.0
         zero_state: pair.1
+        states_closed
+        crc_table: move crc_table
         has_frame: false
         saved_slices: []
     }
@@ -1188,6 +1550,8 @@ pub fn Ffv1Decoder.from_extradata(
     } else {
         ffv1_build_transition_pair(FFV1_DEFAULT_STATE_TRANSITION)?
     }
+    let states_closed = cfg.coder_type == 0u8 || ffv1_states_are_closed(pair.0, pair.1, cfg.initial_states)
+    let crc_table = ffv1_build_crc32_table()
     Ffv1Decoder {
         width
         height
@@ -1198,6 +1562,8 @@ pub fn Ffv1Decoder.from_extradata(
         config: move cfg
         one_state: pair.0
         zero_state: pair.1
+        states_closed
+        crc_table: move crc_table
         has_frame: false
         saved_slices: []
     }
@@ -1497,7 +1863,11 @@ priv fn ffv1_clone_slice_state(src: Ffv1SliceState) -> Ffv1SliceState {
     }
 }
 
-priv fn ffv1_collect_spans(decoder: Ffv1Decoder, data: [u8]) -> (bool, Vec<Ffv1SliceSpan>) fails { media.core.Error } {
+priv fn ffv1_collect_spans_impl(
+    decoder: Ffv1Decoder,
+    data: [u8],
+    verify_crc: bool
+) -> (bool, Vec<Ffv1SliceSpan>) fails { media.core.Error } {
     media.core.check_byte_limit(data.len(), decoder.limits.max_packet_bytes)?
     if data.is_empty() {
         fail .Truncated
@@ -1507,6 +1877,7 @@ priv fn ffv1_collect_spans(decoder: Ffv1Decoder, data: [u8]) -> (bool, Vec<Ffv1S
     if is_v3 {
         let footer_len: u64 = if decoder.config.ec == 1u8 { 8u64 } else { 3u64 }
         let max_spans = decoder.config.num_h_slices.to_u64() * decoder.config.num_v_slices.to_u64()
+        let crc_tbl = decoder.crc_table.view_of()
         let pos = data.len()
         while pos > 0u64 {
             if pos < footer_len {
@@ -1523,7 +1894,10 @@ priv fn ffv1_collect_spans(decoder: Ffv1Decoder, data: [u8]) -> (bool, Vec<Ffv1S
             let s_start = f_start - slice_size
             if decoder.config.ec == 1u8 {
                 let err_status = data[f_start + 3u64]
-                if err_status != 0u8 || media.bitstream.crc32_ogg(data[s_start..pos]) != 0u32 {
+                if err_status != 0u8 {
+                    fail .ChecksumMismatch
+                }
+                if verify_crc && ffv1_crc32_ogg(crc_tbl, data[s_start..pos]) != 0u32 {
                     fail .ChecksumMismatch
                 }
             }
@@ -1552,11 +1926,15 @@ priv fn ffv1_decode_raw_mode(
     data: [u8],
     allow_direct_u8: bool
 ) -> Ffv1DecodedRaw fails { media.core.Error } {
-    let hdr_info = ffv1_collect_spans(decoder, data)?
+    let hdr_info = ffv1_collect_spans_impl(decoder, data, true)?
     let is_v3 = hdr_info.0
     let spans = move hdr_info.1
 
-    let rac0 = ffv1_rac_dec_new(data, spans[0].start, spans[0].payload_end)?
+    let rac0 = if is_v3 && decoder.has_config && decoder.config.coder_type != 2u8 {
+        ffv1_rac_dec_new_with_states(data, spans[0].start, spans[0].payload_end, decoder.one_state, decoder.zero_state)?
+    } else {
+        ffv1_rac_dec_new(data, spans[0].start, spans[0].payload_end)?
+    }
     let kf_state: u8 = 128u8
     let keyframe = ffv1_rac_dec_bit(mut rac0, data, mut kf_state)? == 1u8
 
@@ -1567,15 +1945,17 @@ priv fn ffv1_decode_raw_mode(
         } else {
             ffv1_build_transition_pair(FFV1_DEFAULT_STATE_TRANSITION)?
         }
+        let closed = cfg.coder_type == 0u8 || ffv1_states_are_closed(pair.0, pair.1, cfg.initial_states)
         let direct_u8 = allow_direct_u8 && ffv1_direct_u8_eligible(cfg)
         let res = ffv1_decode_frame_with_cfg(
             decoder.width.to_u64(), decoder.height.to_u64(), decoder.limits,
-            cfg, pair.0, pair.1, false, true, spans, move rac0, data, [], direct_u8
+            cfg, pair.0, pair.1, closed, false, true, spans, move rac0, data, [], direct_u8
         )?
         decoder.config = move cfg
         decoder.has_config = true
         decoder.one_state = pair.0
         decoder.zero_state = pair.1
+        decoder.states_closed = closed
         decoder.has_frame = true
         decoder.saved_slices = move res.1
         return move res.0
@@ -1587,7 +1967,7 @@ priv fn ffv1_decode_raw_mode(
     let direct_u8 = allow_direct_u8 && ffv1_direct_u8_eligible(decoder.config)
     let res = ffv1_decode_frame_with_cfg(
         decoder.width.to_u64(), decoder.height.to_u64(), decoder.limits,
-        decoder.config, decoder.one_state, decoder.zero_state,
+        decoder.config, decoder.one_state, decoder.zero_state, decoder.states_closed,
         is_v3, keyframe, spans, move rac0, data, decoder.saved_slices, direct_u8
     )?
     decoder.has_frame = true
@@ -1603,6 +1983,7 @@ priv fn ffv1_decode_slice_pixels_u16_or_u8(
     is_gr: bool,
     bits: u8,
     signed16: bool,
+    states_closed: bool,
     nplanes: u64,
     x0: u64,
     y0: u64,
@@ -1637,11 +2018,38 @@ priv fn ffv1_decode_slice_pixels_u16_or_u8(
             let qti = qt_indices[slot].to_u64()
             let qt = cfg.quant_tables[qti].tables.view_of()
             let cc = cfg.quant_tables[qti].context_count.to_u64()
+            let run_index: u64 = 0u64
+            if direct_u8 && bits == 8u8 && !signed16 {
+                if !is_gr && states_closed {
+                    let qt3_info = ffv1_build_qt3_scaled(qt, cc, 5u32)
+                    if qt3_info.0 {
+                        let dst_slice = out_u8[p].slice_mut(0u64, out_u8[p].len())
+                        let rs_len = slice_state.rac_planes[slot].len()
+                        let rs_slice = slice_state.rac_planes[slot].slice_mut(0u64, rs_len)
+                        ffv1_decode_plane_rac_u8_3ctx(
+                            mut rac, data, spw, sph, px0, py0, fpw, fph,
+                            qt3_info.1, cc, mut rs_slice, mut dst_slice
+                        )?
+                        continue
+                    }
+                } else if is_gr {
+                    let qt3_info = ffv1_build_qt3_scaled(qt, cc, 0u32)
+                    if qt3_info.0 {
+                        let dst_slice = out_u8[p].slice_mut(0u64, out_u8[p].len())
+                        let vs_len = slice_state.vlc_planes[slot].len()
+                        let vs_slice = slice_state.vlc_planes[slot].slice_mut(0u64, vs_len)
+                        ffv1_decode_plane_gr_u8_3ctx(
+                            mut gr, data, spw, sph, px0, py0, fpw, fph,
+                            qt3_info.1, cc, mut vs_slice, mut run_index, mut dst_slice
+                        )?
+                        continue
+                    }
+                }
+            }
             let row_len = spw + 3u64
             ffv1_reuse_zero_i32(mut r_tt, row_len)
             ffv1_reuse_zero_i32(mut r_t, row_len)
             ffv1_reuse_zero_i32(mut r_c, row_len)
-            let run_index: u64 = 0u64
             if direct_u8 {
                 let dst_slice = out_u8[p].slice_mut(0u64, out_u8[p].len())
                 for y in 0u64..sph {
@@ -1750,6 +2158,7 @@ priv fn ffv1_decode_frame_with_cfg(
     cfg: Ffv1Config,
     one_state: [u8; 256],
     zero_state: [u8; 256],
+    states_closed: bool,
     is_v3: bool,
     keyframe: bool,
     spans: [Ffv1SliceSpan],
@@ -1829,8 +2238,10 @@ priv fn ffv1_decode_frame_with_cfg(
     for si in 0u64..num_slices {
         let span = spans[si]
         let rac = if si == 0u64 {
-            let fresh = ffv1_rac_dec_new(data, span.start, span.payload_end)?
+            let fresh = ffv1_rac_dec_new_with_states(data, span.start, span.payload_end, one_state, zero_state)?
             std.mem.replace(mut active_rac0, move fresh)
+        } else if cfg.coder_type != 2u8 {
+            ffv1_rac_dec_new_with_states(data, span.start, span.payload_end, one_state, zero_state)?
         } else {
             ffv1_rac_dec_new(data, span.start, span.payload_end)?
         }
@@ -1974,7 +2385,7 @@ priv fn ffv1_decode_frame_with_cfg(
         let gr = ffv1_gr_dec_new(gr_start, span.payload_end)
 
         ffv1_decode_slice_pixels_u16_or_u8(
-            cfg, mut rac, mut gr, data, is_gr, bits, signed16, nplanes,
+            cfg, mut rac, mut gr, data, is_gr, bits, signed16, states_closed, nplanes,
             x0, y0, sw_px, sh_px, qt_indices, mut slice_state,
             p_widths, p_heights, mut r_tt, mut r_t, mut r_c, direct_u8, mut out_u8, mut out_planes,
         )?
@@ -2021,12 +2432,25 @@ priv fn ffv1_decode_video_frame_par_impl(
     if !decoder.has_extradata || width_par <= 1u64 || !decoder.has_config {
         return ffv1_decode_video_frame(mut decoder, data, timing, move side_data)?
     }
-    let hdr_info = ffv1_collect_spans(decoder, data)?
+    let hdr_info = ffv1_collect_spans_impl(decoder, data, false)?
     let spans = move hdr_info.1
     if spans.len() <= 1u64 {
         return ffv1_decode_video_frame(mut decoder, data, timing, move side_data)?
     }
     let cfg_ref = decoder.config
+    if cfg_ref.ec == 1u8 {
+        let crc_tbl = decoder.crc_table.view_of()
+        let spans_view = spans.view_of()
+        let crc_ok = std.tasks.for_n_bounded<bool>(spans.len(), width_par, |si| {
+            let sp = spans_view[si]
+            ffv1_crc32_ogg(crc_tbl, data[sp.start..(sp.payload_end + 8u64)]) == 0u32
+        })
+        for si in 0u64..crc_ok.len() {
+            if !crc_ok[si] {
+                fail .ChecksumMismatch
+            }
+        }
+    }
     let _ = cfg_ref.pixel_format()?
     let w = decoder.width.to_u64()
     let h = decoder.height.to_u64()
@@ -2057,7 +2481,11 @@ priv fn ffv1_decode_video_frame_par_impl(
     if u16_bytes > decoder.limits.max_frame_bytes / 2u64 || cfg_ref.colorspace_type != 0u8 {
         return ffv1_decode_video_frame(mut decoder, data, timing, move side_data)?
     }
-    let rac0 = ffv1_rac_dec_new(data, spans[0].start, spans[0].payload_end)?
+    let rac0 = if cfg_ref.coder_type != 2u8 {
+        ffv1_rac_dec_new_with_states(data, spans[0].start, spans[0].payload_end, decoder.one_state, decoder.zero_state)?
+    } else {
+        ffv1_rac_dec_new(data, spans[0].start, spans[0].payload_end)?
+    }
     let kf_state: u8 = 128u8
     let keyframe = ffv1_rac_dec_bit(mut rac0, data, mut kf_state)? == 1u8
     if !keyframe && (!decoder.has_frame || cfg_ref.intra) {
@@ -2087,8 +2515,10 @@ priv fn ffv1_decode_video_frame_par_impl(
     for si in 0u64..spans.len() {
         let span = spans[si]
         let rac = if si == 0u64 {
-            let fresh = ffv1_rac_dec_new(data, span.start, span.payload_end)?
+            let fresh = ffv1_rac_dec_new_with_states(data, span.start, span.payload_end, decoder.one_state, decoder.zero_state)?
             std.mem.replace(mut active_rac0, move fresh)
+        } else if cfg_ref.coder_type != 2u8 {
+            ffv1_rac_dec_new_with_states(data, span.start, span.payload_end, decoder.one_state, decoder.zero_state)?
         } else {
             ffv1_rac_dec_new(data, span.start, span.payload_end)?
         }
@@ -2199,6 +2629,7 @@ priv fn ffv1_decode_video_frame_par_impl(
     let racs_view = racs.view_of()
     let prev_view = decoder.saved_slices.view_of()
     let num_slices = jobs.len()
+    let states_closed = decoder.states_closed
     let res_all = std.tasks.for_n_bounded<std.Result<Ffv1SliceJobOut, media.core.Error>>(num_slices, width_par, |si| {
         let jm = jobs_view[si]
         let rac_local = Ffv1RacDec { ..racs_view[si] }
@@ -2225,7 +2656,7 @@ priv fn ffv1_decode_video_frame_par_impl(
         let r_c: Vec<i32> = []
         let step_res: std.Result<(), media.core.Error> = try {
             ffv1_decode_slice_pixels_u16_or_u8(
-                cfg_ref, mut rac_local, mut gr_local, data, is_gr, bits, signed16, nplanes,
+                cfg_ref, mut rac_local, mut gr_local, data, is_gr, bits, signed16, states_closed, nplanes,
                 0u64, 0u64, jm.sw_px, jm.sh_px, jm.qt_indices, mut sstate,
                 lw, lh, mut r_tt, mut r_t, mut r_c, direct_u8, mut su8, mut su16,
             )?
@@ -2322,6 +2753,7 @@ pub fn Ffv1Encoder.new(
         ffv1_build_transition_pair(FFV1_DEFAULT_STATE_TRANSITION)?
     }
     let ed = if cfg.version >= 3u8 { cfg.to_extradata()? } else { [] }
+    let crc_table = ffv1_build_crc32_table()
     Ffv1Encoder {
         width
         height
@@ -2330,6 +2762,7 @@ pub fn Ffv1Encoder.new(
         config: move cfg
         one_state: pair.0
         zero_state: pair.1
+        crc_table: move crc_table
         cached_extradata: move ed
     }
 }
@@ -2351,23 +2784,49 @@ pub fn Ffv1Encoder.encode_bytes(
     let h = encoder.height.to_u64()
     let cfg = encoder.config
     let nplanes = ffv1_plane_count(cfg)
-    let raw_planes = ffv1_extract_planes(frame, cfg, nplanes)?
+    let is_v3 = cfg.version >= 3u8
+    let is_gr = cfg.coder_type == 0u8
+    let direct_u8 = !is_gr && ffv1_direct_u8_eligible(cfg)
     let p_widths: Vec<u64> = Vec.with_capacity(nplanes)
+    let p_heights: Vec<u64> = Vec.with_capacity(nplanes)
+    let total_samples: u64 = 0u64
     for p in 0u64..nplanes {
         let is_chroma = cfg.colorspace_type == 0u8 && cfg.chroma_planes && (p == 1u64 || p == 2u64)
-        p_widths.push(if is_chroma { ffv1_ceil_shift(w, cfg.log2_h_chroma_subsample) } else { w })
+        let pw = if is_chroma { ffv1_ceil_shift(w, cfg.log2_h_chroma_subsample) } else { w }
+        let ph = if is_chroma { ffv1_ceil_shift(h, cfg.log2_v_chroma_subsample) } else { h }
+        p_widths.push(pw)
+        p_heights.push(ph)
+        total_samples += pw * ph
+    }
+    let raw_planes: Vec<Vec<u16>> = if direct_u8 {
+        if frame.planes.len() != nplanes || frame.strides.len() != nplanes {
+            fail .InvalidArgument
+        }
+        for p in 0u64..nplanes {
+            ffv1_check_plane_buf(frame.planes[p].view_of(), frame.strides[p], p_widths[p], p_heights[p])?
+        }
+        []
+    } else {
+        ffv1_extract_planes(frame, cfg, nplanes)?
     }
 
     let nh = cfg.num_h_slices.to_u64()
     let nv = cfg.num_v_slices.to_u64()
-    let is_v3 = cfg.version >= 3u8
-    let is_gr = cfg.coder_type == 0u8
     let bits = ffv1_coded_bits(cfg)
     let signed16 = ffv1_use_signed_median16(cfg)
-    let out = std.bytes.Bytes.with_capacity(w * h * nplanes + 256u64)
+    let single_rac_slice = !is_gr && nh == 1u64 && nv == 1u64
+    let bps_est: u64 = if cfg.bits_per_raw_sample > 8u8 { 2u64 } else { 1u64 }
+    let frame_cap = total_samples * bps_est + 256u64
+    let out = std.bytes.Bytes.with_capacity(if single_rac_slice { 0u64 } else { frame_cap })
+    let crc_tbl = encoder.crc_table.view_of()
     let first_slice = true
     let qt_indices: [u8; 3] = [0u8; 3]
     let qt = cfg.quant_tables[0].tables.view_of()
+    let qt_cc = cfg.quant_tables[0].context_count.to_u64()
+    let qt3_info = if direct_u8 { ffv1_build_qt3_scaled(qt, qt_cc, 5u32) } else { (false, [0i32; 768]) }
+    let r_tt: Vec<i32> = []
+    let r_t: Vec<i32> = []
+    let r_c: Vec<i32> = []
 
     for sy in 0u64..nv {
         for sx in 0u64..nh {
@@ -2377,7 +2836,12 @@ pub fn Ffv1Encoder.encode_bytes(
             let y1 = (sy + 1u64) * h / nv
             let sw_px = x1 - x0
             let sh_px = y1 - y0
-            let rac = ffv1_rac_enc_new(sw_px * sh_px * nplanes + 64u64)?
+            let slice_cap = if single_rac_slice { frame_cap } else { sw_px * sh_px * nplanes * bps_est + 64u64 }
+            let rac = if cfg.coder_type != 2u8 {
+                ffv1_rac_enc_new_with_states(slice_cap, encoder.one_state, encoder.zero_state)
+            } else {
+                ffv1_rac_enc_new(slice_cap)?
+            }
             if first_slice {
                 let kf_state: u8 = 128u8
                 ffv1_rac_enc_bit(mut rac, mut kf_state, 1u8)
@@ -2419,7 +2883,7 @@ pub fn Ffv1Encoder.encode_bytes(
             let hdr_bytes: Vec<u8> = []
             if is_gr {
                 hdr_bytes = ffv1_rac_enc_finish(move rac, true)
-                rac = ffv1_rac_enc_new(0u64)?
+                rac = ffv1_rac_enc_new_with_states(0u64, encoder.one_state, encoder.zero_state)
             }
 
             if cfg.colorspace_type == 0u8 {
@@ -2428,7 +2892,7 @@ pub fn Ffv1Encoder.encode_bytes(
                 for p in 0u64..nplanes {
                     let is_chroma = cfg.chroma_planes && (p == 1u64 || p == 2u64)
                     let fpw = p_widths[p]
-                    let fph = if is_chroma { ffv1_ceil_shift(h, sv_c) } else { h }
+                    let fph = p_heights[p]
                     let px0 = if is_chroma { x0 >> sh_c.to_u64() } else { x0 }
                     let py0 = if is_chroma { y0 >> sv_c.to_u64() } else { y0 }
                     let spw = if is_chroma { ffv1_ceil_shift(sw_px, sh_c) } else { sw_px }
@@ -2437,28 +2901,56 @@ pub fn Ffv1Encoder.encode_bytes(
                         fail .Malformed
                     }
                     let slot = ffv1_plane_ctx_slot(cfg, p)
-                    let r_tt = ffv1_zero_i32(spw + 3u64)
-                    let r_t = ffv1_zero_i32(spw + 3u64)
-                    let r_c = ffv1_zero_i32(spw + 3u64)
+                    if direct_u8 && qt3_info.0 {
+                        let rs_len = slice_state.rac_planes[slot].len()
+                        let rs_slice = slice_state.rac_planes[slot].slice_mut(0u64, rs_len)
+                        ffv1_encode_plane_rac_u8_3ctx(
+                            mut rac, frame.planes[p].view_of(), frame.strides[p],
+                            spw, sph, px0, py0, qt3_info.1, qt_cc, mut rs_slice
+                        )
+                        continue
+                    }
+                    let row_len = spw + 3u64
+                    ffv1_reuse_zero_i32(mut r_tt, row_len)
+                    ffv1_reuse_zero_i32(mut r_t, row_len)
+                    ffv1_reuse_zero_i32(mut r_c, row_len)
                     let run_index: u64 = 0u64
-                    for y in 0u64..sph {
-                        let src_base = (py0 + y) * fpw + px0
-                        for x in 0u64..spw {
-                            r_c[x + 2u64] = raw_planes[p][src_base + x].to_i32()
-                        }
-                        let rc_slice = r_c.slice_mut(0u64, spw + 3u64)
-                        if is_gr {
-                            let vs_len = slice_state.vlc_planes[slot].len()
-                            let vs_slice = slice_state.vlc_planes[slot].slice_mut(0u64, vs_len)
-                            ffv1_encode_line_gr(mut gr, spw, bits, qt, mut vs_slice, mut run_index, r_tt, r_t, mut rc_slice)
-                        } else {
+                    if direct_u8 {
+                        let src_u8 = frame.planes[p].view_of()
+                        let st_u8 = frame.strides[p]
+                        for y in 0u64..sph {
+                            let src_base = (py0 + y) * st_u8 + px0
+                            for x in 0u64..spw {
+                                r_c[x + 2u64] = src_u8[src_base + x].to_i32()
+                            }
+                            let rc_slice = r_c.slice_mut(0u64, row_len)
                             let rs_len = slice_state.rac_planes[slot].len()
                             let rs_slice = slice_state.rac_planes[slot].slice_mut(0u64, rs_len)
-                            ffv1_encode_line_rac(mut rac, spw, bits, signed16, qt, mut rs_slice, r_tt, r_t, mut rc_slice)
+                            ffv1_encode_line_rac(mut rac, spw, bits, false, qt, mut rs_slice, r_tt, r_t, mut rc_slice)
+                            let old_tt = std.mem.replace(mut r_tt, move r_t)
+                            r_t = move r_c
+                            r_c = move old_tt
                         }
-                        let old_tt = std.mem.replace(mut r_tt, move r_t)
-                        r_t = move r_c
-                        r_c = move old_tt
+                    } else {
+                        for y in 0u64..sph {
+                            let src_base = (py0 + y) * fpw + px0
+                            for x in 0u64..spw {
+                                r_c[x + 2u64] = raw_planes[p][src_base + x].to_i32()
+                            }
+                            let rc_slice = r_c.slice_mut(0u64, row_len)
+                            if is_gr {
+                                let vs_len = slice_state.vlc_planes[slot].len()
+                                let vs_slice = slice_state.vlc_planes[slot].slice_mut(0u64, vs_len)
+                                ffv1_encode_line_gr(mut gr, spw, bits, qt, mut vs_slice, mut run_index, r_tt, r_t, mut rc_slice)
+                            } else {
+                                let rs_len = slice_state.rac_planes[slot].len()
+                                let rs_slice = slice_state.rac_planes[slot].slice_mut(0u64, rs_len)
+                                ffv1_encode_line_rac(mut rac, spw, bits, signed16, qt, mut rs_slice, r_tt, r_t, mut rc_slice)
+                            }
+                            let old_tt = std.mem.replace(mut r_tt, move r_t)
+                            r_t = move r_c
+                            r_c = move old_tt
+                        }
                     }
                 }
             } else {
@@ -2512,6 +3004,23 @@ pub fn Ffv1Encoder.encode_bytes(
                 }
             }
 
+            if single_rac_slice {
+                let payload = ffv1_rac_enc_finish_bytes(move rac, is_v3)
+                if is_v3 {
+                    let slice_size = payload.len()
+                    if slice_size > 0x00FF_FFFFu64 {
+                        fail .LimitExceeded
+                    }
+                    payload.push_u24_be(slice_size.to_u32())
+                    if cfg.ec == 1u8 {
+                        payload.push_byte(0u8)
+                        let crc = ffv1_crc32_ogg(crc_tbl, payload.view_of())
+                        payload.push_u32_be(crc)
+                    }
+                }
+                return std.bytes.Bytes.into_vec(move payload)
+            }
+
             let slice_start = out.len()
             if is_gr {
                 let body = ffv1_gr_enc_finish(move gr)
@@ -2529,7 +3038,7 @@ pub fn Ffv1Encoder.encode_bytes(
                 out.push_u24_be(slice_size.to_u32())
                 if cfg.ec == 1u8 {
                     out.push_byte(0u8)
-                    let crc = media.bitstream.crc32_ogg(out.view_of()[slice_start..out.len()])
+                    let crc = ffv1_crc32_ogg(crc_tbl, out.view_of()[slice_start..out.len()])
                     out.push_u32_be(crc)
                 }
             }
