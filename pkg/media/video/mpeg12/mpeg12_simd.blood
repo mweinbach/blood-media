@@ -1,0 +1,976 @@
+// Kernel: MPEG-1/2 encoder SIMD 16x16 integer/half-pel/bidir/intra SAD, 16xN/8xN half-pel MC, and f32x8 AAN 8x8 FDCT/IDCT with precomputed quant/dequant tables.
+// Reference: pkg/media/video/mpeg12/mpeg12_types.blood#mp12_fdct_8x8
+// Test: pkg/media/video/mpeg12/mpeg12_tests.blood#mpeg12 SIMD kernels match scalar reference
+namespace media.video
+
+/// 1D AAN IDCT scale factors: `s[0] = 1/sqrt(8)`, `s[k] = cos(k * pi / 16) / 2` for `k = 1..7`.
+priv const MP12_AAN_ISCALE: [f64; 8] = [
+    0.35355339059327373, 0.49039264020161522, 0.46193976625564337, 0.41573480615127262,
+    0.35355339059327379, 0.27778511650980114, 0.19134171618254489, 0.09754516100806417,
+]
+
+/// 1D AAN FDCT scale factors: `1 / (8 * MP12_AAN_ISCALE[k])`.
+priv const MP12_AAN_FSCALE: [f64; 8] = [
+    0.35355339059327379, 0.25489778955207960, 0.27059805007309850, 0.30067244346752264,
+    0.35355339059327373, 0.44998811156820780, 0.65328148243818824, 1.28145772387075270,
+]
+
+/// Precomputed reciprocal AAN quantization tables and dequantization scales for one `q_scale_code`.
+priv struct Mp12QuantTable {
+    priv intra_inv_q: [f32; 64]
+    priv inter_inv_q: [f32; 64]
+    priv iscale_2d: [f32; 64]
+    priv intra_deq_w: [i32; 64]
+    priv is_mpeg2: bool
+    priv q_scale_code: u8
+    priv q_scale: i32
+    priv dc_mult: i32
+    priv max_dc: i32
+    priv max_lvl: i32
+    priv zero_sad_thresh: i32
+}
+
+priv fn mp12_build_quant_table(
+    is_mpeg2: bool,
+    q_scale_code: u8,
+    non_linear_qscale: bool,
+    intra_dc_precision: u8
+) -> Mp12QuantTable {
+    let q_scale = mp12_quant_scale(q_scale_code, non_linear_qscale)
+    let dc_mult = 8i32 >> intra_dc_precision.to_i32()
+    let max_dc = (256i32 << intra_dc_precision.to_i32()) - 1i32
+    let max_lvl: i32 = if is_mpeg2 { 2047i32 } else { 255i32 }
+    let qs_f = q_scale.to_f64()
+    let intra_inv_q: [f32; 64] = [0.0f32; 64]
+    let inter_inv_q: [f32; 64] = [0.0f32; 64]
+    let iscale_2d: [f32; 64] = [0.0f32; 64]
+    let intra_deq_w: [i32; 64] = [0i32; 64]
+    for r in 0u64..8u64 {
+        let fr = MP12_AAN_FSCALE[r]
+        let ir = MP12_AAN_ISCALE[r]
+        let rb = r << 3u64
+        for c in 0u64..8u64 {
+            let idx = rb | c
+            let fs = fr * MP12_AAN_FSCALE[c]
+            let isc = ir * MP12_AAN_ISCALE[c]
+            iscale_2d[idx] = isc.to_f32()
+            inter_inv_q[idx] = (fs / qs_f).to_f32()
+            if idx == 0u64 {
+                intra_inv_q[0] = (fs / dc_mult.to_f64()).to_f32()
+                intra_deq_w[0] = dc_mult
+            } else {
+                let w = MP12_DEFAULT_INTRA_QUANT[idx].to_i32()
+                intra_inv_q[idx] = (16.0 * fs / (w.to_f64() * qs_f)).to_f32()
+                intra_deq_w[idx] = 2i32 * w * q_scale
+            }
+        }
+    }
+    // For orthonormal 2D 8x8 DCT, `max |DCT[u,v]| < 0.25 * SAD_8x8`. With zero-bias inter
+    // truncation `floor(|c| / q_scale)`, any block with `SAD_8x8 < 4 * q_scale` (conservatively
+    // `4 * q_scale - 1`) is guaranteed to quantize to all zeros.
+    let zero_sad_thresh = if q_scale > 0i32 { 4i32 * q_scale - 1i32 } else { 0i32 }
+    Mp12QuantTable {
+        intra_inv_q
+        inter_inv_q
+        iscale_2d
+        intra_deq_w
+        is_mpeg2
+        q_scale_code
+        q_scale
+        dc_mult
+        max_dc
+        max_lvl
+        zero_sad_thresh
+    }
+}
+
+@inline(always)
+priv fn mp12_rect_fits(buf_len: u64, off: u64, stride: u64, w: u64, h: u64) -> bool {
+    if h == 0u64 || w == 0u64 || stride < w || off > buf_len {
+        return false
+    }
+    let rem = buf_len - off
+    if w > rem {
+        return false
+    }
+    if h == 1u64 {
+        return true
+    }
+    (h - 1u64) <= (rem - w) / stride
+}
+
+/// Exact rounding average `(a + b + 1) >> 1` on `u8x16` without widening.
+// Proof: for all `a, b in 0..=255`, `a + b = 2*(a | b) - (a ^ b)`, so `floor((a + b + 1)/2) = (a | b) - ((a ^ b) >> 1)`.
+@inline(always)
+@overflow(wrap)
+priv fn mp12_avg_u8x16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    (a | b) - ((a ^ b) >> std.simd.u8x16.splat(1u8))
+}
+
+/// Reduces a 16-lane `i16` accumulator (each lane in `0..=4080`) into `u64` without `i16` overflow.
+// Proof: `0 <= lane <= 16 * 255 = 4080`, pairwise sum `<= 8160`, total `<= 65280 << 2^31`.
+@inline(always)
+@overflow(wrap)
+priv fn mp12_reduce_sad_i16x16(acc: simd<i16, 16>) -> u64 {
+    let pairs = std.simd.i16x16.madd(acc, std.simd.i16x16.splat(1i16))
+    std.simd.i32x8.reduce_add(pairs).to_u64()
+}
+
+/// Exact `16x16` integer-pel SAD between `src` at `so` and `ref_y` at `ro`.
+// Proof: `mp12_rect_fits` guarantees all 16 unaligned 16-byte loads stay in bounds; each `i16` lane sums `<= 4080`.
+@inline
+@overflow(wrap)
+priv fn mp12_enc_sad_16x16_u8_simd(
+    src: [u8],
+    s_stride: u64,
+    so: u64,
+    ref_y: [u8],
+    r_stride: u64,
+    ro: u64
+) -> u64 {
+    if !mp12_rect_fits(src.len(), so, s_stride, 16u64, 16u64)
+        || !mp12_rect_fits(ref_y.len(), ro, r_stride, 16u64, 16u64) {
+        return 0u64
+    }
+    let acc = std.simd.i16x16.splat(0i16)
+    let sr = so
+    let rr = ro
+    for _ in 0u64..16u64 {
+        let a = std.simd.u8x16.load_slice(src, sr)
+        let b = std.simd.u8x16.load_slice(ref_y, rr)
+        let d = std.simd.u8x16.sat_sub(a, b) | std.simd.u8x16.sat_sub(b, a)
+        acc = acc + std.simd.i16x16.widen_u8(d)
+        sr += s_stride
+        rr += r_stride
+    }
+    mp12_reduce_sad_i16x16(acc)
+}
+
+/// Exact `16x16` horizontal half-pel SAD (`(ref[x] + ref[x+1] + 1) >> 1`).
+// Proof: `mp12_rect_fits` enforces `17x16` on `ref_y` and `16x16` on `src`; each `i16` lane sums `<= 4080`.
+@inline
+@overflow(wrap)
+priv fn mp12_enc_sad_16x16_hp_h_simd(
+    src: [u8],
+    s_stride: u64,
+    so: u64,
+    ref_y: [u8],
+    r_stride: u64,
+    ro: u64
+) -> u64 {
+    if !mp12_rect_fits(src.len(), so, s_stride, 16u64, 16u64)
+        || !mp12_rect_fits(ref_y.len(), ro, r_stride, 17u64, 16u64) {
+        return 0u64
+    }
+    let acc = std.simd.i16x16.splat(0i16)
+    let sr = so
+    let rr = ro
+    for _ in 0u64..16u64 {
+        let a = std.simd.u8x16.load_slice(src, sr)
+        let p = mp12_avg_u8x16(
+            std.simd.u8x16.load_slice(ref_y, rr),
+            std.simd.u8x16.load_slice(ref_y, rr + 1u64)
+        )
+        let d = std.simd.u8x16.sat_sub(a, p) | std.simd.u8x16.sat_sub(p, a)
+        acc = acc + std.simd.i16x16.widen_u8(d)
+        sr += s_stride
+        rr += r_stride
+    }
+    mp12_reduce_sad_i16x16(acc)
+}
+
+/// Exact `16x16` vertical half-pel SAD (`(ref[y] + ref[y+1] + 1) >> 1`), reusing adjacent rows.
+// Proof: `mp12_rect_fits` enforces `16x17` on `ref_y` and `16x16` on `src`; each `i16` lane sums `<= 4080`.
+@inline
+@overflow(wrap)
+priv fn mp12_enc_sad_16x16_hp_v_simd(
+    src: [u8],
+    s_stride: u64,
+    so: u64,
+    ref_y: [u8],
+    r_stride: u64,
+    ro: u64
+) -> u64 {
+    if !mp12_rect_fits(src.len(), so, s_stride, 16u64, 16u64)
+        || !mp12_rect_fits(ref_y.len(), ro, r_stride, 16u64, 17u64) {
+        return 0u64
+    }
+    let acc = std.simd.i16x16.splat(0i16)
+    let sr = so
+    let rr = ro + r_stride
+    let prev = std.simd.u8x16.load_slice(ref_y, ro)
+    for _ in 0u64..16u64 {
+        let a = std.simd.u8x16.load_slice(src, sr)
+        let curr = std.simd.u8x16.load_slice(ref_y, rr)
+        let p = mp12_avg_u8x16(prev, curr)
+        let d = std.simd.u8x16.sat_sub(a, p) | std.simd.u8x16.sat_sub(p, a)
+        acc = acc + std.simd.i16x16.widen_u8(d)
+        prev = curr
+        sr += s_stride
+        rr += r_stride
+    }
+    mp12_reduce_sad_i16x16(acc)
+}
+
+/// Exact `16x16` diagonal half-pel SAD (`(a + b + c + d + 2) >> 2`), reusing adjacent row sums.
+// Proof: `mp12_rect_fits` enforces `17x17` on `ref_y`; 4-sample sum `<= 1022 << 32767`, `acc` lane `<= 4080`.
+@inline
+@overflow(wrap)
+priv fn mp12_enc_sad_16x16_hp_hv_simd(
+    src: [u8],
+    s_stride: u64,
+    so: u64,
+    ref_y: [u8],
+    r_stride: u64,
+    ro: u64
+) -> u64 {
+    if !mp12_rect_fits(src.len(), so, s_stride, 16u64, 16u64)
+        || !mp12_rect_fits(ref_y.len(), ro, r_stride, 17u64, 17u64) {
+        return 0u64
+    }
+    let two = std.simd.i16x16.splat(2i16)
+    let acc = std.simd.i16x16.splat(0i16)
+    let sr = so
+    let rr = ro + r_stride
+    let prev_sum = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(ref_y, ro))
+        + std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(ref_y, ro + 1u64))
+    for _ in 0u64..16u64 {
+        let va = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(src, sr))
+        let cur_sum = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(ref_y, rr))
+            + std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(ref_y, rr + 1u64))
+        let p = (prev_sum + cur_sum + two) >> two
+        let d = va - p
+        acc = acc + std.simd.i16x16.max(d, p - va)
+        prev_sum = cur_sum
+        sr += s_stride
+        rr += r_stride
+    }
+    mp12_reduce_sad_i16x16(acc)
+}
+
+/// Exact `16x16` bidirectional SAD between `src` and `(fp + bp + 1) >> 1` for contiguous `256`-byte preds.
+// Proof: `fp`/`bp` have length 256 and `src` fits `16x16`; each `i16` lane sums `<= 4080`.
+@inline
+@overflow(wrap)
+priv fn mp12_enc_sad_16x16_avg_simd(
+    src: [u8],
+    s_stride: u64,
+    so: u64,
+    fp: [u8],
+    bp: [u8]
+) -> u64 {
+    if !mp12_rect_fits(src.len(), so, s_stride, 16u64, 16u64) || fp.len() < 256u64 || bp.len() < 256u64 {
+        return 0u64
+    }
+    let acc = std.simd.i16x16.splat(0i16)
+    let sr = so
+    let pr: u64 = 0u64
+    for _ in 0u64..16u64 {
+        let a = std.simd.u8x16.load_slice(src, sr)
+        let p = mp12_avg_u8x16(std.simd.u8x16.load_slice(fp, pr), std.simd.u8x16.load_slice(bp, pr))
+        let d = std.simd.u8x16.sat_sub(a, p) | std.simd.u8x16.sat_sub(p, a)
+        acc = acc + std.simd.i16x16.widen_u8(d)
+        sr += s_stride
+        pr += 16u64
+    }
+    mp12_reduce_sad_i16x16(acc)
+}
+
+/// Exact `16x16` intra mean-absolute-deviation (`sum |x - round(mean)|`).
+// Proof: `mp12_rect_fits` enforces `16x16`; both `sum` and `sad` lane accumulators stay `<= 4080`.
+@inline
+@overflow(wrap)
+priv fn mp12_enc_intra_sad_16x16_u8_simd(src: [u8], s_stride: u64, so: u64) -> u64 {
+    if !mp12_rect_fits(src.len(), so, s_stride, 16u64, 16u64) {
+        return 0u64
+    }
+    let sum_acc = std.simd.i16x16.splat(0i16)
+    let sr = so
+    for _ in 0u64..16u64 {
+        sum_acc = sum_acc + std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(src, sr))
+        sr += s_stride
+    }
+    let sum = mp12_reduce_sad_i16x16(sum_acc)
+    let mean_v = std.simd.u8x16.splat(((sum + 128u64) >> 8u64).to_u8())
+    let sad_acc = std.simd.i16x16.splat(0i16)
+    sr = so
+    for _ in 0u64..16u64 {
+        let a = std.simd.u8x16.load_slice(src, sr)
+        let d = std.simd.u8x16.sat_sub(a, mean_v) | std.simd.u8x16.sat_sub(mean_v, a)
+        sad_acc = sad_acc + std.simd.i16x16.widen_u8(d)
+        sr += s_stride
+    }
+    mp12_reduce_sad_i16x16(sad_acc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp12_pack_i16x16_u8(v: simd<i16, 16>) -> simd<u8, 16> {
+    let a = std.simd.i16x16.to_array(v)
+    std.simd.u8x16.from_array([
+        a[0].to_u8(), a[1].to_u8(), a[2].to_u8(), a[3].to_u8(),
+        a[4].to_u8(), a[5].to_u8(), a[6].to_u8(), a[7].to_u8(),
+        a[8].to_u8(), a[9].to_u8(), a[10].to_u8(), a[11].to_u8(),
+        a[12].to_u8(), a[13].to_u8(), a[14].to_u8(), a[15].to_u8(),
+    ])
+}
+
+/// Strictly interior `16 x bh` MPEG-1/2 half-pel motion compensation (store or bidirectional average).
+// Proof: upfront `mp12_rect_fits` guarantees all source (`16+hx x bh+hy`) and destination (`16 x bh`) accesses fit.
+@inline
+@overflow(wrap)
+priv fn mp12_mc_block_16_u8_simd(
+    ref_plane: [u8],
+    ref_stride: u64,
+    ro: u64,
+    mut dst_plane: [u8],
+    dst_stride: u64,
+    doff: u64,
+    bh: u64,
+    hx: bool,
+    hy: bool,
+    average: bool
+) {
+    let rw = 16u64 + (if hx { 1u64 } else { 0u64 })
+    let rh = bh + (if hy { 1u64 } else { 0u64 })
+    if !mp12_rect_fits(ref_plane.len(), ro, ref_stride, rw, rh)
+        || !mp12_rect_fits(dst_plane.len(), doff, dst_stride, 16u64, bh) {
+        return
+    }
+    let rr = ro
+    let dr = doff
+    if !hx && !hy {
+        for _ in 0u64..bh {
+            let p = std.simd.u8x16.load_slice(ref_plane, rr)
+            let out = if average { mp12_avg_u8x16(std.simd.u8x16.load_slice(dst_plane, dr), p) } else { p }
+            std.simd.u8x16.store_slice(out, mut dst_plane, dr)
+            rr += ref_stride
+            dr += dst_stride
+        }
+    } else if hx && !hy {
+        for _ in 0u64..bh {
+            let p = mp12_avg_u8x16(
+                std.simd.u8x16.load_slice(ref_plane, rr),
+                std.simd.u8x16.load_slice(ref_plane, rr + 1u64)
+            )
+            let out = if average { mp12_avg_u8x16(std.simd.u8x16.load_slice(dst_plane, dr), p) } else { p }
+            std.simd.u8x16.store_slice(out, mut dst_plane, dr)
+            rr += ref_stride
+            dr += dst_stride
+        }
+    } else if !hx && hy {
+        let prev = std.simd.u8x16.load_slice(ref_plane, rr)
+        rr += ref_stride
+        for _ in 0u64..bh {
+            let curr = std.simd.u8x16.load_slice(ref_plane, rr)
+            let p = mp12_avg_u8x16(prev, curr)
+            let out = if average { mp12_avg_u8x16(std.simd.u8x16.load_slice(dst_plane, dr), p) } else { p }
+            std.simd.u8x16.store_slice(out, mut dst_plane, dr)
+            prev = curr
+            rr += ref_stride
+            dr += dst_stride
+        }
+    } else {
+        let two = std.simd.i16x16.splat(2i16)
+        let prev_sum = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(ref_plane, rr))
+            + std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(ref_plane, rr + 1u64))
+        rr += ref_stride
+        for _ in 0u64..bh {
+            let cur_sum = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(ref_plane, rr))
+                + std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(ref_plane, rr + 1u64))
+            let p = mp12_pack_i16x16_u8((prev_sum + cur_sum + two) >> two)
+            let out = if average { mp12_avg_u8x16(std.simd.u8x16.load_slice(dst_plane, dr), p) } else { p }
+            std.simd.u8x16.store_slice(out, mut dst_plane, dr)
+            prev_sum = cur_sum
+            rr += ref_stride
+            dr += dst_stride
+        }
+    }
+}
+
+/// Strictly interior `8 x bh` MPEG-1/2 half-pel motion compensation (store or bidirectional average).
+// Proof: upfront `mp12_rect_fits` guarantees all source (`8+hx x bh+hy`) and destination (`8 x bh`) accesses fit.
+@inline
+@overflow(wrap)
+priv fn mp12_mc_block_8_u8_simd(
+    ref_plane: [u8],
+    ref_stride: u64,
+    ro: u64,
+    mut dst_plane: [u8],
+    dst_stride: u64,
+    doff: u64,
+    bh: u64,
+    hx: bool,
+    hy: bool,
+    average: bool
+) {
+    let rw = 8u64 + (if hx { 1u64 } else { 0u64 })
+    let rh = bh + (if hy { 1u64 } else { 0u64 })
+    if !mp12_rect_fits(ref_plane.len(), ro, ref_stride, rw, rh)
+        || !mp12_rect_fits(dst_plane.len(), doff, dst_stride, 8u64, bh) {
+        return
+    }
+    let rr = ro
+    let dr = doff
+    if !hx && !hy && !average {
+        for _ in 0u64..bh {
+            let w = std.bytes.load_u64_le(ref_plane, rr)
+            std.bytes.store_u64_le_slice(mut dst_plane, dr, w)
+            rr += ref_stride
+            dr += dst_stride
+        }
+        return
+    }
+    let mask_lo = 0xFEFE_FEFE_FEFE_FEFEu64
+    if !hx && !hy {
+        // SWAR `(a + b + 1) >> 1` across 8 bytes simultaneously.
+        for _ in 0u64..bh {
+            let a = std.bytes.load_u64_le(dst_plane, dr)
+            let b = std.bytes.load_u64_le(ref_plane, rr)
+            let avg = (a | b) - (((a ^ b) & mask_lo) >> 1u64)
+            std.bytes.store_u64_le_slice(mut dst_plane, dr, avg)
+            rr += ref_stride
+            dr += dst_stride
+        }
+    } else if hx && !hy {
+        for _ in 0u64..bh {
+            let b0 = std.bytes.load_u64_le(ref_plane, rr)
+            let b1 = std.bytes.load_u64_le(ref_plane, rr + 1u64)
+            let p = (b0 | b1) - (((b0 ^ b1) & mask_lo) >> 1u64)
+            let out = if average {
+                let d0 = std.bytes.load_u64_le(dst_plane, dr)
+                (d0 | p) - (((d0 ^ p) & mask_lo) >> 1u64)
+            } else {
+                p
+            }
+            std.bytes.store_u64_le_slice(mut dst_plane, dr, out)
+            rr += ref_stride
+            dr += dst_stride
+        }
+    } else if !hx && hy {
+        let prev = std.bytes.load_u64_le(ref_plane, rr)
+        rr += ref_stride
+        for _ in 0u64..bh {
+            let curr = std.bytes.load_u64_le(ref_plane, rr)
+            let p = (prev | curr) - (((prev ^ curr) & mask_lo) >> 1u64)
+            let out = if average {
+                let d0 = std.bytes.load_u64_le(dst_plane, dr)
+                (d0 | p) - (((d0 ^ p) & mask_lo) >> 1u64)
+            } else {
+                p
+            }
+            std.bytes.store_u64_le_slice(mut dst_plane, dr, out)
+            prev = curr
+            rr += ref_stride
+            dr += dst_stride
+        }
+    } else {
+        let two = std.simd.i16x8.splat(2i16)
+        let prev_sum = mp12_load8_i16x8(ref_plane, rr) + mp12_load8_i16x8(ref_plane, rr + 1u64)
+        rr += ref_stride
+        for _ in 0u64..bh {
+            let cur_sum = mp12_load8_i16x8(ref_plane, rr) + mp12_load8_i16x8(ref_plane, rr + 1u64)
+            let pv = (prev_sum + cur_sum + two) >> two
+            let p = mp12_pack8_i16x8_u64(pv)
+            let out = if average {
+                let d0 = std.bytes.load_u64_le(dst_plane, dr)
+                (d0 | p) - (((d0 ^ p) & mask_lo) >> 1u64)
+            } else {
+                p
+            }
+            std.bytes.store_u64_le_slice(mut dst_plane, dr, out)
+            prev_sum = cur_sum
+            rr += ref_stride
+            dr += dst_stride
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp12_load8_i16x8(src: [u8], off: u64) -> simd<i16, 8> {
+    std.simd.i16x8.from_array([
+        src[off].to_i16(), src[off + 1u64].to_i16(), src[off + 2u64].to_i16(), src[off + 3u64].to_i16(),
+        src[off + 4u64].to_i16(), src[off + 5u64].to_i16(), src[off + 6u64].to_i16(), src[off + 7u64].to_i16(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp12_pack8_i16x8_u64(v: simd<i16, 8>) -> u64 {
+    let a = std.simd.i16x8.to_array(v)
+    a[0].to_u64()
+        | (a[1].to_u64() << 8u64)
+        | (a[2].to_u64() << 16u64)
+        | (a[3].to_u64() << 24u64)
+        | (a[4].to_u64() << 32u64)
+        | (a[5].to_u64() << 40u64)
+        | (a[6].to_u64() << 48u64)
+        | (a[7].to_u64() << 56u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp12_load8_i32x8(src: [u8], off: u64) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([
+        src[off].to_i32(), src[off + 1u64].to_i32(), src[off + 2u64].to_i32(), src[off + 3u64].to_i32(),
+        src[off + 4u64].to_i32(), src[off + 5u64].to_i32(), src[off + 6u64].to_i32(), src[off + 7u64].to_i32(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp12_pack8_i32x8_u64(v: simd<i32, 8>) -> u64 {
+    let a = std.simd.i32x8.to_array(v)
+    a[0].to_u64()
+        | (a[1].to_u64() << 8u64)
+        | (a[2].to_u64() << 16u64)
+        | (a[3].to_u64() << 24u64)
+        | (a[4].to_u64() << 32u64)
+        | (a[5].to_u64() << 40u64)
+        | (a[6].to_u64() << 48u64)
+        | (a[7].to_u64() << 56u64)
+}
+
+/// 1D AAN unscaled forward DCT butterfly across 8 parallel lanes (`f32x8`).
+@inline(always)
+priv fn mp12_aan_fdct_pass(src: [f32; 64], mut dst: [f32; 64]) {
+    let x0 = std.simd.f32x8.load_slice(src, 0u64)
+    let x1 = std.simd.f32x8.load_slice(src, 8u64)
+    let x2 = std.simd.f32x8.load_slice(src, 16u64)
+    let x3 = std.simd.f32x8.load_slice(src, 24u64)
+    let x4 = std.simd.f32x8.load_slice(src, 32u64)
+    let x5 = std.simd.f32x8.load_slice(src, 40u64)
+    let x6 = std.simd.f32x8.load_slice(src, 48u64)
+    let x7 = std.simd.f32x8.load_slice(src, 56u64)
+
+    let c_0707 = std.simd.f32x8.splat(0.70710678f32)
+    let c_0382 = std.simd.f32x8.splat(0.38268343f32)
+    let c_0541 = std.simd.f32x8.splat(0.54119610f32)
+    let c_1306 = std.simd.f32x8.splat(1.30656296f32)
+
+    let t0 = x0 + x7
+    let t7 = x0 - x7
+    let t1 = x1 + x6
+    let t6 = x1 - x6
+    let t2 = x2 + x5
+    let t5 = x2 - x5
+    let t3 = x3 + x4
+    let t4 = x3 - x4
+
+    let t10 = t0 + t3
+    let t13 = t0 - t3
+    let t11 = t1 + t2
+    let t12 = t1 - t2
+
+    std.simd.f32x8.store_slice(t10 + t11, mut dst, 0u64)
+    std.simd.f32x8.store_slice(t10 - t11, mut dst, 32u64)
+
+    let z1 = (t12 + t13) * c_0707
+    std.simd.f32x8.store_slice(t13 + z1, mut dst, 16u64)
+    std.simd.f32x8.store_slice(t13 - z1, mut dst, 48u64)
+
+    let o10 = t4 + t5
+    let o11 = t5 + t6
+    let o12 = t6 + t7
+    let z5 = (o10 - o12) * c_0382
+    let z2 = c_0541 * o10 + z5
+    let z4 = c_1306 * o12 + z5
+    let z3 = o11 * c_0707
+    let z11 = t7 + z3
+    let z13 = t7 - z3
+
+    std.simd.f32x8.store_slice(z11 + z4, mut dst, 8u64)
+    std.simd.f32x8.store_slice(z13 - z2, mut dst, 24u64)
+    std.simd.f32x8.store_slice(z13 + z2, mut dst, 40u64)
+    std.simd.f32x8.store_slice(z11 - z4, mut dst, 56u64)
+}
+
+/// 1D AAN unscaled inverse DCT butterfly across 8 parallel lanes (`f32x8`).
+@inline(always)
+priv fn mp12_aan_idct_pass(src: [f32; 64], mut dst: [f32; 64]) {
+    let d0 = std.simd.f32x8.load_slice(src, 0u64)
+    let d1 = std.simd.f32x8.load_slice(src, 8u64)
+    let d2 = std.simd.f32x8.load_slice(src, 16u64)
+    let d3 = std.simd.f32x8.load_slice(src, 24u64)
+    let d4 = std.simd.f32x8.load_slice(src, 32u64)
+    let d5 = std.simd.f32x8.load_slice(src, 40u64)
+    let d6 = std.simd.f32x8.load_slice(src, 48u64)
+    let d7 = std.simd.f32x8.load_slice(src, 56u64)
+
+    let c_sqrt2 = std.simd.f32x8.splat(1.41421356f32)
+    let c_1847 = std.simd.f32x8.splat(1.84775907f32)
+    let c_1082 = std.simd.f32x8.splat(1.08239220f32)
+    let c_n2613 = std.simd.f32x8.splat(-2.61312593f32)
+
+    let t10 = d0 + d4
+    let t11 = d0 - d4
+    let t13 = d2 + d6
+    let t12 = (d2 - d6) * c_sqrt2 - t13
+    let t0 = t10 + t13
+    let t3 = t10 - t13
+    let t1 = t11 + t12
+    let t2 = t11 - t12
+
+    let z13 = d5 + d3
+    let z10 = d5 - d3
+    let z11 = d1 + d7
+    let z12 = d1 - d7
+    let t7 = z11 + z13
+    let t11o = (z11 - z13) * c_sqrt2
+    let z5 = (z10 + z12) * c_1847
+    let t10o = z12 * c_1082 - z5
+    let t12o = z10 * c_n2613 + z5
+    let t6 = t12o - t7
+    let t5 = t11o - t6
+    let t4 = t10o + t5
+
+    std.simd.f32x8.store_slice(t0 + t7, mut dst, 0u64)
+    std.simd.f32x8.store_slice(t1 + t6, mut dst, 8u64)
+    std.simd.f32x8.store_slice(t2 + t5, mut dst, 16u64)
+    std.simd.f32x8.store_slice(t3 - t4, mut dst, 24u64)
+    std.simd.f32x8.store_slice(t3 + t4, mut dst, 32u64)
+    std.simd.f32x8.store_slice(t2 - t5, mut dst, 40u64)
+    std.simd.f32x8.store_slice(t1 - t6, mut dst, 48u64)
+    std.simd.f32x8.store_slice(t0 - t7, mut dst, 56u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mp12_transpose_8x8_f32(src: [f32; 64], mut dst: [f32; 64]) {
+    for r in 0u64..8u64 {
+        let rb = r << 3u64
+        dst[r] = src[rb]
+        dst[8u64 | r] = src[rb | 1u64]
+        dst[16u64 | r] = src[rb | 2u64]
+        dst[24u64 | r] = src[rb | 3u64]
+        dst[32u64 | r] = src[rb | 4u64]
+        dst[40u64 | r] = src[rb | 5u64]
+        dst[48u64 | r] = src[rb | 6u64]
+        dst[56u64 | r] = src[rb | 7u64]
+    }
+}
+
+/// Forward 2D 8x8 AAN DCT and intra quantization into `qf[0..64]`. Returns the highest nonzero zigzag
+/// index in `0..=63` (`0` when DC-only or all-zero).
+// Proof: `mp12_rect_fits` validates `8x8` source slice; all array indices are in `0..64`.
+@inline
+@overflow(wrap)
+priv fn mp12_enc_quant_intra_8x8_simd(
+    src_plane: [u8],
+    stride: u64,
+    bx: u64,
+    by: u64,
+    qt: Mp12QuantTable,
+    mut qf: [i32; 64]
+) -> u64 {
+    let off = by * stride + bx
+    if !mp12_rect_fits(src_plane.len(), off, stride, 8u64, 8u64) {
+        for i in 0u64..64u64 { qf[i] = 0i32 }
+        return 0u64
+    }
+    let blk: [f32; 64] = [0.0f32; 64]
+    let sr = off
+    for r in 0u64..8u64 {
+        std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(mp12_load8_i32x8(src_plane, sr)), mut blk, r << 3u64)
+        sr += stride
+    }
+    let tmp: [f32; 64] = [0.0f32; 64]
+    mp12_aan_fdct_pass(blk, mut tmp)
+    let tr: [f32; 64] = [0.0f32; 64]
+    mp12_transpose_8x8_f32(tmp, mut tr)
+    let out_t: [f32; 64] = [0.0f32; 64]
+    mp12_aan_fdct_pass(tr, mut out_t)
+    let out: [f32; 64] = [0.0f32; 64]
+    mp12_transpose_8x8_f32(out_t, mut out)
+
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let hi_f = qt.max_lvl.to_f32()
+    let lo_f = -hi_f
+    let any_nz = std.simd.i32x8.splat(0i32)
+    for r in 0u64..8u64 {
+        let rb = r << 3u64
+        let v = std.simd.f32x8.load_slice(out, rb) * std.simd.f32x8.load_slice(qt.intra_inv_q, rb)
+        let adj = std.simd.f32x8.select(v >= zero, v + half, v - half)
+        let qv = std.simd.f32x8.to_i32(std.simd.f32x8.clamp(adj, lo_f, hi_f))
+        std.simd.i32x8.store_slice(qv, mut qf, rb)
+        any_nz = any_nz | qv
+    }
+    let dc_raw = (out[0] * qt.intra_inv_q[0] + 0.5f32).to_i32()
+    qf[0] = mp12_clamp_i32(dc_raw, 0i32, qt.max_dc)
+    let nz_arr = std.simd.i32x8.to_array(any_nz)
+    if (nz_arr[0] | nz_arr[1] | nz_arr[2] | nz_arr[3] | nz_arr[4] | nz_arr[5] | nz_arr[6] | nz_arr[7]) == 0i32 {
+        return 0u64
+    }
+    let k: u64 = 63u64
+    while k > 0u64 {
+        if qf[MP12_SCAN_ZIGZAG[k].to_u64()] != 0i32 {
+            return k
+        }
+        k -= 1u64
+    }
+    0u64
+}
+
+/// Forward 2D 8x8 AAN DCT and deadzone inter quantization into `qfs[qf_off..qf_off+64]`.
+/// Returns `0` when all quantized coefficients are zero, or `last_nz + 1` (`1..=64`) otherwise.
+// Proof: `mp12_rect_fits` validates both `8x8` slices and `qf_off + 64 <= qfs.len()`.
+@inline
+@overflow(wrap)
+priv fn mp12_enc_quant_inter_8x8_simd(
+    src_plane: [u8],
+    src_stride: u64,
+    sx: u64,
+    sy: u64,
+    pred_plane: [u8],
+    pred_stride: u64,
+    px: u64,
+    py: u64,
+    qt: Mp12QuantTable,
+    mut qfs: [i32],
+    qf_off: u64
+) -> u64 {
+    let so = sy * src_stride + sx
+    let po = py * pred_stride + px
+    if !mp12_rect_fits(src_plane.len(), so, src_stride, 8u64, 8u64)
+        || !mp12_rect_fits(pred_plane.len(), po, pred_stride, 8u64, 8u64)
+        || qf_off > qfs.len() || qfs.len() - qf_off < 64u64 {
+        return 0u64
+    }
+    let vz = std.simd.i32x8.splat(0i32)
+    let d0 = mp12_load8_i32x8(src_plane, so) - mp12_load8_i32x8(pred_plane, po)
+    let d1 = mp12_load8_i32x8(src_plane, so + src_stride) - mp12_load8_i32x8(pred_plane, po + pred_stride)
+    let d2 = mp12_load8_i32x8(src_plane, so + src_stride * 2u64) - mp12_load8_i32x8(pred_plane, po + pred_stride * 2u64)
+    let d3 = mp12_load8_i32x8(src_plane, so + src_stride * 3u64) - mp12_load8_i32x8(pred_plane, po + pred_stride * 3u64)
+    let d4 = mp12_load8_i32x8(src_plane, so + src_stride * 4u64) - mp12_load8_i32x8(pred_plane, po + pred_stride * 4u64)
+    let d5 = mp12_load8_i32x8(src_plane, so + src_stride * 5u64) - mp12_load8_i32x8(pred_plane, po + pred_stride * 5u64)
+    let d6 = mp12_load8_i32x8(src_plane, so + src_stride * 6u64) - mp12_load8_i32x8(pred_plane, po + pred_stride * 6u64)
+    let d7 = mp12_load8_i32x8(src_plane, so + src_stride * 7u64) - mp12_load8_i32x8(pred_plane, po + pred_stride * 7u64)
+    let sad_v = std.simd.i32x8.max(d0, vz - d0) + std.simd.i32x8.max(d1, vz - d1)
+        + std.simd.i32x8.max(d2, vz - d2) + std.simd.i32x8.max(d3, vz - d3)
+        + std.simd.i32x8.max(d4, vz - d4) + std.simd.i32x8.max(d5, vz - d5)
+        + std.simd.i32x8.max(d6, vz - d6) + std.simd.i32x8.max(d7, vz - d7)
+    if std.simd.i32x8.reduce_add(sad_v) <= qt.zero_sad_thresh {
+        return 0u64
+    }
+    let blk: [f32; 64] = [0.0f32; 64]
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(d0), mut blk, 0u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(d1), mut blk, 8u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(d2), mut blk, 16u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(d3), mut blk, 24u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(d4), mut blk, 32u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(d5), mut blk, 40u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(d6), mut blk, 48u64)
+    std.simd.f32x8.store_slice(std.simd.i32x8.to_f32(d7), mut blk, 56u64)
+
+    let tmp: [f32; 64] = [0.0f32; 64]
+    mp12_aan_fdct_pass(blk, mut tmp)
+    let tr: [f32; 64] = [0.0f32; 64]
+    mp12_transpose_8x8_f32(tmp, mut tr)
+    let out_t: [f32; 64] = [0.0f32; 64]
+    mp12_aan_fdct_pass(tr, mut out_t)
+    let out: [f32; 64] = [0.0f32; 64]
+    mp12_transpose_8x8_f32(out_t, mut out)
+
+    let hi_f = qt.max_lvl.to_f32()
+    let lo_f = -hi_f
+    let any_nz = vz
+    for r in 0u64..8u64 {
+        let rb = r << 3u64
+        // Zero-bias MPEG-1/2 inter deadzone: `to_i32` truncates toward zero.
+        let v = std.simd.f32x8.load_slice(out, rb) * std.simd.f32x8.load_slice(qt.inter_inv_q, rb)
+        let qv = std.simd.f32x8.to_i32(std.simd.f32x8.clamp(v, lo_f, hi_f))
+        std.simd.i32x8.store_slice(qv, mut qfs, qf_off + rb)
+        any_nz = any_nz | qv
+    }
+    let nz_arr = std.simd.i32x8.to_array(any_nz)
+    if (nz_arr[0] | nz_arr[1] | nz_arr[2] | nz_arr[3] | nz_arr[4] | nz_arr[5] | nz_arr[6] | nz_arr[7]) == 0i32 {
+        return 0u64
+    }
+    let k: u64 = 64u64
+    while k > 0u64 {
+        k -= 1u64
+        if qfs[qf_off + MP12_SCAN_ZIGZAG[k].to_u64()] != 0i32 {
+            return k + 1u64
+        }
+    }
+    0u64
+}
+
+/// Exact MPEG-1 oddification / MPEG-2 mismatch-control dequantization followed by `f32x8` AAN IDCT
+/// (with bit-exact DC-only fast path) writing directly into `dst_plane` (`add = false` stores intra,
+/// `add = true` adds residual to prediction).
+// Proof: `mp12_rect_fits` validates `8x8` destination slice and `qf_off + 64 <= qf.len()`.
+@inline
+@overflow(wrap)
+priv fn mp12_enc_reconstruct_8x8_simd(
+    qf: [i32],
+    qf_off: u64,
+    last_nz: u64,
+    intra: bool,
+    qt: Mp12QuantTable,
+    mut dst_plane: [u8],
+    dst_stride: u64,
+    dx: u64,
+    dy: u64,
+    add: bool
+) {
+    let doff = dy * dst_stride + dx
+    if !mp12_rect_fits(dst_plane.len(), doff, dst_stride, 8u64, 8u64)
+        || qf_off > qf.len() || qf.len() - qf_off < 64u64 {
+        return
+    }
+    let dc_val: i32 = if intra {
+        mp12_clamp_i32(qf[qf_off] * qt.dc_mult, -2048i32, 2047i32)
+    } else {
+        let lvl = qf[qf_off]
+        if lvl == 0i32 {
+            0i32
+        } else {
+            let s = if lvl > 0i32 { 1i32 } else { -1i32 }
+            let raw = ((2i32 * lvl + s) * qt.q_scale) / 2i32
+            let val = if qt.is_mpeg2 {
+                raw
+            } else if raw > 0i32 && (raw & 1i32) == 0i32 {
+                raw - 1i32
+            } else if raw < 0i32 && (raw & 1i32) == 0i32 {
+                raw + 1i32
+            } else {
+                raw
+            }
+            mp12_clamp_i32(val, -2048i32, 2047i32)
+        }
+    }
+    // Bit-exact DC-only shortcut: in MPEG-2, if `dc_val` is even, mismatch control sets `deq[63] = +1`
+    // (`+-0.0095` per pixel), which can only flip `round(dc_val / 8)` when `(dc_val & 7) == 4`.
+    if last_nz == 0u64 && (!qt.is_mpeg2 || (dc_val & 1i32) != 0i32 || (dc_val & 7i32) != 4i32) {
+        let sample = if dc_val >= 0i32 { (dc_val + 4i32) >> 3i32 } else { -((-dc_val + 4i32) >> 3i32) }
+        let clamped = mp12_clamp_i32(sample, -256i32, 255i32)
+        if !add {
+            let b = mp12_clamp_u8_i32(clamped).to_u64()
+            let rep = b * 0x0101_0101_0101_0101u64
+            let dr = doff
+            for _ in 0u64..8u64 {
+                std.bytes.store_u64_le_slice(mut dst_plane, dr, rep)
+                dr += dst_stride
+            }
+        } else {
+            let dv = std.simd.i32x8.splat(clamped)
+            let dr = doff
+            for _ in 0u64..8u64 {
+                let pv = mp12_load8_i32x8(dst_plane, dr)
+                let out = std.simd.i32x8.clamp(pv + dv, 0i32, 255i32)
+                std.bytes.store_u64_le_slice(mut dst_plane, dr, mp12_pack8_i32x8_u64(out))
+                dr += dst_stride
+            }
+        }
+        return
+    }
+    let deq: [i32; 64] = [0i32; 64]
+    deq[0] = dc_val
+    let sum: i32 = dc_val
+    let end_k = if last_nz < 63u64 { last_nz + 1u64 } else { 64u64 }
+    let q_scale = qt.q_scale
+    if qt.is_mpeg2 {
+        if intra {
+            for k in 1u64..end_k {
+                let nat = MP12_SCAN_ZIGZAG[k].to_u64()
+                let lvl = qf[qf_off + nat]
+                if lvl != 0i32 {
+                    let sat = mp12_clamp_i32((lvl * qt.intra_deq_w[nat]) / 32i32, -2048i32, 2047i32)
+                    deq[nat] = sat
+                    sum += sat
+                }
+            }
+        } else {
+            for k in 1u64..end_k {
+                let nat = MP12_SCAN_ZIGZAG[k].to_u64()
+                let lvl = qf[qf_off + nat]
+                if lvl != 0i32 {
+                    let s = if lvl > 0i32 { 1i32 } else { -1i32 }
+                    let sat = mp12_clamp_i32(((2i32 * lvl + s) * q_scale) / 2i32, -2048i32, 2047i32)
+                    deq[nat] = sat
+                    sum += sat
+                }
+            }
+        }
+        if (sum & 1i32) == 0i32 {
+            let last = deq[63]
+            deq[63] = if (last & 1i32) != 0i32 { last - 1i32 } else { last + 1i32 }
+        }
+    } else {
+        if intra {
+            for k in 1u64..end_k {
+                let nat = MP12_SCAN_ZIGZAG[k].to_u64()
+                let lvl = qf[qf_off + nat]
+                if lvl != 0i32 {
+                    let raw = (lvl * qt.intra_deq_w[nat]) / 32i32
+                    let odd = if raw > 0i32 && (raw & 1i32) == 0i32 {
+                        raw - 1i32
+                    } else if raw < 0i32 && (raw & 1i32) == 0i32 {
+                        raw + 1i32
+                    } else {
+                        raw
+                    }
+                    deq[nat] = mp12_clamp_i32(odd, -2048i32, 2047i32)
+                }
+            }
+        } else {
+            let qs = qt.q_scale_code.to_i32()
+            for k in 1u64..end_k {
+                let nat = MP12_SCAN_ZIGZAG[k].to_u64()
+                let lvl = qf[qf_off + nat]
+                if lvl != 0i32 {
+                    let s = if lvl > 0i32 { 1i32 } else { -1i32 }
+                    let raw = (2i32 * lvl + s) * qs
+                    let odd = if raw > 0i32 && (raw & 1i32) == 0i32 {
+                        raw - 1i32
+                    } else if raw < 0i32 && (raw & 1i32) == 0i32 {
+                        raw + 1i32
+                    } else {
+                        raw
+                    }
+                    deq[nat] = mp12_clamp_i32(odd, -2048i32, 2047i32)
+                }
+            }
+        }
+    }
+    let blk: [f32; 64] = [0.0f32; 64]
+    for r in 0u64..8u64 {
+        let rb = r << 3u64
+        let v = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(deq, rb))
+            * std.simd.f32x8.load_slice(qt.iscale_2d, rb)
+        std.simd.f32x8.store_slice(v, mut blk, rb)
+    }
+    let tmp: [f32; 64] = [0.0f32; 64]
+    mp12_aan_idct_pass(blk, mut tmp)
+    let tr: [f32; 64] = [0.0f32; 64]
+    mp12_transpose_8x8_f32(tmp, mut tr)
+    let out_t: [f32; 64] = [0.0f32; 64]
+    mp12_aan_idct_pass(tr, mut out_t)
+    let out: [f32; 64] = [0.0f32; 64]
+    mp12_transpose_8x8_f32(out_t, mut out)
+
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let dr = doff
+    if !add {
+        for r in 0u64..8u64 {
+            let v = std.simd.f32x8.load_slice(out, r << 3u64) + half
+            let iv = std.simd.f32x8.to_i32(std.simd.f32x8.clamp(v, 0.0f32, 255.0f32))
+            std.bytes.store_u64_le_slice(mut dst_plane, dr, mp12_pack8_i32x8_u64(iv))
+            dr += dst_stride
+        }
+    } else {
+        for r in 0u64..8u64 {
+            let v = std.simd.f32x8.load_slice(out, r << 3u64)
+            let adj = std.simd.f32x8.select(v >= zero, v + half, v - half)
+            let iv = std.simd.f32x8.to_i32(std.simd.f32x8.clamp(adj, -256.0f32, 255.0f32))
+            let pv = mp12_load8_i32x8(dst_plane, dr)
+            let res = std.simd.i32x8.clamp(pv + iv, 0i32, 255i32)
+            std.bytes.store_u64_le_slice(mut dst_plane, dr, mp12_pack8_i32x8_u64(res))
+            dr += dst_stride
+        }
+    }
+}
