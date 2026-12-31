@@ -112,7 +112,7 @@ def recipes():
     add("flac", "music.flac", [*m, "-c:a", "flac"], ["music"])
     add("alac", "music_alac.m4a", [*m, "-c:a", "alac"], ["music"])
     add("wavpack", "music.wv", [*m, "-c:a", "wavpack"], ["music"])
-    add("vorbis", "music.ogg", [*m, "-c:a", "vorbis", "-strict", -2, "-b:a", "160k"], ["music"])
+    add("vorbis", "music.ogg", [*m, "-c:a", "libvorbis", "-b:a", "160k"], ["music"])
     add("music24", "music24.wav", [*m, "-c:a", "pcm_s24le"], ["music"])
     # Stills.
     still = ["-ss", 2, "-i", "{h264_1080}", "-frames:v", 1, "-update", 1]
@@ -199,7 +199,7 @@ CUSTOM = {"captions_ts": "captions.ts", "srt": "cues.srt"}
 def run_ffmpeg(ffmpeg, args, target):
     cmd = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error", *args, str(target)]
     p = subprocess.run(cmd, capture_output=True, check=False, text=True, timeout=900)
-    if p.returncode or not os.path.getsize(target):
+    if p.returncode or not os.path.exists(target) or not os.path.getsize(target):
         raise RuntimeError(f"input generation failed: {' '.join(cmd)}\n{p.stderr[-2000:]}")
 
 

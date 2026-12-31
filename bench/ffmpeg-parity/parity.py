@@ -22,23 +22,52 @@ HERE = pathlib.Path(__file__).resolve().parent
 BORDERLINE = 0.05  # a median ratio this close to 1 needs a rerun
 BUSY_LIMIT = 0.10  # share of all CPU time used by other processes during a run
 SPREAD_LIMIT = 0.10  # median absolute deviation over median
-UNSUPPORTED_EXITS = {2, 3}  # blood-media: invalid argument or format, operation not implemented
+INVALID_ARG_EXIT = 2  # blood-media: invalid argument or CLI usage
+UNSUPPORTED_EXITS = {3}  # blood-media: operation or format not implemented
+_BOUNDED_CACHE = {}
 
 
 # Timing. This half runs as a small process of its own, so that a child's peak RSS is not the parent's.
 
 
-def cpu_ticks():
-    f = [int(x) for x in pathlib.Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]]
-    return sum(f) - f[3] - f[4], sum(f)
+def cpu_ticks(cpus=None):
+    wanted = {f"cpu{c}" for c in cpus} if cpus else None
+    sys_b = sys_t = pin_b = pin_t = 0
+    for line in pathlib.Path("/proc/stat").read_text().splitlines():
+        if not line.startswith("cpu"):
+            break
+        parts = line.split()
+        if parts[0] == "cpu":
+            vals = [int(x) for x in parts[1:9]]
+            sys_t = sum(vals)
+            sys_b = sys_t - vals[3] - vals[4]
+            if wanted is None:
+                return sys_b, sys_t
+        elif wanted is not None and parts[0] in wanted:
+            vals = [int(x) for x in parts[1:9]]
+            tot = sum(vals)
+            pin_t += tot
+            pin_b += tot - vals[3] - vals[4]
+    return (pin_b, pin_t, sys_b, sys_t) if wanted is not None else (sys_b, sys_t)
 
 
-def spawn(argv, cwd, stdin, timeout):
+def other_cpu_share(busy_ticks, total_ticks, cpu_s, clk_tck=None):
+    """Share of CPU time used by other processes, subtracting 1 jiffy of /proc/stat quantization slack."""
+    hz = clk_tck or os.sysconf("SC_CLK_TCK")
+    total_s = total_ticks / hz
+    if total_s <= 0.0:
+        return 0.0
+    slack = 1.0 / hz
+    return min(1.0, max(0.0, busy_ticks / hz - cpu_s - slack) / total_s)
+
+
+def spawn(argv, cwd, stdin, timeout, env=None):
     """One process: (exit code or 'timeout', wall s, CPU s, peak RSS MiB). Its output goes to files in cwd."""
+    proc_env = {**os.environ, **env} if env else None
     with open(stdin or os.devnull, "rb") as i, open(cwd / "stdout", "ab") as o, open(cwd / "stderr", "ab") as e:
         start = time.perf_counter()
         try:
-            p = subprocess.Popen(argv, stdin=i, stdout=o, stderr=e, cwd=cwd, start_new_session=True)
+            p = subprocess.Popen(argv, stdin=i, stdout=o, stderr=e, cwd=cwd, env=proc_env, start_new_session=True)
         except OSError as error:
             e.write(str(error).encode())
             return 127, 0.0, 0.0, 0.0
@@ -57,36 +86,54 @@ def spawn(argv, cwd, stdin, timeout):
     return p.returncode if done else "timeout", wall, use.ru_utime + use.ru_stime, use.ru_maxrss / 1024
 
 
-def run_side(steps, cwd, stdin, timeout):
+def launcher_rss_kib(work):
+    """Peak RSS floor (KiB) inherited by a trivial child spawned from this measurement launcher."""
+    probe_dir = work / "_rss_probe"
+    shutil.rmtree(probe_dir, ignore_errors=True)
+    probe_dir.mkdir(parents=True)
+    try:
+        _, _, _, rss_mib = spawn([shutil.which("true") or "/bin/true"], probe_dir, None, 5.0)
+        return round(rss_mib * 1024)
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+def run_side(steps, cwd, stdin, timeout, env=None, cpus=None):
     """All processes of one side in order. Reports the total wall and CPU time and the highest peak RSS."""
     shutil.rmtree(cwd, ignore_errors=True)
     cwd.mkdir(parents=True)
-    busy, total = cpu_ticks()
+    t1 = cpu_ticks(cpus)
     start = time.perf_counter()
     cpu = rss = 0.0
     code = 0
     for argv in steps:
-        code, _, c, r = spawn(argv, cwd, stdin, max(0.1, timeout - (time.perf_counter() - start)))
+        code, _, c, r = spawn(argv, cwd, stdin, max(0.1, timeout - (time.perf_counter() - start)), env=env)
         cpu, rss = cpu + c, max(rss, r)
         if code != 0:
             break
     wall = time.perf_counter() - start
-    busy2, total2 = cpu_ticks()
-    other = max(0.0, (busy2 - busy) / os.sysconf("SC_CLK_TCK") - cpu) / max((total2 - total) / os.sysconf("SC_CLK_TCK"), 1e-3)
-    return {"exit": code, "wall": wall, "cpu": cpu, "rss_mib": round(rss, 1), "other_cpu": round(min(other, 1.0), 3)}
+    t2 = cpu_ticks(cpus)
+    hz = os.sysconf("SC_CLK_TCK")
+    if cpus:
+        other = max(other_cpu_share(t2[0] - t1[0], t2[1] - t1[1], cpu, hz),
+                    other_cpu_share(t2[2] - t1[2], t2[3] - t1[3], cpu, hz))
+    else:
+        other = other_cpu_share(t2[0] - t1[0], t2[1] - t1[1], cpu, hz)
+    return {"exit": code, "wall": wall, "cpu": cpu, "rss_mib": round(rss, 1), "other_cpu": round(other, 3)}
 
 
 def measure(job):
     """Warms every variant once, then times them interleaved with the order reversed each round."""
-    if job["cpus"]:
-        os.sched_setaffinity(0, job["cpus"])
+    cpus = job["cpus"]
+    if cpus:
+        os.sched_setaffinity(0, cpus)
     work = pathlib.Path(job["work"])
     names = list(job["variants"])
     result = {"samples": {n: [] for n in names}, "warmup": {}}
 
     def once(name):
         v = job["variants"][name]
-        return run_side(v["steps"], work / name, v["stdin"], job["timeout"])
+        return run_side(v["steps"], work / name, v["stdin"], job["timeout"], env=v.get("env"), cpus=cpus)
 
     alive = []
     for n in names:
@@ -94,6 +141,7 @@ def measure(job):
         if result["warmup"][n]["exit"] == 0:
             alive.append(n)
     if job.get("preflight"):
+        result["launcher_rss_kib"] = launcher_rss_kib(work)
         return result
     if "bm" in alive and "ff" in alive:
         slowest = sum(result["warmup"][n]["wall"] for n in alive)
@@ -106,9 +154,11 @@ def measure(job):
                 s = once(n)
                 result["samples"][n].append(s)
                 if s["exit"] != 0:
+                    result["launcher_rss_kib"] = launcher_rss_kib(work)
                     return result
             if stalled() > 0.25:
                 result["unsettled"] = True
+    result["launcher_rss_kib"] = launcher_rss_kib(work)
     return result
 
 
@@ -141,7 +191,12 @@ def judge(timing, check):
         if bad and side == "ff":
             return {"status": "no-comparator", "reason": f"FFmpeg exited with {bad}", "flags": []}
         if bad:
-            kind = "unsupported" if bad in UNSUPPORTED_EXITS else "failed"
+            if bad in UNSUPPORTED_EXITS:
+                kind = "unsupported"
+            elif bad == INVALID_ARG_EXIT:
+                kind = "invalid-arg"
+            else:
+                kind = "failed"
             return {"status": kind, "reason": f"blood-media exited with {bad}", "flags": []}
     if not check["ok"]:
         return {"status": "incomparable", "reason": check["reason"], "flags": []}
@@ -166,17 +221,41 @@ def judge(timing, check):
 
 
 def tool_id(path, args=("-version",)):
-    p = subprocess.run([path, *args], capture_output=True, check=False, text=True, timeout=30)
+    p = subprocess.run([path, *args], stdin=subprocess.DEVNULL, capture_output=True, check=False, text=True, timeout=30)
     with open(path, "rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
-    return {"path": str(path), "sha256": digest, "bytes": os.path.getsize(path), "version": "\n".join(p.stdout.splitlines()[:3]) or "unknown"}
+    lines = p.stdout.splitlines()
+    info = {"path": str(path), "sha256": digest, "bytes": os.path.getsize(path), "version": "\n".join(lines).strip() or "unknown"}
+    config = next((line for line in lines if line.startswith("configuration:")), None)
+    if config is not None:
+        info["configuration"] = config
+    libs = [line.strip() for line in lines if line.lstrip().startswith("lib") and "/" in line]
+    if libs:
+        info["libraries"] = libs
+    return info
+
+
+def psi_available():
+    return any((pathlib.Path("/proc/pressure") / kind).is_file() for kind in ("memory", "io"))
+
+
+def git_head():
+    try:
+        p = subprocess.run(["git", "-C", str(HERE), "rev-parse", "HEAD"],
+                           stdin=subprocess.DEVNULL, capture_output=True, check=False, text=True, timeout=5)
+        return p.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def machine():
     info = pathlib.Path("/proc/cpuinfo").read_text()
     model = next((x.split(":", 1)[1].strip() for x in info.splitlines() if x.startswith("model name")), platform.machine())
+    raw_flags = set(next((x.split(":", 1)[1].split() for x in info.splitlines() if x.startswith("flags")), ()))
+    cpu_flags = [f for f in ("sse4_2", "avx", "avx2", "fma", "bmi2", "avx512f", "avx512bw", "avx512vl", "avx512vnni") if f in raw_flags]
     memory = int(pathlib.Path("/proc/meminfo").read_text().split()[1]) // 1024
-    return {"cpu": model, "logical_cpus": os.cpu_count(), "memory_mib": memory, "kernel": platform.release(), "python": platform.python_version()}
+    return {"cpu": model, "logical_cpus": os.cpu_count(), "cpu_flags": cpu_flags, "memory_mib": memory,
+            "clk_tck": os.sysconf("SC_CLK_TCK"), "kernel": platform.release(), "python": platform.python_version()}
 
 
 def other_load(seconds=1.0):
@@ -207,25 +286,86 @@ def wait_until_quiet(limit, deadline):
 
 
 def bounded(cmd, memory):
-    """Runs a case in a systemd user scope, where there is one: an optional memory cap."""
-    if memory and shutil.which("systemd-run"):
-        prefix = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={memory}", "-p", "MemorySwapMax=0"]
-        if subprocess.run([*prefix, "true"], capture_output=True, check=False).returncode == 0:
-            return [*prefix, *cmd]
-    return cmd
+    """Runs a case in a systemd user scope, where there is one: an optional memory cap (probe cached per limit)."""
+    if not memory:
+        return cmd
+    if memory not in _BOUNDED_CACHE:
+        prefix = ()
+        if shutil.which("systemd-run"):
+            cand = ("systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={memory}", "-p", "MemorySwapMax=0")
+            if subprocess.run([*cand, "true"], stdin=subprocess.DEVNULL, capture_output=True, check=False).returncode == 0:
+                prefix = cand
+        _BOUNDED_CACHE[memory] = prefix
+    prefix = _BOUNDED_CACHE[memory]
+    return [*prefix, *cmd] if prefix else cmd
 
 
-def fill(steps, names, tool):
+def lavfi_escape(text):
+    """Two-level escaping for a path embedded inside `-f lavfi -i movie=<path>`."""
+    s = str(text).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    for ch in ("\\", "'", ",", ";", "[", "]"):
+        s = s.replace(ch, "\\" + ch)
+    return s
+
+
+def fill(steps, names, tool, has_dav1d=False):
     """Argument lists ready to run. A step that already names ffmpeg or ffprobe keeps it."""
     steps = steps if isinstance(steps[0], list) else [steps]
     done = []
     for step in steps:
+        raw_tool = step[0] if step[0] in ("ffmpeg", "ffprobe") else tool
         head = [] if step[0] in ("ffmpeg", "ffprobe") else [tool]
-        args = list(step)
+        args = []
+        for tok in step:
+            if tok == "@DAV1D":
+                if has_dav1d and raw_tool == "ffmpeg":
+                    args.extend(["-c:v", "libdav1d"])
+                continue
+            args.append(tok)
         for k, v in names.items():
-            args = [a.replace("{" + k + "}", str(v)) for a in args]
+            args = [a.replace("{" + k + ":lavfi}", lavfi_escape(v)).replace("{" + k + "}", str(v)) for a in args]
         done.append([*head, *args])
     return done
+
+
+def apply_threads_mode(steps, side, mode):
+    """Inject single-thread flags and env overrides when mode == '1'. Steps still carry logical head ('bm'/'ffmpeg'/'ffprobe')."""
+    if mode != "1":
+        return steps, None
+    out = []
+    if side == "ff":
+        for step in steps:
+            if step and step[0] == "ffmpeg" and "-i" in step and len(step) >= 3:
+                cur = [step[0], "-filter_threads", "1", "-filter_complex_threads", "1"]
+                for tok in step[1:-1]:
+                    if tok == "-i":
+                        cur.extend(["-threads", "1"])
+                    cur.append(tok)
+                cur.extend(["-threads", "1", step[-1]])
+                out.append(cur)
+            else:
+                out.append(list(step))
+        return out, {"OMP_NUM_THREADS": "1"}
+    for step in steps:
+        if len(step) > 1 and (step[1].startswith("-") or step[1] == "convert"):
+            cur = list(step)
+            idx = cur.index("-i") if "-i" in cur else (2 if cur[1] == "convert" else 1)
+            cur[idx:idx] = ["-threads", "1"]
+            out.append(cur)
+        else:
+            out.append(list(step))
+    return out, {"BLOOD_THREADS": "1"}
+
+
+def output_sha256(directory, out):
+    """SHA-256 of the primary output file, or None when a case produces no named output file."""
+    if not out:
+        return None
+    path = pathlib.Path(directory) / out
+    if not path.is_file():
+        return None
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 class Bench:
@@ -236,15 +376,30 @@ class Bench:
         import inputs
         self.a, self.cases, self.checks = a, cases, checks
         self.scratch = pathlib.Path(a.scratch).resolve()
-        self.work = self.scratch / "work" / str(os.getpid())
+        self.inputs_dir = pathlib.Path(a.inputs_dir).resolve() if getattr(a, "inputs_dir", None) else self.scratch / "inputs"
+        work_root = pathlib.Path(a.work_dir).resolve() if getattr(a, "work_dir", None) else self.scratch / "work"
+        self.work = work_root / str(os.getpid())
+        self.ref_cache = self.scratch / "references"
+        ref_ffmpeg = getattr(a, "ref_ffmpeg", None) or a.ffmpeg
+        ref_ffprobe = getattr(a, "ref_ffprobe", None) or a.ffprobe
         self.tools = {k: str(pathlib.Path(shutil.which(v) or sys.exit(f"{v}: not found")).absolute())
-                      for k, v in (("bm", a.blood_media), ("ffmpeg", a.ffmpeg), ("ffprobe", a.ffprobe))}
-        self.inputs = inputs.Inputs(self.scratch / "inputs", self.tools["ffmpeg"], inputs.sha256(self.tools["ffmpeg"]))
+                      for k, v in (("bm", a.blood_media), ("ffmpeg", a.ffmpeg), ("ffprobe", a.ffprobe),
+                                   ("ref_ffmpeg", ref_ffmpeg), ("ref_ffprobe", ref_ffprobe))}
+        self.ref_ffmpeg_sha = inputs.sha256(self.tools["ref_ffmpeg"])
+        self.inputs = inputs.Inputs(self.inputs_dir, self.tools["ref_ffmpeg"], self.ref_ffmpeg_sha)
+        self.ff_caps = checks.probe_ffmpeg(self.tools["ffmpeg"])
+        self.ref_caps = self.ff_caps if self.tools["ref_ffmpeg"] == self.tools["ffmpeg"] else checks.probe_ffmpeg(self.tools["ref_ffmpeg"])
+        self.threads_mode = getattr(a, "threads_mode", "auto")
+        self.quiet_wait_explicit = a.quiet_wait is not None
+        self.quiet_wait = 600.0 if a.quiet_wait is None else a.quiet_wait
+        self.memory_enforced = bool(a.memory and len(bounded(["true"], a.memory)) > 1)
+        self.quality = 90
+        self.sources = {}
 
     def variants(self, case):
-        """name -> steps and stdin for every timed command, with inputs generated and output paths filled in."""
+        """name -> steps, stdin and env for every timed command, with inputs generated and output paths filled in."""
         used = json.dumps([case.bm, case.ff, case.jobs])
-        names = {n: self.inputs.path(n) for n in self.inputs.names() if "{" + n + "}" in used}
+        names = {n: self.inputs.path(n) for n in self.inputs.names() if "{" + n + "}" in used or "{" + n + ":lavfi}" in used}
         self.sources = {n: str(p) for n, p in names.items()}
         stdin = str(self.inputs.path(case.stdin)) if case.stdin else None
         commands = {"bm": (case.bm, "bm"), "ff": (case.ff, case.ff_tool)}
@@ -253,38 +408,47 @@ class Bench:
             cwd = self.work / name
             target = cwd / case.out if case.out else ""
             fields = {**names, "out": target, "dir": cwd, "jobs": self.work / "jobs.json", "q": self.quality}
-            filled = fill(steps, fields, self.tools[tool])
+            filled = fill(steps, fields, tool, has_dav1d=(name == "ff" and self.ff_caps["libdav1d"]))
+            filled, env = apply_threads_mode(filled, name, self.threads_mode)
             for step in filled:
                 step[0] = self.tools.get(step[0], step[0])
-            out[name] = {"steps": filled, "stdin": stdin}
+            entry = {"steps": filled, "stdin": stdin}
+            if env:
+                entry["env"] = env
+            out[name] = entry
             if case.jobs and name == "bm":
                 self.work.mkdir(parents=True, exist_ok=True)
-                jobs = [{k: fill([[str(v)]], fields, "")[0][1] if isinstance(v, str) else v for k, v in j.items()} for j in case.jobs]
+                jobs = [{k: int(self.quality) if v == "{q}" else (fill([[str(v)]], fields, "")[0][1] if isinstance(v, str) else v)
+                         for k, v in j.items()} for j in case.jobs]
                 (self.work / "jobs.json").write_text(json.dumps(jobs))
         return out
 
     def match_quality(self, case):
         """Finds the blood-media setting that measures as good as FFmpeg's output, for encoders with unlike scales."""
         self.quality = 90
-        if "{q}" not in json.dumps(case.bm):
+        if "{q}" not in json.dumps([case.bm, case.jobs]):
             return
         both = self.variants(case)
 
         def measured(side, q=0):
             self.quality = q
             v = self.variants(case)[side] if side == "bm" else both["ff"]
-            if run_side(v["steps"], self.work / side, v["stdin"], self.a.timeout)["exit"] != 0:
+            if run_side(v["steps"], self.work / side, v["stdin"], self.a.timeout, env=v.get("env"), cpus=self.a.cpu_list)["exit"] != 0:
                 raise self.checks.Mismatch(f"{side} failed")
             return case.check.quality(self.context(case), side)
 
         try:
-            self.quality = self.checks.lowest_equal(lambda q: measured("bm", q), measured("ff")) or 90
+            floor = measured("ff")
+            # Search [50, 89] then [90, 98] to avoid bisecting across blood-media's q=90 4:2:0->4:4:4 JPEG switch.
+            self.quality = (self.checks.lowest_equal(lambda q: measured("bm", q), floor, 50, 89)
+                            or self.checks.lowest_equal(lambda q: measured("bm", q), floor, 90, 98) or 90)
         except self.checks.Mismatch:
             self.quality = 90  # the timed run will report the failure itself
 
     def context(self, case):
-        return self.checks.Ctx(self.tools["ffmpeg"], self.tools["ffprobe"], self.work / "bm", self.work / "ff", case.out, _Refs(self.inputs),
-                               self.work / "check", self.scratch / "references")
+        return self.checks.Ctx(self.tools["ref_ffmpeg"], self.tools["ref_ffprobe"], self.work / "bm", self.work / "ff",
+                               case.out, _Refs(self.inputs), self.work / "check", self.ref_cache,
+                               ffmpeg_sha=self.ref_ffmpeg_sha)
 
     def validate(self, case):
         """Validate real files made with the same arguments used for timing."""
@@ -300,7 +464,7 @@ class Bench:
         path = self.work / "job.json"
         path.write_text(json.dumps(job))
         cmd = bounded([sys.executable, "-I", "-S", str(HERE / "parity.py"), "_measure", str(path)], self.a.memory)
-        proc = subprocess.run(cmd, capture_output=True, check=False, text=True)
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, check=False, text=True)
         if proc.returncode:
             raise RuntimeError(f"measurement process exited with {proc.returncode}: {proc.stderr[-300:]}")
         return json.loads(proc.stdout)
@@ -310,14 +474,13 @@ class Bench:
         with open(self.a.lock, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.inputs.reload()
-            deadline = time.monotonic() + self.a.quiet_wait
             if not self.a.even_if_busy:
-                load, quiet = wait_until_quiet(self.a.max_load, deadline)
+                load, quiet = wait_until_quiet(self.a.max_load, time.monotonic() + self.quiet_wait)
                 if not quiet:
                     raise Busy(f"{load:.0%} CPU busy, {stalled():.0%} stalled on memory or disk")
-            return self.run_locked(case, deadline)
+            return self.run_locked(case)
 
-    def run_locked(self, case, deadline):
+    def run_locked(self, case):
         shutil.rmtree(self.work, ignore_errors=True)
         self.work.mkdir(parents=True)
         self.match_quality(case)
@@ -325,8 +488,14 @@ class Bench:
         job = {"work": str(self.work), "variants": variants, "cpus": self.a.cpu_list, "timeout": self.a.timeout,
                "pairs": self.a.pairs, "max_pairs": self.a.max_pairs, "budget": self.a.budget}
         record = {"id": case.id, "group": case.group, "covers": case.covers, "at": now(),
+                  "threads_mode": self.threads_mode,
                   "commands": {k: v["steps"] for k, v in variants.items()}, "stdin": variants["bm"]["stdin"],
                   "inputs": {n: self.inputs.manifest[n]["sha256"] for n in {*self.sources, *([case.stdin] if case.stdin else [])}}}
+        envs = {k: v["env"] for k, v in variants.items() if v.get("env")}
+        if envs:
+            record["env"] = envs
+        if "{q}" in json.dumps([case.bm, case.jobs]):
+            record["matched_quality"] = self.quality
         if case.jobs:
             record["jobs"] = json.loads((self.work / "jobs.json").read_text())
 
@@ -340,14 +509,23 @@ class Bench:
         trial = self.execute({**job, "preflight": True})
         check = checked(trial)
         if not check["ok"]:
-            return {**record, **judge(trial, check), "check": check, "raw": trial}
+            return {**record, "launcher_rss_kib": trial.get("launcher_rss_kib"),
+                    **judge(trial, check), "check": check, "raw": trial}
+        trial_sha = {s: output_sha256(self.work / s, case.out) for s in variants}
 
-        load, quiet = wait_until_quiet(self.a.max_load, deadline)
-        if not quiet and not self.a.even_if_busy:
-            raise Busy(f"{load:.0%} CPU busy, {stalled():.0%} stalled on memory or disk")
+        if self.a.even_if_busy and not self.quiet_wait_explicit:
+            load, quiet = None, True
+        else:
+            load, quiet = wait_until_quiet(self.a.max_load, time.monotonic() + self.quiet_wait)
+            if not quiet and not self.a.even_if_busy:
+                raise Busy(f"{load:.0%} CPU busy, {stalled():.0%} stalled on memory or disk")
         record.update(load_before=load, stalled_before=stalled())
         timing = self.execute(job)
         check = checked(timing)
+        last_sha = {s: output_sha256(self.work / s, case.out) for s in variants}
+        record["launcher_rss_kib"] = timing.get("launcher_rss_kib")
+        record["deterministic"] = {s: (None if last_sha[s] is None or trial_sha[s] is None else last_sha[s] == trial_sha[s])
+                                   for s in variants}
         record.update(judge(timing, check))
         if "ratio" in record and (not quiet or record["stalled_before"] > 0.25) and "noisy" not in record["flags"]:
             record["flags"].append("noisy")
@@ -401,15 +579,26 @@ def cmd_run(a):
     out = pathlib.Path(a.results).resolve()
     (out / "cases").mkdir(parents=True, exist_ok=True)
     source = {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("parity.py", "cases.py", "checks.py", "inputs.py")}
-    meta = {"harness": source, "started": now(), "command": [sys.executable, *sys.argv], "tools": {k: tool_id(v, ("version",) if k == "bm" else ("-version",)) for k, v in bench.tools.items()},
-            "machine": machine(), "cpus": a.cpu_list or sorted(os.sched_getaffinity(0)), "blood_threads_env": os.environ.get("BLOOD_THREADS"),
-            "limits": {"timeout_s": a.timeout, "memory": a.memory}, "label": a.label}
+    seen_tools = {}
+    tools_meta = {}
+    for k, v in bench.tools.items():
+        flag_args = ("version",) if k == "bm" else ("-version",)
+        if (v, flag_args) not in seen_tools:
+            seen_tools[v, flag_args] = tool_id(v, flag_args)
+        tools_meta[k] = seen_tools[v, flag_args]
+    meta = {"harness": source, "started": now(), "command": [sys.executable, *sys.argv], "tools": tools_meta,
+            "caps": {"ffmpeg": bench.ff_caps, "ref_ffmpeg": bench.ref_caps},
+            "machine": machine(), "cpus": a.cpu_list or sorted(os.sched_getaffinity(0)),
+            "threads_mode": bench.threads_mode, "blood_threads_env": os.environ.get("BLOOD_THREADS"),
+            "memory_enforced": bench.memory_enforced, "psi_available": psi_available(), "git_head": git_head(),
+            "paths": {"scratch": str(bench.scratch), "inputs_dir": str(bench.inputs_dir), "work_dir": str(bench.work.parent)},
+            "limits": {"timeout_s": a.timeout, "memory": a.memory, "memory_enforced": bench.memory_enforced}, "label": a.label}
     path = out / "meta.json"
     if path.exists():
         old = json.loads(path.read_text())
-        if any(old.get(k) != meta[k] for k in ("harness", "cpus", "blood_threads_env", "machine")):
+        if any(old.get(k) != meta[k] for k in ("harness", "cpus", "threads_mode", "blood_threads_env", "machine")):
             sys.exit("Runner or machine configuration changed. Use another --results directory.")
-        if any(old["tools"][k]["sha256"] != meta["tools"][k]["sha256"] for k in meta["tools"]):
+        if any(old.get("tools", {}).get(k, {}).get("sha256") != meta["tools"][k]["sha256"] for k in meta["tools"]):
             sys.exit(f"{out} holds results for other binaries. Use another --results directory.")
         meta = {**old, "reruns": [*old.get("reruns", []), {"at": now(), "command": meta["command"]}]}
     path.write_text(json.dumps(meta, indent=1))
@@ -482,23 +671,29 @@ def table(rows):
 def report(out, bench=None):
     meta, results = json.loads((out / "meta.json").read_text()), load_results(out)
     rank = sorted(results.values(), key=lambda r: -r.get("ratio", 0))
-    by = {s: [r for r in rank if r["status"] == s] for s in ("slow", "pass", "incomparable", "unsupported", "failed", "timeout", "no-comparator")}
+    statuses = ("slow", "pass", "incomparable", "unsupported", "invalid-arg", "failed", "timeout", "no-comparator")
+    by = {s: [r for r in rank if r["status"] == s] for s in statuses}
     clean = [r for r in by["pass"] if not r["flags"]]
     slower = [r for r in by["slow"] if not r["flags"]]
     rerun = [r for r in rank if r.get("ratio") is not None and r["flags"]]
+    threads_mode = meta.get("threads_mode", "auto")
     text = [f"# blood-media against FFmpeg{': ' + meta['label'] if meta['label'] else ''}", "",
             f"{len(results)} cases: {len(clean)} pass, {len(slower)} slower, {len(rerun)} provisional, "
-            + ", ".join(f"{len(by[s])} {s}" for s in ("incomparable", "unsupported", "failed", "timeout", "no-comparator")) + ".", "",
-            "Ratios are median elapsed time, blood-media over default threaded FFmpeg; above 1 is slower. Each row stands alone: there is no average.", "",
+            + ", ".join(f"{len(by[s])} {s}" for s in ("incomparable", "unsupported", "invalid-arg", "failed", "timeout", "no-comparator")) + ".", "",
+            f"Ratios are median elapsed time, blood-media over FFmpeg (threads mode: `{threads_mode}`); above 1 is slower. Each row stands alone: there is no average.", "",
             f"- blood-media: `{meta['tools']['bm']['version'].splitlines()[0]}`, sha256 `{meta['tools']['bm']['sha256'][:16]}`",
-            f"- FFmpeg: `{meta['tools']['ffmpeg']['version'].splitlines()[0][:60]}`, sha256 `{meta['tools']['ffmpeg']['sha256'][:16]}`",
-            f"- Machine: {meta['machine']['cpu']}, {len(meta['cpus'])} CPUs allowed, {meta['started']}", ""]
+            f"- FFmpeg: `{meta['tools']['ffmpeg']['version'].splitlines()[0][:60]}`, sha256 `{meta['tools']['ffmpeg']['sha256'][:16]}`"]
+    ref_ff = meta["tools"].get("ref_ffmpeg")
+    if ref_ff and ref_ff["sha256"] != meta["tools"]["ffmpeg"]["sha256"]:
+        text.append(f"- Oracle FFmpeg: `{ref_ff['version'].splitlines()[0][:60]}`, sha256 `{ref_ff['sha256'][:16]}`")
+    text += [f"- Machine: {meta['machine']['cpu']}, {len(meta['cpus'])} CPUs allowed, {meta['started']}", ""]
     for title, rows in (("Slower than FFmpeg, slowest first", slower), ("Provisional measurements", rerun), ("Pass", clean)):
         if rows:
             text += [f"## {title}", "", *table(rows), ""]
     if by["incomparable"]:
         text += ["## Incomparable", "", *(f"- `{r['id']}`: {r['reason']}" for r in by["incomparable"]), ""]
-    for title, key in (("Unsupported by blood-media", "unsupported"), ("Failed", "failed"), ("Timed out", "timeout"), ("No comparator", "no-comparator")):
+    for title, key in (("Unsupported by blood-media", "unsupported"), ("Invalid arguments", "invalid-arg"),
+                       ("Failed", "failed"), ("Timed out", "timeout"), ("No comparator", "no-comparator")):
         if by[key]:
             text += [f"## {title}", ""]
             text += [f"- `{r['id']}`: {r['reason']} {' '.join(r.get('stderr', {}).get('bm' if key != 'no-comparator' else 'ff', '').split())[-200:]}" for r in by[key]] + [""]
@@ -531,7 +726,11 @@ def parser():
     tools.add_argument("--blood-media", default="build/blood-media")
     tools.add_argument("--ffmpeg", default="ffmpeg")
     tools.add_argument("--ffprobe", default="ffprobe")
-    tools.add_argument("--scratch", required=True, help="reusable directory for generated inputs and temporary output")
+    tools.add_argument("--ref-ffmpeg", default=None, help="FFmpeg used for fixture generation and validation (default: --ffmpeg)")
+    tools.add_argument("--ref-ffprobe", default=None, help="ffprobe used for validation (default: --ffprobe)")
+    tools.add_argument("--scratch", required=True, help="reusable directory for generated inputs, references and temporary output")
+    tools.add_argument("--inputs-dir", default=None, help="directory for cached generated inputs (default: SCRATCH/inputs)")
+    tools.add_argument("--work-dir", default=None, help="directory for per-run temporary outputs (default: SCRATCH/work)")
     tools.add_argument("--results", required=True, help="directory for one pair of binaries: raw JSON per case and the summary")
     r = sub.add_parser("run", parents=[tools], help="time and check cases")
     r.add_argument("case", nargs="*", help="case ids, globs or group names (default: all)")
@@ -541,10 +740,13 @@ def parser():
     r.add_argument("--timeout", type=float, default=60.0, help="seconds for one side of one run")
     r.add_argument("--memory", default="4G", help="memory limit for a case (systemd scope); empty for none")
     r.add_argument("--cpus", dest="cpu_list", type=cpu_list, default=None, help="CPUs both tools may use, such as 0-3")
+    r.add_argument("--threads-mode", choices=("auto", "1"), default="auto",
+                   help="auto leaves default threading; 1 injects -threads 1 and single-thread filter/env flags")
     r.add_argument("--lock", default=None, help="file to flock while timing (default: SCRATCH/bench.lock)")
     r.add_argument("--max-load", type=float, default=0.10, help="share of busy CPU to wait out before a case")
-    r.add_argument("--quiet-wait", type=float, default=600.0, help="longest wait for a quiet machine before a case, in seconds")
-    r.add_argument("--even-if-busy", action="store_true", help="time anyway when the wait runs out; results are flagged noisy")
+    r.add_argument("--quiet-wait", type=float, default=None,
+                   help="longest wait for a quiet machine before a case, in seconds (default 600; skipped when --even-if-busy is set alone)")
+    r.add_argument("--even-if-busy", action="store_true", help="skip wait (unless --quiet-wait is given) and time anyway; busy runs are flagged noisy")
     r.add_argument("--slow", action="store_true", help="include cases marked slow")
     r.add_argument("--resume", action="store_true", help="skip cases that already have a result")
     r.add_argument("--flagged", action="store_true", help="only rerun noisy or borderline cases, keeping the quieter result")
