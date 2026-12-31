@@ -29,6 +29,8 @@ pub struct Vp9EncodeOptions {
     pub sample_aspect_ratio: media.core.Rational = media.core.Rational { num: 1, den: 1 }
     /// Base quantizer index (`0..=255`; `0` with all `delta_q == 0` selects lossless 4x4 WHT).
     pub base_q_idx: u8 = 80
+    /// Optional CRF-like quality (`0.0..=63.0`; overrides `base_q_idx` when `bitrate_bps` is `None`; `0.0` is lossless).
+    pub crf: Option<f64> = .None
     /// Quantizer deltas (`-15..=15`).
     pub y_dc_delta_q: i8 = 0
     pub uv_dc_delta_q: i8 = 0
@@ -37,9 +39,13 @@ pub struct Vp9EncodeOptions {
     pub lossless: bool = false
     /// Optional target average bitrate in bits/second (`1..=10_000_000_000`; incompatible with `lossless`).
     pub bitrate_bps: Option<u64> = .None
+    /// Optional VBV max bitrate in bits/second for `ConstrainedVbr` (requires `bitrate_bps`, `>= bitrate_bps`).
+    pub vbv_max_rate_bps: Option<u64> = .None
+    /// Speed/quality preset (`0..=9`, `0` = fastest/ultrafast, `5` = default/medium, `9` = slowest/placebo).
+    pub preset: u8 = 5
     /// Keyframe interval in frames (`>= 1`; `1` emits all-keyframe streams).
     pub gop_size: u32 = 120
-    /// Refresh `GOLDEN` every `N` inter frames (`0` disables periodic refresh).
+    /// Refresh `GOLDEN` every `N` inter frames (`0` uses preset default periodic refresh).
     pub golden_interval: u32 = 0
     /// Refresh `ALTREF` every `N` inter frames (`0` disables periodic refresh).
     pub altref_interval: u32 = 0
@@ -80,6 +86,9 @@ priv struct Vp9eResolved {
     priv dq_uv_dc: i8
     priv dq_uv_ac: i8
     priv lossless: bool
+    priv use_crf: bool
+    priv adapt_probs: bool
+    priv eff_golden_interval: u32
     priv lf_level: u8
     priv min_tc: u8
     priv max_tc: u8
@@ -113,6 +122,8 @@ pub struct Vp9Encoder {
     priv ref_frame_bytes: u64
     priv ref_pool: Vec<Vp9RefFrame>
     priv ref_map: [u8; 3] // LAST, GOLDEN, ALTREF -> pool index `0..3`
+    priv saved_probs: Vp9Probs
+    priv last_was_kf: bool = true
     priv prev_ref0: Vec<i8>
     priv prev_ref1: Vec<i8>
     priv prev_mvs0: Vec<Vp9Mv>
@@ -126,8 +137,12 @@ pub struct Vp9Encoder {
     priv total_side_data_items: u64 = 0
     priv total_side_data_bytes: u64 = 0
     priv rc_q: i32 = 80
-    priv rc_bits_actual: u64 = 0
-    priv rc_bits_target: u64 = 0
+    priv rc_bits_actual: f64 = 0.0
+    priv rc_bits_target: f64 = 0.0
+    priv rc_cplx_p: f64 = 0.0
+    priv rc_cplx_k: f64 = 0.0
+    priv rc_int_err: f64 = 0.0
+    priv rc_vbv_fill: f64 = 0.0
     priv flushed: bool = false
 }
 
@@ -141,11 +156,14 @@ priv fn vp9e_clone_options(o: Vp9EncodeOptions) -> Vp9EncodeOptions {
         color: o.color
         sample_aspect_ratio: o.sample_aspect_ratio
         base_q_idx: o.base_q_idx
+        crf: o.crf
         y_dc_delta_q: o.y_dc_delta_q
         uv_dc_delta_q: o.uv_dc_delta_q
         uv_ac_delta_q: o.uv_ac_delta_q
         lossless: o.lossless
         bitrate_bps: o.bitrate_bps
+        vbv_max_rate_bps: o.vbv_max_rate_bps
+        preset: o.preset
         gop_size: o.gop_size
         golden_interval: o.golden_interval
         altref_interval: o.altref_interval
@@ -264,24 +282,91 @@ priv fn vp9e_compute_render_size(w: u32, h: u32, sar: media.core.Rational) -> (u
     }
 }
 
+priv fn vp9e_rc_q_eff(q_idx: i32) -> f64 {
+    let qi = vp9_clip3_i32(q_idx, 1, 255).to_u64()
+    VP9_AC_QLOOKUP[qi].to_f64()
+}
+
+priv fn vp9e_rc_eff_to_q(target_eff: f64) -> i32 {
+    if target_eff <= vp9e_rc_q_eff(1) { return 1 }
+    if target_eff >= vp9e_rc_q_eff(255) { return 255 }
+    let lo: i32 = 1
+    let hi: i32 = 255
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if vp9e_rc_q_eff(mid) < target_eff {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Maps CRF (`0.0..=63.0`) strictly monotonically to VP9 P-frame `base_q_idx` (`0..=255`).
+priv fn vp9e_crf_to_q_idx(crf: f64) -> u8 {
+    if crf <= 0.0 {
+        return 0u8
+    }
+    let q_f = if crf <= 32.0 {
+        crf * (134.0 / 32.0)
+    } else {
+        134.0 + (crf - 32.0) * (121.0 / 31.0)
+    }
+    vp9_clip3_i32((q_f + 0.5).to_i32(), 1, 255).to_u8()
+}
+
+priv fn vp9e_kf_boost(gop_size: u32) -> i32 {
+    if gop_size <= 1u32 { return 0 }
+    let g = if gop_size > 24u32 { 24i32 } else { gop_size.to_i32() }
+    ((g - 1) * 32) / 23
+}
+
+priv fn vp9e_frame_target_bits(bps: u64, fps: media.core.Rational, gop_size: u32, gf_interval: u32, is_kf: bool, is_gf: bool) -> f64 {
+    let avg = (bps.to_f64() * fps.den.to_f64()) / fps.num.to_f64()
+    let base = if avg < 1.0 { 1.0 } else { avg }
+    if gop_size <= 1u32 {
+        return base
+    }
+    let eff_gop = if gop_size > 120u32 { 120.0 } else { gop_size.to_f64() }
+    let kf_w = 1.0 + 0.08 * (eff_gop - 1.0)
+    if kf_w > 3.8 { kf_w = 3.8 }
+    let gf_cnt = if gf_interval > 0u32 && gop_size >= 24u32 {
+        ((eff_gop - 1.0) / gf_interval.to_f64()).to_i64().to_f64()
+    } else {
+        0.0
+    }
+    let gf_w = 1.65
+    let p_cnt = eff_gop - 1.0 - gf_cnt
+    if p_cnt <= 0.0 {
+        return base
+    }
+    let sum_w = kf_w + gf_cnt * gf_w + p_cnt
+    let w = if is_kf { kf_w } else if is_gf { gf_w } else { 1.0 }
+    let t = (base * eff_gop * w) / sum_w
+    if t < 1.0 { 1.0 } else { t }
+}
+
 priv fn vp9e_estimate_bitrate_q(w: u32, h: u32, fps: media.core.Rational, bps: u64, bd: u8) -> u8 {
     let px = w.to_f64() * h.to_f64()
     let rate = fps.num.to_f64() / fps.den.to_f64()
     let bpp = bps.to_f64() / (px * rate * (bd.to_f64() / 8.0))
     let q: i32 = if bpp >= 2.0 {
-        24
+        44
     } else if bpp >= 1.0 {
-        52
+        72
     } else if bpp >= 0.5 {
-        84
-    } else if bpp >= 0.2 {
-        116
+        100
+    } else if bpp >= 0.25 {
+        128
+    } else if bpp >= 0.14 {
+        148
     } else if bpp >= 0.08 {
-        152
-    } else if bpp >= 0.03 {
-        188
+        168
+    } else if bpp >= 0.04 {
+        192
     } else {
-        224
+        218
     }
     q.to_u8()
 }
@@ -301,7 +386,7 @@ priv fn vp9e_resolve_options(options: Vp9EncodeOptions) -> Vp9eResolved fails { 
         || options.frame_rate.num > 1_000_000_000i64 || options.frame_rate.den > 1_000_000_000i64 {
         fail .InvalidArgument
     }
-    if options.gop_size == 0u32 {
+    if options.gop_size == 0u32 || options.preset > 9u8 {
         fail .InvalidArgument
     }
     if !vp9e_delta_ok(options.y_dc_delta_q) || !vp9e_delta_ok(options.uv_dc_delta_q) || !vp9e_delta_ok(options.uv_ac_delta_q) {
@@ -313,8 +398,22 @@ priv fn vp9e_resolve_options(options: Vp9EncodeOptions) -> Vp9eResolved fails { 
     if options.tile_cols_log2 > 6u8 || options.tile_rows_log2 > 2u8 || options.search_range > 32u8 {
         fail .InvalidArgument
     }
+    if options.crf is .Some(v) {
+        if !(v >= 0.0 && v <= 63.0) {
+            fail .InvalidArgument
+        }
+    }
     if options.bitrate_bps is .Some(bps) {
         if bps == 0u64 || bps > VP9E_MAX_BITRATE_BPS || options.lossless {
+            fail .InvalidArgument
+        }
+    }
+    if options.vbv_max_rate_bps is .Some(r) {
+        if r == 0u64 || r > VP9E_MAX_BITRATE_BPS || options.lossless {
+            fail .InvalidArgument
+        }
+        let .Some(b) = options.bitrate_bps else { fail .InvalidArgument }
+        if r < b {
             fail .InvalidArgument
         }
     }
@@ -325,10 +424,15 @@ priv fn vp9e_resolve_options(options: Vp9EncodeOptions) -> Vp9eResolved fails { 
         }
     }
     let render = vp9e_compute_render_size(options.width, options.height, options.sample_aspect_ratio)?
+    let use_crf = !options.lossless && options.bitrate_bps.is_none() && options.crf.is_some()
     let (init_q, dq_y, dq_ud, dq_ua, lossless) = if options.lossless {
         (0u8, 0i8, 0i8, 0i8, true)
     } else if options.bitrate_bps is .Some(bps) {
         (vp9e_estimate_bitrate_q(options.width, options.height, options.frame_rate, bps, fmt.bit_depth), options.y_dc_delta_q, options.uv_dc_delta_q, options.uv_ac_delta_q, false)
+    } else if options.crf is .Some(v) {
+        let q8 = vp9e_crf_to_q_idx(v)
+        let ll = q8 == 0u8 && options.y_dc_delta_q == 0i8 && options.uv_dc_delta_q == 0i8 && options.uv_ac_delta_q == 0i8
+        (q8, options.y_dc_delta_q, options.uv_dc_delta_q, options.uv_ac_delta_q, ll)
     } else {
         let ll = options.base_q_idx == 0u8 && options.y_dc_delta_q == 0i8 && options.uv_dc_delta_q == 0i8 && options.uv_ac_delta_q == 0i8
         (options.base_q_idx, options.y_dc_delta_q, options.uv_dc_delta_q, options.uv_ac_delta_q, ll)
@@ -342,6 +446,14 @@ priv fn vp9e_resolve_options(options: Vp9EncodeOptions) -> Vp9eResolved fails { 
     let tc = options.tile_cols_log2.to_u64()
     if tc < min_l2 { tc = min_l2 }
     if tc > max_tc { tc = max_tc }
+    let adapt_probs = !lossless && options.gop_size > 1u32 && options.preset >= 2u8
+    let eff_golden_interval: u32 = if options.golden_interval > 0u32 {
+        options.golden_interval
+    } else if options.gop_size >= 24u32 && options.preset >= 3u8 {
+        16u32
+    } else {
+        0u32
+    }
     Vp9eResolved {
         fmt
         render_width: render.0
@@ -351,7 +463,10 @@ priv fn vp9e_resolve_options(options: Vp9EncodeOptions) -> Vp9eResolved fails { 
         dq_uv_dc: dq_ud
         dq_uv_ac: dq_ua
         lossless
-        lf_level: if lossless { 0u8 } else { options.loop_filter_level }
+        use_crf
+        adapt_probs
+        eff_golden_interval
+        lf_level: if lossless || options.preset == 0u8 { 0u8 } else { options.loop_filter_level }
         min_tc: min_l2.to_u8()
         max_tc: max_tc.to_u8()
         tile_cols_log2: tc.to_u8()
@@ -595,6 +710,7 @@ pub fn Vp9Encoder.new(options: Vp9EncodeOptions) -> Vp9Encoder fails { media.cor
         ref_frame_bytes
         ref_pool: vp9e_make_empty_refs()
         ref_map: [255u8; 3]
+        saved_probs: vp9_default_probs()
         prev_ref0: Vec.filled(mi_count, VP9_INTRA_FRAME)
         prev_ref1: Vec.filled(mi_count, VP9_NONE)
         prev_mvs0: Vec.filled(mi_count, Vp9Mv {})
@@ -624,6 +740,8 @@ pub fn Vp9Encoder.frame_index(encoder: Vp9Encoder) -> u64 {
 pub fn Vp9Encoder.reset(mut encoder: Vp9Encoder) {
     encoder.ref_pool = vp9e_make_empty_refs()
     encoder.ref_map = [255u8; 3]
+    encoder.saved_probs = vp9_default_probs()
+    encoder.last_was_kf = true
     for i in 0u64..encoder.prev_ref0.len() {
         encoder.prev_ref0[i] = VP9_INTRA_FRAME
         encoder.prev_ref1[i] = VP9_NONE
@@ -637,8 +755,12 @@ pub fn Vp9Encoder.reset(mut encoder: Vp9Encoder) {
     encoder.total_side_data_items = 0u64
     encoder.total_side_data_bytes = 0u64
     encoder.rc_q = encoder.cfg.init_q.to_i32()
-    encoder.rc_bits_actual = 0u64
-    encoder.rc_bits_target = 0u64
+    encoder.rc_bits_actual = 0.0
+    encoder.rc_bits_target = 0.0
+    encoder.rc_cplx_p = 0.0
+    encoder.rc_cplx_k = 0.0
+    encoder.rc_int_err = 0.0
+    encoder.rc_vbv_fill = 0.0
     encoder.flushed = false
 }
 
@@ -774,6 +896,8 @@ priv fn vp9e_reset_tile_ctx(
 
 priv struct Vp9ePrepared {
     priv is_kf: bool
+    priv is_gf: bool
+    priv frame_target: f64
     priv q_idx: u8
     priv need_ref: bool
     priv refresh_flags: u8
@@ -885,6 +1009,117 @@ priv fn vp9e_new_tile_worker(
     }
 }
 
+priv fn vp9e_rc_pick_q(encoder: Vp9Encoder, bps: u64, is_kf: bool, is_gf: bool) -> (u8, f64) {
+    let target = vp9e_frame_target_bits(bps, encoder.options.frame_rate, encoder.options.gop_size, encoder.cfg.eff_golden_interval, is_kf, is_gf)
+    let avg = (bps.to_f64() * encoder.options.frame_rate.den.to_f64()) / encoder.options.frame_rate.num.to_f64()
+    let avg_safe = if avg < 1.0 { 1.0 } else { avg }
+    if encoder.frames_encoded == 0u64 {
+        let boost = if is_kf { vp9e_kf_boost(encoder.options.gop_size) } else { 0 }
+        let q = vp9_clip3_i32(encoder.cfg.init_q.to_i32() - boost, 1, 255)
+        return (q.to_u8(), target)
+    }
+    let cplx = if is_kf {
+        let est = encoder.rc_cplx_p * 2.2
+        if encoder.rc_cplx_k > est { encoder.rc_cplx_k } else if est > 0.0 { est } else { encoder.rc_cplx_k }
+    } else if encoder.rc_cplx_p > 0.0 {
+        encoder.rc_cplx_p
+    } else if encoder.rc_cplx_k > 0.0 {
+        encoder.rc_cplx_k * 0.45
+    } else {
+        0.0
+    }
+    if cplx <= 0.0 {
+        return (vp9_clip3_i32(encoder.rc_q, 1, 255).to_u8(), target)
+    }
+    let err = encoder.rc_bits_actual - encoder.rc_bits_target
+    let win: f64 = 8.0
+    let adj = target - (err / win) - (encoder.rc_int_err * 0.08)
+    let lo_t = target * 0.55
+    let hi_t = target * 1.55
+    if adj < lo_t { adj = lo_t }
+    if adj > hi_t { adj = hi_t }
+
+    let max_up: i32 = if is_kf { 16 } else if encoder.frames_encoded <= 5u64 { 20 } else { 8 }
+    let max_dn: i32 = if is_kf { 12 } else if is_gf { 4 } else if encoder.frames_encoded <= 5u64 { 20 } else { 8 }
+    if encoder.options.vbv_max_rate_bps is .Some(vmax) {
+        let max_fb = (vmax.to_f64() * encoder.options.frame_rate.den.to_f64()) / encoder.options.frame_rate.num.to_f64()
+        let buf = vmax.to_f64()
+        let avail = buf - encoder.rc_vbv_fill + max_fb
+        if encoder.rc_vbv_fill > buf * 0.50 {
+            let cap = max_fb * 0.90
+            if adj > cap { adj = cap }
+            max_up = 32
+        }
+        let avail_cap = avail * 0.75
+        if avail_cap > 1.0 && adj > avail_cap {
+            adj = avail_cap
+            max_up = 40
+        }
+        let burst_cap = max_fb * (if vmax == bps { 1.15 } else if is_kf { 2.0 } else { 1.40 })
+        if adj > burst_cap { adj = burst_cap }
+    }
+    if adj < 1.0 { adj = 1.0 }
+    let raw_q = vp9e_rc_eff_to_q(cplx / adj)
+    if is_gf && !is_kf {
+        let gf_q = vp9_clip3_i32(encoder.rc_q - 12, 1, 255)
+        if raw_q > gf_q { raw_q = (raw_q + gf_q) >> 1 }
+    }
+    let ref_q = if is_kf {
+        vp9_clip3_i32(encoder.rc_q - vp9e_kf_boost(encoder.options.gop_size), 1, 255)
+    } else if is_gf {
+        vp9_clip3_i32(encoder.rc_q - 12, 1, 255)
+    } else {
+        encoder.rc_q
+    }
+    let q = vp9_clip3_i32(raw_q, ref_q - max_dn, ref_q + max_up)
+    if !is_kf && !is_gf && err > -(avg_safe * 0.15) && err < (avg_safe * 0.15) {
+        let dq = q - encoder.rc_q
+        if dq == 1 || dq == -1 { q = encoder.rc_q }
+    }
+    (vp9_clip3_i32(q, 1, 255).to_u8(), target)
+}
+
+priv fn vp9e_rc_update(mut encoder: Vp9Encoder, bps: u64, is_kf: bool, is_gf: bool, q_idx: u8, actual_bytes: u64, frame_target: f64) {
+    let actual_bits = actual_bytes.to_f64() * 8.0
+    let avg = (bps.to_f64() * encoder.options.frame_rate.den.to_f64()) / encoder.options.frame_rate.num.to_f64()
+    let avg_safe = if avg < 1.0 { 1.0 } else { avg }
+    encoder.rc_bits_actual += actual_bits
+    encoder.rc_bits_target += frame_target
+    let err = encoder.rc_bits_actual - encoder.rc_bits_target
+    encoder.rc_int_err += err
+    let int_lim = avg_safe * 20.0
+    if encoder.rc_int_err > int_lim { encoder.rc_int_err = int_lim }
+    if encoder.rc_int_err < -int_lim { encoder.rc_int_err = -int_lim }
+
+    let obs = actual_bits * vp9e_rc_q_eff(q_idx.to_i32())
+    if is_kf {
+        if encoder.rc_cplx_k <= 0.0 {
+            encoder.rc_cplx_k = obs
+            if encoder.rc_cplx_p <= 0.0 {
+                encoder.rc_cplx_p = obs * 0.45
+            }
+        } else {
+            encoder.rc_cplx_k = encoder.rc_cplx_k * 0.50 + obs * 0.50
+        }
+    } else if !is_gf {
+        if encoder.rc_cplx_p <= 0.0 || encoder.frames_encoded <= 2u64 {
+            encoder.rc_cplx_p = obs
+        } else {
+            encoder.rc_cplx_p = encoder.rc_cplx_p * 0.80 + obs * 0.20
+        }
+        encoder.rc_q = q_idx.to_i32()
+    } else {
+        encoder.rc_cplx_p = encoder.rc_cplx_p * 0.80 + (obs * 0.85) * 0.20
+    }
+    if encoder.options.vbv_max_rate_bps is .Some(vmax) {
+        let max_fb = (vmax.to_f64() * encoder.options.frame_rate.den.to_f64()) / encoder.options.frame_rate.num.to_f64()
+        let buf = vmax.to_f64()
+        encoder.rc_vbv_fill = encoder.rc_vbv_fill + actual_bits - max_fb
+        if encoder.rc_vbv_fill < 0.0 { encoder.rc_vbv_fill = 0.0 }
+        if encoder.rc_vbv_fill > buf * 1.5 { encoder.rc_vbv_fill = buf * 1.5 }
+    }
+}
+
 priv fn vp9e_prepare_frame(
     mut encoder: Vp9Encoder,
     frame: media.core.VideoFrame,
@@ -921,26 +1156,45 @@ priv fn vp9e_prepare_frame(
     let is_kf = encoder.frames_encoded == 0u64
         || (encoder.frames_encoded % encoder.options.gop_size.to_u64()) == 0u64
         || encoder.ref_map[0] >= 3u8
-    let q_idx: u8 = if encoder.cfg.lossless {
-        0u8
-    } else if encoder.options.bitrate_bps is .Some(_) {
-        vp9_clip3_i32(encoder.rc_q, 1, 255).to_u8()
+    let next_inter = encoder.inter_count + 1u64
+    let is_gf = !is_kf && encoder.cfg.eff_golden_interval > 0u32
+        && (next_inter % encoder.cfg.eff_golden_interval.to_u64()) == 0u64
+    let (q_idx, frame_target) = if encoder.cfg.lossless {
+        (0u8, 0.0f64)
+    } else if encoder.options.bitrate_bps is .Some(bps) {
+        vp9e_rc_pick_q(encoder, bps, is_kf, is_gf)
+    } else if encoder.cfg.use_crf && encoder.options.gop_size > 1u32 {
+        let base_q = encoder.cfg.init_q.to_i32()
+        let adj_q = if is_kf {
+            vp9_clip3_i32(base_q - vp9e_kf_boost(encoder.options.gop_size), 1, 255)
+        } else if is_gf {
+            vp9_clip3_i32(base_q - 14, 1, 255)
+        } else {
+            vp9_clip3_i32(base_q, 1, 255)
+        }
+        (adj_q.to_u8(), 0.0f64)
     } else {
-        encoder.cfg.init_q
+        (encoder.cfg.init_q, 0.0f64)
     }
     let need_ref = encoder.options.gop_size > 1u32
     let refresh_flags: u8 = if is_kf {
         0xFFu8
     } else {
-        let next_inter = encoder.inter_count + 1u64
         let rf = 0x01u8 // always refresh LAST (slot 0)
-        if encoder.options.golden_interval > 0u32 && (next_inter % encoder.options.golden_interval.to_u64()) == 0u64 {
+        if is_gf {
             rf = rf | 0x02u8
         }
         if encoder.options.altref_interval > 0u32 && (next_inter % encoder.options.altref_interval.to_u64()) == 0u64 {
             rf = rf | 0x04u8
         }
         rf
+    }
+    let lf_level: u8 = if encoder.cfg.lossless || encoder.cfg.lf_level == 0u8 {
+        0u8
+    } else if encoder.options.loop_filter_level == 10u8 && (encoder.options.bitrate_bps.is_some() || encoder.cfg.use_crf) {
+        vp9_clip3_i32((q_idx.to_i32() + 4) / 10, 1, 24).to_u8()
+    } else {
+        encoder.cfg.lf_level
     }
     let hdr = Vp9eFrameHdrSpec {
         profile: encoder.cfg.fmt.profile
@@ -957,7 +1211,7 @@ priv fn vp9e_prepare_frame(
         render_height: encoder.cfg.render_height
         refresh_flags
         ref_frame_idx: [0u8, 1u8, 2u8]
-        lf_level: encoder.cfg.lf_level
+        lf_level
         lf_sharpness: encoder.options.loop_filter_sharpness
         base_q_idx: q_idx
         dq_y_dc: encoder.cfg.dq_y_dc
@@ -969,6 +1223,7 @@ priv fn vp9e_prepare_frame(
         max_tile_cols_log2: encoder.cfg.max_tc
         tile_cols_log2
         tile_rows_log2: encoder.cfg.tile_rows_log2
+        adapt_probs: encoder.cfg.adapt_probs
     }
 
     // Pre-flight peak memory + cumulative output budget against `limits.max_output_bytes`.
@@ -997,6 +1252,8 @@ priv fn vp9e_prepare_frame(
     }
     Vp9ePrepared {
         is_kf
+        is_gf
+        frame_target
         q_idx
         need_ref
         refresh_flags
@@ -1013,10 +1270,47 @@ priv fn vp9e_prepare_frame(
 priv fn vp9e_search_options(options: Vp9EncodeOptions, hdr: Vp9eFrameHdrSpec, q_idx: u8) -> Vp9eSearchOptions {
     let bd_row = ((hdr.bit_depth - 8u8) >> 1).to_u64() * 256u64
     let y_ac_q = VP9_AC_QLOOKUP[bd_row + q_idx.to_u64()].to_i32()
+    let lambda: u64 = if hdr.lossless { 1u64 } else { (1 + (y_ac_q >> 3)).to_u64() }
+    let req_sr = options.search_range.to_i32()
+    let is_default_sr = options.search_range == 12u8
+    let p_sr: i32 = match options.preset {
+        0u8 => 4
+        1u8 => 6
+        2u8 => 8
+        3u8 | 4u8 | 5u8 => 12
+        6u8 => 16
+        7u8 => 20
+        _ => 28
+    }
+    let eff_sr = if is_default_sr { p_sr } else if req_sr < p_sr { req_sr } else { p_sr }
+    let allow_sub = options.enable_subpel_me && options.preset >= 2u8
+    let (allow_qpel, allow_diag8, allow_split_8, allow_rect, rdo_eob, intra_c, it_c, it_f, early_n, intra_n, keep_n) = match options.preset {
+        0u8 => (false, false, false, false, false, 3u8, 1u8, 1u8, 2u8, 3u8, 5u8)
+        1u8 => (false, false, false, false, true, 3u8, 1u8, 1u8, 2u8, 3u8, 5u8)
+        2u8 => (false, false, false, false, true, 4u8, 2u8, 1u8, 2u8, 3u8, 5u8)
+        3u8 => (false, false, true, false, true, 5u8, 2u8, 2u8, 2u8, 2u8, 5u8)
+        4u8 => (false, false, true, true, true, 6u8, 2u8, 2u8, 2u8, 2u8, 4u8)
+        5u8 => (allow_sub, false, true, true, true, 10u8, 3u8, 2u8, 1u8, 2u8, 3u8)
+        6u8 => (allow_sub, false, true, true, true, 10u8, 3u8, 3u8, 1u8, 1u8, 3u8)
+        7u8 => (allow_sub, allow_sub, true, true, true, 10u8, 4u8, 3u8, 1u8, 1u8, 2u8)
+        _ => (allow_sub, allow_sub, true, true, true, 10u8, 5u8, 4u8, 0u8, 1u8, 2u8)
+    }
     Vp9eSearchOptions {
-        search_range: options.search_range.to_i32()
-        allow_subpel: options.enable_subpel_me
-        lambda: if hdr.lossless { 1u64 } else { (1 + (y_ac_q >> 3)).to_u64() }
+        search_range: eff_sr
+        allow_subpel: allow_sub
+        allow_qpel
+        allow_diag8_hp: allow_diag8
+        allow_split_8
+        allow_rect
+        rdo_eob
+        adapt_probs: hdr.adapt_probs
+        intra_count: intra_c
+        me_iters_coarse: it_c
+        me_iters_fine: it_f
+        early_skip_num: early_n
+        intra_skip_num: intra_n
+        keep_part_num: keep_n
+        lambda
     }
 }
 
@@ -1062,7 +1356,19 @@ priv fn vp9e_finish_frame(
         }
     }
 
-    // Infallible commit
+    // Infallible commit (backward probability adaptation, reference pool, counters, rate control)
+    if hdr.adapt_probs {
+        vp9_copy_all_probs(mut encoder.saved_probs, encoder.ctx.probs)
+        vp9_adapt_coef_probs(mut encoder.saved_probs, encoder.ctx.counts, prepared.is_kf, encoder.last_was_kf)
+        if !prepared.is_kf {
+            vp9_adapt_noncoef_probs(mut encoder.saved_probs, encoder.ctx.counts, VP9_EIGHTTAP, hdr.tx_mode, false)
+        }
+    } else if prepared.is_kf {
+        let def_p = vp9_default_probs()
+        vp9_copy_all_probs(mut encoder.saved_probs, def_p)
+    }
+    encoder.last_was_kf = prepared.is_kf
+
     if prepared.need_ref {
         let refresh_flags = prepared.refresh_flags
         let surviving: [bool; 3] = [false; 3]
@@ -1105,29 +1411,7 @@ priv fn vp9e_finish_frame(
     encoder.total_side_data_bytes = prepared.new_sd_bytes
 
     if encoder.options.bitrate_bps is .Some(bps) {
-        let fr_num = encoder.options.frame_rate.num.to_u64()
-        let fr_den = encoder.options.frame_rate.den.to_u64()
-        let raw_tb: u64 = if bps > std.u64.MAX / fr_den {
-            let q = bps / fr_num
-            if q > std.u64.MAX / fr_den { std.u64.MAX } else { q * fr_den }
-        } else {
-            (bps * fr_den) / fr_num
-        }
-        let target_bits: u64 = if raw_tb == 0u64 { 1u64 } else { raw_tb }
-        let add_bits: u64 = if pkt_data.len() > std.u64.MAX / 8u64 { std.u64.MAX } else { pkt_data.len() * 8u64 }
-        encoder.rc_bits_actual = if encoder.rc_bits_actual > std.u64.MAX - add_bits { std.u64.MAX } else { encoder.rc_bits_actual + add_bits }
-        encoder.rc_bits_target = if encoder.rc_bits_target > std.u64.MAX - target_bits { std.u64.MAX } else { encoder.rc_bits_target + target_bits }
-        if encoder.rc_bits_actual > encoder.rc_bits_target {
-            let diff = encoder.rc_bits_actual - encoder.rc_bits_target
-            let over = if diff > std.u64.MAX / 16u64 { 24u64 } else { (diff * 16u64) / target_bits }
-            let step: i32 = if over < 2u64 { 2 } else if over > 24u64 { 24 } else { over.to_i32() }
-            encoder.rc_q = vp9_clip3_i32(encoder.rc_q + step, 1, 255)
-        } else if encoder.rc_bits_actual < encoder.rc_bits_target {
-            let diff = encoder.rc_bits_target - encoder.rc_bits_actual
-            let under = if diff > std.u64.MAX / 16u64 { 24u64 } else { (diff * 16u64) / target_bits }
-            let step: i32 = if under < 2u64 { 2 } else if under > 24u64 { 24 } else { under.to_i32() }
-            encoder.rc_q = vp9_clip3_i32(encoder.rc_q - step, 1, 255)
-        }
+        vp9e_rc_update(mut encoder, bps, prepared.is_kf, prepared.is_gf, prepared.q_idx, pkt_data.len(), prepared.frame_target)
     }
 
     media.core.Packet {
@@ -1183,6 +1467,10 @@ priv fn vp9e_run_tile_cols_par(
         chunk[0u64].context.base_q = base_q
         chunk[0u64].context.use_prev_mvs = use_prev_mvs
         chunk[0u64].context.ref_frame_idx = ref_map
+        chunk[0u64].context.count_stats = search.adapt_probs
+        if search.adapt_probs {
+            vp9_reset_counts(mut chunk[0u64].context.counts)
+        }
         chunk[0u64].context.above_part = vp9_reuse_u8(mut chunk[0u64].context.above_part, sb64_cols * 8u64, 0u8)
         chunk[0u64].context.above_seg_pred = vp9_reuse_u8(mut chunk[0u64].context.above_seg_pred, sb64_cols * 8u64, 0u8)
         chunk[0u64].context.above_nz = vp9_reuse_u8(mut chunk[0u64].context.above_nz, 3u64 * sb64_cols * 16u64, 0u8)
@@ -1196,11 +1484,11 @@ priv fn vp9e_run_tile_cols_par(
         chunk[0u64].context.ref0 = vp9_reuse_i8(mut chunk[0u64].context.ref0, mi_count, VP9_INTRA_FRAME)
         chunk[0u64].context.ref1 = vp9_reuse_i8(mut chunk[0u64].context.ref1, mi_count, VP9_NONE)
         chunk[0u64].context.interp_filters = vp9_reuse_u8(mut chunk[0u64].context.interp_filters, mi_count, VP9_EIGHTTAP)
-        chunk[0u64].context.mvs0 = vp9_reuse_mv(mut chunk[0u64].context.mvs0, mi_count)
-        chunk[0u64].context.mvs1 = vp9_reuse_mv(mut chunk[0u64].context.mvs1, mi_count)
-        chunk[0u64].context.sub_modes = vp9_reuse_u8(mut chunk[0u64].context.sub_modes, mi_count * 4u64, VP9_DC_PRED)
-        chunk[0u64].context.sub_mvs0 = vp9_reuse_mv(mut chunk[0u64].context.sub_mvs0, mi_count * 4u64)
-        chunk[0u64].context.sub_mvs1 = vp9_reuse_mv(mut chunk[0u64].context.sub_mvs1, mi_count * 4u64)
+        if chunk[0u64].context.mvs0.len() != mi_count { chunk[0u64].context.mvs0 = Vec.filled(mi_count, Vp9Mv {}) }
+        if chunk[0u64].context.mvs1.len() != mi_count { chunk[0u64].context.mvs1 = Vec.filled(mi_count, Vp9Mv {}) }
+        if chunk[0u64].context.sub_modes.len() != mi_count * 4u64 { chunk[0u64].context.sub_modes = Vec.filled(mi_count * 4u64, VP9_DC_PRED) }
+        if chunk[0u64].context.sub_mvs0.len() != mi_count * 4u64 { chunk[0u64].context.sub_mvs0 = Vec.filled(mi_count * 4u64, Vp9Mv {}) }
+        if chunk[0u64].context.sub_mvs1.len() != mi_count * 4u64 { chunk[0u64].context.sub_mvs1 = Vec.filled(mi_count * 4u64, Vp9Mv {}) }
         if chunk[0u64].context.cur_y.len() != y_samples {
             chunk[0u64].context.cur_y = Vec.filled(y_samples, 0u16)
         }
@@ -1319,6 +1607,9 @@ priv fn vp9e_merge_tile_columns(
                 primary.mvs1.items.copy_from_slice(off, workers[tc].context.mvs1, off, cw_mi)
             }
         }
+        if primary.count_stats {
+            vp9_merge_counts(mut primary.counts, workers[tc].context.counts)
+        }
     }
 }
 
@@ -1366,6 +1657,15 @@ priv fn vp9e_apply_lf_par(
     context.cur_v = std.mem.take(mut planes[2u64])
 }
 
+priv fn vp9e_load_frame_probs(mut dst: Vp9Probs, saved: Vp9Probs, is_kf: bool, adapt_probs: bool) {
+    if is_kf || !adapt_probs {
+        let def_p = vp9_default_probs()
+        vp9_copy_all_probs(mut dst, def_p)
+    } else {
+        vp9_copy_all_probs(mut dst, saved)
+    }
+}
+
 /// Encodes one `VideoFrame` into a single VP9 `Packet`.
 /// Atomic on error: any validation or `Limits` failure leaves `encoder` unchanged.
 pub fn Vp9Encoder.encode_frame(
@@ -1383,6 +1683,11 @@ pub fn Vp9Encoder.encode_frame(
 
     let use_prev_mvs = !prepared.is_kf && encoder.frames_encoded > 0u64
     vp9e_reset_tile_ctx(mut encoder.ctx, prepared.is_kf, prepared.q_idx.to_i32(), use_prev_mvs, encoder.ref_map)
+    vp9e_load_frame_probs(mut encoder.ctx.probs, encoder.saved_probs, prepared.is_kf, hdr.adapt_probs)
+    encoder.ctx.count_stats = hdr.adapt_probs
+    if hdr.adapt_probs {
+        vp9_reset_counts(mut encoder.ctx.counts)
+    }
     let search = vp9e_search_options(encoder.options, hdr, prepared.q_idx)
 
     let ti: u64 = 0
@@ -1477,6 +1782,10 @@ priv fn vp9e_encode_frame_par_impl(
             encoder.options, encoder.cfg, encoder.mi_cols, encoder.mi_rows,
             encoder.sb64_cols, encoder.sb64_rows, encoder.y_stride, encoder.c_stride,
         ))
+    }
+    vp9e_load_frame_probs(mut encoder.ctx.probs, encoder.saved_probs, prepared.is_kf, hdr.adapt_probs)
+    for tc in 1u64..tile_cols {
+        vp9_copy_all_probs(mut workers[tc].context.probs, encoder.ctx.probs)
     }
     // Reuse `encoder.ctx` directly for tile column 0 so only `tile_cols - 1` extra contexts allocate planes.
     std.mem.swap(mut encoder.ctx, mut workers[0u64].context)

@@ -22,12 +22,16 @@ pub struct EncodeOptions {
     pub crf: Option<f64> = .None
     /// Optional target average bitrate in bits/second (incompatible with `lossless: true`).
     pub bitrate_bps: Option<u64> = .None
+    /// Optional VBV max bitrate in bits/second for `ConstrainedVbr` (requires `bitrate_bps`, `>= bitrate_bps`).
+    pub vbv_max_rate_bps: Option<u64> = .None
+    /// Speed/quality preset (`0..=9`, `0` = fastest/ultrafast, `5` = default/medium, `9` = slowest/placebo).
+    pub preset: u8 = 5
     pub lossless: bool = false
     pub gop_size: u32 = 120
     pub tile_cols_log2: u8 = 0
     pub tile_rows_log2: u8 = 0
-    pub enable_cdef: bool = false
-    pub enable_loop_filter: bool = false
+    pub enable_cdef: bool = true
+    pub enable_loop_filter: bool = true
     /// Emit `still_picture = 1` + `reduced_still_picture_header = 1` (omits temporal delimiter for AVIF).
     pub still_picture: bool = false
     /// Optional explicit AV1 profile (`0`, `1`, or `2`); must match `pixel_format`.
@@ -61,6 +65,7 @@ priv struct EncTileWorker {
 /// Stateful pure-Blood AV1 1.0.0 encoder (zero reordering delay; `caps: []`).
 pub struct Encoder {
     priv options: EncodeOptions
+    priv search: EncSearchConfig
     priv seq: SequenceHeader
     priv seq_obu: Vec<u8>
     priv av1c: Vec<u8>
@@ -68,6 +73,9 @@ pub struct Encoder {
     priv render_height: u32
     priv init_q_idx: u8
     priv is_lossless: bool
+    priv use_crf: bool
+    priv eff_lf: bool
+    priv eff_golden: bool
     priv pool: RefPool
     priv state: FrameState
     priv frame_cdf: CdfState
@@ -75,12 +83,17 @@ pub struct Encoder {
     priv work: EncWork
     priv tile_workers: Vec<EncTileWorker> = []
     priv frames_encoded: u64 = 0
+    priv inter_since_kf: u64 = 0
     priv total_output_bytes: u64 = 0
     priv total_side_data_items: u64 = 0
     priv total_side_data_bytes: u64 = 0
     priv rc_q_idx: i32 = 100
-    priv rc_bits_actual: u64 = 0
-    priv rc_bits_target: u64 = 0
+    priv rc_bits_actual: f64 = 0.0
+    priv rc_bits_target: f64 = 0.0
+    priv rc_cplx_p: f64 = 0.0
+    priv rc_cplx_k: f64 = 0.0
+    priv rc_int_err: f64 = 0.0
+    priv rc_vbv_fill: f64 = 0.0
     priv flushed: bool = false
 }
 
@@ -95,6 +108,8 @@ priv fn enc_clone_options(o: EncodeOptions) -> EncodeOptions {
         base_q_idx: o.base_q_idx
         crf: o.crf
         bitrate_bps: o.bitrate_bps
+        vbv_max_rate_bps: o.vbv_max_rate_bps
+        preset: o.preset
         lossless: o.lossless
         gop_size: o.gop_size
         tile_cols_log2: o.tile_cols_log2
@@ -214,26 +229,184 @@ priv fn enc_compute_render_size(width: u32, height: u32, sar: media.core.Rationa
     }
 }
 
+priv const ENC_GOLDEN_INTERVAL: u64 = 16
+
+/// Deterministic `q_step` complexity scaling for `q_idx` in `1..=255` (8-bit table units).
+priv fn enc_rc_q_eff(q_idx: i32) -> f64 {
+    let qi = clip3(1, 255, q_idx).to_u64()
+    AC_QLOOKUP[qi].to_f64()
+}
+
+/// Binary-searches `q_idx in [1, 255]` whose `enc_rc_q_eff` best matches `target_eff`.
+priv fn enc_rc_eff_to_q(target_eff: f64) -> i32 {
+    if target_eff <= enc_rc_q_eff(1) { return 1 }
+    if target_eff >= enc_rc_q_eff(255) { return 255 }
+    let lo: i32 = 1
+    let hi: i32 = 255
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if enc_rc_q_eff(mid) < target_eff {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn enc_preset_config(preset: u8) -> EncSearchConfig {
+    match preset {
+        0 => EncSearchConfig {
+            me_range: 4, me_init_step: 1, me_iters: 1, subpel_level: 0, intra_count: 3,
+            allow_split_8: false, allow_split_4_intra: false, allow_rect: false,
+            use_golden: false, rdo_eob: false, use_64x64_skip: true,
+            early_skip_num: 2, intra_skip_num: 3, keep_part_num: 5,
+        }
+        1 => EncSearchConfig {
+            me_range: 6, me_init_step: 2, me_iters: 1, subpel_level: 0, intra_count: 3,
+            allow_split_8: false, allow_split_4_intra: false, allow_rect: false,
+            use_golden: false, rdo_eob: true, use_64x64_skip: true,
+            early_skip_num: 2, intra_skip_num: 3, keep_part_num: 5,
+        }
+        2 => EncSearchConfig {
+            me_range: 8, me_init_step: 4, me_iters: 1, subpel_level: 1, intra_count: 4,
+            allow_split_8: false, allow_split_4_intra: false, allow_rect: false,
+            use_golden: false, rdo_eob: true, use_64x64_skip: true,
+            early_skip_num: 2, intra_skip_num: 3, keep_part_num: 5,
+        }
+        3 => EncSearchConfig {
+            me_range: 12, me_init_step: 4, me_iters: 2, subpel_level: 1, intra_count: 5,
+            allow_split_8: true, allow_split_4_intra: false, allow_rect: false,
+            use_golden: true, rdo_eob: true, use_64x64_skip: true,
+            early_skip_num: 2, intra_skip_num: 2, keep_part_num: 5,
+        }
+        4 => EncSearchConfig {
+            me_range: 12, me_init_step: 4, me_iters: 2, subpel_level: 1, intra_count: 5,
+            allow_split_8: true, allow_split_4_intra: true, allow_rect: true,
+            use_golden: true, rdo_eob: true, use_64x64_skip: true,
+            early_skip_num: 2, intra_skip_num: 2, keep_part_num: 4,
+        }
+        5 => EncSearchConfig {
+            me_range: 16, me_init_step: 8, me_iters: 2, subpel_level: 2, intra_count: 7,
+            allow_split_8: true, allow_split_4_intra: true, allow_rect: true,
+            use_golden: true, rdo_eob: true, use_64x64_skip: true,
+            early_skip_num: 1, intra_skip_num: 2, keep_part_num: 3,
+        }
+        6 => EncSearchConfig {
+            me_range: 20, me_init_step: 8, me_iters: 3, subpel_level: 2, intra_count: 9,
+            allow_split_8: true, allow_split_4_intra: true, allow_rect: true,
+            use_golden: true, rdo_eob: true, use_64x64_skip: true,
+            early_skip_num: 1, intra_skip_num: 1, keep_part_num: 3,
+        }
+        7 => EncSearchConfig {
+            me_range: 24, me_init_step: 8, me_iters: 3, subpel_level: 3, intra_count: 11,
+            allow_split_8: true, allow_split_4_intra: true, allow_rect: true,
+            use_golden: true, rdo_eob: true, use_64x64_skip: true,
+            early_skip_num: 1, intra_skip_num: 1, keep_part_num: 2,
+        }
+        _ => EncSearchConfig {
+            me_range: 32, me_init_step: 8, me_iters: 4, subpel_level: 3, intra_count: 13,
+            allow_split_8: true, allow_split_4_intra: true, allow_rect: true,
+            use_golden: true, rdo_eob: true, use_64x64_skip: true,
+            early_skip_num: 0, intra_skip_num: 1, keep_part_num: 2,
+        }
+    }
+}
+
+/// Maps CRF (`0.0..=63.0`) strictly monotonically to AV1 P-frame `base_q_idx` (`0..=255`).
+priv fn enc_crf_to_q_idx(crf: f64) -> u8 {
+    if crf <= 0.0 {
+        return 0u8
+    }
+    let q_f = if crf <= 32.0 {
+        crf * (135.0 / 32.0)
+    } else {
+        135.0 + (crf - 32.0) * (120.0 / 31.0)
+    }
+    let q = (q_f + 0.5).to_i32()
+    clip3(1, 255, q).to_u8()
+}
+
 priv fn enc_estimate_bitrate_q(width: u32, height: u32, fps: media.core.Rational, bps: u64, bit_depth: u8) -> u8 {
     let px = width.to_f64() * height.to_f64()
     let rate = fps.num.to_f64() / fps.den.to_f64()
     let bpp = bps.to_f64() / (px * rate * (bit_depth.to_f64() / 8.0))
     let q: i32 = if bpp >= 2.0 {
-        28
+        48
     } else if bpp >= 1.0 {
-        56
+        76
     } else if bpp >= 0.5 {
-        88
-    } else if bpp >= 0.2 {
-        120
+        104
+    } else if bpp >= 0.25 {
+        132
+    } else if bpp >= 0.14 {
+        154
     } else if bpp >= 0.08 {
-        156
-    } else if bpp >= 0.03 {
-        192
+        172
+    } else if bpp >= 0.04 {
+        196
     } else {
-        228
+        220
     }
     q.to_u8()
+}
+
+priv fn enc_kf_boost(gop_size: u32) -> i32 {
+    if gop_size <= 1 { return 0 }
+    let g = if gop_size > 24 { 24i32 } else { gop_size.to_i32() }
+    ((g - 1) * 32) / 23
+}
+
+priv fn enc_frame_target_bits(bps: u64, fps: media.core.Rational, gop_size: u32, eff_golden: bool, is_key: bool, is_golden: bool) -> f64 {
+    let avg = (bps.to_f64() * fps.den.to_f64()) / fps.num.to_f64()
+    let base = if avg < 1.0 { 1.0 } else { avg }
+    if gop_size <= 1 {
+        return base
+    }
+    let eff_gop = if gop_size > 120 { 120.0 } else { gop_size.to_f64() }
+    let kf_w = 1.0 + 0.08 * (eff_gop - 1.0)
+    if kf_w > 3.8 { kf_w = 3.8 }
+    let gf_cnt = if eff_golden && gop_size >= 24 { ((eff_gop - 1.0) / ENC_GOLDEN_INTERVAL.to_f64()).to_i64().to_f64() } else { 0.0 }
+    let gf_w = 1.65
+    let p_cnt = eff_gop - 1.0 - gf_cnt
+    if p_cnt <= 0.0 {
+        return base
+    }
+    let sum_w = kf_w + gf_cnt * gf_w + p_cnt
+    let w = if is_key { kf_w } else if is_golden { gf_w } else { 1.0 }
+    let t = (base * eff_gop * w) / sum_w
+    if t < 1.0 { 1.0 } else { t }
+}
+
+priv fn enc_clone_ref_slot(s: RefFrameSlot) -> RefFrameSlot {
+    let planes = Vec.with_capacity<Vec<u16>>(s.planes.len())
+    for i in 0..s.planes.len() {
+        planes.push(s.planes[i].clone())
+    }
+    RefFrameSlot {
+        valid: s.valid
+        upscaled_width: s.upscaled_width
+        frame_width: s.frame_width
+        frame_height: s.frame_height
+        render_width: s.render_width
+        render_height: s.render_height
+        mi_cols: s.mi_cols
+        mi_rows: s.mi_rows
+        frame_type: s.frame_type
+        subsampling_x: s.subsampling_x
+        subsampling_y: s.subsampling_y
+        bit_depth: s.bit_depth
+        num_planes: s.num_planes
+        color: s.color
+        pixel_format: s.pixel_format
+        planes: move planes
+        saved_gm_params: s.saved_gm_params.clone()
+        saved_cdfs: []
+        saved_lf_ref_deltas: s.saved_lf_ref_deltas
+        saved_lf_mode_deltas: s.saved_lf_mode_deltas
+        saved_seg_enabled: s.saved_seg_enabled.clone()
+        saved_seg_data: s.saved_seg_data.clone()
+    }
 }
 
 /// Validates `options` and constructs a new AV1 `Encoder`.
@@ -258,6 +431,9 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error }
     if !options.still_picture && options.gop_size == 0 {
         fail .InvalidArgument
     }
+    if options.preset > 9 {
+        fail .InvalidArgument
+    }
     if options.tile_cols_log2 > 6 || options.tile_rows_log2 > 6 {
         fail .InvalidArgument
     }
@@ -268,6 +444,15 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error }
     }
     if options.bitrate_bps is .Some(bps) {
         if bps == 0 || bps > ENC_MAX_BITRATE_BPS || options.lossless {
+            fail .InvalidArgument
+        }
+    }
+    if options.vbv_max_rate_bps is .Some(r) {
+        if r == 0 || r > ENC_MAX_BITRATE_BPS || options.lossless {
+            fail .InvalidArgument
+        }
+        let .Some(b) = options.bitrate_bps else { fail .InvalidArgument }
+        if r < b {
             fail .InvalidArgument
         }
     }
@@ -283,17 +468,20 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error }
         .None => spec.profile
     }
     let cc = enc_build_color_config(spec, options.color)?
+    let use_crf = !options.lossless && options.bitrate_bps.is_none() && options.crf.is_some()
     let (init_q, is_lossless) = if options.lossless {
         (0u8, true)
     } else if options.bitrate_bps is .Some(bps) {
         (enc_estimate_bitrate_q(options.width, options.height, options.frame_rate, bps, spec.bit_depth), false)
     } else if options.crf is .Some(v) {
-        let q = (v * 255.0 / 63.0 + 0.5).to_u64()
-        let q8 = if q > 255 { 255u8 } else { q.to_u8() }
+        let q8 = enc_crf_to_q_idx(v)
         (q8, q8 == 0)
     } else {
         (options.base_q_idx, options.base_q_idx == 0)
     }
+    let search = enc_preset_config(options.preset)
+    let eff_lf = options.enable_loop_filter && options.preset >= 2 && !is_lossless
+    let eff_cdef = options.enable_cdef && options.preset >= 2 && !is_lossless
 
     let w_bits = enc_dim_bits(options.width)
     let h_bits = enc_dim_bits(options.height)
@@ -312,7 +500,7 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error }
         enable_intra_edge_filter: false
         seq_force_screen_content_tools: if options.still_picture { SELECT_SCREEN_CONTENT_TOOLS } else { 0u8 }
         seq_force_integer_mv: SELECT_INTEGER_MV
-        enable_cdef: options.enable_cdef && !is_lossless
+        enable_cdef: eff_cdef
         color: cc
     }
     let seq_payload = enc_write_sequence_header(seq)?
@@ -322,7 +510,7 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error }
     let av1c = build_av1c(seq, seq_obu, options.limits.max_extradata_bytes)?
 
     // Eagerly check combined working-frame + padded source footprint against `limits.max_frame_bytes`.
-    let probe_fh = enc_make_frame_header(options, seq, render.0, render.1, .Key, init_q, is_lossless)
+    let probe_fh = enc_make_frame_header(options, seq, render.0, render.1, .Key, init_q, is_lossless, eff_lf, false, false)
     let sx = cc.subsampling_x.to_u64()
     let sy = cc.subsampling_y.to_u64()
     let y_w = ((probe_fh.mi_cols + 15) >> 4) << 6
@@ -344,9 +532,14 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error }
         src_planes.push([])
     }
     work.src_planes = move src_planes
+    let eff_golden = search.use_golden && !options.still_picture && options.gop_size > 4 && src_bytes * 4 <= options.limits.max_frame_bytes
+    if !eff_golden {
+        search.use_golden = false
+    }
 
     Encoder {
         options: enc_clone_options(options)
+        search
         seq: move seq
         seq_obu: move seq_obu
         av1c: move av1c
@@ -354,6 +547,9 @@ pub fn Encoder.new(options: EncodeOptions) -> Encoder fails { media.core.Error }
         render_height: render.1
         init_q_idx: init_q
         is_lossless
+        use_crf
+        eff_lf
+        eff_golden
         pool: ref_pool_new()
         state: move state
         frame_cdf: cdf_new()
@@ -376,12 +572,17 @@ pub fn Encoder.reset(mut enc: Encoder) {
     enc.tile_cdf = cdf_new()
     enc.tile_workers = []
     enc.frames_encoded = 0
+    enc.inter_since_kf = 0
     enc.total_output_bytes = 0
     enc.total_side_data_items = 0
     enc.total_side_data_bytes = 0
     enc.rc_q_idx = enc.init_q_idx.to_i32()
-    enc.rc_bits_actual = 0
-    enc.rc_bits_target = 0
+    enc.rc_bits_actual = 0.0
+    enc.rc_bits_target = 0.0
+    enc.rc_cplx_p = 0.0
+    enc.rc_cplx_k = 0.0
+    enc.rc_int_err = 0.0
+    enc.rc_vbv_fill = 0.0
     enc.flushed = false
 }
 
@@ -393,7 +594,18 @@ priv fn enc_make_frame_header(
     frame_type: FrameType,
     q_idx: u8,
     is_lossless: bool,
+    eff_lf: bool,
+    has_golden: bool,
+    refresh_golden: bool,
 ) -> FrameHeader {
+    let ref_idx: [u8; 7] = if has_golden { [0, 0, 0, 1, 0, 0, 0] } else { [0, 0, 0, 0, 0, 0, 0] }
+    let refresh_flags: u8 = if frame_type is .Key {
+        0xFFu8
+    } else if refresh_golden {
+        0x03u8
+    } else {
+        0x01u8
+    }
     let fh = FrameHeader {
         frame_type
         show_frame: true
@@ -403,8 +615,8 @@ priv fn enc_make_frame_header(
         allow_screen_content_tools: false
         force_integer_mv: frame_type.is_intra()
         primary_ref_frame: if frame_type is .Key { PRIMARY_REF_NONE } else { 0u8 }
-        refresh_frame_flags: if frame_type is .Key { 0xFFu8 } else { 0x01u8 }
-        ref_frame_idx: [0, 0, 0, 0, 0, 0, 0]
+        refresh_frame_flags: refresh_flags
+        ref_frame_idx: ref_idx
         frame_width: seq.max_frame_width
         frame_height: seq.max_frame_height
         upscaled_width: seq.max_frame_width
@@ -427,13 +639,13 @@ priv fn enc_make_frame_header(
     }
     compute_image_size(mut fh)
     fh.tile_info = enc_build_tile_info(fh.mi_cols, fh.mi_rows, options.tile_cols_log2, options.tile_rows_log2)
-    if !is_lossless && options.enable_loop_filter {
-        let lvl = clip3(1, 32, q_idx.to_i32() / 6).to_u8()
-        let clvl = clip3(0, 24, lvl.to_i32() / 2).to_u8()
+    if !is_lossless && eff_lf {
+        let lvl = clip3(1, 24, (q_idx.to_i32() + 4) / 10).to_u8()
+        let clvl = clip3(0, 12, lvl.to_i32() / 2).to_u8()
         fh.loop_filter = LoopFilterParams {
             level: [lvl, lvl, if seq.color.num_planes > 1 { clvl } else { 0u8 }, if seq.color.num_planes > 1 { clvl } else { 0u8 }]
             sharpness: 0
-            delta_enabled: true
+            delta_enabled: lvl > 0
             delta_update: false
             ref_deltas: [1, 0, 0, 0, -1, 0, -1, -1]
             mode_deltas: [0, 0]
@@ -589,6 +801,8 @@ priv fn enc_reset_frame_state(mut st: FrameState, fh: FrameHeader, num_planes: u
 
 priv struct EncPrepared {
     priv is_key: bool
+    priv is_golden: bool
+    priv frame_target: f64
     priv fh: FrameHeader
     priv data_limit: u64
     priv max_frame_payload: u64
@@ -776,6 +990,120 @@ priv fn enc_prepare_worker_state(
     reuse_fill_u8(mut st.left_seg_pred_ctx, mi_rows_pad, 0)
 }
 
+priv fn enc_rc_pick_q(enc: Encoder, bps: u64, is_key: bool, is_golden: bool) -> (u8, f64) {
+    let target = enc_frame_target_bits(bps, enc.options.frame_rate, enc.options.gop_size, enc.eff_golden, is_key, is_golden)
+    let avg = (bps.to_f64() * enc.options.frame_rate.den.to_f64()) / enc.options.frame_rate.num.to_f64()
+    let avg_safe = if avg < 1.0 { 1.0 } else { avg }
+    if enc.frames_encoded == 0 {
+        let boost = if is_key { enc_kf_boost(enc.options.gop_size) } else { 0 }
+        let q = clip3(1, 255, enc.init_q_idx.to_i32() - boost)
+        return (q.to_u8(), target)
+    }
+    let cplx = if is_key {
+        let est = enc.rc_cplx_p * 2.2
+        if enc.rc_cplx_k > est { enc.rc_cplx_k } else if est > 0.0 { est } else { enc.rc_cplx_k }
+    } else if enc.rc_cplx_p > 0.0 {
+        enc.rc_cplx_p
+    } else if enc.rc_cplx_k > 0.0 {
+        enc.rc_cplx_k * 0.45
+    } else {
+        0.0
+    }
+    if cplx <= 0.0 {
+        return (clip3(1, 255, enc.rc_q_idx).to_u8(), target)
+    }
+    let err = enc.rc_bits_actual - enc.rc_bits_target
+    let win: f64 = 8.0
+    let adj = target - (err / win) - (enc.rc_int_err * 0.08)
+    let lo_t = target * 0.55
+    let hi_t = target * 1.55
+    if adj < lo_t { adj = lo_t }
+    if adj > hi_t { adj = hi_t }
+
+    let max_up: i32 = if is_key { 16 } else if enc.frames_encoded <= 5 { 20 } else { 8 }
+    let max_dn: i32 = if is_key { 12 } else if is_golden { 4 } else if enc.frames_encoded <= 5 { 20 } else { 8 }
+    if enc.options.vbv_max_rate_bps is .Some(vmax) {
+        let max_fb = (vmax.to_f64() * enc.options.frame_rate.den.to_f64()) / enc.options.frame_rate.num.to_f64()
+        let buf = vmax.to_f64()
+        let avail = buf - enc.rc_vbv_fill + max_fb
+        if enc.rc_vbv_fill > buf * 0.50 {
+            let cap = max_fb * 0.90
+            if adj > cap { adj = cap }
+            max_up = 32
+        }
+        let avail_cap = avail * 0.75
+        if avail_cap > 1.0 && adj > avail_cap {
+            adj = avail_cap
+            max_up = 40
+        }
+        let burst_cap = max_fb * (if vmax == bps { 1.15 } else if is_key { 2.0 } else { 1.40 })
+        if adj > burst_cap { adj = burst_cap }
+    }
+    if adj < 1.0 { adj = 1.0 }
+    let desired_eff = cplx / adj
+    let raw_q = enc_rc_eff_to_q(desired_eff)
+    if is_golden && !is_key {
+        let gf_q = clip3(1, 255, enc.rc_q_idx - 12)
+        if raw_q > gf_q { raw_q = (raw_q + gf_q) >> 1 }
+    }
+    let ref_q = if is_key {
+        clip3(1, 255, enc.rc_q_idx - enc_kf_boost(enc.options.gop_size))
+    } else if is_golden {
+        clip3(1, 255, enc.rc_q_idx - 12)
+    } else {
+        enc.rc_q_idx
+    }
+    let q = clip3(ref_q - max_dn, ref_q + max_up, raw_q)
+    // Suppress single-frame bounce when cumulative error is tiny (`< 0.15` avg frame).
+    if !is_key && !is_golden && err > -(avg_safe * 0.15) && err < (avg_safe * 0.15) {
+        let dq = q - enc.rc_q_idx
+        if dq == 1 || dq == -1 { q = enc.rc_q_idx }
+    }
+    (clip3(1, 255, q).to_u8(), target)
+}
+
+priv fn enc_rc_update(mut enc: Encoder, bps: u64, is_key: bool, is_golden: bool, q_idx: u8, actual_bytes: u64, frame_target: f64) {
+    let actual_bits = actual_bytes.to_f64() * 8.0
+    let avg = (bps.to_f64() * enc.options.frame_rate.den.to_f64()) / enc.options.frame_rate.num.to_f64()
+    let avg_safe = if avg < 1.0 { 1.0 } else { avg }
+    enc.rc_bits_actual += actual_bits
+    enc.rc_bits_target += frame_target
+    let err = enc.rc_bits_actual - enc.rc_bits_target
+    enc.rc_int_err += err
+    let int_lim = avg_safe * 20.0
+    if enc.rc_int_err > int_lim { enc.rc_int_err = int_lim }
+    if enc.rc_int_err < -int_lim { enc.rc_int_err = -int_lim }
+
+    let q_eff = enc_rc_q_eff(q_idx.to_i32())
+    let obs = actual_bits * q_eff
+    if is_key {
+        if enc.rc_cplx_k <= 0.0 {
+            enc.rc_cplx_k = obs
+            if enc.rc_cplx_p <= 0.0 {
+                enc.rc_cplx_p = obs * 0.45
+            }
+        } else {
+            enc.rc_cplx_k = enc.rc_cplx_k * 0.50 + obs * 0.50
+        }
+    } else if !is_golden {
+        if enc.rc_cplx_p <= 0.0 || enc.frames_encoded <= 2 {
+            enc.rc_cplx_p = obs
+        } else {
+            enc.rc_cplx_p = enc.rc_cplx_p * 0.80 + obs * 0.20
+        }
+        enc.rc_q_idx = q_idx.to_i32()
+    } else {
+        enc.rc_cplx_p = enc.rc_cplx_p * 0.80 + (obs * 0.85) * 0.20
+    }
+    if enc.options.vbv_max_rate_bps is .Some(vmax) {
+        let max_fb = (vmax.to_f64() * enc.options.frame_rate.den.to_f64()) / enc.options.frame_rate.num.to_f64()
+        let buf = vmax.to_f64()
+        enc.rc_vbv_fill = enc.rc_vbv_fill + actual_bits - max_fb
+        if enc.rc_vbv_fill < 0.0 { enc.rc_vbv_fill = 0.0 }
+        if enc.rc_vbv_fill > buf * 1.5 { enc.rc_vbv_fill = buf * 1.5 }
+    }
+}
+
 priv fn enc_prepare_frame(
     mut enc: Encoder,
     frame: media.core.VideoFrame,
@@ -813,15 +1141,31 @@ priv fn enc_prepare_frame(
     let is_key = enc.frames_encoded == 0
         || enc.options.still_picture
         || (enc.frames_encoded % enc.options.gop_size.to_u64()) == 0
+    let is_golden = !is_key && enc.eff_golden && enc.options.gop_size >= 24
+        && ((enc.inter_since_kf + 1) % ENC_GOLDEN_INTERVAL) == 0
+    let has_golden = !is_key && enc.eff_golden && enc.pool.slots[1].valid
     let frame_type: FrameType = if is_key { .Key } else { .Inter }
-    let q_idx: u8 = if enc.is_lossless {
-        0u8
-    } else if enc.options.bitrate_bps is .Some(_) {
-        clip3(1, 255, enc.rc_q_idx).to_u8()
+    let (q_idx, frame_target) = if enc.is_lossless {
+        (0u8, 0.0f64)
+    } else if enc.options.bitrate_bps is .Some(bps) {
+        enc_rc_pick_q(enc, bps, is_key, is_golden)
+    } else if enc.use_crf && !enc.options.still_picture && enc.options.gop_size > 1 {
+        let base_q = enc.init_q_idx.to_i32()
+        let adj_q = if is_key {
+            clip3(1, 255, base_q - enc_kf_boost(enc.options.gop_size))
+        } else if is_golden {
+            clip3(1, 255, base_q - 14)
+        } else {
+            clip3(1, 255, base_q)
+        }
+        (adj_q.to_u8(), 0.0f64)
     } else {
-        enc.init_q_idx
+        (enc.init_q_idx, 0.0f64)
     }
-    let fh = enc_make_frame_header(enc.options, enc.seq, enc.render_width, enc.render_height, frame_type, q_idx, enc.is_lossless)
+    let fh = enc_make_frame_header(
+        enc.options, enc.seq, enc.render_width, enc.render_height,
+        frame_type, q_idx, enc.is_lossless, enc.eff_lf, has_golden, is_golden,
+    )
     if cols_l2 != enc.options.tile_cols_log2 || rows_l2 != enc.options.tile_rows_log2 {
         fh.tile_info = enc_build_tile_info(fh.mi_cols, fh.mi_rows, cols_l2, rows_l2)
     }
@@ -869,6 +1213,8 @@ priv fn enc_prepare_frame(
     }
     EncPrepared {
         is_key
+        is_golden
+        frame_target
         fh: move fh
         data_limit
         max_frame_payload
@@ -885,6 +1231,8 @@ priv fn enc_finish_frame(
     mut enc: Encoder,
     frame: media.core.VideoFrame,
     is_key: bool,
+    is_golden: bool,
+    frame_target: f64,
     fh: FrameHeader,
     move rem_sd: Vec<media.core.SideData>,
     new_out_bytes: u64,
@@ -916,7 +1264,7 @@ priv fn enc_finish_frame(
         []
     }
 
-    // Infallible commit of reference slot, CDFs, counters, and rate control.
+    // Infallible commit of reference slots, CDFs, counters, and rate control.
     if !enc.options.still_picture && fh.refresh_frame_flags != 0 {
         let slot_color = color_config_to_descriptor(enc.seq.color)
         let s = RefFrameSlot {
@@ -943,35 +1291,31 @@ priv fn enc_finish_frame(
             saved_seg_enabled: fh.seg.feature_enabled.clone()
             saved_seg_data: fh.seg.feature_data.clone()
         }
+        let store_gold = enc.eff_golden && (is_key || is_golden)
+        if store_gold {
+            enc.pool.slots[1] = enc_clone_ref_slot(s)
+        } else if is_key {
+            enc.pool.slots[1].valid = false
+        }
         enc.pool.slots[0] = move s
         if is_key {
-            for i in 1..NUM_REF_FRAMES {
+            for i in 2..NUM_REF_FRAMES {
                 enc.pool.slots[i].valid = false
             }
         }
     }
     enc.frames_encoded += 1
+    if is_key {
+        enc.inter_since_kf = 0
+    } else {
+        enc.inter_since_kf += 1
+    }
     enc.total_output_bytes = new_out_bytes
     enc.total_side_data_items = new_sd_items
     enc.total_side_data_bytes = new_sd_bytes
 
     if enc.options.bitrate_bps is .Some(bps) {
-        let tfb_f = (bps.to_f64() * enc.options.frame_rate.den.to_f64()) / enc.options.frame_rate.num.to_f64()
-        let target_frame_bits = if tfb_f < 1.0 { 1u64 } else { tfb_f.to_u64() }
-        let add_bits = if pkt_data_len > std.u64.MAX / 8 { std.u64.MAX } else { pkt_data_len * 8 }
-        enc.rc_bits_actual = if enc.rc_bits_actual > std.u64.MAX - add_bits { std.u64.MAX } else { enc.rc_bits_actual + add_bits }
-        enc.rc_bits_target = if enc.rc_bits_target > std.u64.MAX - target_frame_bits { std.u64.MAX } else { enc.rc_bits_target + target_frame_bits }
-        if enc.rc_bits_actual > enc.rc_bits_target {
-            let diff = enc.rc_bits_actual - enc.rc_bits_target
-            let over = if diff > std.u64.MAX / 16 { 24u64 } else { (diff * 16) / target_frame_bits }
-            let step = if over < 2 { 2i32 } else if over > 24 { 24i32 } else { over.to_i32() }
-            enc.rc_q_idx = clip3(1, 255, enc.rc_q_idx + step)
-        } else if enc.rc_bits_actual < enc.rc_bits_target {
-            let diff = enc.rc_bits_target - enc.rc_bits_actual
-            let under = if diff > std.u64.MAX / 16 { 24u64 } else { (diff * 16) / target_frame_bits }
-            let step = if under < 2 { 2i32 } else if under > 24 { 24i32 } else { under.to_i32() }
-            enc.rc_q_idx = clip3(1, 255, enc.rc_q_idx - step)
-        }
+        enc_rc_update(mut enc, bps, is_key, is_golden, fh.quant.base_q_idx, pkt_data_len, frame_target)
     }
 
     let timing = media.core.Timestamp {
@@ -1006,6 +1350,7 @@ priv fn enc_run_tiles_par(
     sb64_cols: u64,
     sb64_rows: u64,
     per_tile_cap: u64,
+    search: EncSearchConfig,
 ) needs { std.tasks.Tasks } {
     let tile_cols = fh.tile_info.tile_cols
     let save_tile_id = fh.tile_info.context_update_tile_id
@@ -1026,7 +1371,7 @@ priv fn enc_run_tiles_par(
             let tbytes = enc_encode_single_tile(
                 seq, fh, pool, frame_cdfs,
                 mut chunk[0u64].state, mut chunk[0u64].cdf, src_planes, mut chunk[0u64].scratch,
-                tile_row, tile_col, per_tile_cap,
+                tile_row, tile_col, per_tile_cap, search,
             )?
             chunk[0u64].tile_bytes = move tbytes
             if save_cdf && tile_num == save_tile_id {
@@ -1171,7 +1516,7 @@ pub fn Encoder.encode_frame(mut enc: Encoder, frame: media.core.VideoFrame) -> m
     frame_buf.push_bytes(prepared.fh_bytes)
     let updated_cdf = enc_encode_tile_group(
         enc.seq, prepared.fh, enc.pool, enc.frame_cdf, mut enc.state, mut enc.tile_cdf, mut enc.work,
-        mut frame_buf, prepared.max_frame_payload,
+        mut frame_buf, prepared.max_frame_payload, enc.search,
     )?
     enc_append_obu(mut prepared.pkt_buf, .Frame, frame_buf, prepared.data_limit)?
     let pkt_data = std.bytes.Bytes.into_vec(move prepared.pkt_buf)
@@ -1179,7 +1524,7 @@ pub fn Encoder.encode_frame(mut enc: Encoder, frame: media.core.VideoFrame) -> m
     let new_out_bytes = checked_add_u64(enc.total_output_bytes, pkt_total_bytes)?
     media.core.check_byte_limit(new_out_bytes, enc.options.limits.max_output_bytes)?
     enc_finish_frame(
-        mut enc, frame, prepared.is_key, prepared.fh, move prepared.rem_sd,
+        mut enc, frame, prepared.is_key, prepared.is_golden, prepared.frame_target, prepared.fh, move prepared.rem_sd,
         new_out_bytes, prepared.new_sd_items, prepared.new_sd_bytes, move pkt_data, move updated_cdf, true,
     )
 }
@@ -1247,7 +1592,7 @@ priv fn enc_encode_frame_par_impl(
         mut workers, num_tiles, enc.seq, prepared.fh, enc.pool, enc.frame_cdf,
         enc.work.src_planes.view_of(), strides, heights_pad,
         mi_cols_pad, mi_rows_pad, mi_cols_uv_pad, mi_rows_uv_pad, sb64_cols, sb64_rows,
-        per_tile_cap,
+        per_tile_cap, enc.search,
     )
     std.mem.swap(mut enc.state, mut workers[0u64].state)
 
@@ -1286,7 +1631,7 @@ priv fn enc_encode_frame_par_impl(
         apply_loop_filter_par(enc.seq, prepared.fh, mut enc.state, worker_width)
     }
     enc_finish_frame(
-        mut enc, frame, prepared.is_key, prepared.fh, move prepared.rem_sd,
+        mut enc, frame, prepared.is_key, prepared.is_golden, prepared.frame_target, prepared.fh, move prepared.rem_sd,
         new_out_bytes, prepared.new_sd_items, prepared.new_sd_bytes, move pkt_data, move updated_cdf, false,
     )
 }

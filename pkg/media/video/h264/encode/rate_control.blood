@@ -1,4 +1,4 @@
-/// H.264 / AVC rate control: lossless, CQP, complexity-adaptive CRF, and leaky-bucket ABR/CBR.
+/// H.264 / AVC rate control: lossless, CQP, calibrated CRF, smoothed PI ABR, and VBV Constrained VBR/CBR.
 namespace media.video.h264
 
 priv const ENC_RC_LOSSLESS: u8 = 0
@@ -6,18 +6,70 @@ priv const ENC_RC_CQP: u8 = 1
 priv const ENC_RC_CRF: u8 = 2
 priv const ENC_RC_ABR: u8 = 3
 
-/// Compact rate-control state (`<= 48` bytes).
+/// Slice-type relative bit-budget weights for I/P/B amortization over a GOP.
+priv const ENC_RC_WEIGHT_I: f64 = 2.5
+priv const ENC_RC_WEIGHT_P: f64 = 1.0
+priv const ENC_RC_WEIGHT_B: f64 = 0.6
+
+/// Compact rate-control state (`<= 64` bytes).
 @derive(Copy, Show)
 priv struct EncRcState {
     pub mode: u8
     pub qp_bd_offset: i8
     pub qp_max: u8
-    pub base_qp: i32
+    pub has_prev_p: bool
+    pub prev_p_qp: u8
+    pub gop_eff: u16
+    pub base_qp: f32
+    pub avg_weight: f32
+    pub max_bits: f32
+    pub vbv_fullness: f32
+    pub vbv_size: f32
     pub target_bits: f64
-    pub buffer_fullness: f64
-    pub buffer_size: f64
-    pub cplx_sum: f64
+    pub cum_err: f64
     pub frames_coded: u64
+}
+
+/// Maps `crf` (`0.0..=51.0`) to a neutral 8-bit `P`-frame quantizer (`0.0..=51.0`).
+/// Calibrated so `crf = 23.0` lands near `x264 medium` size across diverse content while staying
+/// strictly monotonic over the full `0..=51` range.
+priv fn enc_rc_crf_to_qp(crf: f64) -> f64 {
+    let off = 6.0
+    if crf <= 6.0 {
+        crf * ((6.0 + off) / 6.0)
+    } else if crf <= 36.0 {
+        crf + off
+    } else {
+        (36.0 + off) + (crf - 36.0) * ((51.0 - (36.0 + off)) / 15.0)
+    }
+}
+
+priv fn enc_rc_clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn enc_rc_type_offset(slice_type: SliceType) -> i32 {
+    match slice_type {
+        .I | .Si => -3
+        .P | .Sp => 0
+        .B => 2
+    }
+}
+
+priv fn enc_rc_slice_weight(slice_type: SliceType) -> f64 {
+    match slice_type {
+        .I | .Si => ENC_RC_WEIGHT_I
+        .P | .Sp => ENC_RC_WEIGHT_P
+        .B => ENC_RC_WEIGHT_B
+    }
+}
+
+priv fn enc_rc_expected_bits(rc: EncRcState, slice_type: SliceType) -> f64 {
+    if rc.gop_eff <= 1u16 {
+        return rc.target_bits
+    }
+    let avg = if rc.avg_weight > 0.01f32 { rc.avg_weight.to_f64() } else { 1.0 }
+    rc.target_bits * (enc_rc_slice_weight(slice_type) / avg)
 }
 
 priv fn enc_rc_new(options: EncodeOptions, params: EncParams) -> EncRcState {
@@ -28,11 +80,16 @@ priv fn enc_rc_new(options: EncodeOptions, params: EncParams) -> EncRcState {
             mode: ENC_RC_LOSSLESS
             qp_bd_offset: params.qp_bd_offset
             qp_max
-            base_qp: 0
+            has_prev_p: false
+            prev_p_qp: 0
+            gop_eff: 1
+            base_qp: 0.0f32
+            avg_weight: 1.0f32
+            max_bits: 0.0f32
+            vbv_fullness: 0.0f32
+            vbv_size: 1.0f32
             target_bits: 0.0
-            buffer_fullness: 0.0
-            buffer_size: 1.0
-            cplx_sum: 0.0
+            cum_err: 0.0
             frames_coded: 0
         }
     }
@@ -41,11 +98,16 @@ priv fn enc_rc_new(options: EncodeOptions, params: EncParams) -> EncRcState {
             mode: ENC_RC_CQP
             qp_bd_offset: params.qp_bd_offset
             qp_max
-            base_qp: q.to_i32()
+            has_prev_p: false
+            prev_p_qp: q
+            gop_eff: 1
+            base_qp: q.to_f32()
+            avg_weight: 1.0f32
+            max_bits: 0.0f32
+            vbv_fullness: 0.0f32
+            vbv_size: 1.0f32
             target_bits: 0.0
-            buffer_fullness: 0.0
-            buffer_size: 1.0
-            cplx_sum: 0.0
+            cum_err: 0.0
             frames_coded: 0
         }
     }
@@ -55,22 +117,47 @@ priv fn enc_rc_new(options: EncodeOptions, params: EncParams) -> EncRcState {
         let target = bps.to_f64() / safe_fps
         let pixels = (params.width.to_u64() * params.height.to_u64()).to_f64()
         let bpp = if pixels > 0.0 { target / pixels } else { 0.1 }
-        let safe_bpp = if bpp < 1e-4 { 1e-4 } else { bpp }
-        let est = std.f64.round(28.0 - 5.5 * std.f64.log2(safe_bpp / 0.1)).to_i32()
-        let init_qp = clip3(10 + qp_bd, 48 + qp_bd, est + qp_bd)
-        let buf_sz = match options.vbv_buffer_bits {
-            .Some(sz) => sz.to_f64()
-            .None => std.f64.max(target * 4.0, 4_096.0)
+        let safe_bpp = enc_rc_clamp_f64(bpp, 1e-4, 100.0)
+        // Neutral (complexity ~2.0) initial 8-bit P-frame QP; frame 0 refines with spatial gradient.
+        let est = enc_rc_clamp_f64(31.0 - 6.0 * std.f64.log2(safe_bpp / 0.1), 8.0, 48.0)
+        let g_u32 = if options.gop_size > 60u32 { 60u32 } else { options.gop_size }
+        let g_eff = if g_u32 == 0u32 { 1u16 } else { g_u32.to_u16() }
+        let avg_w = if g_eff <= 1u16 {
+            1.0
+        } else {
+            let gf = g_eff.to_f64()
+            let inter = gf - 1.0
+            let mb = options.max_b_frames.to_f64()
+            let n_b = if mb > 0.0 && g_eff > 2u16 { inter * mb / (mb + 1.0) } else { 0.0 }
+            let n_p = inter - n_b
+            (ENC_RC_WEIGHT_I + ENC_RC_WEIGHT_P * n_p + ENC_RC_WEIGHT_B * n_b) / gf
+        }
+        let max_bits = match options.vbv_max_rate_bps {
+            .Some(mbps) => mbps.to_f64() / safe_fps
+            .None => 0.0
+        }
+        let vbv_sz = match options.vbv_buffer_bits {
+            .Some(sz) => std.f64.max(sz.to_f64(), 1_024.0)
+            .None => if max_bits > 0.0 {
+                std.f64.max(max_bits * std.f64.min(safe_fps * 0.5, 30.0), 16_384.0)
+            } else {
+                std.f64.max(target * 24.0, 16_384.0)
+            }
         }
         return EncRcState {
             mode: ENC_RC_ABR
             qp_bd_offset: params.qp_bd_offset
             qp_max
-            base_qp: init_qp
+            has_prev_p: false
+            prev_p_qp: 0
+            gop_eff: g_eff
+            base_qp: est.to_f32()
+            avg_weight: avg_w.to_f32()
+            max_bits: max_bits.to_f32()
+            vbv_fullness: 0.0f32
+            vbv_size: vbv_sz.to_f32()
             target_bits: target
-            buffer_fullness: buf_sz * 0.5
-            buffer_size: buf_sz
-            cplx_sum: 0.0
+            cum_err: 0.0
             frames_coded: 0
         }
     }
@@ -78,16 +165,21 @@ priv fn enc_rc_new(options: EncodeOptions, params: EncParams) -> EncRcState {
         .Some(v) => v
         .None => 23.0
     }
-    let crf_qp = clip3(0, qp_max.to_i32(), std.f64.round(crf).to_i32() + qp_bd)
+    let crf_qp = enc_rc_clamp_f64(enc_rc_crf_to_qp(crf), 0.0, 51.0)
     EncRcState {
         mode: ENC_RC_CRF
         qp_bd_offset: params.qp_bd_offset
         qp_max
-        base_qp: crf_qp
+        has_prev_p: false
+        prev_p_qp: 0
+        gop_eff: 1
+        base_qp: crf_qp.to_f32()
+        avg_weight: 1.0f32
+        max_bits: 0.0f32
+        vbv_fullness: 0.0f32
+        vbv_size: 1.0f32
         target_bits: crf
-        buffer_fullness: 0.0
-        buffer_size: 1.0
-        cplx_sum: 0.0
+        cum_err: 0.0
         frames_coded: 0
     }
 }
@@ -98,7 +190,7 @@ priv fn enc_rc_complexity(y: [u16], w: u32, h: u32, bit_depth: u8) -> f64 {
     let wu = w.to_u64()
     let hu = h.to_u64()
     if wu < 2 || hu < 2 {
-        return 8.0
+        return 2.0
     }
     let shift = (bit_depth - 8).to_i32()
     let sum: u64 = 0
@@ -118,7 +210,7 @@ priv fn enc_rc_complexity(y: [u16], w: u32, h: u32, bit_depth: u8) -> f64 {
         }
         r += 2
     }
-    if cnt == 0 { 8.0 } else { sum.to_f64() / cnt.to_f64() }
+    if cnt == 0 { 2.0 } else { sum.to_f64() / cnt.to_f64() }
 }
 
 /// Selects `QP'` (`0..=51 + qp_bd_offset`) for the next frame of type `slice_type`.
@@ -127,60 +219,146 @@ priv fn enc_rc_choose_qp_prime(rc: EncRcState, slice_type: SliceType, complexity
         return 0
     }
     if rc.mode == ENC_RC_CQP {
-        return rc.base_qp
+        return std.f64.round(rc.base_qp.to_f64()).to_i32()
     }
-    let type_off: i32 = match slice_type {
-        .I | .Si => -2
-        .P | .Sp => 0
-        .B => 2
-    }
+    let qp_bd = rc.qp_bd_offset.to_i32()
+    let qp_max = rc.qp_max.to_i32()
+    let type_off = enc_rc_type_offset(slice_type)
     if rc.mode == ENC_RC_CRF {
-        // Gentle complexity scaling around neutral gradient ~12 (clamped to [-4, +6] QP).
-        let ratio = if complexity < 1.0 { 1.0 / 12.0 } else { complexity / 12.0 }
-        let adj = clip3(-4, 6, std.f64.round(2.0 * std.f64.log2(ratio)).to_i32())
-        return clip3(1, rc.qp_max.to_i32(), rc.base_qp + type_off + adj)
+        let q8 = enc_rc_clamp_f64(rc.base_qp.to_f64() + type_off.to_f64(), 1.0, 51.0)
+        return clip3(1, qp_max, std.f64.round(q8).to_i32() + qp_bd)
     }
-    // ABR / CBR leaky-bucket proportional control.
-    let err = (rc.buffer_fullness - 0.5 * rc.buffer_size) / rc.buffer_size
-    let clamped_err = if err < -1.5 { -1.5 } else if err > 1.5 { 1.5 } else { err }
-    let delta = std.f64.round(clamped_err * 16.0).to_i32()
-    clip3(1, rc.qp_max.to_i32(), rc.base_qp + type_off + delta)
+
+    // ABR / Constrained VBR / CBR: smoothed continuous QP + GOP-weighted cumulative error integral.
+    let base = rc.base_qp.to_f64()
+    if rc.frames_coded == 0 {
+        let safe_c = enc_rc_clamp_f64(complexity, 0.5, 16.0)
+        base = enc_rc_clamp_f64(base + 2.2 * std.f64.log2(safe_c / 2.0), 8.0, 48.0)
+    }
+    let win = std.f64.max(rc.target_bits * 12.0, 8_192.0)
+    let err_ratio = rc.cum_err / win
+    let i_delta = enc_rc_clamp_f64(err_ratio * 8.0, -10.0, 12.0)
+
+    let qp_f = base + type_off.to_f64() + i_delta
+
+    // Proactive VBV leaky-bucket pressure when `vbv_max_rate_bps` is configured.
+    let vbv_active = rc.max_bits > 0.0f32
+    let vbv_pressured = false
+    if vbv_active {
+        let vsz = std.f64.max(rc.vbv_size.to_f64(), 1_024.0)
+        let vfull = rc.vbv_fullness.to_f64()
+        let vfrac = vfull / vsz
+        if vfrac > 0.15 {
+            qp_f += (vfrac - 0.15) * 18.0
+            vbv_pressured = true
+        }
+        let exp_b = enc_rc_expected_bits(rc, slice_type)
+        let headroom = vsz - vfull + rc.max_bits.to_f64()
+        if exp_b > headroom * 0.70 {
+            let safe_hr = std.f64.max(headroom * 0.65, 1.0)
+            qp_f += std.f64.ceil(6.0 * std.f64.log2(exp_b / safe_hr))
+            vbv_pressured = true
+        }
+    }
+
+    let q8 = clip3(1, 51, std.f64.round(qp_f).to_i32())
+    // Damp consecutive P-frame QP jumps to avoid visible pumping unless VBV requires fast reaction.
+    if (slice_type is .P | .Sp) && rc.has_prev_p && !vbv_pressured {
+        let prev = rc.prev_p_qp.to_i32()
+        let max_step = if rc.frames_coded < 8 { 3 } else { 2 }
+        q8 = clip3(prev - max_step, prev + max_step, q8)
+    }
+    clip3(1, qp_max, q8 + qp_bd)
 }
 
-/// Updates rate-control state after emitting a frame of `actual_bits` bytes*8.
-priv fn enc_rc_update(mut rc: EncRcState, actual_bits: u64, complexity: f64) {
-    rc.frames_coded += 1
-    rc.cplx_sum += complexity
+/// Returns a higher `QP'` when an encoded frame overflows the VBV leaky-bucket headroom
+/// (`vbv_max_rate_bps` configured), or `.None` when the frame fits or VBV is unconstrained.
+priv fn enc_rc_vbv_retry_qp(rc: EncRcState, cur_qp_prime: i32, actual_bits: u64) -> Option<i32> {
+    if rc.mode != ENC_RC_ABR || rc.max_bits <= 0.0f32 {
+        return .None
+    }
+    let qp_max = rc.qp_max.to_i32()
+    if cur_qp_prime >= qp_max {
+        return .None
+    }
+    let mb = rc.max_bits.to_f64()
+    let headroom = rc.vbv_size.to_f64() - rc.vbv_fullness.to_f64() + mb
+    let limit = if headroom < mb * 0.25 { mb * 0.25 } else { headroom }
+    let ab = actual_bits.to_f64()
+    if ab <= limit {
+        return .None
+    }
+    let ratio = ab / std.f64.max(limit * 0.88, 1.0)
+    let bump = clip3(2, 18, std.f64.ceil(6.0 * std.f64.log2(ratio)).to_i32())
+    .Some(clip3(cur_qp_prime + 1, qp_max, cur_qp_prime + bump))
+}
+
+/// Updates rate-control state after emitting a frame of `actual_bits` (`bytes * 8`).
+priv fn enc_rc_update(mut rc: EncRcState, slice_type: SliceType, qp_prime: i32, actual_bits: u64, complexity: f64) {
+    let is_first = rc.frames_coded == 0
     if rc.mode == ENC_RC_ABR {
-        let diff = actual_bits.to_f64() - rc.target_bits
-        let next = rc.buffer_fullness + diff
-        rc.buffer_fullness = if next < -rc.buffer_size {
-            -rc.buffer_size
-        } else if next > rc.buffer_size * 2.0 {
-            rc.buffer_size * 2.0
+        let qp_bd = rc.qp_bd_offset.to_i32()
+        let q8 = qp_prime - qp_bd
+        let type_off = enc_rc_type_offset(slice_type)
+        let exp_b = std.f64.max(enc_rc_expected_bits(rc, slice_type), 1.0)
+        let ab = std.f64.max(actual_bits.to_f64(), 1.0)
+
+        let cap = std.f64.max(rc.target_bits * 120.0, 65_536.0)
+        rc.cum_err = enc_rc_clamp_f64(rc.cum_err + (ab - exp_b), -cap, cap)
+
+        // Update continuous neutral P-frame QP via the exponential H.264 R-Q relation (~6 QP per 2x rate).
+        let ratio = enc_rc_clamp_f64(ab / exp_b, 0.125, 8.0)
+        let implied_p = enc_rc_clamp_f64((q8 - type_off).to_f64() + 6.0 * std.f64.log2(ratio), 1.0, 51.0)
+        let cur_base = if is_first {
+            let safe_c = enc_rc_clamp_f64(complexity, 0.5, 16.0)
+            enc_rc_clamp_f64(rc.base_qp.to_f64() + 2.2 * std.f64.log2(safe_c / 2.0), 8.0, 48.0)
         } else {
-            next
+            rc.base_qp.to_f64()
         }
-        // Slowly drift base QP toward sustained overshoot/undershoot so long sequences converge.
-        if actual_bits.to_f64() > rc.target_bits * 1.25 && rc.base_qp < rc.qp_max.to_i32() {
-            rc.base_qp += 1
-        } else if actual_bits.to_f64() < rc.target_bits * 0.75 && rc.base_qp > 1 {
-            rc.base_qp -= 1
+        let is_i_in_gop = (slice_type is .I | .Si) && rc.gop_eff > 1u16
+        let gain = if is_first {
+            if is_i_in_gop { 0.15 } else { 0.50 }
+        } else if is_i_in_gop {
+            0.05
+        } else if rc.frames_coded < 8 {
+            0.45
+        } else if rc.frames_coded < 24 {
+            0.25
+        } else {
+            0.12
+        }
+        let step = enc_rc_clamp_f64((implied_p - cur_base) * gain, -4.0, 4.0)
+        rc.base_qp = enc_rc_clamp_f64(cur_base + step, 1.0, 51.0).to_f32()
+
+        if slice_type is .P | .Sp {
+            rc.has_prev_p = true
+            rc.prev_p_qp = clip3(1, 51, q8).to_u8()
+        }
+
+        if rc.max_bits > 0.0f32 {
+            let next_v = rc.vbv_fullness.to_f64() + ab - rc.max_bits.to_f64()
+            let vcap = std.f64.max(rc.vbv_size.to_f64(), 1_024.0) * 1.5
+            rc.vbv_fullness = enc_rc_clamp_f64(next_v, 0.0, vcap).to_f32()
         }
     }
+    rc.frames_coded += 1
 }
 
 /// Returns approximate SAD/SATD Lagrange multiplier `lambda` for `qp_prime` (`0..=63`).
 priv fn enc_lambda_for_qp(qp_prime: i32, qp_bd_offset: i32) -> u64 {
     let q = clip3(0, 51, qp_prime - qp_bd_offset)
     let scale = 1u64 << (qp_bd_offset / 6).to_u64()
-    let raw = std.f64.round(0.85 * std.f64.exp2((q - 12).to_f64() / 6.0)).to_i64()
+    let raw = std.f64.round(0.922 * std.f64.exp2((q - 12).to_f64() / 6.0)).to_i64()
     let clamped = if raw < 1 { 1u64 } else { raw.to_u64() }
     clamped * scale
 }
 
 /// Returns approximate SSE Lagrange multiplier `lambda_sse` for `qp_prime` (`0..=63`).
 priv fn enc_lambda_sse_for_qp(qp_prime: i32, qp_bd_offset: i32) -> u64 {
-    let lam = enc_lambda_for_qp(qp_prime, qp_bd_offset)
-    if lam > 4_000 { 16_000_000u64 } else { lam * lam }
+    let q = clip3(0, 51, qp_prime - qp_bd_offset)
+    let shift = ((qp_bd_offset / 6) * 2).to_u64()
+    let raw = std.f64.round(0.85 * std.f64.exp2((q - 12).to_f64() / 3.0)).to_i64()
+    let clamped = if raw < 1 { 1u64 } else { raw.to_u64() }
+    let scaled = clamped << shift
+    if scaled > 16_000_000u64 { 16_000_000u64 } else { scaled }
 }
