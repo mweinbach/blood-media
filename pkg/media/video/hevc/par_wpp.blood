@@ -1,0 +1,740 @@
+/// Wavefront Parallel Processing (WPP) single-slice decoder for HEVC `decode_packet_par`
+/// (ITU-T H.265 §9.3.2.3). Decodes CTU rows concurrently across up to `min(Tasks.width(), 8, ctb_h / 2)`
+/// workers using pooled per-row boundary buffers, Dekker `row_done`/`row_waiting` atomics with a short
+/// bounded spin before `Semaphore.acquire`, and parallel worker-local `FrameState`/`col_*` resets.
+/// On any early `end_of_slice_segment_flag`, missing termination, or error, aborts cleanly and returns
+/// `false` so the caller runs sequential `decode_slice_data` with exact sequential semantics.
+namespace media.video.hevc
+
+/// Bottom-edge border and WPP CABAC snapshot exported by CTU row `ry` for sole consumer `ry + 1`.
+priv struct WppRowBorder {
+    pub done_col: u64 = 0
+    pub y: Vec<u16>
+    pub cb: Vec<u16>
+    pub cr: Vec<u16>
+    pub b4_pred_mode: Vec<u8>
+    pub b4_ct_depth: Vec<u8>
+    pub b4_ref_l0: Vec<i8>
+    pub b4_ref_l1: Vec<i8>
+    pub b4_mv_l0_x: Vec<i16>
+    pub b4_mv_l0_y: Vec<i16>
+    pub b4_mv_l1_x: Vec<i16>
+    pub b4_mv_l1_y: Vec<i16>
+    pub sao: Vec<SaoCtu>
+    pub saved_cabac: Option<CabacSaved> = .None
+}
+
+priv enum WppWorkerSlot {
+    Empty
+    Ready {
+        pic: Picture
+        fs: FrameState
+        needs_reset: bool
+        owned_rows: Vec<u64>
+        last_dep_cabac: Option<CabacSaved>
+    }
+}
+
+priv fn wpp_row_border_take(mut pool: Vec<WppRowBorder>, coded_w: u64, chroma_w: u64, b4_s: u64, ctb_w: u64) -> WppRowBorder {
+    while !pool.is_empty() {
+        let .Ok(b) = (try pool.pop()) else { break }
+        if b.y.len() == coded_w && b.cb.len() == chroma_w && b.b4_pred_mode.len() == b4_s && b.sao.len() == ctb_w {
+            b.done_col = 0u64
+            b.saved_cabac = .None
+            return move b
+        }
+    }
+    WppRowBorder {
+        y: Vec.filled(coded_w, 0u16)
+        cb: Vec.filled(chroma_w, 0u16)
+        cr: Vec.filled(chroma_w, 0u16)
+        b4_pred_mode: Vec.filled(b4_s, PM_NONE)
+        b4_ct_depth: Vec.filled(b4_s, 0u8)
+        b4_ref_l0: Vec.filled(b4_s, -1i8)
+        b4_ref_l1: Vec.filled(b4_s, -1i8)
+        b4_mv_l0_x: Vec.filled(b4_s, 0i16)
+        b4_mv_l0_y: Vec.filled(b4_s, 0i16)
+        b4_mv_l1_x: Vec.filled(b4_s, 0i16)
+        b4_mv_l1_y: Vec.filled(b4_s, 0i16)
+        sao: Vec.filled(ctb_w, SaoCtu {})
+    }
+}
+
+/// Returns `true` when `hdr`/`sps`/`pps` qualify for single-slice WPP parallel decoding.
+priv fn wpp_header_eligible(hdr: SliceHeader, sps: Sps, pps: Pps) -> bool {
+    if pps.tiles_enabled_flag || !pps.entropy_coding_sync_enabled_flag {
+        return false
+    }
+    if !hdr.first_slice_segment_in_pic_flag || hdr.dependent_slice_segment_flag || hdr.slice_segment_address != 0u32 {
+        return false
+    }
+    let ctb_w = sps.pic_width_in_ctbs()
+    let ctb_h = sps.pic_height_in_ctbs()
+    if ctb_h < 4u32 || ctb_w < 4u32 {
+        return false
+    }
+    if hdr.entry_point_offsets.len() != (ctb_h - 1u32).to_u64() {
+        return false
+    }
+    let px = sps.pic_width_in_luma_samples.to_u64() * sps.pic_height_in_luma_samples.to_u64()
+    px >= 200_000u64
+}
+
+priv fn wpp_compute_row_starts(
+    rbsp: [u8],
+    epb_raw_offsets: [u32],
+    hdr: SliceHeader,
+    ctb_h: u64,
+) -> Option<Vec<u64>> {
+    let starts: Vec<u64> = Vec.with_capacity(ctb_h)
+    let subset_start = hdr.data_byte_offset
+    if subset_start >= rbsp.len() { return .None }
+    starts.push(subset_start)
+    let raw_subset_start = subset_start
+    let epb_idx: u64 = 0u64
+    while epb_idx < epb_raw_offsets.len() && epb_raw_offsets[epb_idx].to_u64() <= raw_subset_start {
+        let .Ok(nr) = (try checked_add_u64(raw_subset_start, 1u64)) else { return .None }
+        raw_subset_start = nr
+        epb_idx += 1u64
+    }
+    for ry in 1u64..ctb_h {
+        let .Ok(nr) = (try checked_add_u64(raw_subset_start, hdr.entry_point_offsets[ry - 1u64].to_u64())) else { return .None }
+        raw_subset_start = nr
+        while epb_idx < epb_raw_offsets.len() && epb_raw_offsets[epb_idx].to_u64() < raw_subset_start {
+            epb_idx += 1u64
+        }
+        if raw_subset_start < epb_idx { return .None }
+        let ss = raw_subset_start - epb_idx
+        if ss >= rbsp.len() { return .None }
+        starts.push(ss)
+    }
+    .Some(move starts)
+}
+
+priv fn wpp_publish_ctu(
+    pic: Picture,
+    fs: FrameState,
+    ry: u64,
+    rx: u64,
+    ctb_size: u64,
+    ctb_w: u64,
+    has_chroma: bool,
+    sx_sh: u64,
+    sy_sh: u64,
+    move saved_opt: Option<CabacSaved>,
+    mut b: WppRowBorder,
+) {
+    let cw = pic.coded_w.to_u64()
+    let y_row = (ry + 1u64) * ctb_size - 1u64
+    let x0 = rx * ctb_size
+    let x_len = if x0 + ctb_size <= cw { ctb_size } else { cw - x0 }
+    std.buf.copy_from_slice(mut b.y.items, x0, pic.y.view_of(), y_row * cw + x0, x_len)
+    if has_chroma {
+        let ch_w = pic.chroma_w.to_u64()
+        let ctb_cw = ctb_size >> sx_sh
+        let ctb_ch = ctb_size >> sy_sh
+        let cy_row = (ry + 1u64) * ctb_ch - 1u64
+        let cx0 = rx * ctb_cw
+        let cx_len = if cx0 + ctb_cw <= ch_w { ctb_cw } else { ch_w - cx0 }
+        let off = cy_row * ch_w + cx0
+        std.buf.copy_from_slice(mut b.cb.items, cx0, pic.cb.view_of(), off, cx_len)
+        std.buf.copy_from_slice(mut b.cr.items, cx0, pic.cr.view_of(), off, cx_len)
+    }
+    let nb = ctb_size >> 2u64
+    let b4_s = fs.b4_stride.to_u64()
+    let by_row = (ry + 1u64) * nb - 1u64
+    let bx0 = rx * nb
+    let bx_len = if bx0 + nb <= b4_s { nb } else { b4_s - bx0 }
+    let boff = by_row * b4_s + bx0
+    std.buf.copy_from_slice(mut b.b4_pred_mode.items, bx0, fs.b4_pred_mode.view_of(), boff, bx_len)
+    std.buf.copy_from_slice(mut b.b4_ct_depth.items, bx0, fs.b4_ct_depth.view_of(), boff, bx_len)
+    std.buf.copy_from_slice(mut b.b4_ref_l0.items, bx0, fs.b4_ref_l0.view_of(), boff, bx_len)
+    std.buf.copy_from_slice(mut b.b4_ref_l1.items, bx0, fs.b4_ref_l1.view_of(), boff, bx_len)
+    std.buf.copy_from_slice(mut b.b4_mv_l0_x.items, bx0, fs.b4_mv_l0_x.view_of(), boff, bx_len)
+    std.buf.copy_from_slice(mut b.b4_mv_l0_y.items, bx0, fs.b4_mv_l0_y.view_of(), boff, bx_len)
+    std.buf.copy_from_slice(mut b.b4_mv_l1_x.items, bx0, fs.b4_mv_l1_x.view_of(), boff, bx_len)
+    std.buf.copy_from_slice(mut b.b4_mv_l1_y.items, bx0, fs.b4_mv_l1_y.view_of(), boff, bx_len)
+    b.sao[rx] = fs.sao[ry * ctb_w + rx]
+    if move saved_opt is .Some(sv) {
+        b.saved_cabac = .Some(move sv)
+    }
+    b.done_col = rx + 1u64
+}
+
+priv fn wpp_pull_range(
+    b: WppRowBorder,
+    above_ry: u64,
+    from_rx: u64,
+    to_rx: u64,
+    ctb_size: u64,
+    ctb_w: u64,
+    slice_addr: u32,
+    has_chroma: bool,
+    sx_sh: u64,
+    sy_sh: u64,
+    mut pic: Picture,
+    mut fs: FrameState,
+) {
+    if from_rx >= to_rx { return }
+    let cw = pic.coded_w.to_u64()
+    let y_row = (above_ry + 1u64) * ctb_size - 1u64
+    let x0 = from_rx * ctb_size
+    let x1_raw = to_rx * ctb_size
+    let x1 = if x1_raw <= cw { x1_raw } else { cw }
+    let x_len = x1 - x0
+    std.buf.copy_from_slice(mut pic.y.items, y_row * cw + x0, b.y.view_of(), x0, x_len)
+    if has_chroma {
+        let ch_w = pic.chroma_w.to_u64()
+        let ctb_cw = ctb_size >> sx_sh
+        let ctb_ch = ctb_size >> sy_sh
+        let cy_row = (above_ry + 1u64) * ctb_ch - 1u64
+        let cx0 = from_rx * ctb_cw
+        let cx1_raw = to_rx * ctb_cw
+        let cx1 = if cx1_raw <= ch_w { cx1_raw } else { ch_w }
+        let cx_len = cx1 - cx0
+        let off = cy_row * ch_w + cx0
+        std.buf.copy_from_slice(mut pic.cb.items, off, b.cb.view_of(), cx0, cx_len)
+        std.buf.copy_from_slice(mut pic.cr.items, off, b.cr.view_of(), cx0, cx_len)
+    }
+    let nb = ctb_size >> 2u64
+    let b4_s = fs.b4_stride.to_u64()
+    let by_row = (above_ry + 1u64) * nb - 1u64
+    let bx0 = from_rx * nb
+    let bx1_raw = to_rx * nb
+    let bx1 = if bx1_raw <= b4_s { bx1_raw } else { b4_s }
+    let bx_len = bx1 - bx0
+    let boff = by_row * b4_s + bx0
+    std.buf.copy_from_slice(mut fs.b4_pred_mode.items, boff, b.b4_pred_mode.view_of(), bx0, bx_len)
+    std.buf.copy_from_slice(mut fs.b4_ct_depth.items, boff, b.b4_ct_depth.view_of(), bx0, bx_len)
+    std.buf.copy_from_slice(mut fs.b4_ref_l0.items, boff, b.b4_ref_l0.view_of(), bx0, bx_len)
+    std.buf.copy_from_slice(mut fs.b4_ref_l1.items, boff, b.b4_ref_l1.view_of(), bx0, bx_len)
+    std.buf.copy_from_slice(mut fs.b4_mv_l0_x.items, boff, b.b4_mv_l0_x.view_of(), bx0, bx_len)
+    std.buf.copy_from_slice(mut fs.b4_mv_l0_y.items, boff, b.b4_mv_l0_y.view_of(), bx0, bx_len)
+    std.buf.copy_from_slice(mut fs.b4_mv_l1_x.items, boff, b.b4_mv_l1_x.view_of(), bx0, bx_len)
+    std.buf.copy_from_slice(mut fs.b4_mv_l1_y.items, boff, b.b4_mv_l1_y.view_of(), bx0, bx_len)
+    for k in 0u64..bx_len {
+        fs.b4_decoded[boff + k] = true
+    }
+    let ctb_base = above_ry * ctb_w
+    for rx in from_rx..to_rx {
+        let c = ctb_base + rx
+        fs.sao[c] = b.sao[rx]
+        fs.ctb_decoded[c] = true
+        fs.ctb_slice_addr[c] = slice_addr
+    }
+}
+
+priv fn wpp_merge_row(
+    src_pic: Picture,
+    src_fs: FrameState,
+    ry: u64,
+    ctb_size: u64,
+    ctb_w: u64,
+    slice_addr: u32,
+    slice_id: u16,
+    has_chroma: bool,
+    sy_sh: u64,
+    copy_col: bool,
+    mut dst_pic: Picture,
+    mut dst_fs: FrameState,
+) {
+    let cw = dst_pic.coded_w.to_u64()
+    let ch = dst_pic.coded_h.to_u64()
+    let y0 = ry * ctb_size
+    let y1 = if y0 + ctb_size <= ch { y0 + ctb_size } else { ch }
+    std.buf.copy_from_slice(mut dst_pic.y.items, y0 * cw, src_pic.y.view_of(), y0 * cw, (y1 - y0) * cw)
+    if has_chroma {
+        let ch_w = dst_pic.chroma_w.to_u64()
+        let ch_h = dst_pic.chroma_h.to_u64()
+        let ctb_ch = ctb_size >> sy_sh
+        let cy0 = ry * ctb_ch
+        let cy1 = if cy0 + ctb_ch <= ch_h { cy0 + ctb_ch } else { ch_h }
+        let off = cy0 * ch_w
+        let len = (cy1 - cy0) * ch_w
+        std.buf.copy_from_slice(mut dst_pic.cb.items, off, src_pic.cb.view_of(), off, len)
+        std.buf.copy_from_slice(mut dst_pic.cr.items, off, src_pic.cr.view_of(), off, len)
+    }
+    if copy_col {
+        let col_r = ctb_size >> 4u64
+        let col_w = dst_pic.col_w.to_u64()
+        let col_h = dst_pic.col_h.to_u64()
+        let ky0 = ry * col_r
+        let ky1 = if ky0 + col_r <= col_h { ky0 + col_r } else { col_h }
+        if ky0 < ky1 && col_w > 0u64 {
+            let koff = ky0 * col_w
+            let klen = (ky1 - ky0) * col_w
+            std.buf.copy_from_slice(mut dst_pic.col_flags.items, koff, src_pic.col_flags.view_of(), koff, klen)
+            std.buf.copy_from_slice(mut dst_pic.col_mv_l0_x.items, koff, src_pic.col_mv_l0_x.view_of(), koff, klen)
+            std.buf.copy_from_slice(mut dst_pic.col_mv_l0_y.items, koff, src_pic.col_mv_l0_y.view_of(), koff, klen)
+            std.buf.copy_from_slice(mut dst_pic.col_mv_l1_x.items, koff, src_pic.col_mv_l1_x.view_of(), koff, klen)
+            std.buf.copy_from_slice(mut dst_pic.col_mv_l1_y.items, koff, src_pic.col_mv_l1_y.view_of(), koff, klen)
+            std.buf.copy_from_slice(mut dst_pic.col_ref_poc_l0.items, koff, src_pic.col_ref_poc_l0.view_of(), koff, klen)
+            std.buf.copy_from_slice(mut dst_pic.col_ref_poc_l1.items, koff, src_pic.col_ref_poc_l1.view_of(), koff, klen)
+        }
+    }
+    let nb = ctb_size >> 2u64
+    let b4_s = dst_fs.b4_stride.to_u64()
+    let b4_h = dst_fs.b4_height.to_u64()
+    let by0 = ry * nb
+    let by1 = if by0 + nb <= b4_h { by0 + nb } else { b4_h }
+    let boff = by0 * b4_s
+    let blen = (by1 - by0) * b4_s
+    std.buf.copy_from_slice(mut dst_fs.b4_pred_mode.items, boff, src_fs.b4_pred_mode.view_of(), boff, blen)
+    std.buf.copy_from_slice(mut dst_fs.b4_flags.items, boff, src_fs.b4_flags.view_of(), boff, blen)
+    std.buf.copy_from_slice(mut dst_fs.b4_qp_y.items, boff, src_fs.b4_qp_y.view_of(), boff, blen)
+    std.buf.copy_from_slice(mut dst_fs.b4_ref_l0.items, boff, src_fs.b4_ref_l0.view_of(), boff, blen)
+    std.buf.copy_from_slice(mut dst_fs.b4_ref_l1.items, boff, src_fs.b4_ref_l1.view_of(), boff, blen)
+    std.buf.copy_from_slice(mut dst_fs.b4_mv_l0_x.items, boff, src_fs.b4_mv_l0_x.view_of(), boff, blen)
+    std.buf.copy_from_slice(mut dst_fs.b4_mv_l0_y.items, boff, src_fs.b4_mv_l0_y.view_of(), boff, blen)
+    std.buf.copy_from_slice(mut dst_fs.b4_mv_l1_x.items, boff, src_fs.b4_mv_l1_x.view_of(), boff, blen)
+    std.buf.copy_from_slice(mut dst_fs.b4_mv_l1_y.items, boff, src_fs.b4_mv_l1_y.view_of(), boff, blen)
+    std.buf.copy_from_slice(mut dst_fs.b4_ref_poc_l0.items, boff, src_fs.b4_ref_poc_l0.view_of(), boff, blen)
+    std.buf.copy_from_slice(mut dst_fs.b4_ref_poc_l1.items, boff, src_fs.b4_ref_poc_l1.view_of(), boff, blen)
+    let cbase = ry * ctb_w
+    for rx in 0u64..ctb_w {
+        let c = cbase + rx
+        dst_fs.sao[c] = src_fs.sao[c]
+        dst_fs.ctb_decoded[c] = true
+        dst_fs.ctb_slice_addr[c] = slice_addr
+        dst_fs.ctb_slice_id[c] = slice_id
+    }
+}
+
+/// Waits until row `above` has published at least `need` CTUs or `failed != 0`.
+/// Uses a fast atomic load, a bounded spin for short wavefront lag, then a Dekker-synchronized `Semaphore.acquire`.
+/// Cache-line-isolated per-row synchronization slot (avoids false sharing across spinning WPP workers).
+priv struct WppRowSync {
+    pub done: std.sync.Atomic<u64>
+    priv pad_a: [u64; 7]
+    pub waiting: std.sync.Atomic<u32>
+    priv pad_b: [u64; 7]
+    pub sem: std.sync.Semaphore
+    priv pad_c: [u64; 4]
+}
+
+priv fn wpp_row_sync_new() -> WppRowSync {
+    WppRowSync {
+        done: std.sync.Atomic.new(0u64)
+        pad_a: [0u64; 7]
+        waiting: std.sync.Atomic.new(0u32)
+        pad_b: [0u64; 7]
+        sem: std.sync.Semaphore.new(0u64)
+        pad_c: [0u64; 4]
+    }
+}
+
+priv fn wpp_abort_sync(failed: std.sync.Atomic<u32>, syncs: [WppRowSync], ctb_h: u64, ctb_w: u64) {
+    failed.store(1u32, .SeqCst)
+    for r in 0u64..ctb_h {
+        syncs[r].sem.release(ctb_w + 4u64)
+    }
+}
+
+@inline
+priv fn wpp_wait_row(
+    syncs: [WppRowSync],
+    failed: std.sync.Atomic<u32>,
+    above: u64,
+    need: u64,
+) -> bool {
+    if syncs[above].done.load(.Acquire) >= need {
+        return failed.load(.Acquire) == 0u32
+    }
+    let spin: u32 = 0u32
+    while spin < 1_000_000u32 {
+        if syncs[above].done.load(.Acquire) >= need {
+            return failed.load(.Acquire) == 0u32
+        }
+        if failed.load(.Relaxed) != 0u32 {
+            return false
+        }
+        spin += 1u32
+    }
+    loop {
+        syncs[above].waiting.store(1u32, .SeqCst)
+        if failed.load(.SeqCst) != 0u32 {
+            syncs[above].waiting.store(0u32, .Release)
+            return false
+        }
+        if syncs[above].done.load(.SeqCst) >= need {
+            syncs[above].waiting.store(0u32, .Release)
+            return true
+        }
+        syncs[above].sem.acquire(1u64)
+        syncs[above].waiting.store(0u32, .Release)
+        if failed.load(.Acquire) != 0u32 {
+            return false
+        }
+        if syncs[above].done.load(.Acquire) >= need {
+            return true
+        }
+    }
+}
+
+/// Lightweight parallel reset of a pooled worker `FrameState` (only arrays read without prior write inside a CU).
+priv fn wpp_fs_reset_fast(mut fs: FrameState, sps: Sps, pps: Pps, slice_info: SliceFilterInfo, slice_addr: u32, slice_id: u16, no_bwd: bool) {
+    if sps.scaling_list_enabled_flag || pps.scaling_list_data_present_flag {
+        fs.sl = active_scaling_list(sps, pps)
+    }
+    fs.b4_decoded.items.fill(false)
+    fs.b4_pred_mode.items.fill(PM_NONE)
+    fs.b4_flags.items.fill(0u8)
+    fs.sao.items.fill(SaoCtu {})
+    fs.ctb_decoded.items.fill(false)
+    fs.next_ctb_ts = 0u32
+    fs.slices.clear()
+    fs.slices.push(slice_info)
+    fs.last_qg_qp_y = 26i32
+    fs.cur_qg_x = -1i32
+    fs.cur_qg_y = -1i32
+    fs.qg_pred_qp_y = 26i32
+    fs.is_cu_qp_delta_coded = false
+    fs.cu_qp_delta_val = 0i32
+    fs.is_cu_chroma_qp_offset_coded = false
+    fs.cu_cb_qp_offset = 0i32
+    fs.cu_cr_qp_offset = 0i32
+    fs.dep_saved_cabac = .None
+    fs.wpp_saved_cabac = .None
+    fs.last_indep_hdr = .None
+    fs.cur_slice_addr = slice_addr
+    fs.cur_slice_id = slice_id
+    fs.no_backward_pred = no_bwd
+}
+
+priv fn wpp_pic_take_raw(mut pool: Vec<Picture>, sps: Sps, tmpl: Picture) -> Picture {
+    while !pool.is_empty() {
+        let .Ok(p) = (try pool.pop()) else { break }
+        if p.y.len() == tmpl.y.len() && p.cb.len() == tmpl.cb.len() && p.cr.len() == tmpl.cr.len() && p.col_flags.len() == tmpl.col_flags.len() {
+            p.coded_w = tmpl.coded_w; p.coded_h = tmpl.coded_h
+            p.chroma_w = tmpl.chroma_w; p.chroma_h = tmpl.chroma_h
+            p.chroma_format_idc = tmpl.chroma_format_idc
+            p.bit_depth_y = tmpl.bit_depth_y; p.bit_depth_c = tmpl.bit_depth_c
+            p.col_w = tmpl.col_w; p.col_h = tmpl.col_h
+            p.mem_bytes = tmpl.mem_bytes
+            return move p
+        }
+    }
+    let dummy_dpb = dpb_new()
+    match (try pic_alloc_or_reuse(mut dummy_dpb, sps, 0u64, 0u64, tmpl.timing, tmpl.color, [], 0u64, 0u64, media.core.Limits { max_frame_bytes: u64.MAX, max_output_bytes: u64.MAX })) {
+        .Ok(p) => { p.mem_bytes = tmpl.mem_bytes; move p }
+        .Err(_) => tmpl.clone()
+    }
+}
+
+priv fn dec_trim_wpp_pool(mut dec: Decoder) {
+    let max_ob = dec.config.limits.max_output_bytes
+    let live = dpb_live_bytes(dec.dpb)
+    let used: u64 = 0u64
+    for i in 0u64..dec.wpp_pics.len() {
+        used += dec.wpp_pics[i].mem_bytes
+    }
+    while !dec.wpp_pics.is_empty() && (live > max_ob || used > max_ob - live) {
+        match (try dec.wpp_pics.pop()) {
+            .Ok(p) => { used = if p.mem_bytes <= used { used - p.mem_bytes } else { 0u64 } }
+            .Err(_) => break
+        }
+    }
+    let b_used: u64 = 0u64
+    for i in 0u64..dec.wpp_borders.len() {
+        b_used += dec.wpp_borders[i].y.len() * 2u64 + dec.wpp_borders[i].cb.len() * 4u64 + dec.wpp_borders[i].b4_pred_mode.len() * 16u64
+    }
+    while !dec.wpp_borders.is_empty() && (live > max_ob || used + b_used > max_ob - live) {
+        match (try dec.wpp_borders.pop()) {
+            .Ok(b) => {
+                let sz = b.y.len() * 2u64 + b.cb.len() * 4u64 + b.b4_pred_mode.len() * 16u64
+                b_used = if sz <= b_used { b_used - sz } else { 0u64 }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+/// Attempts WPP parallel decode of a single-slice frame into `pic_opt` and `fs_opt`.
+/// Returns `true` when the entire frame decoded cleanly; returns `false` if unsupported, over
+/// `Limits.max_output_bytes`, ended early, or failed (caller resets and runs sequential `decode_slice_data`).
+priv fn decode_slice_data_wpp(
+    mut dec_wpp_pics: Vec<Picture>,
+    mut dec_fs_pool: Vec<FrameState>,
+    mut dec_wpp_borders: Vec<WppRowBorder>,
+    dpb: Dpb,
+    limits: media.core.Limits,
+    rbsp: [u8],
+    epb_raw_offsets: [u32],
+    hdr: SliceHeader,
+    sps: Sps,
+    pps: Pps,
+    ref_l0: [i32],
+    ref_l1: [i32],
+    slice_id: u16,
+    mut pic_opt: Option<Picture>,
+    mut fs_opt: Option<FrameState>,
+) -> bool needs { std.tasks.Tasks } {
+    let .Some(pic_ref) = pic_opt else { return false }
+    let .Some(fs_ref) = fs_opt else { return false }
+    if slice_id != 0u16 || fs_ref.next_ctb_ts != 0u32 || !wpp_header_eligible(hdr, sps, pps) {
+        return false
+    }
+    let tw = std.tasks.Tasks.width()
+    if tw < 2u64 { return false }
+    let ctb_w_u = sps.pic_width_in_ctbs().to_u64()
+    let ctb_h_u = sps.pic_height_in_ctbs().to_u64()
+    let total_ctbs = sps.pic_size_in_ctbs()
+    if total_ctbs.to_u64() > limits.max_index_entries { return false }
+    let max_w_rows = ctb_h_u >> 1u64
+    let workers = if tw < 8u64 { tw } else { 8u64 }
+    if max_w_rows < workers { workers = max_w_rows }
+    if workers < 2u64 { return false }
+
+    let pic_mem = pic_ref.mem_bytes
+    let cw = pic_ref.coded_w.to_u64()
+    let ch = pic_ref.coded_h.to_u64()
+    let has_chroma = pic_ref.chroma_format_idc != 0u8
+    let chroma_w = pic_ref.chroma_w.to_u64()
+    let b4_s = fs_ref.b4_stride.to_u64()
+    let slice_info = fs_ref.slices[0u64]
+    let b4_s_u32 = fs_ref.b4_stride
+    let b4_h_u32 = fs_ref.b4_height
+    let ctb_w_u32 = fs_ref.ctb_w
+    let ctb_h_u32 = fs_ref.ctb_h
+
+    let fs_est = cw * ch * 2u64 + 65_536u64
+    let dpb_bytes = dpb_live_bytes(dpb)
+    let max_ob = limits.max_output_bytes
+    while workers >= 2u64 {
+        let extra = workers - 1u64
+        let border_bytes = (ctb_h_u - 1u64) * (cw * 4u64 + 4_096u64)
+        let need_ok = dpb_bytes <= max_ob
+            && pic_mem <= max_ob - dpb_bytes
+            && border_bytes <= max_ob - dpb_bytes - pic_mem
+            && extra * (pic_mem + fs_est) <= max_ob - dpb_bytes - pic_mem - border_bytes
+        if need_ok { break }
+        workers -= 1u64
+    }
+    if workers < 2u64 { return false }
+
+    let .Some(row_starts) = wpp_compute_row_starts(rbsp, epb_raw_offsets, hdr, ctb_h_u) else { return false }
+    let no_bwd = compute_no_backward_pred(dpb, hdr, ref_l0, ref_l1)
+    let ctb_log2 = sps.ctb_log2_size_y()
+    let ctb_size = 1u64 << ctb_log2.to_u64()
+    let sx_sh: u64 = if has_chroma && sps.sub_width_c() == 2u32 { 1u64 } else { 0u64 }
+    let sy_sh: u64 = if has_chroma && sps.sub_height_c() == 2u32 { 1u64 } else { 0u64 }
+    let init_type = hdr.cabac_init_type()
+    let copy_col = hdr.unit_type != 0u8
+
+    let .Some(p0) = std.mem.take(mut pic_opt) else { return false }
+    let .Some(f0) = std.mem.take(mut fs_opt) else { pic_opt = .Some(move p0); return false }
+    f0.cur_slice_addr = hdr.slice_addr
+    f0.cur_slice_id = slice_id
+    f0.no_backward_pred = no_bwd
+
+    let all_slots: Vec<WppWorkerSlot> = Vec.with_capacity(workers)
+    // Put already-reset caller `(p0, f0)` at slot 0 so worker 0 skips reset and immediately starts row 0!
+    let extra_pics: Vec<Picture> = Vec.with_capacity(workers - 1u64)
+    let extra_fs: Vec<FrameState> = Vec.with_capacity(workers - 1u64)
+    let extra_reset: Vec<bool> = Vec.with_capacity(workers - 1u64)
+    for _ in 1u64..workers {
+        let reused_fs: Option<FrameState> = .None
+        while !dec_fs_pool.is_empty() {
+            let .Ok(cand) = (try dec_fs_pool.pop()) else { break }
+            if cand.b4_stride == b4_s_u32 && cand.b4_height == b4_h_u32 && cand.ctb_w == ctb_w_u32 && cand.ctb_h == ctb_h_u32 && cand.tm.num_cols == 1u32 && cand.tm.num_rows == 1u32 {
+                reused_fs = .Some(move cand)
+                break
+            }
+        }
+        let (wfs, nr) = match move reused_fs {
+            .Some(rf) => (move rf, true)
+            .None => {
+                let .Ok(tm) = (try build_tile_map(sps, pps)) else {
+                    for sp in move extra_pics { if dec_wpp_pics.len() < 7u64 { dec_wpp_pics.push(move sp) } }
+                    for sf in move extra_fs { if dec_fs_pool.len() < 7u64 { dec_fs_pool.push(move sf) } }
+                    pic_opt = .Some(move p0); fs_opt = .Some(move f0)
+                    return false
+                }
+                let nf = fs_alloc(sps, pps, move tm)
+                nf.slices.push(slice_info)
+                nf.cur_slice_addr = hdr.slice_addr
+                nf.cur_slice_id = slice_id
+                nf.no_backward_pred = no_bwd
+                (move nf, false)
+            }
+        }
+        let wpic = wpp_pic_take_raw(mut dec_wpp_pics, sps, p0)
+        extra_pics.push(move wpic)
+        extra_fs.push(move wfs)
+        extra_reset.push(nr)
+    }
+    all_slots.push(.Ready { pic: move p0, fs: move f0, needs_reset: false, owned_rows: Vec.with_capacity(ctb_h_u), last_dep_cabac: .None })
+    let ei: u64 = 0u64
+    let n_extra = extra_pics.len()
+    while ei < n_extra {
+        let .Ok(wp) = (try extra_pics.pop()) else { break }
+        let .Ok(wf) = (try extra_fs.pop()) else { break }
+        let .Ok(nr) = (try extra_reset.pop()) else { break }
+        all_slots.push(.Ready { pic: move wp, fs: move wf, needs_reset: nr, owned_rows: Vec.with_capacity(ctb_h_u), last_dep_cabac: .None })
+        ei += 1u64
+    }
+
+    let n_borders = ctb_h_u - 1u64
+    let syncs: Vec<WppRowSync> = Vec.with_capacity(ctb_h_u)
+    let borders: Vec<std.sync.Mutex<WppRowBorder>> = Vec.with_capacity(n_borders)
+    for r in 0u64..ctb_h_u {
+        syncs.push(wpp_row_sync_new())
+        if r < n_borders {
+            borders.push(std.sync.Mutex.new(wpp_row_border_take(mut dec_wpp_borders, cw, chroma_w, b4_s, ctb_w_u)))
+        }
+    }
+    let next_row = std.sync.Atomic.new(0u64)
+    let failed = std.sync.Atomic.new(0u32)
+    let rs_v = row_starts.view_of()
+    let sv = syncs.view_of()
+    let bv = borders.view_of()
+    let av = all_slots.view_of_mut()
+
+    std.tasks.par_for_chunks_mut(mut av, 1u64) { wi, mut chunk =>
+        match std.mem.replace(mut chunk[0u64], .Empty) {
+            .Ready { pic: wp, fs: wf, needs_reset, owned_rows, last_dep_cabac } => {
+                if needs_reset {
+                    wpp_fs_reset_fast(mut wf, sps, pps, slice_info, hdr.slice_addr, slice_id, no_bwd)
+                }
+                if copy_col && wi > 0u64 {
+                    wp.col_flags.items.fill(0u8)
+                }
+                loop {
+                    if failed.load(.Acquire) != 0u32 { break }
+                    let ry = next_row.fetch_add(1u64, .AcqRel)
+                    if ry >= ctb_h_u { break }
+                    let pulled: u64 = 0u64
+                    let st_opt: Option<CabacState> = .None
+                    if ry == 0u64 {
+                        match (try cabac_init(rbsp, rs_v[0u64], init_type, hdr.slice_qp_y)) {
+                            .Ok(st0) => { st_opt = .Some(move st0) }
+                            .Err(_) => { wpp_abort_sync(failed, sv, ctb_h_u, ctb_w_u); break }
+                        }
+                    } else {
+                        if !wpp_wait_row(sv, failed, ry - 1u64, 2u64) { break }
+                        let got_saved: Option<CabacSaved> = .None
+                        std.sync.Mutex.with(bv[ry - 1u64]) { mut br =>
+                            let take = br.done_col
+                            wpp_pull_range(br, ry - 1u64, 0u64, take, ctb_size, ctb_w_u, hdr.slice_addr, has_chroma, sx_sh, sy_sh, mut wp, mut wf)
+                            pulled = take
+                            if br.saved_cabac is .Some(sv_c) {
+                                got_saved = .Some(sv_c)
+                            }
+                        }
+                        let .Some(saved) = move got_saved else { wpp_abort_sync(failed, sv, ctb_h_u, ctb_w_u); break }
+                        match (try cabac_restore(rbsp, rs_v[ry], saved)) {
+                            .Ok(str0) => { st_opt = .Some(move str0) }
+                            .Err(_) => { wpp_abort_sync(failed, sv, ctb_h_u, ctb_w_u); break }
+                        }
+                    }
+                    let .Some(st) = move st_opt else { wpp_abort_sync(failed, sv, ctb_h_u, ctb_w_u); break }
+                    ctu_reset_qg(mut wf, hdr.slice_qp_y)
+                    let row_ok = for rx in 0u64..ctb_w_u {
+                        if ry > 0u64 {
+                            let need = if rx + 2u64 <= ctb_w_u { rx + 2u64 } else { ctb_w_u }
+                            if pulled < need {
+                                if !wpp_wait_row(sv, failed, ry - 1u64, need) { break false }
+                                std.sync.Mutex.with(bv[ry - 1u64]) { mut br =>
+                                    let dcol = br.done_col
+                                    if dcol > pulled {
+                                        wpp_pull_range(br, ry - 1u64, pulled, dcol, ctb_size, ctb_w_u, hdr.slice_addr, has_chroma, sx_sh, sy_sh, mut wp, mut wf)
+                                        pulled = dcol
+                                    }
+                                }
+                                if pulled < need { break false }
+                            }
+                        }
+                        let ctb_rs = ry * ctb_w_u + rx
+                        wf.ctb_slice_addr[ctb_rs] = hdr.slice_addr
+                        wf.ctb_slice_id[ctb_rs] = slice_id
+                        let ctu_res = try {
+                            if hdr.sao_luma_flag || hdr.sao_chroma_flag {
+                                decode_sao(mut st, rbsp, rx.to_u32(), ry.to_u32(), hdr, sps, pps, mut wf)?
+                            }
+                            decode_coding_quadtree(
+                                mut st, rbsp, hdr, sps, pps, dpb, ref_l0, ref_l1,
+                                mut wp, mut wf, rx * ctb_size, ry * ctb_size, ctb_log2, 0u8,
+                            )?
+                        }
+                        if ctu_res is .Err(_) {
+                            break false
+                        }
+                        wf.ctb_decoded[ctb_rs] = true
+                        if ry < n_borders {
+                            let sv_opt: Option<CabacSaved> = if rx == 1u64 { .Some(cabac_save(st)) } else { .None }
+                            std.sync.Mutex.with(bv[ry]) { mut br =>
+                                wpp_publish_ctu(wp, wf, ry, rx, ctb_size, ctb_w_u, has_chroma, sx_sh, sy_sh, move sv_opt, mut br)
+                            }
+                            sv[ry].done.store(rx + 1u64, .SeqCst)
+                            if sv[ry].waiting.load(.SeqCst) != 0u32 {
+                                sv[ry].sem.release(1u64)
+                            }
+                        }
+                        let eos_res = try cabac_terminate(mut st, rbsp)
+                        let .Ok(eos) = eos_res else { break false }
+                        let is_last_ctu = ry + 1u64 == ctb_h_u && rx + 1u64 == ctb_w_u
+                        if is_last_ctu {
+                            if !eos { break false }
+                            last_dep_cabac = .Some(cabac_save(st))
+                        } else {
+                            if eos { break false }
+                            if rx + 1u64 == ctb_w_u {
+                                let sub_res = try cabac_terminate(mut st, rbsp)
+                                match sub_res {
+                                    .Ok(true) => {}
+                                    .Ok(false) | .Err(_) => { break false }
+                                }
+                            }
+                        }
+                    } else {
+                        true
+                    }
+                    if !row_ok {
+                        wpp_abort_sync(failed, sv, ctb_h_u, ctb_w_u)
+                        break
+                    }
+                    owned_rows.push(ry)
+                }
+                chunk[0u64] = .Ready { pic: move wp, fs: move wf, needs_reset: true, owned_rows: move owned_rows, last_dep_cabac: move last_dep_cabac }
+            }
+            .Empty => {}
+        }
+    }
+
+    for m in move borders {
+        let b = std.sync.Mutex.into_inner(move m)
+        if dec_wpp_borders.len() < 128u64 {
+            dec_wpp_borders.push(move b)
+        }
+    }
+
+    let ok = failed.load(.Acquire) == 0u32
+    let final_dep: Option<CabacSaved> = .None
+    let .Ready { pic: out_pic, fs: out_fs, needs_reset: _, owned_rows: _, last_dep_cabac: d0 } = std.mem.replace(mut all_slots[0u64], .Empty) else {
+        return false
+    }
+    if move d0 is .Some(dc) { final_dep = .Some(move dc) }
+    let wi: u64 = 1u64
+    while wi < all_slots.len() {
+        if move std.mem.replace(mut all_slots[wi], .Empty) is .Ready { pic: wp, fs: wf, needs_reset: _, owned_rows, last_dep_cabac: dw } {
+            if ok {
+                for ry in owned_rows {
+                    wpp_merge_row(wp, wf, ry, ctb_size, ctb_w_u, hdr.slice_addr, slice_id, has_chroma, sy_sh, copy_col, mut out_pic, mut out_fs)
+                }
+                if move dw is .Some(dc) { final_dep = .Some(move dc) }
+            }
+            if dec_wpp_pics.len() < 7u64 { dec_wpp_pics.push(move wp) }
+            if dec_fs_pool.len() < 7u64 { dec_fs_pool.push(move wf) }
+        }
+        wi += 1u64
+    }
+    if ok {
+        out_fs.next_ctb_ts = total_ctbs
+        out_fs.dep_saved_cabac = move final_dep
+        out_fs.last_indep_hdr = .Some(hdr.clone())
+        out_pic.needs_zero_undecoded = false
+    }
+    pic_opt = .Some(move out_pic)
+    fs_opt = .Some(move out_fs)
+    ok
+}

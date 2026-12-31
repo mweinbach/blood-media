@@ -1,0 +1,865 @@
+/// Unified multi-frame DAG parallel decoder for batched 8-bit 4:2:0 CABAC H.264 access units.
+/// Buffers up to `min(12, width * 3)` single-slice frames (`IDR`/`I`/`P`/`B_ref`/`b`), simulates
+/// exact decode-order DPB metadata (`sim_dpb`) up front to resolve reference lists and dependencies,
+/// and executes ready CABAC parses, motion compensation + IDCT, and in-loop deblocking concurrently
+/// across `std.tasks.Tasks` via LPT-ordered waves. Output is 100% bit-exact with `decode_packet`,
+/// zero-`unsafe`, and strictly bounded by `media.core.Limits`.
+namespace media.video.h264
+
+priv const DAG_ST_INIT: u8 = 0u8
+priv const DAG_ST_PARSED: u8 = 1u8
+priv const DAG_ST_RECONED: u8 = 2u8
+priv const DAG_ST_DONE: u8 = 3u8
+priv const DAG_ST_ERR: u8 = 4u8
+
+priv struct DagItemMeta {
+    pub nal: NalUnit
+    pub hdr: SliceHeader
+    pub sps: Sps
+    pub pps: Pps
+    pub work_l0: Vec<i32>
+    pub work_l1: Vec<i32>
+    pub srefs: ParSliceRefs
+    pub staged_poc: PocState
+}
+
+priv enum DagTaskKind {
+    Empty
+    FullSlice {
+        idx: u64
+        pic: Picture
+        pic_reused: bool
+        fs_opt: Option<FrameState>
+        err: Option<media.core.Error>
+    }
+    Parse {
+        idx: u64
+        pic: Picture
+        pic_reused: bool
+        fs_opt: Option<FrameState>
+        plan: ParPlan
+        err: Option<media.core.Error>
+    }
+    ReconDeblockWhole {
+        idx: u64
+        y8: Vec<u8>
+        cb8: Vec<u8>
+        cr8: Vec<u8>
+        ok: bool
+    }
+    ReconY {
+        idx: u64
+        y8: Vec<u8>
+        ok: bool
+    }
+    ReconCbCr {
+        idx: u64
+        cb8: Vec<u8>
+        cr8: Vec<u8>
+        ok: bool
+    }
+    DeblockY {
+        idx: u64
+        y8: Vec<u8>
+    }
+    DeblockC {
+        idx: u64
+        cb8: Vec<u8>
+        cr8: Vec<u8>
+    }
+    DeblockAll {
+        idx: u64
+        y8: Vec<u8>
+        cb8: Vec<u8>
+        cr8: Vec<u8>
+    }
+}
+
+priv struct DagJob {
+    pub weight: u64
+    pub kind: DagTaskKind
+}
+
+priv fn dag_find_work_slot(pid_to_work: [(u64, u64)], pid: u64) -> i32 {
+    for i in 0u64..pid_to_work.len() {
+        if pid_to_work[i].0 == pid {
+            return pid_to_work[i].1.to_i32()
+        }
+    }
+    -1i32
+}
+
+priv fn dag_zero_undecoded_u8(mut y8: [u8], mut cb8: [u8], mut cr8: [u8], mb_w: u64, mb_h: u64, ys: u64, cs: u64, fs: FrameState) {
+    for mby in 0u64..mb_h {
+        let row_mb = mby * mb_w
+        for mbx in 0u64..mb_w {
+            if !fs.mb_decoded[row_mb + mbx] {
+                for r in 0u64..16u64 {
+                    let row = (mby * 16u64 + r) * ys + mbx * 16u64
+                    for c in 0u64..16u64 { y8[row + c] = 0u8 }
+                }
+                for r in 0u64..8u64 {
+                    let row = (mby * 8u64 + r) * cs + mbx * 8u64
+                    for c in 0u64..8u64 { cb8[row + c] = 0u8; cr8[row + c] = 0u8 }
+                }
+            }
+        }
+    }
+}
+
+priv fn dag_sort_jobs_desc(mut jobs: Vec<DagJob>) {
+    let n = jobs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && jobs[j].weight > jobs[j - 1u64].weight {
+            let a = std.mem.replace(mut jobs[j], DagJob { weight: 0u64, kind: .Empty })
+            let b = std.mem.replace(mut jobs[j - 1u64], move a)
+            jobs[j] = move b
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn dag_prepare_fs(move fs_opt: Option<FrameState>, sps: Sps, hdr: SliceHeader) -> FrameState {
+    let fs = match move fs_opt {
+        .Some(f) => {
+            fs_reset(mut f)
+            move f
+        }
+        .None => fs_alloc(sps)
+    }
+    fs.slice_disable_deblock.push(hdr.disable_deblocking_filter_idc)
+    fs.slice_alpha_off.push(hdr.slice_alpha_c0_offset)
+    fs.slice_beta_off.push(hdr.slice_beta_offset)
+    fs
+}
+
+priv fn dag_tighten_pixel_deps(work_l0: [i32], work_l1: [i32], used_l0: u32, used_l1: u32, base_i: i32) -> u32 {
+    let mask: u32 = 0u32
+    for r in 0u64..work_l0.len() {
+        if r < 16u64 && ((used_l0 >> r.to_u32()) & 1u32) != 0u32 {
+            let ws = work_l0[r]
+            if ws >= base_i { mask |= 1u32 << (ws - base_i).to_u32() }
+        }
+    }
+    for r in 0u64..work_l1.len() {
+        if r < 16u64 && ((used_l1 >> r.to_u32()) & 1u32) != 0u32 {
+            let ws = work_l1[r]
+            if ws >= base_i { mask |= 1u32 << (ws - base_i).to_u32() }
+        }
+    }
+    mask
+}
+
+/// Decodes a batch of `m >= 2` (`<= 12`) eligible 8-bit 4:2:0 CABAC single-slice access units using
+/// a dependency-driven wave scheduler. Falls back to sequential replay on `frame_num` gaps, tight
+/// `max_output_bytes`, or unexpected DPB capacity overflow.
+priv fn h264_flush_dag_par(
+    mut dec: Decoder,
+    move pend: Vec<H264ParPending>,
+    mut out: Vec<media.core.VideoFrame>,
+    mut out_budget: u64,
+) needs { std.tasks.Tasks } fails { media.core.Error } {
+    dec_finish_picture_par(mut dec, mut out, mut out_budget)?
+    let m = pend.len()
+    if m == 0u64 { return }
+    if m == 1u64 || m > 16u64 {
+        for item in move pend {
+            h264_replay_pending_one_par(mut dec, move item, mut out, mut out_budget)?
+        }
+        return
+    }
+
+    // 1. Validate batch byte budgets and simulate exact DPB metadata & ref lists on empty stubs.
+    let max_ob = dec.config.limits.max_output_bytes
+    let snap: u64 = 416u64
+    let dpb_bytes = dpb_live_bytes(dec.dpb)
+    let need_batch: u64 = 0u64
+    let need_emit: u64 = 0u64
+    let starts_idr = pend[0].hdr.idr_pic_flag
+    let ok_batch = for i in 0u64..m {
+        let it = pend[i]
+        if i > 0u64 && it.hdr.idr_pic_flag { break false }
+        if !it.dag_ok { break false }
+        let add = it.est_bytes + snap
+        if dpb_bytes > max_ob || need_batch > max_ob - dpb_bytes || add > max_ob - dpb_bytes - need_batch {
+            break false
+        }
+        need_batch += add
+        if it.est_bytes > out_budget || need_emit > out_budget - it.est_bytes {
+            break false
+        }
+        need_emit += it.est_bytes
+    } else { true }
+    if !ok_batch {
+        for item in move pend {
+            h264_replay_pending_one_par(mut dec, move item, mut out, mut out_budget)?
+        }
+        return
+    }
+
+    let base_slots = dec.dpb.slots.len()
+    let base_i = base_slots.to_i32()
+    let sim_dpb = dpb_new()
+    sim_dpb.max_long_term_frame_idx = if starts_idr { -1i32 } else { dec.dpb.max_long_term_frame_idx }
+    sim_dpb.prev_ref_frame_num = if starts_idr { 0u32 } else { dec.dpb.prev_ref_frame_num }
+    sim_dpb.has_prev_ref = if starts_idr { false } else { dec.dpb.has_prev_ref }
+    let pid_to_work: Vec<(u64, u64)> = Vec.with_capacity(base_slots + m)
+    if !starts_idr {
+        for s in 0u64..base_slots {
+            pid_to_work.push((dec.dpb.slots[s].pic_id, s))
+            sim_dpb.slots.push(pic_empty_stub(dec.dpb.slots[s]))
+        }
+    }
+    let sim_poc = dec.poc_state
+    let sim_next_pid = dec.dpb.next_pic_id
+    let sim_next_seq = dec.dpb.next_seq_order
+
+    let sim_work_l0: Vec<Vec<i32>> = Vec.with_capacity(m)
+    let sim_work_l1: Vec<Vec<i32>> = Vec.with_capacity(m)
+    let sim_srefs: Vec<ParSliceRefs> = Vec.with_capacity(m)
+    let sim_pocs: Vec<PocState> = Vec.with_capacity(m)
+    let sim_poc_vals: Vec<i32> = Vec.with_capacity(m)
+    let sim_pids: Vec<u64> = Vec.with_capacity(m)
+    let sim_seqs: Vec<u64> = Vec.with_capacity(m)
+    let sim_ref_kinds: Vec<u8> = Vec.with_capacity(m)
+    let sim_snap_id0: Vec<Vec<u64>> = Vec.with_capacity(m)
+    let sim_snap_poc0: Vec<Vec<i32>> = Vec.with_capacity(m)
+    let sim_snap_lt0: Vec<Vec<bool>> = Vec.with_capacity(m)
+    let sim_snap_id1: Vec<Vec<u64>> = Vec.with_capacity(m)
+    let sim_snap_poc1: Vec<Vec<i32>> = Vec.with_capacity(m)
+    let sim_snap_lt1: Vec<Vec<bool>> = Vec.with_capacity(m)
+    let col_dep = Vec.filled(m, -1i32)
+    let pixel_deps = Vec.filled(m, 0u32)
+    let dummy_out: Vec<media.core.VideoFrame> = []
+    let dummy_budget: u64 = std.u64.MAX
+
+    for i in 0u64..m {
+        let hdr = pend[i].hdr
+        let sps = pend[i].sps
+        let pps = pend[i].pps
+        let max_fn = 1u32 << (sps.log2_max_frame_num_minus4.to_u32() + 4u32)
+        if !hdr.idr_pic_flag && sim_dpb.has_prev_ref && hdr.frame_num != sim_dpb.prev_ref_frame_num
+            && hdr.frame_num != (sim_dpb.prev_ref_frame_num + 1u32) % max_fn
+        {
+            ok_batch = false
+            break
+        }
+        if dpb_effective_max(sps) < sps.max_num_ref_frames.to_u64() {
+            ok_batch = false
+            break
+        }
+        let poc_val = poc_compute_frame(mut sim_poc, hdr, sps)
+        let hdr_c = hdr.clone()
+        hdr_c.poc = poc_val
+        let lists = dpb_build_ref_lists(mut sim_dpb, hdr_c, sps)
+        let sl0 = lists.0; let sl1 = lists.1
+        let wl0: Vec<i32> = Vec.with_capacity(sl0.len())
+        let wl1: Vec<i32> = Vec.with_capacity(sl1.len())
+        let pdep: u32 = 0u32
+        for r in 0u64..sl0.len() {
+            let si = sl0[r]
+            let ws = if si >= 0i32 && si.to_u64() < sim_dpb.slots.len() {
+                dag_find_work_slot(pid_to_work.view_of(), sim_dpb.slots[si.to_u64()].pic_id)
+            } else { -1i32 }
+            wl0.push(ws)
+            if ws >= base_i { pdep |= 1u32 << (ws - base_i).to_u32() }
+        }
+        for r in 0u64..sl1.len() {
+            let si = sl1[r]
+            let ws = if si >= 0i32 && si.to_u64() < sim_dpb.slots.len() {
+                dag_find_work_slot(pid_to_work.view_of(), sim_dpb.slots[si.to_u64()].pic_id)
+            } else { -1i32 }
+            wl1.push(ws)
+            if ws >= base_i { pdep |= 1u32 << (ws - base_i).to_u32() }
+        }
+        if (hdr.slice_type is .B) && !wl1.is_empty() && wl1[0] >= base_i {
+            col_dep[i] = wl1[0] - base_i
+        }
+        pixel_deps[i] = pdep
+        let cw = sps.coded_width(); let ch = sps.coded_height()
+        let sr = par_build_slice_refs_mapped(cw, ch, sps.chroma_format_idc, sim_dpb, sl0.view_of(), sl1.view_of(), wl0.view_of(), wl1.view_of(), hdr_c, pps, sps)
+
+        let id0 = Vec.filled(16u64, 0u64); let pc0 = Vec.filled(16u64, 0i32); let lt0 = Vec.filled(16u64, false)
+        let id1 = Vec.filled(16u64, 0u64); let pc1 = Vec.filled(16u64, 0i32); let lt1 = Vec.filled(16u64, false)
+        for r in 0u64..16u64 {
+            if r < sl0.len() && sl0[r] >= 0i32 && sl0[r].to_u64() < sim_dpb.slots.len() {
+                let s = sim_dpb.slots[sl0[r].to_u64()]
+                id0[r] = s.pic_id; pc0[r] = s.poc; lt0[r] = s.ref_kind == REF_LONG_TERM
+            }
+            if r < sl1.len() && sl1[r] >= 0i32 && sl1[r].to_u64() < sim_dpb.slots.len() {
+                let s = sim_dpb.slots[sl1[r].to_u64()]
+                id1[r] = s.pic_id; pc1[r] = s.poc; lt1[r] = s.ref_kind == REF_LONG_TERM
+            }
+        }
+
+        let pid = sim_next_pid; sim_next_pid += 1u64
+        let seq = sim_next_seq; sim_next_seq += 1u64
+        let stub = Picture {
+            pic_id: pid, seq_order: seq, mb_w: sps.mb_width(), mb_h: sps.mb_height(),
+            chroma_format_idc: sps.chroma_format_idc, bit_depth_y: 8u8, bit_depth_c: 8u8,
+            coded_w: cw, coded_h: ch, chroma_w: cw / 2u32, chroma_h: ch / 2u32,
+            y: [], cb: [], cr: [], is_u8: true, y8: [], cb8: [], cr8: [],
+            frame_num: hdr.frame_num, pic_num: hdr.frame_num.to_i32(), long_term_frame_idx: -1i32, poc: poc_val,
+            ref_kind: REF_UNUSED, needed_for_output: false, non_existing: false,
+            keyframe: hdr.idr_pic_flag, picture_type: .None,
+            timing: pend[i].timing, color: sps.color_descriptor(), sar: sps.sample_aspect_ratio(), side_data: [],
+            crop_left: 0u32, crop_top: 0u32, crop_width: 0u32, crop_height: 0u32,
+            format: .Yuv420p, b4_stride: sps.mb_width() * 4u32,
+            mv_l0_x: [], mv_l0_y: [], mv_l1_x: [], mv_l1_y: [],
+            ref_l0: [], ref_l1: [], mb_is_intra: [], mb_slice_id: [],
+            slice_ref_pic_id_l0: [], slice_ref_poc_l0: [], slice_ref_lt_l0: [],
+            slice_ref_pic_id_l1: [], slice_ref_poc_l1: [], slice_ref_lt_l1: [],
+            mem_bytes: 0u64,
+        }
+        let ins_r = try { dpb_insert_no_bump(mut sim_dpb, move stub, hdr_c, sps, mut dummy_out, mut dummy_budget)? }
+        let .Ok(ins) = ins_r else { ok_batch = false; break }
+        let ins_rk = sim_dpb.slots[ins.0].ref_kind
+        sim_dpb.slots[ins.0].needed_for_output = false
+        dpb_prune_unused(mut sim_dpb)
+        if sim_dpb.slots.len() > dpb_effective_max(sps) {
+            ok_batch = false
+            break
+        }
+        pid_to_work.push((pid, base_slots + i))
+        sim_work_l0.push(move wl0); sim_work_l1.push(move wl1)
+        sim_srefs.push(sr); sim_pocs.push(sim_poc); sim_poc_vals.push(poc_val)
+        sim_pids.push(pid); sim_seqs.push(seq); sim_ref_kinds.push(ins_rk)
+        sim_snap_id0.push(move id0); sim_snap_poc0.push(move pc0); sim_snap_lt0.push(move lt0)
+        sim_snap_id1.push(move id1); sim_snap_poc1.push(move pc1); sim_snap_lt1.push(move lt1)
+    }
+
+    if !ok_batch {
+        for item in move pend {
+            h264_replay_pending_one_par(mut dec, move item, mut out, mut out_budget)?
+        }
+        return
+    }
+
+    // 2. Materialize permanent `work_dpb` (`0..base_slots` existing DPB, `base_slots..base_slots + m` batch)
+    //    and raw (unreset) `FrameState` / `ParPlan` slots so workers perform resets & plane allocations in parallel.
+    dec.dpb.next_pic_id = sim_next_pid
+    dec.dpb.next_seq_order = sim_next_seq
+    let work_dpb = dpb_new()
+    work_dpb.slots = std.mem.take(mut dec.dpb.slots)
+    work_dpb.slots.reserve(m)
+
+    let metas: Vec<DagItemMeta> = Vec.with_capacity(m)
+    let fss: Vec<Option<FrameState>> = Vec.with_capacity(m)
+    let plans: Vec<Option<ParPlan>> = Vec.with_capacity(m)
+    let pic_reused = Vec.filled(m, false)
+    let states = Vec.filled(m, DAG_ST_INIT)
+    let recon_mask = Vec.filled(m, 0u8)
+    let deblock_mask = Vec.filled(m, 0u8)
+    let recon_ok = Vec.filled(m, true)
+    let errs: Vec<Option<media.core.Error>> = Vec.filled(m, Option<media.core.Error>.None)
+
+    for i in 0u64..m {
+        let it = std.mem.replace(mut pend[i], H264ParPending {
+            nal: NalUnit { ref_idc: 0u8, unit_type: 0u8, rbsp: [] }
+            timing: media.core.Timestamp {}
+            hdr: pend[i].hdr.clone()
+            sps: pend[i].sps.clone()
+            pps: pend[i].pps.clone()
+            est_bytes: 0u64
+        })
+        let hdr = it.hdr
+        let sps = it.sps
+        let pps = it.pps
+        let poc_val = sim_poc_vals[i]
+        hdr.poc = poc_val
+        let color = sps.color_descriptor()
+        if it.alt_transfer is .Some(tr) { color.transfer = tr }
+        let (pic, reused) = pic_take_or_stub_u8_raw(mut dec.dpb, sps, sim_pids[i], sim_seqs[i], it.timing, color, move it.side_data, it.est_bytes + snap, dec.config.limits)?
+        let y_samples = pic.coded_w.to_u64() * pic.coded_h.to_u64()
+        let c_samples = pic.chroma_w.to_u64() * pic.chroma_h.to_u64()
+        let has_old = reused && pic.y8.len() == y_samples && pic.cb8.len() == c_samples && pic.cr8.len() == c_samples
+        pic_reused[i] = reused
+        pic.needs_zero_undecoded = has_old
+        pic.frame_num = hdr.frame_num
+        pic.pic_num = hdr.frame_num.to_i32()
+        pic.poc = poc_val
+        pic.ref_kind = sim_ref_kinds[i]
+        pic.keyframe = hdr.idr_pic_flag || it.is_recovery
+        pic.picture_type = match hdr.slice_type { .I => .Intra, .P => .Predicted, .B => .Bipredicted, .Sp => .SwitchPredicted, .Si => .SwitchIntra }
+        pic.slice_ref_pic_id_l0 = std.mem.take(mut sim_snap_id0[i])
+        pic.slice_ref_poc_l0 = std.mem.take(mut sim_snap_poc0[i])
+        pic.slice_ref_lt_l0 = std.mem.take(mut sim_snap_lt0[i])
+        pic.slice_ref_pic_id_l1 = std.mem.take(mut sim_snap_id1[i])
+        pic.slice_ref_poc_l1 = std.mem.take(mut sim_snap_poc1[i])
+        pic.slice_ref_lt_l1 = std.mem.take(mut sim_snap_lt1[i])
+        work_dpb.slots.push(move pic)
+        fss.push(h264_fs_take_raw(mut dec, sps))
+        plans.push(.None)
+        metas.push(DagItemMeta {
+            nal: move it.nal, hdr: move hdr, sps: move sps, pps: move pps
+            work_l0: std.mem.take(mut sim_work_l0[i])
+            work_l1: std.mem.take(mut sim_work_l1[i])
+            srefs: sim_srefs[i]
+            staged_poc: sim_pocs[i]
+        })
+    }
+
+    // 3. Dependency-driven wave loop (LPT-ordered `par_for_chunks_mut`).
+    let tw = std.tasks.Tasks.width()
+    let done_mask: u32 = 0u32
+    let first_err_idx = m
+    loop {
+        let n_parse: u64 = 0u64
+        let parse_bytes: u64 = 0u64
+        let n_ref_recon: u64 = 0u64
+        let n_nr_recon: u64 = 0u64
+        let n_ref_deb: u64 = 0u64
+        let n_nr_deb: u64 = 0u64
+        let sole_ref_recon: u64 = 0u64
+        let sole_nr_recon: u64 = 0u64
+        for i in 0u64..first_err_idx {
+            let st = states[i]
+            let is_ref = metas[i].hdr.nal_ref_idc != 0u8
+            if st == DAG_ST_INIT {
+                let cd = col_dep[i]
+                if cd < 0i32 || states[cd.to_u64()] >= DAG_ST_PARSED {
+                    n_parse += 1u64
+                    parse_bytes += metas[i].nal.rbsp.len()
+                }
+            } else if st == DAG_ST_PARSED {
+                if (pixel_deps[i] & done_mask) == pixel_deps[i] {
+                    if is_ref { n_ref_recon += 1u64; sole_ref_recon = i }
+                    else { n_nr_recon += 1u64; sole_nr_recon = i }
+                }
+            } else if st == DAG_ST_RECONED {
+                if is_ref { n_ref_deb += 1u64 } else { n_nr_deb += 1u64 }
+            }
+        }
+        let n_deblock = n_ref_deb + n_nr_deb
+        let n_recon = n_ref_recon + n_nr_recon
+        let n_ready = n_parse + n_recon + n_deblock
+        if n_ready == 0u64 { break }
+
+        // Critical-path fast path: when a single reference frame is ready to reconstruct (and no parse or
+        // deblock is pending), reconstruct it immediately across all `tw` cores without waiting on non-ref
+        // `b` frames (which will piggyback for free on the next wave's `DeblockY + DeblockC` spare cores).
+        let use_band_recon = (n_parse == 0u64 && n_deblock == 0u64 && n_ref_recon == 1u64)
+            || (n_parse == 0u64 && n_deblock == 0u64 && n_ref_recon == 0u64 && n_nr_recon == 1u64)
+        if use_band_recon {
+            let i = if n_ref_recon == 1u64 { sole_ref_recon } else { sole_nr_recon }
+            let slot = base_slots + i
+            let stub = pic_empty_stub(work_dpb.slots[slot])
+            let p = std.mem.replace(mut work_dpb.slots[slot], move stub)
+            let ok_r = true
+            if fss[i] is .Some(fs_ref) && plans[i] is .Some(pl_ref) {
+                let rr = try {
+                    par_reconstruct_inter_slice_u8_with_refs(mut p, fs_ref, work_dpb, metas[i].srefs, metas[i].hdr, metas[i].pps, pl_ref)?
+                }
+                if rr is .Err(_) {
+                    ok_r = false
+                } else if p.needs_zero_undecoded {
+                    let mw = p.mb_w.to_u64(); let mh = p.mb_h.to_u64(); let ys = p.coded_w.to_u64(); let cs = p.chroma_w.to_u64()
+                    dag_zero_undecoded_u8(mut p.y8.view_of_mut(), mut p.cb8.view_of_mut(), mut p.cr8.view_of_mut(), mw, mh, ys, cs, fs_ref)
+                    p.needs_zero_undecoded = false
+                }
+            } else {
+                ok_r = false
+            }
+            work_dpb.slots[slot] = move p
+            if std.mem.take(mut plans[i]) is .Some(pl) { h264_plan_put(mut dec, move pl) }
+            if ok_r {
+                states[i] = DAG_ST_RECONED
+            } else {
+                states[i] = DAG_ST_ERR
+                errs[i] = .Some(.Malformed)
+                if i < first_err_idx { first_err_idx = i }
+            }
+            continue
+        }
+
+        let jobs: Vec<DagJob> = Vec.with_capacity(n_ready * 2u64 + 4u64)
+        let heavy_parse = parse_bytes >= 500_000u64
+        let defer_ref_recon = n_parse >= 2u64 && !heavy_parse
+        let crit_count = n_parse + (if defer_ref_recon { 0u64 } else { n_ref_recon }) + n_ref_deb
+        let split_crit = crit_count < tw
+        let ref_slots_used: u64 = 0u64
+
+        // Pass 1: critical-path work (ready parses, ref recon, ref deblock).
+        for i in 0u64..first_err_idx {
+            let st = states[i]
+            let slot = base_slots + i
+            let is_ref = metas[i].hdr.nal_ref_idc != 0u8
+            if st == DAG_ST_INIT {
+                let cd = col_dep[i]
+                if cd >= 0i32 && states[cd.to_u64()] < DAG_ST_PARSED { continue }
+                let is_intra_sl = metas[i].hdr.slice_type is .I | .Si
+                let px_ready = (pixel_deps[i] & done_mask) == pixel_deps[i]
+                let rb_len = metas[i].nal.rbsp.len()
+                let stub = pic_empty_stub(work_dpb.slots[slot])
+                let p = std.mem.replace(mut work_dpb.slots[slot], move stub)
+                let fs_opt = std.mem.take(mut fss[i])
+                if is_intra_sl || (!is_ref && px_ready && n_ref_recon == 0u64 && n_ref_deb == 0u64 && heavy_parse) {
+                    jobs.push(DagJob {
+                        weight: rb_len * 2u64 + 220_000u64
+                        kind: .FullSlice { idx: i, pic: move p, pic_reused: pic_reused[i], fs_opt: move fs_opt, err: .None }
+                    })
+                } else {
+                    let pl = h264_plan_take(mut dec)
+                    jobs.push(DagJob {
+                        weight: rb_len * 2u64 + 40_000u64
+                        kind: .Parse { idx: i, pic: move p, pic_reused: pic_reused[i], fs_opt: move fs_opt, plan: move pl, err: .None }
+                    })
+                }
+                ref_slots_used += 1u64
+            } else if st == DAG_ST_RECONED && is_ref {
+                let yv = std.mem.take(mut work_dpb.slots[slot].y8)
+                let cbv = std.mem.take(mut work_dpb.slots[slot].cb8)
+                let crv = std.mem.take(mut work_dpb.slots[slot].cr8)
+                if split_crit {
+                    deblock_mask[i] = 0u8
+                    jobs.push(DagJob { weight: 140_000u64, kind: .DeblockY { idx: i, y8: move yv } })
+                    jobs.push(DagJob { weight: 45_000u64, kind: .DeblockC { idx: i, cb8: move cbv, cr8: move crv } })
+                    ref_slots_used += 2u64
+                } else {
+                    jobs.push(DagJob { weight: 150_000u64, kind: .DeblockAll { idx: i, y8: move yv, cb8: move cbv, cr8: move crv } })
+                    ref_slots_used += 1u64
+                }
+            } else if st == DAG_ST_PARSED && is_ref && !defer_ref_recon && (pixel_deps[i] & done_mask) == pixel_deps[i] {
+                let yv = std.mem.take(mut work_dpb.slots[slot].y8)
+                let cbv = std.mem.take(mut work_dpb.slots[slot].cb8)
+                let crv = std.mem.take(mut work_dpb.slots[slot].cr8)
+                if split_crit && n_parse == 0u64 {
+                    recon_mask[i] = 0u8
+                    recon_ok[i] = true
+                    jobs.push(DagJob { weight: 135_000u64, kind: .ReconY { idx: i, y8: move yv, ok: true } })
+                    jobs.push(DagJob { weight: 55_000u64, kind: .ReconCbCr { idx: i, cb8: move cbv, cr8: move crv, ok: true } })
+                    ref_slots_used += 2u64
+                } else {
+                    jobs.push(DagJob { weight: 180_000u64, kind: .ReconDeblockWhole { idx: i, y8: move yv, cb8: move cbv, cr8: move crv, ok: true } })
+                    ref_slots_used += 1u64
+                }
+            }
+        }
+
+        // Pass 2: fill spare cores with non-ref `b` frames (prioritizing `Deblock` to finish frames and
+        // release `FrameState`, then `ReconY + ReconCbCr` so a single `b` fills 2 spare cores without
+        // lengthening the critical-path wave). When no critical work remains, run all non-ref frames.
+        let free_only = crit_count > 0u64
+        let used = if defer_ref_recon { tw } else { ref_slots_used }
+        for i in 0u64..first_err_idx {
+            if metas[i].hdr.nal_ref_idc != 0u8 || states[i] != DAG_ST_RECONED { continue }
+            if free_only && used >= tw { break }
+            let slot = base_slots + i
+            let yv = std.mem.take(mut work_dpb.slots[slot].y8)
+            let cbv = std.mem.take(mut work_dpb.slots[slot].cb8)
+            let crv = std.mem.take(mut work_dpb.slots[slot].cr8)
+            if used + 2u64 <= tw {
+                deblock_mask[i] = 0u8
+                jobs.push(DagJob { weight: 120_000u64, kind: .DeblockY { idx: i, y8: move yv } })
+                jobs.push(DagJob { weight: 35_000u64, kind: .DeblockC { idx: i, cb8: move cbv, cr8: move crv } })
+                used += 2u64
+            } else {
+                jobs.push(DagJob { weight: 110_000u64, kind: .DeblockAll { idx: i, y8: move yv, cb8: move cbv, cr8: move crv } })
+                used += 1u64
+            }
+        }
+        for i in 0u64..first_err_idx {
+            if metas[i].hdr.nal_ref_idc != 0u8 || states[i] != DAG_ST_PARSED { continue }
+            if (pixel_deps[i] & done_mask) != pixel_deps[i] { continue }
+            if free_only && used + 2u64 > tw { break }
+            let slot = base_slots + i
+            let yv = std.mem.take(mut work_dpb.slots[slot].y8)
+            let cbv = std.mem.take(mut work_dpb.slots[slot].cb8)
+            let crv = std.mem.take(mut work_dpb.slots[slot].cr8)
+            if free_only {
+                recon_mask[i] = 0u8
+                recon_ok[i] = true
+                jobs.push(DagJob { weight: 115_000u64, kind: .ReconY { idx: i, y8: move yv, ok: true } })
+                jobs.push(DagJob { weight: 40_000u64, kind: .ReconCbCr { idx: i, cb8: move cbv, cr8: move crv, ok: true } })
+                used += 2u64
+            } else {
+                jobs.push(DagJob { weight: 100_000u64, kind: .ReconDeblockWhole { idx: i, y8: move yv, cb8: move cbv, cr8: move crv, ok: true } })
+                used += 1u64
+            }
+        }
+        if jobs.is_empty() { break }
+        dag_sort_jobs_desc(mut jobs)
+
+        let jv = jobs.view_of_mut()
+        std.tasks.par_for_chunks_mut(mut jv, 1u64) { _ci, mut chunk =>
+            let w = chunk[0].weight
+            let kind = std.mem.replace(mut chunk[0].kind, .Empty)
+            let done_kind: DagTaskKind = match move kind {
+                .FullSlice { idx, pic, pic_reused: pr, fs_opt, err: _ } => {
+                    let meta = metas[idx]
+                    pic_prepare_u8_worker(mut pic, pr, true)
+                    let fs = dag_prepare_fs(move fs_opt, meta.sps, meta.hdr)
+                    let r = try {
+                        decode_slice_data(meta.nal.rbsp.view_of(), meta.hdr, meta.sps, meta.pps, work_dpb, meta.work_l0.view_of(), meta.work_l1.view_of(), 0u16, mut pic, mut fs)?
+                    }
+                    let pe: Option<media.core.Error> = match r {
+                        .Ok(_) => {
+                            if pic.needs_zero_undecoded {
+                                let mw = pic.mb_w.to_u64(); let mh = pic.mb_h.to_u64(); let ys = pic.coded_w.to_u64(); let cs = pic.chroma_w.to_u64()
+                                dag_zero_undecoded_u8(mut pic.y8.view_of_mut(), mut pic.cb8.view_of_mut(), mut pic.cr8.view_of_mut(), mw, mh, ys, cs, fs)
+                                pic.needs_zero_undecoded = false
+                            }
+                            deblock_frame_u8(mut pic, fs, meta.sps, meta.pps)
+                            .None
+                        }
+                        .Err(e) => .Some(e)
+                    }
+                    .FullSlice { idx, pic: move pic, pic_reused: pr, fs_opt: .Some(move fs), err: pe }
+                }
+                .Parse { idx, pic, pic_reused: pr, fs_opt, plan, err: _ } => {
+                    let meta = metas[idx]
+                    pic_prepare_u8_worker(mut pic, pr, false)
+                    let fs = dag_prepare_fs(move fs_opt, meta.sps, meta.hdr)
+                    let r = try {
+                        parse_inter_slice_u8(meta.nal.rbsp.view_of(), meta.hdr, meta.sps, meta.pps, work_dpb, meta.work_l0.view_of(), meta.work_l1.view_of(), 0u16, mut pic, mut fs, mut plan)?
+                    }
+                    let pe: Option<media.core.Error> = match r { .Ok(_) => .None, .Err(e) => .Some(e) }
+                    .Parse { idx, pic: move pic, pic_reused: pr, fs_opt: .Some(move fs), plan: move plan, err: pe }
+                }
+                .ReconDeblockWhole { idx, y8, cb8, cr8, ok: _ } => {
+                    let meta = metas[idx]
+                    let pm = work_dpb.slots[base_slots + idx]
+                    let y_n = pm.coded_w.to_u64() * pm.coded_h.to_u64()
+                    let c_n = pm.chroma_w.to_u64() * pm.chroma_h.to_u64()
+                    if y8.len() != y_n { y8 = Vec.zeroed_u8(y_n) }
+                    if cb8.len() != c_n { cb8 = Vec.zeroed_u8(c_n) }
+                    if cr8.len() != c_n { cr8 = Vec.zeroed_u8(c_n) }
+                    let ok = if fss[idx] is .Some(fs_ref) && plans[idx] is .Some(pl_ref) {
+                        let yv = y8.view_of_mut(); let cbv = cb8.view_of_mut(); let crv = cr8.view_of_mut()
+                        let oy = par_recon_luma_band(mut yv, 0u64, pm.mb_h.to_u64(), pm, fs_ref, work_dpb, meta.srefs, meta.hdr, meta.pps, pl_ref)
+                        let ocb = par_recon_chroma_plane(mut cbv, false, pm, fs_ref, work_dpb, meta.srefs, meta.hdr, meta.pps, pl_ref)
+                        let ocr = par_recon_chroma_plane(mut crv, true, pm, fs_ref, work_dpb, meta.srefs, meta.hdr, meta.pps, pl_ref)
+                        if oy && ocb && ocr {
+                            if !pl_ref.intra_mbs.is_empty() {
+                                par_recon_intra_mbs_planes(mut yv, mut cbv, mut crv, pm.mb_w.to_u64(), pm.coded_w.to_u64(), pm.chroma_w.to_u64(), fs_ref, meta.pps, pl_ref)
+                            }
+                            if pm.needs_zero_undecoded {
+                                dag_zero_undecoded_u8(mut yv, mut cbv, mut crv, pm.mb_w.to_u64(), pm.mb_h.to_u64(), pm.coded_w.to_u64(), pm.chroma_w.to_u64(), fs_ref)
+                            }
+                            deblock_frame_u8_masked(mut yv, mut cbv, mut crv, 3u8, pm, fs_ref, meta.sps, meta.pps)
+                            true
+                        } else {
+                            false
+                        }
+                    } else { false }
+                    .ReconDeblockWhole { idx, y8: move y8, cb8: move cb8, cr8: move cr8, ok }
+                }
+                .ReconY { idx, y8, ok: _ } => {
+                    let meta = metas[idx]
+                    let pm = work_dpb.slots[base_slots + idx]
+                    let y_n = pm.coded_w.to_u64() * pm.coded_h.to_u64()
+                    if y8.len() != y_n { y8 = Vec.zeroed_u8(y_n) }
+                    let ok = if fss[idx] is .Some(fs_ref) && plans[idx] is .Some(pl_ref) {
+                        par_recon_luma_band(mut y8.view_of_mut(), 0u64, pm.mb_h.to_u64(), pm, fs_ref, work_dpb, meta.srefs, meta.hdr, meta.pps, pl_ref)
+                    } else { false }
+                    .ReconY { idx, y8: move y8, ok }
+                }
+                .ReconCbCr { idx, cb8, cr8, ok: _ } => {
+                    let meta = metas[idx]
+                    let pm = work_dpb.slots[base_slots + idx]
+                    let c_n = pm.chroma_w.to_u64() * pm.chroma_h.to_u64()
+                    if cb8.len() != c_n { cb8 = Vec.zeroed_u8(c_n) }
+                    if cr8.len() != c_n { cr8 = Vec.zeroed_u8(c_n) }
+                    let ok = if fss[idx] is .Some(fs_ref) && plans[idx] is .Some(pl_ref) {
+                        let ocb = par_recon_chroma_plane(mut cb8.view_of_mut(), false, pm, fs_ref, work_dpb, meta.srefs, meta.hdr, meta.pps, pl_ref)
+                        let ocr = par_recon_chroma_plane(mut cr8.view_of_mut(), true, pm, fs_ref, work_dpb, meta.srefs, meta.hdr, meta.pps, pl_ref)
+                        ocb && ocr
+                    } else { false }
+                    .ReconCbCr { idx, cb8: move cb8, cr8: move cr8, ok }
+                }
+                .DeblockY { idx, y8 } => {
+                    let meta = metas[idx]
+                    let pm = work_dpb.slots[base_slots + idx]
+                    if fss[idx] is .Some(fs_ref) {
+                        let ec1: [u8; 0] = []; let ec2: [u8; 0] = []
+                        deblock_frame_u8_masked(mut y8.view_of_mut(), mut ec1, mut ec2, 1u8, pm, fs_ref, meta.sps, meta.pps)
+                    }
+                    .DeblockY { idx, y8: move y8 }
+                }
+                .DeblockC { idx, cb8, cr8 } => {
+                    let meta = metas[idx]
+                    let pm = work_dpb.slots[base_slots + idx]
+                    if fss[idx] is .Some(fs_ref) {
+                        let ey: [u8; 0] = []
+                        deblock_frame_u8_masked(mut ey, mut cb8.view_of_mut(), mut cr8.view_of_mut(), 2u8, pm, fs_ref, meta.sps, meta.pps)
+                    }
+                    .DeblockC { idx, cb8: move cb8, cr8: move cr8 }
+                }
+                .DeblockAll { idx, y8, cb8, cr8 } => {
+                    let meta = metas[idx]
+                    let pm = work_dpb.slots[base_slots + idx]
+                    if fss[idx] is .Some(fs_ref) {
+                        deblock_frame_u8_masked(mut y8.view_of_mut(), mut cb8.view_of_mut(), mut cr8.view_of_mut(), 3u8, pm, fs_ref, meta.sps, meta.pps)
+                    }
+                    .DeblockAll { idx, y8: move y8, cb8: move cb8, cr8: move cr8 }
+                }
+                .Empty => .Empty
+            }
+            chunk[0] = DagJob { weight: w, kind: move done_kind }
+        }
+
+        // Harvest wave outputs back into `work_dpb`, `fss`, and `plans`.
+        for job in move jobs {
+            match move job.kind {
+                .FullSlice { idx, pic, pic_reused: _, fs_opt, err } => {
+                    work_dpb.slots[base_slots + idx] = move pic
+                    if move fs_opt is .Some(f) { h264_fs_put(mut dec, move f) }
+                    if err is .Some(e) {
+                        states[idx] = DAG_ST_ERR
+                        errs[idx] = .Some(e)
+                        if idx < first_err_idx { first_err_idx = idx }
+                    } else {
+                        states[idx] = DAG_ST_DONE
+                        done_mask |= 1u32 << idx.to_u32()
+                    }
+                }
+                .Parse { idx, pic, pic_reused: _, fs_opt, plan, err } => {
+                    work_dpb.slots[base_slots + idx] = move pic
+                    fss[idx] = move fs_opt
+                    if err is .Some(e) {
+                        h264_plan_put(mut dec, move plan)
+                        if std.mem.take(mut fss[idx]) is .Some(f) { h264_fs_put(mut dec, move f) }
+                        states[idx] = DAG_ST_ERR
+                        errs[idx] = .Some(e)
+                        if idx < first_err_idx { first_err_idx = idx }
+                    } else {
+                        pixel_deps[idx] = dag_tighten_pixel_deps(metas[idx].work_l0.view_of(), metas[idx].work_l1.view_of(), plan.used_l0_mask, plan.used_l1_mask, base_i)
+                        plans[idx] = .Some(move plan)
+                        states[idx] = DAG_ST_PARSED
+                    }
+                }
+                .ReconDeblockWhole { idx, y8, cb8, cr8, ok } => {
+                    let slot = base_slots + idx
+                    work_dpb.slots[slot].y8 = move y8
+                    work_dpb.slots[slot].cb8 = move cb8
+                    work_dpb.slots[slot].cr8 = move cr8
+                    work_dpb.slots[slot].needs_zero_undecoded = false
+                    if std.mem.take(mut plans[idx]) is .Some(pl) { h264_plan_put(mut dec, move pl) }
+                    if std.mem.take(mut fss[idx]) is .Some(f) { h264_fs_put(mut dec, move f) }
+                    if ok {
+                        states[idx] = DAG_ST_DONE
+                        done_mask |= 1u32 << idx.to_u32()
+                    } else {
+                        states[idx] = DAG_ST_ERR
+                        errs[idx] = .Some(.Malformed)
+                        if idx < first_err_idx { first_err_idx = idx }
+                    }
+                }
+                .ReconY { idx, y8, ok } => {
+                    work_dpb.slots[base_slots + idx].y8 = move y8
+                    recon_mask[idx] |= 1u8
+                    if !ok { recon_ok[idx] = false }
+                }
+                .ReconCbCr { idx, cb8, cr8, ok } => {
+                    let slot = base_slots + idx
+                    work_dpb.slots[slot].cb8 = move cb8
+                    work_dpb.slots[slot].cr8 = move cr8
+                    recon_mask[idx] |= 2u8
+                    if !ok { recon_ok[idx] = false }
+                }
+                .DeblockY { idx, y8 } => {
+                    work_dpb.slots[base_slots + idx].y8 = move y8
+                    deblock_mask[idx] |= 1u8
+                }
+                .DeblockC { idx, cb8, cr8 } => {
+                    let slot = base_slots + idx
+                    work_dpb.slots[slot].cb8 = move cb8
+                    work_dpb.slots[slot].cr8 = move cr8
+                    deblock_mask[idx] |= 2u8
+                }
+                .DeblockAll { idx, y8, cb8, cr8 } => {
+                    let slot = base_slots + idx
+                    work_dpb.slots[slot].y8 = move y8
+                    work_dpb.slots[slot].cb8 = move cb8
+                    work_dpb.slots[slot].cr8 = move cr8
+                    deblock_mask[idx] = 3u8
+                }
+                .Empty => {}
+            }
+        }
+
+        // Complete split Recon and split Deblock transitions.
+        for i in 0u64..first_err_idx {
+            if states[i] == DAG_ST_PARSED && recon_mask[i] == 3u8 {
+                recon_mask[i] = 0u8
+                let slot = base_slots + i
+                if !recon_ok[i] {
+                    if std.mem.take(mut plans[i]) is .Some(pl) { h264_plan_put(mut dec, move pl) }
+                    if std.mem.take(mut fss[i]) is .Some(f) { h264_fs_put(mut dec, move f) }
+                    states[i] = DAG_ST_ERR
+                    errs[i] = .Some(.Malformed)
+                    if i < first_err_idx { first_err_idx = i }
+                } else {
+                    if fss[i] is .Some(fs_ref) && plans[i] is .Some(pl_ref) {
+                        if !pl_ref.intra_mbs.is_empty() {
+                            par_recon_intra_mbs(mut work_dpb.slots[slot], fs_ref, metas[i].pps, pl_ref)
+                        }
+                        if work_dpb.slots[slot].needs_zero_undecoded {
+                            let mw = work_dpb.slots[slot].mb_w.to_u64()
+                            let mh = work_dpb.slots[slot].mb_h.to_u64()
+                            let ys = work_dpb.slots[slot].coded_w.to_u64()
+                            let cs = work_dpb.slots[slot].chroma_w.to_u64()
+                            let yv = work_dpb.slots[slot].y8.view_of_mut()
+                            let cbv = work_dpb.slots[slot].cb8.view_of_mut()
+                            let crv = work_dpb.slots[slot].cr8.view_of_mut()
+                            dag_zero_undecoded_u8(mut yv, mut cbv, mut crv, mw, mh, ys, cs, fs_ref)
+                            work_dpb.slots[slot].needs_zero_undecoded = false
+                        }
+                    }
+                    if std.mem.take(mut plans[i]) is .Some(pl) { h264_plan_put(mut dec, move pl) }
+                    states[i] = DAG_ST_RECONED
+                }
+            } else if states[i] == DAG_ST_RECONED && deblock_mask[i] == 3u8 {
+                deblock_mask[i] = 0u8
+                if std.mem.take(mut fss[i]) is .Some(f) { h264_fs_put(mut dec, move f) }
+                states[i] = DAG_ST_DONE
+                done_mask |= 1u32 << i.to_u32()
+            }
+        }
+    }
+
+    // Return any leftover scratch slots from frames abandoned after `first_err_idx`.
+    for f_opt in move fss {
+        if move f_opt is .Some(f) { h264_fs_put(mut dec, move f) }
+    }
+    for p_opt in move plans {
+        if move p_opt is .Some(pl) { h264_plan_put(mut dec, move pl) }
+    }
+
+    // 4. Restore prior DPB slots and commit decoded pictures in exact decode order `0..m`.
+    let all_slots = std.mem.take(mut work_dpb.slots)
+    let batch_pics: Vec<Picture> = Vec.with_capacity(m)
+    let si: u64 = 0u64
+    for p in move all_slots {
+        if si < base_slots {
+            dec.dpb.slots.push(move p)
+        } else {
+            batch_pics.push(move p)
+        }
+        si += 1u64
+    }
+    let first_err: Option<media.core.Error> = .None
+    let bi: u64 = 0u64
+    for pic in move batch_pics {
+        let i = bi
+        bi += 1u64
+        if first_err.is_some() { continue }
+        if errs[i] is .Some(e) {
+            dec.active_sps_id = .Some(metas[i].sps.id)
+            dec.poc_state = metas[i].staged_poc
+            first_err = .Some(e)
+            continue
+        }
+        dec.active_sps_id = .Some(metas[i].sps.id)
+        dec.poc_state = metas[i].staged_poc
+        dpb_insert_picture(mut dec.dpb, move pic, metas[i].hdr, metas[i].sps, mut out, mut out_budget)?
+        dpb_trim_pool(mut dec.dpb, dpb_live_bytes(dec.dpb), max_ob)
+    }
+    if first_err is .Some(e) {
+        dec_clear_current(mut dec)
+        fail e
+    }
+}
