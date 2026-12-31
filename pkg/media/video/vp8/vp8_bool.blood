@@ -1,269 +1,618 @@
-/// VP8 boolean entropy reader wrapper (RFC 6386 §7.3, §8.1, §17.1) built over
-/// `media.bitstream.BoolDecoder` with bounded zero-padding for short partition tails.
+/// Fast 64-bit buffered VP8 boolean entropy reader (RFC 6386 §7.3, §8.1, §17.1)
+/// with single-step `leading_zeros` renormalization, 4-byte `load_u32_be` refill,
+/// and register-hoisted token/mode decoding (bit-exact with `media.bitstream.BoolDecoder`).
 namespace media.video
 
-/// Bounded VP8 boolean partition reader backed by `media.bitstream.BoolDecoder`.
-priv struct Vp8BoolReader {
-    priv dec: media.bitstream.BoolDecoder
-    priv buf: Vec<u8>
+/// Pre-multiplied `(band * 3) * 11` offsets for each zigzag position `0..16`.
+priv const VP8_BAND_OFF: [u64; 16] = [
+    0, 33, 66, 99, 198, 132, 165, 198, 198, 198, 198, 198, 198, 198, 198, 231,
+]
+
+priv const VP8_ZIGZAG_U64: [u64; 16] = [
+    0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15,
+]
+
+/// Copyable register state for a VP8 boolean partition backed by a borrowed `[u8]` slice.
+/// Invariant: `raw_pos * 8 - 8 - avail == bits_read` (while `raw_pos` has not saturated).
+@derive(Copy, Eq)
+priv struct Vp8BoolState {
+    priv value: u64
+    priv range: u32
+    priv avail: i32
+    priv raw_pos: u64
     priv orig_len: u64
 }
 
-/// Initializes a VP8 boolean reader from `data` (fails `.Truncated` when empty).
-/// Appends 8 zero-pad bytes so 1-byte partitions and compliant RFC 6386 trailing-zero
-/// reads succeed while strictly rejecting reads that shift past `data.len()` bytes.
-priv fn vp8_bool_new(data: [u8]) -> Vp8BoolReader fails { media.core.Error } {
-    if data.is_empty() {
+/// Owned VP8 boolean reader wrapper kept for direct callers/tests that pass a slice once.
+priv struct Vp8BoolReader {
+    priv state: Vp8BoolState
+    priv buf: Vec<u8>
+}
+
+// Proof: `avail <= 24` and `avail >= 18`, so `24 - avail in 0..=6`. Returns updated `(value, avail, raw_pos)`
+// by value so callers keep bool-decoder registers in SSA without stack-pointer aliasing.
+@cold
+@overflow(wrap)
+priv fn vp8_br_refill(
+    data: [u8],
+    orig_len: u64,
+    value: u64,
+    avail: i32,
+    raw_pos: u64,
+) -> (u64, i32, u64) {
+    let sh = (24i32 - avail).to_u64()
+    let nv = if raw_pos <= orig_len && orig_len - raw_pos >= 4u64 {
+        value | (std.bytes.load_u32_be(data, raw_pos).to_u64() << sh)
+    } else if raw_pos < orig_len {
+        let w: u64 = 0u64
+        let k: u64 = 0u64
+        let p = raw_pos
+        while k < 4u64 && p < orig_len {
+            w = w | (data[p].to_u64() << ((3u64 - k) * 8u64))
+            p += 1u64
+            k += 1u64
+        }
+        value | (w << sh)
+    } else {
+        value
+    }
+    let nrp = if raw_pos < orig_len + 24u64 { raw_pos + 4u64 } else { raw_pos }
+    (nv, avail + 32i32, nrp)
+}
+
+/// Initializes a zero-copy `Vp8BoolState` from `data` (fails `.Truncated` when empty).
+@inline
+priv fn vp8_br_init(data: [u8]) -> Vp8BoolState fails { media.core.Error } {
+    let n = data.len()
+    if n == 0u64 {
         fail .Truncated
     }
-    let buf: Vec<u8> = Vec.with_capacity_u8(data.len() + 8u64)
-    buf.push_bytes(data)
-    for _ in 0u64..8u64 {
-        buf.push(0u8)
+    if n > std.u64.MAX / 8u64 - 32u64 {
+        fail .LimitExceeded
     }
-    let view_bytes = buf.view_of()
-    let dec = media.bitstream.BoolDecoder.from_bytes(view_bytes)?
-    Vp8BoolReader { dec, buf: move buf, orig_len: data.len() }
+    let value: u64 = if n >= 8u64 {
+        let hi = std.bytes.load_u32_be(data, 0u64).to_u64()
+        let lo = std.bytes.load_u32_be(data, 4u64).to_u64()
+        (hi << 32u64) | lo
+    } else {
+        let acc: u64 = 0u64
+        for i in 0u64..n {
+            acc = acc | (data[i].to_u64() << ((7u64 - i) * 8u64))
+        }
+        acc
+    }
+    Vp8BoolState {
+        value
+        range: 255u32
+        avail: 56i32
+        raw_pos: 8u64
+        orig_len: n
+    }
+}
+
+/// Initializes a VP8 boolean reader from `data` (fails `.Truncated` when empty).
+priv fn vp8_bool_new(data: [u8]) -> Vp8BoolReader fails { media.core.Error } {
+    let state = vp8_br_init(data)?
+    let buf: Vec<u8> = Vec.with_capacity_u8(data.len())
+    buf.push_bytes(data)
+    Vp8BoolReader { state, buf: move buf }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_br_bits_read(orig_len: u64, raw_pos: u64, avail: i32) -> u64 {
+    // Proof: `raw_pos >= 8` and `avail <= 56`, so `raw_pos * 8 >= 8 + avail`.
+    if raw_pos >= orig_len + 24u64 {
+        (orig_len + 24u64) * 8u64
+    } else {
+        raw_pos * 8u64 - 8u64 - avail.to_u64()
+    }
+}
+
+@inline(always)
+priv fn vp8_br_check_mid(orig_len: u64, raw_pos: u64) fails { media.core.Error } {
+    if raw_pos > orig_len + 16u64 {
+        fail .Truncated
+    }
+}
+
+@inline(always)
+priv fn vp8_br_check_end(st: Vp8BoolState) fails { media.core.Error } {
+    if vp8_br_bits_read(st.orig_len, st.raw_pos, st.avail) > st.orig_len * 8u64 + 8u64 {
+        fail .Truncated
+    }
 }
 
 priv fn vp8_bool_check_end(r: Vp8BoolReader) fails { media.core.Error } {
-    if r.dec.bits_consumed() > r.orig_len * 8u64 + 8u64 {
+    vp8_br_check_end(r.state)?
+}
+
+/// Fast single boolean decode step operating on register-cached state (bit-exact with RFC 6386 §7.3).
+/// Caller checks `vp8_br_check_mid` periodically and `vp8_br_check_end` at end of partition.
+// Proof: `range in 128..=255`, `prob in 0..=255`, `split in 1..range`, so `r in 1..255`
+// and `r.leading_zeros() in 24..=31`; `shift in 0..=7`.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_br_step(
+    data: [u8],
+    orig_len: u64,
+    prob: u8,
+    mut value: u64,
+    mut range: u32,
+    mut avail: i32,
+    mut raw_pos: u64,
+) -> bool {
+    let split = 1u32 + (((range - 1u32) * prob.to_u32()) >> 8u32)
+    let big_split = split.to_u64() << 56u64
+    let bit = value >= big_split
+    value = if bit { value - big_split } else { value }
+    let r = if bit { range - split } else { split }
+    let shift = r.leading_zeros() - 24u32
+    range = r << shift
+    value <<= shift.to_u64()
+    avail -= shift.to_i32()
+    if avail <= 24i32 {
+        let rf = vp8_br_refill(data, orig_len, value, avail, raw_pos)
+        value = rf.0
+        avail = rf.1
+        raw_pos = rf.2
+    }
+    bit
+}
+
+/// Fast equiprobable (`prob = 128`) boolean decode step on register-cached state.
+// Proof: for `range in 128..=255`, `1 + ((range - 1) * 128 >> 8) == (range + 1) >> 1`.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_br_bit(
+    data: [u8],
+    orig_len: u64,
+    mut value: u64,
+    mut range: u32,
+    mut avail: i32,
+    mut raw_pos: u64,
+) -> bool {
+    let split = (range + 1u32) >> 1u32
+    let big_split = split.to_u64() << 56u64
+    let bit = value >= big_split
+    value = if bit { value - big_split } else { value }
+    let r = if bit { range - split } else { split }
+    let shift = r.leading_zeros() - 24u32
+    range = r << shift
+    value <<= shift.to_u64()
+    avail -= shift.to_i32()
+    if avail <= 24i32 {
+        let rf = vp8_br_refill(data, orig_len, value, avail, raw_pos)
+        value = rf.0
+        avail = rf.1
+        raw_pos = rf.2
+    }
+    bit
+}
+
+@inline(never)
+priv fn vp8_st_bool(mut st: Vp8BoolState, data: [u8], prob: u8) -> bool fails { media.core.Error } {
+    if vp8_br_bits_read(st.orig_len, st.raw_pos, st.avail) >= (st.orig_len + 8u64) * 8u64 {
         fail .Truncated
     }
+    let val = st.value
+    let rng = st.range
+    let av = st.avail
+    let rp = st.raw_pos
+    let b = vp8_br_step(data, st.orig_len, prob, mut val, mut rng, mut av, mut rp)
+    st.value = val
+    st.range = rng
+    st.avail = av
+    st.raw_pos = rp
+    b
 }
 
-/// Reads a single boolean with `prob / 256` probability of `false` (`0`).
-priv fn vp8_read_bool(mut r: Vp8BoolReader, prob: u8) -> bool fails { media.core.Error } {
-    let view_bytes = r.buf.view_of()
-    r.dec.read_bool(view_bytes, prob)?
+@inline(never)
+priv fn vp8_st_bit(mut st: Vp8BoolState, data: [u8]) -> bool fails { media.core.Error } {
+    vp8_st_bool(mut st, data, 128u8)?
 }
 
-/// Reads a single equiprobable bit (`prob = 128`).
-priv fn vp8_read_bit(mut r: Vp8BoolReader) -> bool fails { media.core.Error } {
-    let view_bytes = r.buf.view_of()
-    r.dec.read_bool(view_bytes, 128u8)?
+@inline(never)
+priv fn vp8_st_uint(mut st: Vp8BoolState, data: [u8], count: u8) -> u32 fails { media.core.Error } {
+    if count > 32u8 {
+        fail .InvalidArgument
+    }
+    let val = st.value
+    let rng = st.range
+    let av = st.avail
+    let rp = st.raw_pos
+    let n = st.orig_len
+    let acc: u32 = 0u32
+    for _ in 0u8..count {
+        if vp8_br_bits_read(n, rp, av) >= (n + 8u64) * 8u64 {
+            st.value = val; st.range = rng; st.avail = av; st.raw_pos = rp
+            fail .Truncated
+        }
+        let b = vp8_br_bit(data, n, mut val, mut rng, mut av, mut rp)
+        acc = (acc << 1u32) | (if b { 1u32 } else { 0u32 })
+    }
+    st.value = val
+    st.range = rng
+    st.avail = av
+    st.raw_pos = rp
+    acc
 }
 
-/// Reads an unsigned `count`-bit (`0..=32`) equiprobable literal, MSB-first.
-priv fn vp8_read_uint(mut r: Vp8BoolReader, count: u8) -> u32 fails { media.core.Error } {
-    let view_bytes = r.buf.view_of()
-    r.dec.read_literal(view_bytes, count)?
+@inline
+priv fn vp8_st_sint(mut st: Vp8BoolState, data: [u8], count: u8) -> i32 fails { media.core.Error } {
+    if count > 31u8 {
+        fail .InvalidArgument
+    }
+    if count == 0u8 {
+        return 0i32
+    }
+    let mag = vp8_st_uint(mut st, data, count)?.to_i32()
+    if vp8_st_bit(mut st, data)? { -mag } else { mag }
 }
 
-/// Reads a signed `count`-bit literal (magnitude followed by sign bit, RFC 6386 §8.1).
-priv fn vp8_read_sint(mut r: Vp8BoolReader, count: u8) -> i32 fails { media.core.Error } {
-    let view_bytes = r.buf.view_of()
-    r.dec.read_signed(view_bytes, count)?
-}
-
-/// Reads an optional signed `count`-bit literal gated by a single flag bit (`0` if absent).
-priv fn vp8_maybe_read_sint(mut r: Vp8BoolReader, count: u8) -> i32 fails { media.core.Error } {
-    if vp8_read_bit(mut r)? {
-        vp8_read_sint(mut r, count)?
+@inline
+priv fn vp8_st_maybe_sint(mut st: Vp8BoolState, data: [u8], count: u8) -> i32 fails { media.core.Error } {
+    if vp8_st_bit(mut st, data)? {
+        vp8_st_sint(mut st, data, count)?
     } else {
         0i32
     }
 }
 
-/// Decodes a 2-bit segment id (`0..=3`) using `tree_probs` (RFC 6386 §10).
-priv fn vp8_read_segment_id(mut r: Vp8BoolReader, tree_probs: [u8; 3]) -> u8 fails { media.core.Error } {
-    if vp8_read_bool(mut r, tree_probs[0])? {
-        if vp8_read_bool(mut r, tree_probs[2])? { 3u8 } else { 2u8 }
+/// Reads a single boolean with `prob / 256` probability of `false` (`0`).
+@inline(always)
+priv fn vp8_read_bool(mut r: Vp8BoolReader, prob: u8) -> bool fails { media.core.Error } {
+    let view_bytes = r.buf.view_of()
+    vp8_st_bool(mut r.state, view_bytes, prob)?
+}
+
+/// Reads a single equiprobable bit (`prob = 128`).
+@inline(always)
+priv fn vp8_read_bit(mut r: Vp8BoolReader) -> bool fails { media.core.Error } {
+    let view_bytes = r.buf.view_of()
+    vp8_st_bool(mut r.state, view_bytes, 128u8)?
+}
+
+/// Reads an unsigned `count`-bit (`0..=32`) equiprobable literal, MSB-first.
+priv fn vp8_read_uint(mut r: Vp8BoolReader, count: u8) -> u32 fails { media.core.Error } {
+    let view_bytes = r.buf.view_of()
+    vp8_st_uint(mut r.state, view_bytes, count)?
+}
+
+/// Reads a signed `count`-bit literal (magnitude followed by sign bit, RFC 6386 §8.1).
+priv fn vp8_read_sint(mut r: Vp8BoolReader, count: u8) -> i32 fails { media.core.Error } {
+    let view_bytes = r.buf.view_of()
+    vp8_st_sint(mut r.state, view_bytes, count)?
+}
+
+/// Reads an optional signed `count`-bit literal gated by a single flag bit (`0` if absent).
+priv fn vp8_maybe_read_sint(mut r: Vp8BoolReader, count: u8) -> i32 fails { media.core.Error } {
+    let view_bytes = r.buf.view_of()
+    vp8_st_maybe_sint(mut r.state, view_bytes, count)?
+}
+
+/// Decodes a 2-bit segment id (`0..=3`) using `tree_probs` (RFC 6386 §10) on hoisted registers.
+@inline(always)
+priv fn vp8_br_segment_id(
+    data: [u8], n: u64, tree_probs: [u8; 3],
+    mut v: u64, mut rng: u32, mut av: i32, mut rp: u64,
+) -> u8 {
+    if vp8_br_step(data, n, tree_probs[0], mut v, mut rng, mut av, mut rp) {
+        if vp8_br_step(data, n, tree_probs[2], mut v, mut rng, mut av, mut rp) { 3u8 } else { 2u8 }
     } else {
-        if vp8_read_bool(mut r, tree_probs[1])? { 1u8 } else { 0u8 }
+        if vp8_br_step(data, n, tree_probs[1], mut v, mut rng, mut av, mut rp) { 1u8 } else { 0u8 }
     }
 }
 
-/// Decodes a keyframe luma macroblock mode (RFC 6386 §11.1).
-/// `0=DC, 1=V, 2=H, 3=TM, 4=B_PRED`.
-priv fn vp8_read_kf_ymode(mut r: Vp8BoolReader) -> u8 fails { media.core.Error } {
-    if !vp8_read_bool(mut r, VP8_KF_YMODE_PROBS[0])? { return 4u8 }
-    if vp8_read_bool(mut r, VP8_KF_YMODE_PROBS[1])? {
-        if vp8_read_bool(mut r, VP8_KF_YMODE_PROBS[3])? { 3u8 } else { 2u8 }
+/// Decodes a keyframe luma macroblock mode (RFC 6386 §11.1): `0=DC, 1=V, 2=H, 3=TM, 4=B_PRED`.
+@inline(always)
+priv fn vp8_br_kf_ymode(
+    data: [u8], n: u64,
+    mut v: u64, mut rng: u32, mut av: i32, mut rp: u64,
+) -> u8 {
+    if !vp8_br_step(data, n, VP8_KF_YMODE_PROBS[0], mut v, mut rng, mut av, mut rp) { return 4u8 }
+    if vp8_br_step(data, n, VP8_KF_YMODE_PROBS[1], mut v, mut rng, mut av, mut rp) {
+        if vp8_br_step(data, n, VP8_KF_YMODE_PROBS[3], mut v, mut rng, mut av, mut rp) { 3u8 } else { 2u8 }
     } else {
-        if vp8_read_bool(mut r, VP8_KF_YMODE_PROBS[2])? { 1u8 } else { 0u8 }
+        if vp8_br_step(data, n, VP8_KF_YMODE_PROBS[2], mut v, mut rng, mut av, mut rp) { 1u8 } else { 0u8 }
     }
 }
 
 /// Decodes an inter-frame intra luma macroblock mode (RFC 6386 §16.2).
-priv fn vp8_read_ymode(mut r: Vp8BoolReader, probs: [u8; 4]) -> u8 fails { media.core.Error } {
-    if !vp8_read_bool(mut r, probs[0])? { return 0u8 }
-    if vp8_read_bool(mut r, probs[1])? {
-        if vp8_read_bool(mut r, probs[3])? { 4u8 } else { 3u8 }
+@inline(always)
+priv fn vp8_br_ymode(
+    data: [u8], n: u64, probs: [u8; 4],
+    mut v: u64, mut rng: u32, mut av: i32, mut rp: u64,
+) -> u8 {
+    if !vp8_br_step(data, n, probs[0], mut v, mut rng, mut av, mut rp) { return 0u8 }
+    if vp8_br_step(data, n, probs[1], mut v, mut rng, mut av, mut rp) {
+        if vp8_br_step(data, n, probs[3], mut v, mut rng, mut av, mut rp) { 4u8 } else { 3u8 }
     } else {
-        if vp8_read_bool(mut r, probs[2])? { 2u8 } else { 1u8 }
+        if vp8_br_step(data, n, probs[2], mut v, mut rng, mut av, mut rp) { 2u8 } else { 1u8 }
     }
 }
 
 /// Decodes a chroma intra macroblock mode (`0=DC, 1=V, 2=H, 3=TM`, RFC 6386 §11.3).
-priv fn vp8_read_uvmode(mut r: Vp8BoolReader, p0: u8, p1: u8, p2: u8) -> u8 fails { media.core.Error } {
-    if !vp8_read_bool(mut r, p0)? { return 0u8 }
-    if !vp8_read_bool(mut r, p1)? { return 1u8 }
-    if vp8_read_bool(mut r, p2)? { 3u8 } else { 2u8 }
+@inline(always)
+priv fn vp8_br_uvmode(
+    data: [u8], n: u64, p0: u8, p1: u8, p2: u8,
+    mut v: u64, mut rng: u32, mut av: i32, mut rp: u64,
+) -> u8 {
+    if !vp8_br_step(data, n, p0, mut v, mut rng, mut av, mut rp) { return 0u8 }
+    if !vp8_br_step(data, n, p1, mut v, mut rng, mut av, mut rp) { return 1u8 }
+    if vp8_br_step(data, n, p2, mut v, mut rng, mut av, mut rp) { 3u8 } else { 2u8 }
 }
 
 /// Decodes a 4x4 intra subblock mode (`0..=9`, RFC 6386 §11.2) using 9 probabilities at `probs[base..]`.
-priv fn vp8_read_bmode(mut r: Vp8BoolReader, probs: [u8], base: u64) -> u8 fails { media.core.Error } {
-    if !vp8_read_bool(mut r, probs[base])? { return 0u8 }       // B_DC_PRED
-    if !vp8_read_bool(mut r, probs[base + 1u64])? { return 1u8 } // B_TM_PRED
-    if !vp8_read_bool(mut r, probs[base + 2u64])? { return 2u8 } // B_VE_PRED
-    if !vp8_read_bool(mut r, probs[base + 3u64])? {
-        if !vp8_read_bool(mut r, probs[base + 4u64])? { return 3u8 } // B_HE_PRED
-        if vp8_read_bool(mut r, probs[base + 5u64])? { 6u8 } else { 5u8 } // B_VR / B_RD
+@inline(always)
+@overflow(wrap)
+priv fn vp8_br_bmode(
+    data: [u8], n: u64, probs: [u8], base: u64,
+    mut v: u64, mut rng: u32, mut av: i32, mut rp: u64,
+) -> u8 {
+    // Proof: caller guarantees `base + 9 <= probs.len()`.
+    if !vp8_br_step(data, n, probs[base], mut v, mut rng, mut av, mut rp) { return 0u8 }
+    if !vp8_br_step(data, n, probs[base + 1u64], mut v, mut rng, mut av, mut rp) { return 1u8 }
+    if !vp8_br_step(data, n, probs[base + 2u64], mut v, mut rng, mut av, mut rp) { return 2u8 }
+    if !vp8_br_step(data, n, probs[base + 3u64], mut v, mut rng, mut av, mut rp) {
+        if !vp8_br_step(data, n, probs[base + 4u64], mut v, mut rng, mut av, mut rp) { return 3u8 }
+        if vp8_br_step(data, n, probs[base + 5u64], mut v, mut rng, mut av, mut rp) { 6u8 } else { 5u8 }
     } else {
-        if !vp8_read_bool(mut r, probs[base + 6u64])? { return 4u8 } // B_LD_PRED
-        if !vp8_read_bool(mut r, probs[base + 7u64])? { return 7u8 } // B_VL_PRED
-        if vp8_read_bool(mut r, probs[base + 8u64])? { 9u8 } else { 8u8 } // B_HU / B_HD
+        if !vp8_br_step(data, n, probs[base + 6u64], mut v, mut rng, mut av, mut rp) { return 4u8 }
+        if !vp8_br_step(data, n, probs[base + 7u64], mut v, mut rng, mut av, mut rp) { return 7u8 }
+        if vp8_br_step(data, n, probs[base + 8u64], mut v, mut rng, mut av, mut rp) { 9u8 } else { 8u8 }
     }
 }
 
 /// Decodes an inter macroblock MV mode (`0=ZERO, 1=NEAREST, 2=NEAR, 3=NEW, 4=SPLIT`, RFC 6386 §16.3).
-priv fn vp8_read_mv_ref(mut r: Vp8BoolReader, p0: u8, p1: u8, p2: u8, p3: u8) -> u8 fails { media.core.Error } {
-    if !vp8_read_bool(mut r, p0)? { return 0u8 }
-    if !vp8_read_bool(mut r, p1)? { return 1u8 }
-    if !vp8_read_bool(mut r, p2)? { return 2u8 }
-    if vp8_read_bool(mut r, p3)? { 4u8 } else { 3u8 }
+@inline(always)
+priv fn vp8_br_mv_ref(
+    data: [u8], n: u64, p0: u8, p1: u8, p2: u8, p3: u8,
+    mut v: u64, mut rng: u32, mut av: i32, mut rp: u64,
+) -> u8 {
+    if !vp8_br_step(data, n, p0, mut v, mut rng, mut av, mut rp) { return 0u8 }
+    if !vp8_br_step(data, n, p1, mut v, mut rng, mut av, mut rp) { return 1u8 }
+    if !vp8_br_step(data, n, p2, mut v, mut rng, mut av, mut rp) { return 2u8 }
+    if vp8_br_step(data, n, p3, mut v, mut rng, mut av, mut rp) { 4u8 } else { 3u8 }
 }
 
 /// Decodes a `SPLITMV` partitioning scheme (`0..=3`, RFC 6386 §16.4).
-priv fn vp8_read_split_mode(mut r: Vp8BoolReader) -> u8 fails { media.core.Error } {
-    if !vp8_read_bool(mut r, VP8_SPLIT_MV_PROBS[0])? { return 3u8 }
-    if !vp8_read_bool(mut r, VP8_SPLIT_MV_PROBS[1])? { return 2u8 }
-    if vp8_read_bool(mut r, VP8_SPLIT_MV_PROBS[2])? { 1u8 } else { 0u8 }
+@inline(always)
+priv fn vp8_br_split_mode(
+    data: [u8], n: u64,
+    mut v: u64, mut rng: u32, mut av: i32, mut rp: u64,
+) -> u8 {
+    if !vp8_br_step(data, n, VP8_SPLIT_MV_PROBS[0], mut v, mut rng, mut av, mut rp) { return 3u8 }
+    if !vp8_br_step(data, n, VP8_SPLIT_MV_PROBS[1], mut v, mut rng, mut av, mut rp) { return 2u8 }
+    if vp8_br_step(data, n, VP8_SPLIT_MV_PROBS[2], mut v, mut rng, mut av, mut rp) { 1u8 } else { 0u8 }
 }
 
 /// Decodes a `SPLITMV` subblock MV mode (`0=LEFT, 1=ABOVE, 2=ZERO, 3=NEW`, RFC 6386 §16.4).
-priv fn vp8_read_submv_ref(mut r: Vp8BoolReader, ctx: u64) -> u8 fails { media.core.Error } {
+@inline(always)
+@overflow(wrap)
+priv fn vp8_br_submv_ref(
+    data: [u8], n: u64, ctx: u64,
+    mut v: u64, mut rng: u32, mut av: i32, mut rp: u64,
+) -> u8 {
+    // Proof: `ctx in 0..=4`, so `ctx * 3 + 2 <= 14 < 15`.
     let base = ctx * 3u64
-    if !vp8_read_bool(mut r, VP8_SUB_MV_REF_PROBS[base])? { return 0u8 }
-    if !vp8_read_bool(mut r, VP8_SUB_MV_REF_PROBS[base + 1u64])? { return 1u8 }
-    if vp8_read_bool(mut r, VP8_SUB_MV_REF_PROBS[base + 2u64])? { 3u8 } else { 2u8 }
+    if !vp8_br_step(data, n, VP8_SUB_MV_REF_PROBS[base], mut v, mut rng, mut av, mut rp) { return 0u8 }
+    if !vp8_br_step(data, n, VP8_SUB_MV_REF_PROBS[base + 1u64], mut v, mut rng, mut av, mut rp) { return 1u8 }
+    if vp8_br_step(data, n, VP8_SUB_MV_REF_PROBS[base + 2u64], mut v, mut rng, mut av, mut rp) { 3u8 } else { 2u8 }
 }
 
-/// Decodes one motion vector component in quarter-pel units, then scales to 1/8-pel (`<< 1`)
-/// matching RFC 6386 §17.1 & §20.11 (`dixie`).
-/// `mv_probs` holds 19 probabilities starting at `base`:
-/// `[0]=is_short, [1]=sign, [2..8]=small_mv_tree, [9..18]=long bits 0..9`.
-priv fn vp8_read_mv_component(mut r: Vp8BoolReader, mv_probs: [u8; 38], base: u64) -> i32 fails { media.core.Error } {
-    let mag: i32 = 0
-    if vp8_read_bool(mut r, mv_probs[base])? {
-        // Long component: 8 <= mag <= 1023
-        if vp8_read_bool(mut r, mv_probs[base + 9u64])? { mag += 1 }
-        if vp8_read_bool(mut r, mv_probs[base + 10u64])? { mag += 2 }
-        if vp8_read_bool(mut r, mv_probs[base + 11u64])? { mag += 4 }
-        let bit_idx: u64 = 9
+/// Decodes one motion vector component in quarter-pel units, then scales to 1/8-pel (`<< 1`).
+@inline
+@overflow(wrap)
+priv fn vp8_br_mv_component(
+    data: [u8], n: u64, mv_probs: [u8; 38], base: u64,
+    mut v: u64, mut rng: u32, mut av: i32, mut rp: u64,
+) -> i32 {
+    // Proof: `base` is `0` or `19`, so `base + 18 <= 37`; `mag in 0..=1023`, `mag * 2 <= 2046`.
+    let mag: i32 = 0i32
+    if vp8_br_step(data, n, mv_probs[base], mut v, mut rng, mut av, mut rp) {
+        if vp8_br_step(data, n, mv_probs[base + 9u64], mut v, mut rng, mut av, mut rp) { mag += 1i32 }
+        if vp8_br_step(data, n, mv_probs[base + 10u64], mut v, mut rng, mut av, mut rp) { mag += 2i32 }
+        if vp8_br_step(data, n, mv_probs[base + 11u64], mut v, mut rng, mut av, mut rp) { mag += 4i32 }
+        let bit_idx: u64 = 9u64
         while bit_idx > 3u64 {
-            if vp8_read_bool(mut r, mv_probs[base + 9u64 + bit_idx])? {
+            if vp8_br_step(data, n, mv_probs[base + 9u64 + bit_idx], mut v, mut rng, mut av, mut rp) {
                 mag += 1i32 << bit_idx.to_i32()
             }
             bit_idx -= 1u64
         }
-        if (mag & 0xFFF0i32) == 0 || vp8_read_bool(mut r, mv_probs[base + 12u64])? {
-            mag += 8
+        if (mag & 0xFFF0i32) == 0i32 || vp8_br_step(data, n, mv_probs[base + 12u64], mut v, mut rng, mut av, mut rp) {
+            mag += 8i32
         }
-    } else {
-        // Short component: 0 <= mag <= 7 via balanced 7-node binary tree
-        let b0 = vp8_read_bool(mut r, mv_probs[base + 2u64])?
-        if !b0 {
-            let b1 = vp8_read_bool(mut r, mv_probs[base + 3u64])?
-            if !b1 {
-                mag = if vp8_read_bool(mut r, mv_probs[base + 4u64])? { 1 } else { 0 }
-            } else {
-                mag = if vp8_read_bool(mut r, mv_probs[base + 5u64])? { 3 } else { 2 }
-            }
+    } else if !vp8_br_step(data, n, mv_probs[base + 2u64], mut v, mut rng, mut av, mut rp) {
+        if !vp8_br_step(data, n, mv_probs[base + 3u64], mut v, mut rng, mut av, mut rp) {
+            mag = if vp8_br_step(data, n, mv_probs[base + 4u64], mut v, mut rng, mut av, mut rp) { 1i32 } else { 0i32 }
         } else {
-            let b1 = vp8_read_bool(mut r, mv_probs[base + 6u64])?
-            if !b1 {
-                mag = if vp8_read_bool(mut r, mv_probs[base + 7u64])? { 5 } else { 4 }
-            } else {
-                mag = if vp8_read_bool(mut r, mv_probs[base + 8u64])? { 7 } else { 6 }
-            }
+            mag = if vp8_br_step(data, n, mv_probs[base + 5u64], mut v, mut rng, mut av, mut rp) { 3i32 } else { 2i32 }
         }
-    }
-    if mag != 0 && vp8_read_bool(mut r, mv_probs[base + 1u64])? {
-        -(mag * 2i32)
+    } else if !vp8_br_step(data, n, mv_probs[base + 6u64], mut v, mut rng, mut av, mut rp) {
+        mag = if vp8_br_step(data, n, mv_probs[base + 7u64], mut v, mut rng, mut av, mut rp) { 5i32 } else { 4i32 }
     } else {
-        mag * 2i32
+        mag = if vp8_br_step(data, n, mv_probs[base + 8u64], mut v, mut rng, mut av, mut rp) { 7i32 } else { 6i32 }
+    }
+    if mag != 0i32 && vp8_br_step(data, n, mv_probs[base + 1u64], mut v, mut rng, mut av, mut rp) {
+        -(mag << 1i32)
+    } else {
+        mag << 1i32
     }
 }
 
-priv fn vp8_read_cat_extra(mut r: Vp8BoolReader, probs: [u8]) -> i32 fails { media.core.Error } {
-    let val: i32 = 0
+/// Wrapper kept for `encode_tests.blood` round-trip MV testing.
+priv fn vp8_read_mv_component(mut r: Vp8BoolReader, mv_probs: [u8; 38], base: u64) -> i32 fails { media.core.Error } {
+    let view_bytes = r.buf.view_of()
+    let val = r.state.value
+    let rng = r.state.range
+    let av = r.state.avail
+    let rp = r.state.raw_pos
+    let res = vp8_br_mv_component(view_bytes, r.state.orig_len, mv_probs, base, mut val, mut rng, mut av, mut rp)
+    r.state.value = val
+    r.state.range = rng
+    r.state.avail = av
+    r.state.raw_pos = rp
+    vp8_br_check_mid(r.state.orig_len, rp)?
+    res
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn vp8_br_cat_extra(
+    data: [u8], n: u64, probs: [u8],
+    mut v: u64, mut rng: u32, mut av: i32, mut rp: u64,
+) -> i32 {
+    // Proof: `probs.len() <= 11`, so `val < 2048`.
+    let val: i32 = 0i32
     for i in 0u64..probs.len() {
-        val = val * 2i32 + (if vp8_read_bool(mut r, probs[i])? { 1i32 } else { 0i32 })
+        val = (val << 1i32) | (if vp8_br_step(data, n, probs[i], mut v, mut rng, mut av, mut rp) { 1i32 } else { 0i32 })
     }
     val
 }
 
-/// Decodes one 4x4 DCT/WHT token block into `out[0..16]` (already zeroed), applying `dc_q`/`ac_q`.
-/// Returns `true` if at least one coefficient in `first..16` is non-zero (RFC 6386 §13.2).
-priv fn vp8_decode_block_tokens(
-    mut r: Vp8BoolReader,
+@cold
+@overflow(wrap)
+priv fn vp8_br_large_coeff(
+    data: [u8], n: u64, coeff_probs: [u8], base: u64,
+    v: u64, rng: u32, av: i32, rp: u64,
+) -> (i32, u64, u32, i32, u64) {
+    // Proof: caller guarantees `base + 11 <= coeff_probs.len()`; returned magnitude is in `5..=2048`.
+    let lv = v; let lr = rng; let la = av; let lp = rp
+    let mag: i32 = if !vp8_br_step(data, n, coeff_probs[base + 6u64], mut lv, mut lr, mut la, mut lp) {
+        if !vp8_br_step(data, n, coeff_probs[base + 7u64], mut lv, mut lr, mut la, mut lp) {
+            5i32 + (if vp8_br_step(data, n, VP8_PCAT1[0], mut lv, mut lr, mut la, mut lp) { 1i32 } else { 0i32 })
+        } else {
+            let b0 = if vp8_br_step(data, n, VP8_PCAT2[0], mut lv, mut lr, mut la, mut lp) { 2i32 } else { 0i32 }
+            let b1 = if vp8_br_step(data, n, VP8_PCAT2[1], mut lv, mut lr, mut la, mut lp) { 1i32 } else { 0i32 }
+            7i32 + b0 + b1
+        }
+    } else if !vp8_br_step(data, n, coeff_probs[base + 8u64], mut lv, mut lr, mut la, mut lp) {
+        if !vp8_br_step(data, n, coeff_probs[base + 9u64], mut lv, mut lr, mut la, mut lp) {
+            11i32 + vp8_br_cat_extra(data, n, VP8_PCAT3, mut lv, mut lr, mut la, mut lp)
+        } else {
+            19i32 + vp8_br_cat_extra(data, n, VP8_PCAT4, mut lv, mut lr, mut la, mut lp)
+        }
+    } else if !vp8_br_step(data, n, coeff_probs[base + 10u64], mut lv, mut lr, mut la, mut lp) {
+        35i32 + vp8_br_cat_extra(data, n, VP8_PCAT5, mut lv, mut lr, mut la, mut lp)
+    } else {
+        67i32 + vp8_br_cat_extra(data, n, VP8_PCAT6, mut lv, mut lr, mut la, mut lp)
+    }
+    (mag, lv, lr, la, lp)
+}
+
+/// Compact non-inlined body for `vp8_br_decode_block_tokens`, called only after the leading EOB bit is `1`.
+// Proof: `type_base in {0, 264, 528, 792}`, `VP8_BAND_OFF[i] <= 231`, `ctx_off in {0, 11, 22}`,
+// explicit guard `base <= 1045` eliminates per-element bounds checks on `coeff_probs`.
+@inline(never)
+@overflow(wrap)
+priv fn vp8_br_decode_block_body(
+    data: [u8],
+    n: u64,
     coeff_probs: [u8],
-    block_type: u64,
+    type_base: u64,
     first: u64,
-    init_ctx: u64,
+    init_ctx_off: u64,
     dc_q: i32,
     ac_q: i32,
-    mut out: [i32; 16]
-) -> bool fails { media.core.Error } {
-    let ctx = init_ctx
-    let skip_eob = false
-    let has_nz = false
+    mut out: [i32; 16],
+    v: u64,
+    rng: u32,
+    av: i32,
+    rp: u64,
+) -> (u8, u64, u32, i32, u64) {
+    if coeff_probs.len() < 1056u64 {
+        return (0u8, v, rng, av, rp)
+    }
+    let lv = v
+    let lr = rng
+    let la = av
+    let lp = rp
+    let ctx_off = init_ctx_off
+    let skip_eob = true
+    let has_dc = false
+    let has_ac = false
     let i = first
     while i < 16u64 {
-        let band = VP8_COEFF_BANDS[i].to_u64()
-        let base = ((block_type * 8u64 + band) * 3u64 + ctx) * 11u64
+        let base = type_base + VP8_BAND_OFF[i] + ctx_off
+        if base > 1045u64 {
+            break
+        }
         if !skip_eob {
-            if !vp8_read_bool(mut r, coeff_probs[base])? {
-                break // DCT_EOB
+            if !vp8_br_step(data, n, coeff_probs[base], mut lv, mut lr, mut la, mut lp) {
+                break
             }
         }
-        if !vp8_read_bool(mut r, coeff_probs[base + 1u64])? {
-            // DCT_0: next symbol cannot be EOB, ctx resets to 0
-            ctx = 0u64
+        if !vp8_br_step(data, n, coeff_probs[base + 1u64], mut lv, mut lr, mut la, mut lp) {
+            ctx_off = 0u64
             skip_eob = true
             i += 1u64
             continue
         }
         skip_eob = false
-        let val: i32 = 0
-        if !vp8_read_bool(mut r, coeff_probs[base + 2u64])? {
-            val = 1i32
-        } else if !vp8_read_bool(mut r, coeff_probs[base + 3u64])? {
-            if !vp8_read_bool(mut r, coeff_probs[base + 4u64])? {
-                val = 2i32
-            } else if !vp8_read_bool(mut r, coeff_probs[base + 5u64])? {
-                val = 3i32
-            } else {
-                val = 4i32
-            }
-        } else if !vp8_read_bool(mut r, coeff_probs[base + 6u64])? {
-            if !vp8_read_bool(mut r, coeff_probs[base + 7u64])? {
-                val = 5i32 + vp8_read_cat_extra(mut r, VP8_PCAT1)?
-            } else {
-                val = 7i32 + vp8_read_cat_extra(mut r, VP8_PCAT2)?
-            }
-        } else if !vp8_read_bool(mut r, coeff_probs[base + 8u64])? {
-            if !vp8_read_bool(mut r, coeff_probs[base + 9u64])? {
-                val = 11i32 + vp8_read_cat_extra(mut r, VP8_PCAT3)?
-            } else {
-                val = 19i32 + vp8_read_cat_extra(mut r, VP8_PCAT4)?
-            }
-        } else if !vp8_read_bool(mut r, coeff_probs[base + 10u64])? {
-            val = 35i32 + vp8_read_cat_extra(mut r, VP8_PCAT5)?
+        let val: i32 = if !vp8_br_step(data, n, coeff_probs[base + 2u64], mut lv, mut lr, mut la, mut lp) {
+            ctx_off = 11u64
+            1i32
         } else {
-            val = 67i32 + vp8_read_cat_extra(mut r, VP8_PCAT6)?
+            ctx_off = 22u64
+            if !vp8_br_step(data, n, coeff_probs[base + 3u64], mut lv, mut lr, mut la, mut lp) {
+                if !vp8_br_step(data, n, coeff_probs[base + 4u64], mut lv, mut lr, mut la, mut lp) {
+                    2i32
+                } else if !vp8_br_step(data, n, coeff_probs[base + 5u64], mut lv, mut lr, mut la, mut lp) {
+                    3i32
+                } else {
+                    4i32
+                }
+            } else {
+                let lc = vp8_br_large_coeff(data, n, coeff_probs, base, lv, lr, la, lp)
+                lv = lc.1; lr = lc.2; la = lc.3; lp = lc.4
+                lc.0
+            }
         }
-        ctx = if val == 1i32 { 1u64 } else { 2u64 }
-        if vp8_read_bit(mut r)? {
+        if vp8_br_bit(data, n, mut lv, mut lr, mut la, mut lp) {
             val = -val
         }
-        let q = if i == 0u64 { dc_q } else { ac_q }
-        let zz = VP8_ZIGZAG[i].to_u64()
-        out[zz] = (val.to_i64() * q.to_i64()).to_i32()
-        has_nz = true
+        if i == 0u64 {
+            out[0] = val * dc_q
+            has_dc = true
+        } else {
+            out[VP8_ZIGZAG_U64[i]] = val * ac_q
+            has_ac = true
+        }
         i += 1u64
     }
-    has_nz
+    let kind: u8 = if has_ac { 2u8 } else if has_dc { 1u8 } else { 0u8 }
+    (kind, lv, lr, la, lp)
+}
+
+/// Decodes one 4x4 DCT/WHT token block into `out[0..16]` (already zeroed), applying `dc_q`/`ac_q`.
+/// Returns `0` when all coefficients in `first..16` are zero (`out` untouched),
+/// `1` when only DC (`i == 0`) is non-zero (`out[1..16]` untouched), and `2` when any AC is non-zero.
+@inline(always)
+@overflow(wrap)
+priv fn vp8_br_decode_block_tokens(
+    data: [u8],
+    n: u64,
+    coeff_probs: [u8],
+    type_base: u64,
+    first: u64,
+    init_ctx: u64,
+    dc_q: i32,
+    ac_q: i32,
+    mut out: [i32; 16],
+    mut v: u64,
+    mut rng: u32,
+    mut av: i32,
+    mut rp: u64,
+) -> u8 {
+    // Proof: `type_base <= 792`, `first <= 1`, `init_ctx <= 2`, so `first_base <= 847 < 1056`.
+    let ctx_off = init_ctx * 11u64
+    let first_base = type_base + (if first == 0u64 { 0u64 } else { 33u64 }) + ctx_off
+    if !vp8_br_step(data, n, coeff_probs[first_base], mut v, mut rng, mut av, mut rp) {
+        return 0u8
+    }
+    let r = vp8_br_decode_block_body(data, n, coeff_probs, type_base, first, ctx_off, dc_q, ac_q, mut out, v, rng, av, rp)
+    v = r.1; rng = r.2; av = r.3; rp = r.4
+    r.0
 }
