@@ -839,6 +839,7 @@ priv fn enc_choose_payload_bytes(
     is_transient: bool,
     active_bands: u32,
     tonality: f64,
+    cc: u64,
 ) -> u32 {
     if !params.vbr {
         return params.base_payload
@@ -846,24 +847,37 @@ priv fn enc_choose_payload_bytes(
     if is_silence {
         return ENC_MIN_PAYLOAD_BYTES
     }
+    let ch = if cc == 0 { 1u64 } else { cc }
+    let bitrate_per_ch = params.bitrate_bps.to_u64() / ch
     let base = params.base_payload.to_f64()
     let end_f = params.end_band.to_f64()
     let fill_ratio = if end_f > 0.0 { active_bands.to_f64() / end_f } else { 0.5 }
     // Sparse tonal frames need fewer bits; broadband / transient frames receive a boost.
-    let mult = 0.65 + 0.50 * fill_ratio
-    if tonality > 0.65 {
-        mult *= 0.85
+    // At low per-channel bitrates (<= 32 kbps/ch), fixed coarse-energy/header overhead and
+    // low-band dynalloc dominate, so keep active frames >= base_payload and scale up with fill.
+    let mult = if bitrate_per_ch <= 32_000 {
+        0.96 + 0.48 * fill_ratio
+    } else {
+        let m = 0.65 + 0.50 * fill_ratio
+        if tonality > 0.65 { m * 0.85 } else { m }
     }
     if is_transient {
         mult *= 1.30
     }
-    if mult < 0.50 {
-        mult = 0.50
+    let min_mult = if bitrate_per_ch <= 32_000 { 1.0 } else { 0.50 }
+    if mult < min_mult {
+        mult = min_mult
     } else if mult > 1.45 {
         mult = 1.45
     }
     let want = std.f64.round(base * mult).to_u32_sat()
-    let lo = if params.base_payload / 2 > ENC_MIN_PAYLOAD_BYTES { params.base_payload / 2 } else { ENC_MIN_PAYLOAD_BYTES }
+    let lo = if bitrate_per_ch <= 32_000 {
+        if params.base_payload > ENC_MIN_PAYLOAD_BYTES { params.base_payload } else { ENC_MIN_PAYLOAD_BYTES }
+    } else if params.base_payload / 2 > ENC_MIN_PAYLOAD_BYTES {
+        params.base_payload / 2
+    } else {
+        ENC_MIN_PAYLOAD_BYTES
+    }
     let hi = if params.max_payload < ENC_MAX_PAYLOAD_BYTES { params.max_payload } else { ENC_MAX_PAYLOAD_BYTES }
     let clamped = if want < lo { lo } else if want > hi { hi } else { want }
     if clamped < ENC_MIN_PAYLOAD_BYTES { ENC_MIN_PAYLOAD_BYTES } else { clamped }
@@ -894,8 +908,20 @@ priv fn enc_stereo_correlation(
     if count == 0 { 1.0 } else { sum_corr / count.to_f64() }
 }
 
-/// Chooses per-band dynalloc boost counts (in quanta) favoring prominent energy peaks.
+/// Per-band log2-amplitude offset removing `CELT_EMEANS`, base band width `0.5 * log2(w0)`,
+/// and pre-emphasis `log2(|1 - CELT_PREEMPH_COEF * exp(-j * 2*pi*fc/48000)|)` at band center `fc`.
+/// Adding this to `old_band_e[i]` yields a flat per-bin PSD estimate (up to `+0.5 * lm`) for white noise.
+priv const ENC_BAND_PSD_OFFSET: [f64; 21] = [
+    9.1699, 8.9462, 8.3789, 7.8509, 7.4957, 7.1328, 6.7048,
+    6.4651, 6.2987, 5.9047, 5.5919, 5.2969, 5.0084, 4.5013,
+    3.9710, 3.6358, 3.2809, 3.1029, 2.6862, 1.8107, 0.7541,
+]
+
+/// Chooses per-band dynalloc boost counts (in quanta). At low per-channel budgets, uses a
+/// pre-emphasis-compensated Bark masking follower plus spectral concentration/skew so narrow
+/// low bands can split into subbands without wasting bits on flat high-frequency noise.
 priv fn enc_plan_dynalloc(
+    x: [f64],
     old_band_e: [f64],
     cap: [i32],
     end: i32,
@@ -908,49 +934,221 @@ priv fn enc_plan_dynalloc(
     for i in 0..CELT_NB_EBANDS {
         want_boost[i] = 0
     }
-    if complexity < 2 || total_bits_q3 < (160 << 3) {
+    if complexity < 2 || total_bits_q3 < (160 << 3) || end <= 0 {
         return
     }
     let eu = end.to_u64()
-    let peak_e = -28.0
-    let band_e: [f64; 21] = [-28.0; 21]
-    let sum_active = 0.0
-    let cnt_active: u32 = 0
+    let bits_per_ch = total_bits_q3 / (c_ch << 3)
+    if bits_per_ch >= (90 << lm) || bits_per_ch < (40 << lm) {
+        // At >= ~36 kbps/ch base CELT allocation already splits narrow low bands, while below
+        // ~16 kbps/ch (e.g. 24 kbps stereo) spending 24-30 bits/band on low-band splits starves
+        // upper tonal bands; keep the lightweight energy-peak dynalloc in both regimes.
+        let peak_e = -28.0
+        let band_e: [f64; 21] = [-28.0; 21]
+        let sum_active = 0.0
+        let cnt_active: u32 = 0
+        for i in 0..eu {
+            let e = old_band_e[i]
+            if c_ch == 2 && old_band_e[CELT_NB_EBANDS + i] > e {
+                e = old_band_e[CELT_NB_EBANDS + i]
+            }
+            band_e[i] = e
+            if e > peak_e {
+                peak_e = e
+            }
+            if e > -8.0 {
+                sum_active += e
+                cnt_active += 1
+            }
+        }
+        if cnt_active == 0 || peak_e <= -6.0 {
+            return
+        }
+        let avg_e = sum_active / cnt_active.to_f64()
+        let spare_hi = total_bits_q3 / 2
+        for i in 0..eu {
+            if band_e[i] > avg_e + 3.0 && band_e[i] > peak_e - 4.0 {
+                let width = (c_ch * (CELT_EBANDS[i + 1] - CELT_EBANDS[i])) << lm
+                let quanta = celt_min_i32(width << 3, celt_max_i32(6 << 3, width))
+                let steps: i32 = if band_e[i] > avg_e + 7.0 && complexity >= 8 {
+                    4
+                } else if band_e[i] > avg_e + 5.0 && complexity >= 5 {
+                    2
+                } else {
+                    1
+                }
+                let add = celt_min_i32(steps * quanta, cap[i])
+                if add > 0 && add <= spare_hi {
+                    want_boost[i] = add
+                    spare_hi -= add
+                }
+            }
+        }
+        return
+    }
+
+    let cc = c_ch.to_u64()
+    let m_val = 1u64 << lm.to_u64()
+    let frame_n = m_val * CELT_SHORT_MDCT_SIZE
+    let peak_psd = -60.0
+    let raw_e: [f64; 21] = [-28.0; 21]
+    let psd_e: [f64; 21] = [-60.0; 21]
+    let hi_active: u32 = 0
     for i in 0..eu {
         let e = old_band_e[i]
         if c_ch == 2 && old_band_e[CELT_NB_EBANDS + i] > e {
             e = old_band_e[CELT_NB_EBANDS + i]
         }
-        band_e[i] = e
-        if e > peak_e {
-            peak_e = e
+        raw_e[i] = e
+        let p = e + ENC_BAND_PSD_OFFSET[i]
+        psd_e[i] = p
+        if p > peak_psd {
+            peak_psd = p
         }
-        if e > -8.0 {
-            sum_active += e
-            cnt_active += 1
+        if i >= 12 && e > -6.0 {
+            hi_active += 1
         }
     }
-    if cnt_active == 0 || peak_e <= -6.0 {
+    if peak_psd <= 0.0 {
         return
     }
-    let avg_e = sum_active / cnt_active.to_f64()
-    let spare = total_bits_q3 / 2
+
+    // Bark-scale lower-envelope masking follower: rises <= 1.5 log2/band, falls <= 2.0 log2/band.
+    let follower: [f64; 21] = [-60.0; 21]
+    follower[0] = psd_e[0]
+    for i in 1..eu {
+        let up = follower[i - 1] + 1.5
+        follower[i] = if psd_e[i] < up { psd_e[i] } else { up }
+    }
+    let bi = eu - 1
+    while bi > 0 {
+        bi -= 1
+        let dn = follower[bi + 1] + 2.0
+        if dn < follower[bi] {
+            follower[bi] = dn
+        }
+    }
+
+    let score: [f64; 21] = [0.0; 21]
+    let desired_steps: [i32; 21] = [0; 21]
+    let max_steps_raw: i32 = if complexity >= 8 { 5 } else if complexity >= 5 { 4 } else { 2 }
+    let max_steps_lo: i32 = if c_ch > 1 { celt_min_i32(3, max_steps_raw) } else { max_steps_raw }
+    let broadband = hi_active >= 4
     for i in 0..eu {
-        if band_e[i] > avg_e + 3.0 && band_e[i] > peak_e - 4.0 {
-            let width = (c_ch * (CELT_EBANDS[i + 1] - CELT_EBANDS[i])) << lm
-            let quanta = celt_min_i32(width << 3, celt_max_i32(6 << 3, width))
-            let steps: i32 = if band_e[i] > avg_e + 7.0 && complexity >= 8 {
-                4
-            } else if band_e[i] > avg_e + 5.0 && complexity >= 5 {
-                2
-            } else {
-                1
+        if raw_e[i] <= -11.0 || psd_e[i] < peak_psd - 11.0 {
+            continue
+        }
+        let w0 = (CELT_EBANDS[i + 1] - CELT_EBANDS[i]).to_u64()
+        let w = m_val * w0
+        let j0 = m_val * CELT_EBANDS[i].to_u64()
+        let half = w >> 1
+        let conc = 0.0
+        let skew = 0.0
+        if w >= 4 {
+            for c in 0..cc {
+                let fbase = c * frame_n + j0
+                let s4 = 0.0
+                let e_lo = 0.0
+                for j in 0..half {
+                    let v2 = x[fbase + j] * x[fbase + j]
+                    e_lo += v2
+                    s4 += v2 * v2
+                }
+                for j in half..w {
+                    let v2 = x[fbase + j] * x[fbase + j]
+                    s4 += v2 * v2
+                }
+                let sk = std.f64.abs(2.0 * e_lo - 1.0)
+                if s4 > conc { conc = s4 }
+                if sk > skew { skew = sk }
             }
-            let add = celt_min_i32(steps * quanta, cap[i])
-            if add > 0 && add <= spare {
-                want_boost[i] = add
-                spare -= add
+        }
+        let noise_c = 3.0 / w.to_f64()
+        let excess_c = conc - (if noise_c > 0.35 { 0.35 } else { noise_c })
+        let prom = psd_e[i] - follower[i]
+        // Never boost flat/noise-like upper bands at low bitrate so high-band skipping stays active.
+        if i >= 12 && (excess_c < 0.18 || prom < 2.0) {
+            continue
+        }
+        if i < 8 && w >= 4 {
+            let slope_l = if i > 0 { std.f64.abs(psd_e[i] - psd_e[i - 1]) } else { 0.0 }
+            let slope_r = if i + 1 < eu { std.f64.abs(psd_e[i + 1] - psd_e[i]) } else { 0.0 }
+            let max_slope = if slope_l > slope_r { slope_l } else { slope_r }
+            // On broadband frames (e.g. fricatives), only boost the strongest formant peaks/skirts
+            // so enough bits remain for high-frequency bands to retain shape correlation.
+            let steep = max_slope >= 1.5 || skew >= 0.40 || excess_c >= 0.06
+            if !steep && prom < 0.5 {
+                continue
             }
+            if broadband && psd_e[i] < peak_psd - 5.5 && prom < 1.8 {
+                continue
+            }
+            let strength = prom * 1.2 + excess_c * 5.0
+                + (if skew > 0.30 { (skew - 0.30) * 3.5 } else { 0.0 })
+                + (if max_slope > 1.2 { (max_slope - 1.2) * 0.9 } else { 0.0 })
+            if strength >= 1.2 {
+                // Target ~4-5 quanta (24-30 bits) on strong peaks/skirts so 8-bin bands cross the
+                // ~33.4-bit CELT split threshold into 100 Hz subbands.
+                let st_raw = std.f64.round(strength * 1.15).to_i32_sat()
+                let cap_st = if broadband {
+                    if psd_e[i] >= peak_psd - 3.5 { celt_min_i32(max_steps_lo, 4) } else { 2 }
+                } else {
+                    max_steps_lo
+                }
+                desired_steps[i] = celt_max_i32(2, celt_min_i32(cap_st, st_raw))
+                score[i] = strength + (psd_e[i] - (peak_psd - 11.0)) * 0.4
+            }
+        } else if !broadband {
+            let strength = prom + excess_c * 5.0
+            if strength >= 2.2 {
+                desired_steps[i] = if strength >= 5.0 && complexity >= 8 { 2 } else { 1 }
+                score[i] = strength * 0.6
+            }
+        }
+    }
+
+    // Reserve more budget for upper bands on broadband frames; allow up to half on voiced/tonal frames.
+    let spare = if broadband { total_bits_q3 / 3 } else { total_bits_q3 / 2 }
+    if broadband && eu > 19 {
+        // Keep active 12-20 kHz bands coded with multiple PVQ pulses on fullband broadband frames
+        // instead of replacing the upper octave with uncorrelated noise.
+        for hi in 18u64..eu {
+            if raw_e[hi] > -6.0 {
+                let width = (c_ch * (CELT_EBANDS[hi + 1] - CELT_EBANDS[hi])) << lm
+                let quanta = celt_min_i32(width << 3, celt_max_i32(6 << 3, width))
+                let steps_hi: i32 = if hi >= 19 { 2 } else { 1 }
+                let add = celt_min_i32(steps_hi * quanta, cap[hi])
+                if add > 0 && add <= spare {
+                    want_boost[hi] = add
+                    spare -= add
+                }
+            }
+        }
+    }
+    let used: [bool; 21] = [false; 21]
+    for _ in 0..eu {
+        let best_i = eu
+        let best_s = 0.0
+        for i in 0..eu {
+            if !used[i] && desired_steps[i] > 0 && score[i] > best_s {
+                best_s = score[i]
+                best_i = i
+            }
+        }
+        if best_i >= eu {
+            break
+        }
+        used[best_i] = true
+        let width = (c_ch * (CELT_EBANDS[best_i + 1] - CELT_EBANDS[best_i])) << lm
+        let quanta = celt_min_i32(width << 3, celt_max_i32(6 << 3, width))
+        if quanta <= 0 || spare < quanta {
+            continue
+        }
+        let max_fit = celt_min_i32(desired_steps[best_i], spare / quanta)
+        let add = celt_min_i32(max_fit * quanta, cap[best_i])
+        if add > 0 {
+            want_boost[best_i] = add
+            spare -= add
         }
     }
 }
@@ -1034,7 +1232,7 @@ priv fn enc_celt_encode_frame_into(
     let is_silence = peak < ENC_SILENCE_PEAK
 
     if is_silence {
-        let len = enc_choose_payload_bytes(params, true, false, 0, 0.0)
+        let len = enc_choose_payload_bytes(params, true, false, 0, 0.0, cc)
         enc_range_reset(mut sc.ec_main, len)
         sc.ec_main.bit_logp(1, 15)
         let final_rng = sc.ec_main.rng
@@ -1058,7 +1256,7 @@ priv fn enc_celt_encode_frame_into(
     enc_normalise_bands(freq_s, mut x_s, mut ble_s, end, cc, m_val)
 
     let (tonality, active_bands) = enc_analyse_spectrum(x_s, ble_s, end, cc, m_val)
-    let len = enc_choose_payload_bytes(params, false, is_transient, active_bands, tonality)
+    let len = enc_choose_payload_bytes(params, false, is_transient, active_bands, tonality, cc)
     let total_bits = len.to_i32() * 8
     // Avoid short blocks when the frame is too small to signal the transient flag safely.
     let use_transient = is_transient && lm > 0 && total_bits >= 200
@@ -1155,7 +1353,7 @@ priv fn enc_celt_encode_frame_into(
     let dynalloc_logp: i32 = 6
     let total_bits_q3 = total_bits << 3
     let tell_q3 = sc.ec_main.tell_frac().to_i32()
-    enc_plan_dynalloc(st.old_band_e, cap, end, c_ch, lmi, celt_max_i32(0, total_bits_q3 - tell_q3), params.complexity, mut want_boost)
+    enc_plan_dynalloc(x_s, st.old_band_e, cap, end, c_ch, lmi, celt_max_i32(0, total_bits_q3 - tell_q3), params.complexity, mut want_boost)
     for i in start..end {
         let iu = i.to_u64()
         let width = (c_ch * (CELT_EBANDS[iu + 1] - CELT_EBANDS[iu])) << lmi

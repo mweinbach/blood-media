@@ -11,6 +11,12 @@ priv const VBE_FLOOR_RANGE_BITS: u8 = 7
 priv const VBE_MAX_RES_QUANT: i32 = 1_704_037
 priv const VBE_PCM_CLAMP: f64 = 1.0e4
 priv const VBE_HUFF_MAX_LEN: u8 = 20
+priv const VBE_DIGIT_LUT_MAX: i32 = 337
+priv const VBE_DIGIT_LUT_STRIDE: u64 = 8
+priv const VBE_ABR_DEADZONE: f64 = 0.54
+// Target 98.5% of nominal `bitrate_bps` for raw payload so Ogg page framing stays <= 1.00x target.
+priv const VBE_ABR_EFF_NUM: u64 = 985
+priv const VBE_ABR_EFF_DEN: u64 = 1_000
 
 /// Mixed-radix balanced-digit parameters across the 8 Vorbis residue cascade passes.
 priv const VBE_PASS_RADIX: [u32; 8] = [3, 3, 3, 5, 5, 9, 17, 33]
@@ -34,7 +40,8 @@ pub struct VorbisEncodeOptions {
     pub blocksize_0: u16 = 256
     /// Long MDCT block size (power of 2 in `64..=8192`, `>= blocksize_0`, default `2048`).
     pub blocksize_1: u16 = 2_048
-    /// Enables Mapping 0 square-polar stereo coupling when `channels == 2`.
+    /// Enables Mapping 0 square-polar stereo coupling in VBR mode (`bitrate_bps == 0`, `channels == 2`).
+    /// ABR uses dual-channel mode to stay within 2 Vorbis modes and avoid inflating angle-residue range.
     pub coupled_stereo: bool = true
     /// Vendor string written into the Vorbis comment header (`\x03vorbis`).
     pub vendor: str = "blood-media vorbis"
@@ -68,7 +75,7 @@ priv struct VbeCodebook {
     priv dimensions: u32
     priv entries: u32
     priv lengths: Vec<u8>
-    /// Bit-reversed codewords ready to pass straight to `LsbBitWriter.write_bits_le`.
+    /// Bit-reversed codewords ready to pass straight to the LSB bit writer.
     priv rev_codes: Vec<u32>
     priv lookup_type: u8
     priv min_packed: u32
@@ -77,13 +84,25 @@ priv struct VbeCodebook {
     priv multiplicands: Vec<u32>
 }
 
-/// Static encoder codebook/floor/residue/header table bundle.
+/// Static encoder codebook/floor/residue/window/header table bundle.
 priv struct VbeConfig {
     priv books: Vec<VbeCodebook>
     priv floor_short: AvorbFloor1
     priv floor_long: AvorbFloor1
     priv floor_short_rangebits: u8
     priv floor_long_rangebits: u8
+    // Precomputed `[lo_b, hi_b)` MDCT bin spans indexed by Floor 1 sorted control-point position.
+    priv short_band_lo: Vec<u16>
+    priv short_band_hi: Vec<u16>
+    priv long_band_lo: Vec<u16>
+    priv long_band_hi: Vec<u16>
+    // Precomputed unit-gain Vorbis I §4.3.1 analysis half-windows (`bs0/2` and `bs1/2`).
+    priv win_0_l: Vec<f64>
+    priv win_0_r: Vec<f64>
+    priv win_1_l: Vec<f64>
+    priv win_1_r: Vec<f64>
+    // Flat ZigZag balanced-digit table for `v in -337..=337` indexed as `(v + 337) * 8 + pass`.
+    priv digit_lut: Vec<u8>
     /// Flattened `[class * 8 + pass]` holding codebook index or `-1`.
     priv res_books: Vec<i16>
     priv ident_pkt: Vec<u8>
@@ -99,10 +118,45 @@ priv struct VbeTimingAnchor {
     priv time_base: media.core.Rational
 }
 
-/// Complete mutable encoder state cloned prior to mutation for atomic error handling.
+/// Reusable Floor 1 + quantized integer residue representation for one block candidate.
+priv struct VbeBlockPlan {
+    priv floor_active: Vec<bool>
+    priv floor_y: Vec<Vec<i32>>
+    priv no_residue: Vec<bool>
+    priv res_q: Vec<Vec<i32>>
+    /// Flattened `[ch * n_parts + part]` partition class `0..=7`.
+    priv classes: Vec<u8>
+    priv use_coupled: bool
+    priv active_passes: u64
+    priv est_bits: u64
+}
+
+/// Reusable Floor 1 scratch buffers shared across candidate evaluations in one block.
+priv struct VbeFloorWork {
+    priv target_y: Vec<i32>
+    priv final_y: Vec<i32>
+    priv step2: Vec<bool>
+    priv render_fy: Vec<i32>
+    priv curves: Vec<Vec<i32>>
+}
+
+/// Reusable per-block scratch buffers owned by [`VorbisEncoder`].
+priv struct VbeEncScratch {
+    priv td: Vec<f64>
+    priv spectra: Vec<Vec<f64>>
+    priv ch_silent: Vec<bool>
+    priv base_y: Vec<Vec<i32>>
+    priv floor_work: VbeFloorWork
+    priv plan_best: VbeBlockPlan
+    priv plan_cand: VbeBlockPlan
+    priv in_planar: Vec<Vec<f64>>
+}
+
+/// Complete mutable encoder state (supports O(1) scalar+length rollback without cloning `pcm_buf`).
 priv struct VbeEncState {
-    /// Per-channel PCM sample FIFO in Vorbis I §4.3.9 stream order, starting at `buf_start`.
+    /// Per-channel PCM sample FIFO in Vorbis I §4.3.9 stream order; live samples start at `buf_head`.
     priv pcm_buf: Vec<Vec<f64>>
+    priv buf_head: u64
     priv buf_start: u64
     priv total_samples: u64
     priv center: u64
@@ -113,13 +167,36 @@ priv struct VbeEncState {
     priv last_gp: u64
     priv prev_energy: f64
     priv bit_reservoir: i64
+    priv has_last_dy: bool
+    priv last_dy: i32
     priv pending_sd: Vec<media.core.SideData>
     priv has_anchor: bool
     priv anchor: VbeTimingAnchor
 }
 
+/// Zero-allocation snapshot of scalar state and buffer lengths for atomic error rollback.
+priv struct VbeEncRollback {
+    priv old_pcm_len: u64
+    priv old_sd_len: u64
+    priv buf_head: u64
+    priv buf_start: u64
+    priv total_samples: u64
+    priv center: u64
+    priv has_prev: bool
+    priv prev_long: bool
+    priv cur_long: bool
+    priv prev_gp: u64
+    priv last_gp: u64
+    priv prev_energy: f64
+    priv bit_reservoir: i64
+    priv has_last_dy: bool
+    priv last_dy: i32
+    priv has_anchor: bool
+    priv anchor: VbeTimingAnchor
+}
+
 /// Stateful pure-Blood Xiph.Org Vorbis I encoder (Floor 1, Residue 1 multi-pass cascade,
-/// Mapping 0 with optional square-polar stereo coupling, and dual-blocksize MDCT switching).
+/// Mapping 0 with adaptive square-polar stereo coupling, and dual-blocksize MDCT switching).
 pub struct VorbisEncoder {
     priv fmt: VbeFormatInfo
     priv target_scale: f64
@@ -128,6 +205,7 @@ pub struct VorbisEncoder {
     priv mdct_0: media.dsp.MdctPlan
     priv mdct_1: media.dsp.MdctPlan
     priv state: VbeEncState
+    priv scratch: VbeEncScratch
 }
 
 /// Checked `u64` addition bounded by `limit`.
@@ -149,15 +227,6 @@ priv fn vbe_checked_add_i64(a: i64, b: i64) -> i64 fails { media.core.Error } {
         fail .LimitExceeded
     }
     a + b
-}
-
-/// Clones a `Vec<f64>`.
-priv fn vbe_clone_f64(src: [f64]) -> Vec<f64> {
-    let out = Vec.with_capacity<f64>(src.len())
-    for v in src {
-        out.push(v)
-    }
-    out
 }
 
 /// Clones a `Vec<u8>`.
@@ -203,6 +272,58 @@ priv fn vbe_measure_sd(
     (cnt, total)
 }
 
+/// Allocates one reusable [`VbeBlockPlan`] sized for `ch` channels and `half_1` max MDCT bins.
+priv fn vbe_plan_new(ch: u64, half_1: u64) -> VbeBlockPlan {
+    let floor_y = Vec.with_capacity<Vec<i32>>(ch)
+    let res_q = Vec.with_capacity<Vec<i32>>(ch)
+    for _ in 0u64..ch {
+        floor_y.push(Vec.filled<i32>(AVORB_MAX_FLOOR1_VALUES, 0))
+        res_q.push(Vec.filled<i32>(half_1, 0))
+    }
+    let max_parts = half_1 / VBE_PART_SIZE
+    VbeBlockPlan {
+        floor_active: Vec.filled<bool>(ch, false)
+        floor_y: move floor_y
+        no_residue: Vec.filled<bool>(ch, true)
+        res_q: move res_q
+        classes: Vec.filled<u8>(ch * max_parts, 0u8)
+        use_coupled: false
+        active_passes: 0u64
+        est_bits: 0u64
+    }
+}
+
+/// Allocates reusable [`VbeEncScratch`] buffers for `fmt`.
+priv fn vbe_scratch_new(fmt: VbeFormatInfo) -> VbeEncScratch {
+    let ch = fmt.channels.to_u64()
+    let bs1 = fmt.blocksize_1.to_u64()
+    let half_1 = bs1 >> 1u64
+    let spectra = Vec.with_capacity<Vec<f64>>(ch)
+    let base_y = Vec.with_capacity<Vec<i32>>(ch)
+    let curves = Vec.with_capacity<Vec<i32>>(ch)
+    for _ in 0u64..ch {
+        spectra.push(avorb_zeros_f64(half_1))
+        base_y.push(Vec.filled<i32>(AVORB_MAX_FLOOR1_VALUES, 0))
+        curves.push(Vec.filled<i32>(half_1, 0))
+    }
+    VbeEncScratch {
+        td: avorb_zeros_f64(bs1)
+        spectra: move spectra
+        ch_silent: Vec.filled<bool>(ch, true)
+        base_y: move base_y
+        floor_work: VbeFloorWork {
+            target_y: Vec.filled<i32>(AVORB_MAX_FLOOR1_VALUES, 0)
+            final_y: Vec.filled<i32>(AVORB_MAX_FLOOR1_VALUES, 0)
+            step2: Vec.filled<bool>(AVORB_MAX_FLOOR1_VALUES, false)
+            render_fy: Vec.filled<i32>(AVORB_MAX_FLOOR1_VALUES, 0)
+            curves: move curves
+        }
+        plan_best: vbe_plan_new(ch, half_1)
+        plan_cand: vbe_plan_new(ch, half_1)
+        in_planar: []
+    }
+}
+
 /// Creates a fresh zero-initialized `VbeEncState`.
 priv fn vbe_state_new(channels: u8) -> VbeEncState {
     let n_ch = channels.to_u64()
@@ -212,6 +333,7 @@ priv fn vbe_state_new(channels: u8) -> VbeEncState {
     }
     VbeEncState {
         pcm_buf: move pcm_buf
+        buf_head: 0
         buf_start: 0
         total_samples: 0
         center: 0
@@ -222,6 +344,8 @@ priv fn vbe_state_new(channels: u8) -> VbeEncState {
         last_gp: 0
         prev_energy: 0.0
         bit_reservoir: 0
+        has_last_dy: false
+        last_dy: 0
         pending_sd: []
         has_anchor: false
         anchor: VbeTimingAnchor {
@@ -232,14 +356,12 @@ priv fn vbe_state_new(channels: u8) -> VbeEncState {
     }
 }
 
-/// Clones `VbeEncState` for atomic staging prior to commit.
-priv fn vbe_state_clone(st: VbeEncState) -> VbeEncState {
-    let pcm_buf = Vec.with_capacity<Vec<f64>>(st.pcm_buf.len())
-    for c in 0..st.pcm_buf.len() {
-        pcm_buf.push(vbe_clone_f64(st.pcm_buf[c]))
-    }
-    VbeEncState {
-        pcm_buf: move pcm_buf
+/// Captures a rollback checkpoint of `st` without cloning `pcm_buf` or `pending_sd`.
+priv fn vbe_state_snapshot(st: VbeEncState) -> VbeEncRollback {
+    VbeEncRollback {
+        old_pcm_len: st.pcm_buf[0].len()
+        old_sd_len: st.pending_sd.len()
+        buf_head: st.buf_head
         buf_start: st.buf_start
         total_samples: st.total_samples
         center: st.center
@@ -250,10 +372,55 @@ priv fn vbe_state_clone(st: VbeEncState) -> VbeEncState {
         last_gp: st.last_gp
         prev_energy: st.prev_energy
         bit_reservoir: st.bit_reservoir
-        pending_sd: vbe_clone_sd(st.pending_sd)
+        has_last_dy: st.has_last_dy
+        last_dy: st.last_dy
         has_anchor: st.has_anchor
         anchor: st.anchor
     }
+}
+
+/// Restores `st` to `rb` (requires caller to have avoided compacting `pcm_buf` since `rb`).
+priv fn vbe_state_restore(mut st: VbeEncState, rb: VbeEncRollback) {
+    for c in 0u64..st.pcm_buf.len() {
+        if st.pcm_buf[c].len() > rb.old_pcm_len {
+            st.pcm_buf[c].truncate(rb.old_pcm_len)
+        }
+    }
+    if st.pending_sd.len() > rb.old_sd_len {
+        st.pending_sd.truncate(rb.old_sd_len)
+    }
+    st.buf_head = rb.buf_head
+    st.buf_start = rb.buf_start
+    st.total_samples = rb.total_samples
+    st.center = rb.center
+    st.has_prev = rb.has_prev
+    st.prev_long = rb.prev_long
+    st.cur_long = rb.cur_long
+    st.prev_gp = rb.prev_gp
+    st.last_gp = rb.last_gp
+    st.prev_energy = rb.prev_energy
+    st.bit_reservoir = rb.bit_reservoir
+    st.has_last_dy = rb.has_last_dy
+    st.last_dy = rb.last_dy
+    st.has_anchor = rb.has_anchor
+    st.anchor = rb.anchor
+}
+
+/// Compacts consumed prefix `[0 .. buf_head)` out of `st.pcm_buf` in-place (preserving logical state).
+priv fn vbe_compact_pcm(mut st: VbeEncState) {
+    let head = st.buf_head
+    if head == 0u64 {
+        return
+    }
+    let len = st.pcm_buf[0].len()
+    let rem = if len > head { len - head } else { 0u64 }
+    for c in 0u64..st.pcm_buf.len() {
+        if rem > 0u64 {
+            st.pcm_buf[c].copy_within(0u64, head, rem)
+        }
+        st.pcm_buf[c].truncate(rem)
+    }
+    st.buf_head = 0u64
 }
 
 /// Returns `Some(exp)` if `v == 2^exp` with `6 <= exp <= 13` (`64..=8192`).
@@ -420,10 +587,7 @@ priv fn vbe_build_huffman_lengths(weights: [u64], max_len: u8) -> Vec<u8> fails 
 /// encodings (`rev = entry.reverse_bits() >> (32 - len)`), verifying exact Kraft sum `1.0`.
 priv fn vbe_assign_vorbis_codes(lengths: [u8]) -> Vec<u32> fails { media.core.Error } {
     let n = lengths.len()
-    let rev_codes = Vec.with_capacity<u32>(n)
-    for _ in 0u64..n {
-        rev_codes.push(0u32)
-    }
+    let rev_codes = Vec.filled<u32>(n, 0u32)
     let marker = Vec.with_capacity<u64>(33)
     marker.push(1u64)
     for _ in 1u64..33u64 {
@@ -519,6 +683,10 @@ priv fn vbe_validate_options(options: VorbisEncodeOptions) -> (VbeFormatInfo, f6
         std.f64.clamp(est, 8_000.0, 2_000_000.0).to_i32_sat()
     }
     let dual_mode = exp_0 < exp_1
+    // Keep 1 or 2 modes (matching libvorbis / FFmpeg vorbis_parser) and restrict square-polar
+    // coupling to VBR so ABR does not double angle-residue range on uncorrelated stereo.
+    let coupled = options.coupled_stereo && options.channels == 2 && options.bitrate_bps == 0u32
+    let mode_bits: u8 = if dual_mode { 1u8 } else { 0u8 }
     let fmt = VbeFormatInfo {
         sample_rate: options.sample_rate
         bitrate_nominal
@@ -529,8 +697,8 @@ priv fn vbe_validate_options(options: VorbisEncodeOptions) -> (VbeFormatInfo, f6
         exp_1
         channels: options.channels
         dual_mode
-        coupled_stereo: options.coupled_stereo && options.channels == 2
-        mode_bits: if dual_mode { 1 } else { 0 }
+        coupled_stereo: coupled
+        mode_bits
     }
     (fmt, target_scale)
 }

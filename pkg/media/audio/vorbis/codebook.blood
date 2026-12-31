@@ -20,8 +20,9 @@ priv struct AvorbCodebook {
     priv kind: AvorbTreeKind
     priv sole_entry: u32
     priv fast_bits: u8
-    priv fast_sym: Vec<u32>
-    priv fast_len: Vec<u8>
+    priv fast_mask: u64
+    // Packed `(symbol << 8) | length`; `0` means slow-path trie walk (`length > fast_bits`).
+    priv fast_lut: Vec<u32>
     // Flat binary trie: `0` = unassigned, `> 0` = child node index, `< 0` = leaf `-(val + 1)`.
     priv left: Vec<i32>
     priv right: Vec<i32>
@@ -32,6 +33,8 @@ priv struct AvorbCodebook {
     priv sequence_p: bool
     priv lookup_values: u32
     priv multiplicands: Vec<u32>
+    // Optional precomputed unpacked VQ matrix (`entries * dimensions`) when within budget.
+    priv vq_flat: Vec<f64>
 }
 
 /// Vorbis I §9.2.1 `ilog(x)`: 1-based index of the highest set bit (`0` for `x <= 0`).
@@ -136,18 +139,96 @@ priv fn avorb_read_bits(data: [u8], mut pos: media.bitstream.BitPos, count: u8) 
     media.bitstream.read_bits_le(data, mut pos, count)?.to_u32()
 }
 
-/// Peeks up to `width` (`1..=16`) bits LSB-first from `data` at `pos`, zero-padded at high bits.
-priv fn avorb_peek_lsb(data: [u8], pos: media.bitstream.BitPos, width: u8, remaining: u64) -> u64 {
-    let take = if remaining < width.to_u64() { remaining } else { width.to_u64() }
-    let acc: u64 = 0
-    let bit_idx = pos.bit_offset
-    for i in 0..take {
-        let b = data[bit_idx >> 3]
-        let shift = (bit_idx & 7u64).to_u8()
-        acc = acc | (((b >> shift) & 1u8).to_u64() << i)
-        bit_idx += 1
+/// Fast 64-bit LSB-first buffered bit reader (`<= 64` bytes, `Copy`).
+/// Invariant: the lowest `bits` bits of `cache` hold the next unread bits; all higher bits are `0`.
+@derive(Copy)
+priv struct AvorbBitReader {
+    priv cache: u64
+    priv bits: u32
+    priv byte_pos: u64
+}
+
+/// Constructs an `AvorbBitReader` positioned at byte `0` of a packet.
+@inline
+priv fn avorb_br_new() -> AvorbBitReader {
+    AvorbBitReader { cache: 0u64, bits: 0u32, byte_pos: 0u64 }
+}
+
+/// Constructs an `AvorbBitReader` starting at `pos` inside `data`.
+priv fn avorb_br_from_pos(data: [u8], pos: media.bitstream.BitPos) -> AvorbBitReader {
+    let byte_pos = pos.bit_offset >> 3u64
+    if byte_pos >= data.len() {
+        return AvorbBitReader { cache: 0u64, bits: 0u32, byte_pos: data.len() }
     }
-    acc
+    let br = AvorbBitReader { cache: 0u64, bits: 0u32, byte_pos }
+    avorb_br_refill(data, mut br)
+    let skip = (pos.bit_offset & 7u64).to_u32()
+    if skip > 0u32 && br.bits >= skip {
+        br.cache = br.cache >> skip.to_u64()
+        br.bits -= skip
+    }
+    br
+}
+
+/// Returns the current unread bit offset of `br` from the start of the underlying slice.
+@inline
+priv fn avorb_br_bit_offset(br: AvorbBitReader) -> u64 {
+    (br.byte_pos << 3u64) - br.bits.to_u64()
+}
+
+/// Refills `br.cache` with whole unread bytes from `data` (up to `57..=64` bits before EOF).
+@inline
+priv fn avorb_br_refill(data: [u8], mut br: AvorbBitReader) {
+    let n = data.len()
+    if br.bits <= 56u32 && n >= 8u64 && br.byte_pos <= n - 8u64 {
+        let w = std.bytes.load_u64_le(data, br.byte_pos)
+        let avail_bytes = (64u32 - br.bits) >> 3u32
+        let new_bits = br.bits + (avail_bytes << 3u32)
+        let keep_mask = std.u64.MAX >> (64u32 - new_bits).to_u64()
+        br.cache = (br.cache | (w << br.bits.to_u64())) & keep_mask
+        br.byte_pos += avail_bytes.to_u64()
+        br.bits = new_bits
+        return
+    }
+    while br.bits <= 56u32 && br.byte_pos < n {
+        br.cache = br.cache | (data[br.byte_pos].to_u64() << br.bits.to_u64())
+        br.byte_pos += 1u64
+        br.bits += 8u32
+    }
+}
+
+/// Reads `count` (`0..=32`) bits LSB-first from `br`; returns `-1` if fewer than `count` bits remain.
+@inline
+priv fn avorb_br_read_bits(data: [u8], mut br: AvorbBitReader, count: u8) -> i64 {
+    if count == 0u8 {
+        return 0i64
+    }
+    let c = count.to_u32()
+    if br.bits < c {
+        avorb_br_refill(data, mut br)
+        if br.bits < c {
+            return -1i64
+        }
+    }
+    let mask = (1u64 << c.to_u64()) - 1u64
+    let val = br.cache & mask
+    br.cache = br.cache >> c.to_u64()
+    br.bits -= c
+    val.to_i64()
+}
+
+/// Reads `count` (`0..=63`) bits LSB-first from `br`, failing `.Truncated` on EOF.
+priv fn avorb_br_read_u64(data: [u8], mut br: AvorbBitReader, count: u8) -> u64 fails { media.core.Error } {
+    if count <= 32u8 {
+        let v = avorb_br_read_bits(data, mut br, count)
+        if v < 0i64 { fail .Truncated }
+        return v.to_u64()
+    }
+    let lo = avorb_br_read_bits(data, mut br, 32u8)
+    if lo < 0i64 { fail .Truncated }
+    let hi = avorb_br_read_bits(data, mut br, count - 32u8)
+    if hi < 0i64 { fail .Truncated }
+    lo.to_u64() | (hi.to_u64() << 32u64)
 }
 
 /// Builds an empty-tree placeholder codebook structure with decoded tree fields attached.
@@ -155,8 +236,8 @@ priv struct AvorbTree {
     priv kind: AvorbTreeKind
     priv sole_entry: u32
     priv fast_bits: u8
-    priv fast_sym: Vec<u32>
-    priv fast_len: Vec<u8>
+    priv fast_mask: u64
+    priv fast_lut: Vec<u32>
     priv left: Vec<i32>
     priv right: Vec<i32>
 }
@@ -248,8 +329,8 @@ priv fn avorb_build_tree_budgeted(
             kind: .Empty
             sole_entry: 0
             fast_bits: 0
-            fast_sym: []
-            fast_len: []
+            fast_mask: 0u64
+            fast_lut: []
             left: []
             right: []
         }
@@ -263,8 +344,8 @@ priv fn avorb_build_tree_budgeted(
             kind: .Single
             sole_entry: sole_sym
             fast_bits: 0
-            fast_sym: []
-            fast_len: []
+            fast_mask: 0u64
+            fast_lut: []
             left: []
             right: []
         }
@@ -272,16 +353,12 @@ priv fn avorb_build_tree_budgeted(
 
     let fast_bits = if max_len < AVORB_FAST_BITS { max_len } else { AVORB_FAST_BITS }
     let table_size = 1u64 << fast_bits.to_u64()
+    let fast_mask = table_size - 1u64
     let trie_bytes = avorb_checked_mul(active, 16)?
-    avorb_charge_bytes(mut used_bytes, table_size * 5, max_bytes)?
+    avorb_charge_bytes(mut used_bytes, table_size * 4u64, max_bytes)?
     avorb_charge_bytes(mut used_bytes, trie_bytes, max_bytes)?
 
-    let fast_sym = Vec.with_capacity<u32>(table_size)
-    let fast_len = Vec.with_capacity<u8>(table_size)
-    for _ in 0..table_size {
-        fast_sym.push(0)
-        fast_len.push(0)
-    }
+    let fast_lut = Vec.filled<u32>(table_size, 0u32)
     let left = Vec.with_capacity<i32>(active * 2)
     let right = Vec.with_capacity<i32>(active * 2)
     left.push(0)
@@ -336,11 +413,11 @@ priv fn avorb_build_tree_budgeted(
         avorb_trie_insert(mut left, mut right, sym.to_u32(), entry, len)?
         if len <= fast_bits {
             let rev = (entry.to_u32().reverse_bits() >> (32u32 - len.to_u32())).to_u64()
+            let packed = (sym.to_u32() << 8u32) | len.to_u32()
             let step = 1u64 << l_u64
             let idx = rev
             while idx < table_size {
-                fast_sym[idx] = sym.to_u32()
-                fast_len[idx] = len
+                fast_lut[idx] = packed
                 idx += step
             }
         }
@@ -353,8 +430,8 @@ priv fn avorb_build_tree_budgeted(
         kind: .Full
         sole_entry: 0
         fast_bits
-        fast_sym: move fast_sym
-        fast_len: move fast_len
+        fast_mask
+        fast_lut: move fast_lut
         left: move left
         right: move right
     }
@@ -474,8 +551,8 @@ priv fn avorb_parse_codebook(
         kind: tree.kind
         sole_entry: tree.sole_entry
         fast_bits: tree.fast_bits
-        fast_sym: move tree.fast_sym
-        fast_len: move tree.fast_len
+        fast_mask: tree.fast_mask
+        fast_lut: move tree.fast_lut
         left: move tree.left
         right: move tree.right
         lookup_type
@@ -484,7 +561,159 @@ priv fn avorb_parse_codebook(
         sequence_p
         lookup_values
         multiplicands: move multiplicands
+        vq_flat: []
     }
+}
+
+priv const AVORB_MAX_VQ_FLAT_ELEMS: u64 = 65_536
+priv const AVORB_MAX_VQ_FLAT_DIMS: u64 = 256
+
+/// Populates optional flat unpacked VQ lookup matrices (`entries * dimensions`) for codebooks
+/// whose footprint stays within `AVORB_MAX_VQ_FLAT_ELEMS` and the remaining `budget_bytes`.
+/// Runs after all mandatory header allocations so it can never trigger a spurious `.LimitExceeded`.
+priv fn avorb_populate_vq_caches(mut codebooks: Vec<AvorbCodebook>, budget_bytes: u64) {
+    let rem = budget_bytes
+    for bi in 0u64..codebooks.len() {
+        let lt = codebooks[bi].lookup_type
+        if lt != 1u8 && lt != 2u8 {
+            continue
+        }
+        let dims = codebooks[bi].dimensions.to_u64()
+        let entries = codebooks[bi].entries.to_u64()
+        if dims == 0u64 || entries == 0u64 || dims > AVORB_MAX_VQ_FLAT_DIMS {
+            continue
+        }
+        if entries > AVORB_MAX_VQ_FLAT_ELEMS / dims {
+            continue
+        }
+        let elems = entries * dims
+        let need_bytes = elems * 8u64
+        if need_bytes > rem {
+            continue
+        }
+        let min_v = codebooks[bi].min_value
+        let delta_v = codebooks[bi].delta_value
+        let seq_p = codebooks[bi].sequence_p
+        if lt == 1u8 {
+            let lv = codebooks[bi].lookup_values.to_u64()
+            if lv == 0u64 || lv > codebooks[bi].multiplicands.len() {
+                continue
+            }
+            let vals = Vec.with_capacity<f64>(lv)
+            for i in 0u64..lv {
+                vals.push(codebooks[bi].multiplicands[i].to_f64() * delta_v + min_v)
+            }
+            let flat = Vec.with_capacity<f64>(elems)
+            let digits = Vec.filled<u64>(dims, 0u64)
+            for _ in 0u64..entries {
+                let last = 0.0
+                for i in 0u64..dims {
+                    let v = vals[digits[i]] + last
+                    flat.push(v)
+                    if seq_p {
+                        last = v
+                    }
+                }
+                let d: u64 = 0
+                while d < dims {
+                    let nd = digits[d] + 1u64
+                    if nd < lv {
+                        digits[d] = nd
+                        break
+                    }
+                    digits[d] = 0u64
+                    d += 1u64
+                }
+            }
+            codebooks[bi].vq_flat = move flat
+            rem -= need_bytes
+        } else {
+            if elems > codebooks[bi].multiplicands.len() {
+                continue
+            }
+            let flat = Vec.with_capacity<f64>(elems)
+            for e in 0u64..entries {
+                let base = e * dims
+                let last = 0.0
+                for i in 0u64..dims {
+                    let v = codebooks[bi].multiplicands[base + i].to_f64() * delta_v + min_v + last
+                    flat.push(v)
+                    if seq_p {
+                        last = v
+                    }
+                }
+            }
+            codebooks[bi].vq_flat = move flat
+            rem -= need_bytes
+        }
+    }
+}
+
+/// Decodes one scalar entry index from `book` using `br` (Vorbis I §3.3).
+/// Returns `>= 0` symbol index, `-1` on end-of-packet truncation, or `-2` on malformed codebooks/codes.
+@inline
+priv fn avorb_br_decode_scalar(book: AvorbCodebook, data: [u8], mut br: AvorbBitReader) -> i64 {
+    if book.kind is .Full {
+        let fb = book.fast_bits.to_u32()
+        if br.bits < fb {
+            avorb_br_refill(data, mut br)
+            if br.bits == 0u32 {
+                return -1i64
+            }
+        }
+        if fb > 0u32 {
+            let packed = book.fast_lut[br.cache & book.fast_mask]
+            let fl = packed & 0xFFu32
+            if fl != 0u32 {
+                if fl > br.bits {
+                    return -1i64
+                }
+                br.cache = br.cache >> fl.to_u64()
+                br.bits -= fl
+                return (packed >> 8u32).to_i64()
+            }
+        }
+        return avorb_br_decode_scalar_slow(book, data, mut br)
+    }
+    if book.kind is .Single {
+        // Errata 20150226: consume one bit (0 or 1 tolerated) and return sole entry.
+        if br.bits == 0u32 {
+            avorb_br_refill(data, mut br)
+            if br.bits == 0u32 {
+                return -1i64
+            }
+        }
+        br.cache = br.cache >> 1u64
+        br.bits -= 1u32
+        return book.sole_entry.to_i64()
+    }
+    -2i64
+}
+
+/// Slow-path trie walk for Huffman codewords longer than `book.fast_bits` (up to 32 bits).
+priv fn avorb_br_decode_scalar_slow(book: AvorbCodebook, data: [u8], mut br: AvorbBitReader) -> i64 {
+    if br.bits < 32u32 {
+        avorb_br_refill(data, mut br)
+    }
+    let avail = if br.bits < 32u32 { br.bits } else { 32u32 }
+    let cur = br.cache
+    let node: u64 = 0
+    for step in 0u32..avail {
+        let bit = cur & 1u64
+        cur = cur >> 1u64
+        let next = if bit != 0u64 { book.right[node] } else { book.left[node] }
+        if next < 0 {
+            let used_b = step + 1u32
+            br.cache = cur
+            br.bits -= used_b
+            return (-(next + 1)).to_i64()
+        }
+        if next == 0 {
+            return -2i64
+        }
+        node = next.to_u64()
+    }
+    if avail < 32u32 { -1i64 } else { -2i64 }
 }
 
 /// Decodes one scalar entry index from `book` using LSB-first bits (Vorbis I §3.3).
@@ -493,46 +722,14 @@ priv fn avorb_decode_scalar(
     data: [u8],
     mut pos: media.bitstream.BitPos,
 ) -> u32 fails { media.core.Error } {
-    match book.kind {
-        .Empty => fail .Malformed
-        .Single => {
-            // Errata 20150226: consume one bit (0 or 1 tolerated) and return sole entry.
-            let _ = avorb_read_bits(data, mut pos, 1)?
-            book.sole_entry
-        }
-        .Full => {
-            let remaining = pos.remaining_bits(data)
-            if remaining == 0 {
-                fail .Truncated
-            }
-            if book.fast_bits > 0 {
-                let peek = avorb_peek_lsb(data, pos, book.fast_bits, remaining)
-                let fl = book.fast_len[peek]
-                if fl > 0 {
-                    if fl.to_u64() > remaining {
-                        fail .Truncated
-                    }
-                    pos.bit_offset += fl.to_u64()
-                    return book.fast_sym[peek]
-                }
-            }
-            let cur = pos
-            let node: u64 = 0
-            for _ in 0..32u64 {
-                let bit = avorb_read_bits(data, mut cur, 1)?
-                let next = if bit != 0 { book.right[node] } else { book.left[node] }
-                if next < 0 {
-                    pos = cur
-                    return (-(next + 1)).to_u32()
-                }
-                if next == 0 {
-                    fail .Malformed
-                }
-                node = next.to_u64()
-            }
-            fail .Malformed
-        }
+    let br = avorb_br_from_pos(data, pos)
+    let sym = avorb_br_decode_scalar(book, data, mut br)
+    if sym < 0i64 {
+        if sym == -1i64 { fail .Truncated }
+        fail .Malformed
     }
+    pos.bit_offset = avorb_br_bit_offset(br)
+    sym.to_u32()
 }
 
 /// Unpacks the first `min(out.len(), book.dimensions)` scalars of VQ vector `entry` into `out`.
@@ -542,6 +739,14 @@ priv fn avorb_unpack_vq(book: AvorbCodebook, entry: u32, mut out: [f64]) fails {
         fail .Malformed
     }
     let count = if out.len() < dims { out.len() } else { dims }
+    let ent = entry.to_u64()
+    if !book.vq_flat.is_empty() && ent < book.entries.to_u64() {
+        let base = ent * dims
+        for i in 0..count {
+            out[i] = book.vq_flat[base + i]
+        }
+        return
+    }
     if book.lookup_type == 1 {
         let lv = book.lookup_values.to_u64()
         if lv == 0 {
@@ -549,7 +754,6 @@ priv fn avorb_unpack_vq(book: AvorbCodebook, entry: u32, mut out: [f64]) fails {
         }
         let last = 0.0
         let div: u64 = 1
-        let ent = entry.to_u64()
         for i in 0..count {
             let idx = (ent / div) % lv
             let v = book.multiplicands[idx].to_f64() * book.delta_value + book.min_value + last
@@ -564,7 +768,7 @@ priv fn avorb_unpack_vq(book: AvorbCodebook, entry: u32, mut out: [f64]) fails {
             }
         }
     } else if book.lookup_type == 2 {
-        let base = avorb_checked_mul(entry.to_u64(), dims)?
+        let base = avorb_checked_mul(ent, dims)?
         if base + dims > book.multiplicands.len() {
             fail .Malformed
         }
@@ -581,16 +785,20 @@ priv fn avorb_unpack_vq(book: AvorbCodebook, entry: u32, mut out: [f64]) fails {
     }
 }
 
-/// Decodes one VQ entry from `book` and writes up to `out.len()` prefix values into `out`.
-priv fn avorb_decode_vq(
+/// Decodes one VQ entry from `book` using `br` and writes up to `out.len()` prefix values into `out`.
+priv fn avorb_br_decode_vq(
     book: AvorbCodebook,
     data: [u8],
-    mut pos: media.bitstream.BitPos,
+    mut br: AvorbBitReader,
     mut out: [f64],
 ) fails { media.core.Error } {
     if book.lookup_type == 0 || book.dimensions == 0 {
         fail .Malformed
     }
-    let entry = avorb_decode_scalar(book, data, mut pos)?
-    avorb_unpack_vq(book, entry, mut out)?
+    let sym = avorb_br_decode_scalar(book, data, mut br)
+    if sym < 0i64 {
+        if sym == -1i64 { fail .Truncated }
+        fail .Malformed
+    }
+    avorb_unpack_vq(book, sym.to_u32(), mut out)?
 }
