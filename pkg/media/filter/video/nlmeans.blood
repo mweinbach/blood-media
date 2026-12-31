@@ -207,6 +207,63 @@ priv fn fv2_nlmeans_plane(
     }
 }
 
+priv fn fv2_nlmeans_simd_scratch(pw: u64, ph: u64, patch: u8, research: u8, bands: u64) -> u64 fails { media.core.Error } {
+    let rr = (research / 2).to_u64()
+    let pr = (patch / 2).to_u64()
+    let inner = fv_checked_add(pw, rr << 1)?
+    let pad_stride = fv_checked_add((fv_checked_add(inner, 15)? / 16) * 16, 16)?
+    let pad_h = fv_checked_add(ph, rr << 1)?
+    let pad_bytes = fv_checked_mul(pad_stride, pad_h)?
+    let strip_h_max = if pw > 0 { 98_304u64 / pw } else { 16u64 }
+    let strip_h = if strip_h_max < 16 { 16 } else if strip_h_max > ph { ph } else { strip_h_max }
+    let acc_bytes = fv_checked_mul(fv_checked_mul(strip_h, pw)?, 12)?
+    let ring_stride = fv_checked_add((fv_checked_add(pw, 15)? / 16) * 16, 16)?
+    let ring_bytes = fv_checked_mul(fv_checked_mul(patch.to_u64(), ring_stride)?, 4)?
+    let col_bytes = fv_checked_mul(fv_checked_add(fv_checked_add(pw, pr << 1)?, 16)?, 4)?
+    let per_band = fv_checked_add(fv_checked_add(acc_bytes, ring_bytes)?, col_bytes)?
+    fv_checked_add(pad_bytes, fv_checked_mul(per_band, bands)?)?
+}
+
+priv fn fv2_nlmeans_plane_u8_fast(
+    src: [u8],
+    src_stride: u64,
+    mut dst: [u8],
+    dst_stride: u64,
+    pw: u64,
+    ph: u64,
+    strength: f64,
+    patch: u8,
+    research: u8,
+    lay: FvLayout,
+    base_out: u64,
+    limits: media.core.Limits,
+) {
+    let p_u64 = patch.to_u64()
+    if strength == 0.0 || research <= 1 || lay.bytes_per_sample != 1 || lay.bit_depth != 8
+        || pw < p_u64 + 16 || ph == 0
+    {
+        fv2_nlmeans_plane(src, src_stride, mut dst, dst_stride, pw, ph, strength, patch, research, lay)
+        return
+    }
+    let need = match (try fv2_nlmeans_simd_scratch(pw, ph, patch, research, 1)) {
+        .Ok(b) => b
+        .Err(_) => {
+            fv2_nlmeans_plane(src, src_stride, mut dst, dst_stride, pw, ph, strength, patch, research, lay)
+            return
+        }
+    }
+    let fits = need <= limits.max_frame_bytes && base_out <= limits.max_output_bytes && need <= limits.max_output_bytes - base_out
+    if !fits {
+        fv2_nlmeans_plane(src, src_stride, mut dst, dst_stride, pw, ph, strength, patch, research, lay)
+        return
+    }
+    let rr = (research / 2).to_u64()
+    let (pad, pad_stride) = fv2_nlmeans_pad_u8(src, src_stride, pw, ph, rr)
+    let h_param = strength * 10.0
+    let inv_h2 = 1.0 / (h_param * h_param)
+    fv2_nlmeans_u8_band(pad.view_of(), pad_stride, mut dst, dst_stride, pw, ph, 0, ph, inv_h2, p_u64, rr)
+}
+
 /// Applies Non-Local Means denoising to `frame`, preserving metadata and `SideData`.
 pub fn apply_nlmeans(
     frame: media.core.VideoFrame,
@@ -245,11 +302,99 @@ pub fn apply_nlmeans(
         let is_c = fv_plane_is_chroma(lay, p_u8)
         let p_sz = if is_c { patch_c } else { options.p }
         let r_sz = if is_c { res_c } else { options.r }
-        fv2_nlmeans_plane(
-            frame.planes[pi], frame.strides[pi],
-            mut out.planes[pi], out.strides[pi],
-            pw, ph, options.s, p_sz, r_sz, lay,
+        let dp = out.planes[pi].view_of_mut()
+        fv2_nlmeans_plane_u8_fast(
+            frame.planes[pi].view_of(), frame.strides[pi],
+            mut dp, out.strides[pi],
+            pw, ph, options.s, p_sz, r_sz, lay, base_out, limits,
         )
+    }
+
+    let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
+    fv_clone_meta(frame, mut out, move sd)
+    out
+}
+
+/// Parallel variant of `apply_nlmeans` splitting 8-bit planes across disjoint row bands
+/// via `std.tasks.Tasks` (bit-exact with `apply_nlmeans`).
+pub fn apply_nlmeans_par(
+    frame: media.core.VideoFrame,
+    options: NlmeansOptions,
+    limits: media.core.Limits,
+) -> media.core.VideoFrame needs { std.tasks.Tasks } fails { media.core.Error } {
+    let tw = std.tasks.Tasks.width()
+    if tw <= 1 || options.s == 0.0 || frame.height < 32 {
+        return apply_nlmeans(frame, options, limits)?
+    }
+    fv2_validate_nlmeans_options(options)?
+    let lay = fv2_validate_planar_frame(frame, limits)?
+    if lay.bytes_per_sample != 1 || lay.bit_depth != 8 {
+        return apply_nlmeans(frame, options, limits)?
+    }
+    let fb = fv2_packed_frame_bytes(frame.width, frame.height, lay, limits)?
+    let sb = fv2_side_data_bytes_checked(frame.side_data, limits)?
+    let base_out = fv2_check_output_budget(fb, sb, limits)?
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    let pc = lay.planes.to_u64()
+    let patch_c = if options.pc == 0 { options.p } else { options.pc }
+    let res_c = if options.rc == 0 { options.r } else { options.rc }
+
+    for pi in 0u64..pc {
+        let p_u8 = pi.to_u8()
+        let (pw, ph, _) = fv_plane_dims(lay, w, h, p_u8)
+        let is_c = fv_plane_is_chroma(lay, p_u8)
+        let p_sz = if is_c { patch_c } else { options.p }
+        let r_sz = if is_c { res_c } else { options.r }
+        if r_sz > 1 {
+            fv2_nlmeans_check_bounds(pw, ph, p_sz, r_sz, base_out, limits)?
+        }
+    }
+
+    let (out, _) = fv_allocate_frame(frame.width, frame.height, frame.format, limits)?
+    let h_param = options.s * 10.0
+    let inv_h2 = 1.0 / (h_param * h_param)
+    let target_bands = if tw > 16 { 16 } else { tw }
+    for pi in 0u64..pc {
+        let p_u8 = pi.to_u8()
+        let (pw, ph, _) = fv_plane_dims(lay, w, h, p_u8)
+        let is_c = fv_plane_is_chroma(lay, p_u8)
+        let p_sz = if is_c { patch_c } else { options.p }
+        let r_sz = if is_c { res_c } else { options.r }
+        let dp = out.planes[pi].view_of_mut()
+        let ds = out.strides[pi]
+        let p_u64 = p_sz.to_u64()
+        let rr = (r_sz / 2).to_u64()
+        if r_sz <= 1 || pw < p_u64 + 16 || ph < 32 || ds == 0 || dp.len() != ph * ds {
+            fv2_nlmeans_plane_u8_fast(
+                frame.planes[pi].view_of(), frame.strides[pi],
+                mut dp, ds, pw, ph, options.s, p_sz, r_sz, lay, base_out, limits,
+            )
+            continue
+        }
+        let rows_per_band = (ph + target_bands - 1) / target_bands
+        let bands = (ph + rows_per_band - 1) / rows_per_band
+        let need = match (try fv2_nlmeans_simd_scratch(pw, ph, p_sz, r_sz, bands)) {
+            .Ok(b) => b
+            .Err(_) => std.u64.MAX
+        }
+        let fits = bands > 1 && need <= limits.max_frame_bytes
+            && base_out <= limits.max_output_bytes && need <= limits.max_output_bytes - base_out
+        if !fits {
+            fv2_nlmeans_plane_u8_fast(
+                frame.planes[pi].view_of(), frame.strides[pi],
+                mut dp, ds, pw, ph, options.s, p_sz, r_sz, lay, base_out, limits,
+            )
+            continue
+        }
+        let (pad, pad_stride) = fv2_nlmeans_pad_u8(frame.planes[pi].view_of(), frame.strides[pi], pw, ph, rr)
+        let pv = pad.view_of()
+        let band_bytes = rows_per_band * ds
+        std.tasks.par_for_chunks_mut(mut dp, band_bytes) { bi, mut chunk =>
+            let y0 = bi * rows_per_band
+            let bh = chunk.len() / ds
+            fv2_nlmeans_u8_band(pv, pad_stride, mut chunk, ds, pw, ph, y0, bh, inv_h2, p_u64, rr)
+        }
     }
 
     let sd = apply_side_data_rule(frame.side_data, .PreserveAll, limits)?
