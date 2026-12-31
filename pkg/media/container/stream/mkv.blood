@@ -614,7 +614,12 @@ pub struct StreamMkvMuxer {
     priv max_end_ts: i64 = 0
     priv has_packets: bool = false
     priv bytes_written: u64 = 0
+    priv header_pending: bool = false
+    priv pending_packets: Vec<media.core.Packet> = []
+    priv pending_bytes: u64 = 0
 }
+
+priv const CSTM_MKV_MAX_HEADER_WAIT_BYTES: u64 = 4_194_304
 
 /// Creates a `StreamMkvMuxer` configured with `options`.
 pub fn StreamMkvMuxer.from_options(options: MuxOptions) -> StreamMkvMuxer {
@@ -632,6 +637,58 @@ pub fn StreamMkvMuxer.from_options(options: MuxOptions) -> StreamMkvMuxer {
 /// Total bytes written to `media.io.Sink` so far.
 pub fn StreamMkvMuxer.bytes_written(m: StreamMkvMuxer) -> u64 { m.bytes_written }
 
+priv fn cstm_mkv_header_ready(m: StreamMkvMuxer) -> bool {
+    let .Some(info) = m.info else { return true }
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        let s = info.streams[i]
+        if t.convert_annexb && (s.extradata.is_empty() || hls_is_annexb(s.extradata)) {
+            return false
+        }
+        if t.strip_adts && s.extradata.is_empty() {
+            return false
+        }
+        if t.needs_audio_config {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cstm_mkv_flush_pending(mut m: StreamMkvMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    if !m.header_pending {
+        return
+    }
+    let .Some(info) = m.info.clone() else {
+        m.header_pending = false
+        return
+    }
+    let lim = m.options.limits
+    let dur_opt = mkv_initial_duration_ticks(info.duration_us, m.timestamp_scale_ns)?
+    let sh_cap: u64 = if m.seekable { MKV_SEEKHEAD_RESERVE_BYTES } else { 0 }
+    let prefix = std.bytes.Bytes.new()
+    let layout = mkv_emit_prefix(
+        mut prefix,
+        m.is_webm,
+        info,
+        m.tracks,
+        m.timestamp_scale_ns,
+        dur_opt,
+        m.seekable,
+        sh_cap,
+        m.options,
+    )?
+    media.core.check_byte_limit(prefix.len(), lim.max_output_bytes)?
+    cstm_write_to_sink(prefix.view_of(), mut m.bytes_written)?
+    m.layout = layout
+    m.header_pending = false
+    let queued = std.mem.take(mut m.pending_packets)
+    m.pending_bytes = 0u64
+    for qp in move queued {
+        cstm_mkv_write_one_packet(mut m, qp)?
+    }
+}
+
 priv fn cstm_mkv_flush_cluster(mut m: StreamMkvMuxer) needs { media.io.Sink } fails { media.core.Error } {
     if !m.cur_cluster_open {
         return
@@ -646,7 +703,8 @@ priv fn cstm_mkv_flush_cluster(mut m: StreamMkvMuxer) needs { media.io.Sink } fa
     m.cur_cluster_open = false
 }
 
-/// Validates `info` and emits the EBML header, `Segment`, `SeekHead` reservation, `Info`, and `Tracks`.
+/// Validates `info` and emits the EBML header, `Segment`, `SeekHead` reservation, `Info`, and `Tracks`
+/// (deferring emission until the first in-band packet resolves missing codec config when needed).
 pub fn StreamMkvMuxer.write_header(mut m: StreamMkvMuxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
     if m.header_written || m.finalized {
         fail .InvalidArgument
@@ -684,11 +742,13 @@ pub fn StreamMkvMuxer.write_header(mut m: StreamMkvMuxer, info: Info) needs { me
     }
     let seekable = cstm_sink_seekable_at_zero()?
 
-    let tracks: Vec<MkvMuxTrack> = Vec.with_capacity(info.streams.len())
+    let owned_info = info.clone()
+    let tracks: Vec<MkvMuxTrack> = Vec.with_capacity(owned_info.streams.len())
     let used_uids: Vec<u64> = []
     let has_video = false
-    for i in 0..info.streams.len() {
-        let s = info.streams[i]
+    let needs_defer = false
+    for i in 0..owned_info.streams.len() {
+        let s = owned_info.streams[i]
         let codec_id = mkv_codec_to_id(s)?
         if is_webm && !mkv_is_webm_codec_id(codec_id) {
             fail .Unsupported
@@ -716,7 +776,7 @@ pub fn StreamMkvMuxer.write_header(mut m: StreamMkvMuxer, info: Info) needs { me
         let mappings: Vec<MkvBlockAddMapping> = []
         let next_add_id: u64 = 2
         mkv_collect_stream_side_data_mappings(s, m.options.strict_side_data, mut mappings, mut next_add_id)?
-        tracks.push(MkvMuxTrack {
+        let tr = MkvMuxTrack {
             stream_index: s.index
             track_number: i + 1u64
             track_uid: uid
@@ -725,16 +785,20 @@ pub fn StreamMkvMuxer.write_header(mut m: StreamMkvMuxer, info: Info) needs { me
             time_base: if s.time_base.is_positive() { s.time_base } else { m.time_base }
             mappings: move mappings
             next_add_id
-        })
+        }
+        if mkv_init_track_framing(mut owned_info.streams[i], mut tr, lim)? {
+            needs_defer = true
+        }
+        tracks.push(move tr)
     }
 
-    let dur_opt = mkv_initial_duration_ticks(info.duration_us, m.timestamp_scale_ns)?
+    let dur_opt = mkv_initial_duration_ticks(owned_info.duration_us, m.timestamp_scale_ns)?
     let sh_cap: u64 = if seekable { MKV_SEEKHEAD_RESERVE_BYTES } else { 0 }
     let prefix = std.bytes.Bytes.new()
     let layout = mkv_emit_prefix(
         mut prefix,
         is_webm,
-        info,
+        owned_info,
         tracks,
         m.timestamp_scale_ns,
         dur_opt,
@@ -743,14 +807,36 @@ pub fn StreamMkvMuxer.write_header(mut m: StreamMkvMuxer, info: Info) needs { me
         m.options,
     )?
     media.core.check_byte_limit(prefix.len(), lim.max_output_bytes)?
-    cstm_write_to_sink(prefix.view_of(), mut m.bytes_written)?
     m.seekable = seekable
     m.is_webm = is_webm
     m.has_video = has_video
     m.tracks = move tracks
-    m.info = .Some(info.clone())
+    m.info = .Some(move owned_info)
     m.layout = layout
     m.header_written = true
+    if needs_defer {
+        m.header_pending = true
+    } else {
+        cstm_write_to_sink(prefix.view_of(), mut m.bytes_written)?
+    }
+}
+
+priv fn cstm_mkv_dispatch_normalized(mut m: StreamMkvMuxer, move packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    if !m.header_pending {
+        cstm_mkv_write_one_packet(mut m, packet)?
+        return
+    }
+    let lim = m.options.limits
+    let wait_cap = cstm_min_u64(CSTM_MKV_MAX_HEADER_WAIT_BYTES, cstm_max_u64(lim.max_output_bytes / 2u64, 1u64))
+    let pkt_len = packet.data.len()
+    let over_cap = pkt_len > wait_cap || m.pending_bytes > wait_cap - pkt_len || m.pending_packets.len() >= lim.max_index_entries
+    if cstm_mkv_header_ready(m) || over_cap {
+        cstm_mkv_flush_pending(mut m)?
+        cstm_mkv_write_one_packet(mut m, packet)?
+        return
+    }
+    m.pending_bytes = cstm_add_limit(m.pending_bytes, pkt_len, lim.max_output_bytes)?
+    m.pending_packets.push(move packet)
 }
 
 /// Appends one packet into the active `Cluster`, flushing bounded clusters directly to `Sink`.
@@ -760,6 +846,77 @@ pub fn StreamMkvMuxer.write_packet(mut m: StreamMkvMuxer, packet: media.core.Pac
     }
     let lim = m.options.limits
     validate_packet(packet, m.tracks.len().to_u32(), lim)?
+    let si = packet.stream_index.to_u64()
+    let (override_data, is_key, skip, split_adts, _) = mkv_normalize_packet_framing(
+        mut m.tracks, mut m.info, si, packet.data, packet.keyframe, lim,
+    )?
+    if skip {
+        if m.header_pending && cstm_mkv_header_ready(m) {
+            cstm_mkv_flush_pending(mut m)?
+        }
+        return
+    }
+    if move split_adts is .Some(raw_frames) {
+        let sr: u32 = match m.info {
+            .Some(inf) => match inf.streams[si].params {
+                .Audio(ap) if ap.sample_rate > 0u32 => ap.sample_rate
+                _ => 48_000u32
+            }
+            .None => 48_000u32
+        }
+        let src_tb = if packet.timing.time_base.is_positive() {
+            packet.timing.time_base
+        } else {
+            m.tracks[si].time_base
+        }
+        let sr_tb = media.core.Rational { num: 1, den: sr.to_i64() }
+        let fi: u64 = 0u64
+        for raw_f in move raw_frames {
+            let off0 = media.core.rescale_ts((fi * 1_024u64).to_i64(), sr_tb, src_tb, .NearHalfUp)?
+            let off1 = media.core.rescale_ts(((fi + 1u64) * 1_024u64).to_i64(), sr_tb, src_tb, .NearHalfUp)?
+            let sub = media.core.Packet {
+                stream_index: packet.stream_index
+                timing: media.core.Timestamp {
+                    pts: match packet.timing.pts { .Some(p) => .Some(p + off0), .None => .None }
+                    dts: match packet.timing.dts { .Some(d) => .Some(d + off0), .None => .None }
+                    duration: .Some(if off1 > off0 { off1 - off0 } else { 0i64 })
+                    time_base: src_tb
+                }
+                pos: packet.pos
+                keyframe: true
+                corrupt: packet.corrupt
+                discard: packet.discard
+                data: move raw_f
+                side_data: if fi == 0u64 { packet.side_data.clone() } else { [] }
+            }
+            cstm_mkv_dispatch_normalized(mut m, move sub)?
+            fi += 1u64
+        }
+        return
+    }
+    if move override_data is .Some(norm_bytes) {
+        let sub = media.core.Packet {
+            stream_index: packet.stream_index
+            timing: packet.timing
+            pos: packet.pos
+            keyframe: is_key
+            corrupt: packet.corrupt
+            discard: packet.discard
+            data: move norm_bytes
+            side_data: packet.side_data.clone()
+        }
+        cstm_mkv_dispatch_normalized(mut m, move sub)?
+        return
+    }
+    if m.header_pending {
+        cstm_mkv_dispatch_normalized(mut m, packet.clone())?
+        return
+    }
+    cstm_mkv_write_one_packet(mut m, packet)?
+}
+
+priv fn cstm_mkv_write_one_packet(mut m: StreamMkvMuxer, packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    let lim = m.options.limits
     let si = packet.stream_index.to_u64()
     let src_tb = if packet.timing.time_base.is_positive() {
         packet.timing.time_base
@@ -959,21 +1116,23 @@ pub fn StreamMkvMuxer.write_packet(mut m: StreamMkvMuxer, packet: media.core.Pac
     }
 }
 
-/// Flushes the open `Cluster` and the ambient `media.io.Sink`.
+/// Flushes any deferred header, the open `Cluster`, and the ambient `media.io.Sink`.
 pub fn StreamMkvMuxer.flush(mut m: StreamMkvMuxer) needs { media.io.Sink } fails { media.core.Error } {
     if !m.header_written || m.finalized {
         fail .InvalidArgument
     }
+    cstm_mkv_flush_pending(mut m)?
     cstm_mkv_flush_cluster(mut m)?
     media.io.Sink.flush()?
 }
 
-/// Flushes the last `Cluster`, emits `Cues` and `Tags`, and patches `SeekHead`, `Duration`,
-/// and `Segment` size in place when `Sink` is seekable.
+/// Flushes any deferred header and the last `Cluster`, emits `Cues` and `Tags`, and patches
+/// `SeekHead`, `Duration`, and `Segment` size in place when `Sink` is seekable.
 pub fn StreamMkvMuxer.write_trailer(mut m: StreamMkvMuxer) needs { media.io.Sink } fails { media.core.Error } {
     if !m.header_written || m.finalized {
         fail .InvalidArgument
     }
+    cstm_mkv_flush_pending(mut m)?
     cstm_mkv_flush_cluster(mut m)?
     let .Some(info) = m.info.clone() else {
         fail .InvalidArgument

@@ -1,0 +1,1021 @@
+/// Pure-Blood (`caps: []`, zero `unsafe`) streaming MPEG-DASH (ISO/IEC 23009-1 `isoff-live:2011`)
+/// CMAF / fragmented-MP4 segmenter.
+///
+/// Consumes demuxed `media.core.Packet`s and emits one unmuxed CMAF initialization segment
+/// (`init-stream<id>.m4s`) and keyframe-aligned media segments (`chunk-stream<id>-<num>.m4s`)
+/// per stream together with a `SegmentTemplate` + RLE `SegmentTimeline` MPD manifest
+/// (`manifest.mpd`), preserving stream `SideData` and CICP HDR descriptors.
+namespace media.container
+
+/// Kind of file emitted by `DashSegmenter.push_packet` or `DashSegmenter.finish`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DashOutputKind {
+    InitSegment
+    MediaSegment
+    Manifest
+}
+
+/// One emitted file payload ready to be written atomically to disk or served over HTTP.
+@derive(Eq, Show)
+pub struct DashOutputFile {
+    pub kind: DashOutputKind
+    pub stream_index: u32 = 0
+    pub filename: str
+    pub data: Vec<u8>
+    pub number: u64 = 0
+    pub duration_us: u64 = 0
+}
+
+/// Output produced by a single `DashSegmenter.push_packet` or `DashSegmenter.finish` step.
+@derive(Eq, Show)
+pub struct DashSegmentBatch {
+    /// Files to publish in order (init segments before media segments before manifest).
+    pub files: Vec<DashOutputFile>
+    /// Filenames that have aged past `window_size + extra_window_size` and may be deleted.
+    pub expired: Vec<str>
+}
+
+/// Configuration for `DashSegmenter`.
+pub struct DashSegmenterConfig {
+    /// Target segment duration in microseconds (`> 0`; default `2_000_000` = 2 s).
+    pub seg_duration_us: u64 = 2_000_000
+    /// Maximum segments kept in the rolling manifest timeline (`0` = static VOD, keep all;
+    /// `> 0` = dynamic sliding window, matching FFmpeg `-window_size`).
+    pub window_size: u64 = 0
+    /// Extra expired segments retained before appearing in `DashSegmentBatch.expired`.
+    pub extra_window_size: u64 = 0
+    /// Initial segment number (`SegmentTemplate@startNumber`, default `1`).
+    pub start_number: u64 = 1
+    /// Output MPD manifest filename (default `"manifest.mpd"`).
+    pub manifest_filename: str = "manifest.mpd"
+    /// Initialization segment template (supports `$$` and `$RepresentationID$`).
+    pub init_template: str = "init-stream$$RepresentationID$$.m4s"
+    /// Media segment template (supports `$$`, `$RepresentationID$`, `$Number$`, `$Number%0Nd$`).
+    pub media_template: str = "chunk-stream$$RepresentationID$$-$$Number%05d$$.m4s"
+    /// Optional FourCC override for video sample entry (`0` = auto: `hvc1` for HEVC, `avc1` for H.264).
+    pub video_codec_tag: u32 = 0
+    /// When `true` and `window_size == 0`, re-emit `manifest.mpd` after every flushed segment.
+    /// Dynamic streams (`window_size > 0`) always emit `manifest.mpd` on flush; `finish()` always emits it.
+    pub write_manifest_on_flush: bool = false
+    /// Zero-trust resource bounds.
+    pub limits: media.core.Limits = media.core.Limits.default()
+}
+
+priv const DASH_PROFILE_LIVE: str = "urn:mpeg:dash:profile:isoff-live:2011"
+priv const DASH_AUDIO_CH_SCHEME: str = "urn:mpeg:dash:23003:3:audio_channel_configuration:2011"
+
+priv struct DashWindowEntry {
+    pub number: u64
+    pub filename: str
+    pub start_ts: u64
+    pub dur_ts: u64
+    pub bytes: u64
+}
+
+priv struct DashBufferedSample {
+    pub pkt: media.core.Packet
+    pub pts_tb: i64
+    pub dts_tb: i64
+    pub dur_tb: Option<u32>
+    pub pts_us: i64
+    pub dts_us: i64
+    pub is_keyframe: bool
+}
+
+priv struct DashStreamTrack {
+    pub stream_index: u32
+    pub info: media.core.StreamInfo
+    pub timescale: u32
+    pub time_base: media.core.Rational
+    pub is_video: bool
+    pub is_audio: bool
+    pub is_aac: bool
+    pub video_cache: Option<HlsVideoParamCache> = .None
+    pub audio_asc: Vec<u8> = []
+    pub unwrap_offset: i64 = 0
+    pub last_raw_ts: Option<i64> = .None
+    pub last_dts_tb: Option<i64> = .None
+    pub last_dur_tb: u32 = 1
+    pub started_on_keyframe: bool = false
+    pub next_cut_us: Option<i64> = .None
+    pub pending: Vec<DashBufferedSample>
+    pub pending_bytes: u64 = 0
+    pub muxer: Option<Mp4Muxer> = .None
+    pub init_bytes: Option<Vec<u8>> = .None
+    pub extra_shift_tb: Option<i64> = .None
+    pub next_number: u64 = 1
+    pub start_number: u64 = 1
+    pub total_segments: u64 = 0
+    pub total_bytes: u64 = 0
+    pub total_dur_ticks: u64 = 0
+    pub window: Vec<DashWindowEntry>
+    pub retained_expired: Vec<str>
+}
+
+/// Streaming pure-Blood MPEG-DASH CMAF/fMP4 segmenter (`caps: []`).
+pub struct DashSegmenter {
+    priv config: DashSegmenterConfig
+    priv tags: Vec<media.core.Tag>
+    priv tracks: Vec<DashStreamTrack>
+    priv primary_video: Option<u64> = .None
+    priv cut_origin_us: Option<i64> = .None
+    priv common_shift_us: Option<i64> = .None
+    priv finished: bool = false
+}
+
+/// Creates a new streaming `DashSegmenter` for the streams described by `info`.
+/// Each stream produces its own unmuxed CMAF init segment and media chunk sequence.
+pub fn DashSegmenter.new(info: Info, config: DashSegmenterConfig) -> DashSegmenter fails { media.core.Error } {
+    if config.seg_duration_us == 0u64 || config.seg_duration_us > std.i64.MAX.to_u64() / 2u64 {
+        fail .InvalidArgument
+    }
+    if config.manifest_filename.is_empty() || config.init_template.is_empty() || config.media_template.is_empty() {
+        fail .InvalidArgument
+    }
+    if config.start_number == std.u64.MAX {
+        fail .LimitExceeded
+    }
+    validate_info(info, config.limits)?
+    if info.streams.is_empty() {
+        fail .InvalidArgument
+    }
+    let multi = info.streams.len() > 1u64
+    let (init_has_rep, _) = dash_validate_template(config.init_template, false)?
+    let (media_has_rep, media_has_num) = dash_validate_template(config.media_template, true)?
+    if !media_has_num || (multi && (!init_has_rep || !media_has_rep)) {
+        fail .InvalidArgument
+    }
+
+    let tracks: Vec<DashStreamTrack> = Vec.with_capacity(info.streams.len())
+    let primary_video: Option<u64> = .None
+    for i in 0u64..info.streams.len() {
+        let s = info.streams[i]
+        if !s.time_base.is_positive() {
+            fail .InvalidArgument
+        }
+        let ts = mp4_stream_timescale(s.time_base)?
+        let tb = media.core.Rational { num: 1, den: ts.to_i64() }
+        let is_video = s.kind is .Video
+        let is_audio = s.kind is .Audio
+        let is_aac = is_audio && (s.codec is .Aac | .HeAac | .HeAacV2)
+        let vc_opt: Option<HlsVideoParamCache> = if is_video {
+            if primary_video.is_none() {
+                primary_video = .Some(i)
+            }
+            let vc = HlsVideoParamCache { codec: s.codec }
+            if !s.extradata.is_empty() {
+                hls_seed_video_cache_from_extradata(mut vc, s.extradata, config.limits)?
+            }
+            .Some(move vc)
+        } else {
+            .None
+        }
+        let asc: Vec<u8> = if is_aac && s.extradata.len() >= 2u64 {
+            s.extradata.clone()
+        } else {
+            []
+        }
+        let default_dur: u32 = match s.params {
+            .Video(vp) if vp.frame_rate.is_positive() => {
+                let d = (ts.to_u64() * vp.frame_rate.den.to_u64()) / vp.frame_rate.num.to_u64()
+                if d > 0u64 && d <= std.u32.MAX.to_u64() { d.to_u32() } else { 1u32 }
+            }
+            .Audio(ap) => {
+                let sr = if ap.sample_rate > 0u32 { ap.sample_rate.to_u64() } else { 48_000u64 }
+                let fs = if ap.frame_size > 0u32 { ap.frame_size.to_u64() } else { 1_024u64 }
+                let d = (fs * ts.to_u64()) / sr
+                if d > 0u64 && d <= std.u32.MAX.to_u64() { d.to_u32() } else { 1u32 }
+            }
+            _ => 1u32
+        }
+        tracks.push(DashStreamTrack {
+            stream_index: i.to_u32()
+            info: s.clone()
+            timescale: ts
+            time_base: tb
+            is_video
+            is_audio
+            is_aac
+            video_cache: move vc_opt
+            audio_asc: move asc
+            last_dur_tb: default_dur
+            started_on_keyframe: !is_video
+            pending: []
+            next_number: config.start_number
+            start_number: config.start_number
+            window: []
+            retained_expired: []
+        })
+    }
+    DashSegmenter {
+        config: config.clone()
+        tags: info.tags.clone()
+        tracks: move tracks
+        primary_video
+    }
+}
+
+/// Total media segments emitted so far for `stream_index`.
+pub fn DashSegmenter.segment_count(s: DashSegmenter, stream_index: u32) -> u64 {
+    let i = stream_index.to_u64()
+    if i >= s.tracks.len() { 0u64 } else { s.tracks[i].total_segments }
+}
+
+/// Returns a copy of the generated CMAF initialization segment for `stream_index` once available.
+pub fn DashSegmenter.init_segment(s: DashSegmenter, stream_index: u32) -> Option<Vec<u8>> {
+    let i = stream_index.to_u64()
+    if i >= s.tracks.len() { .None } else { s.tracks[i].init_bytes.clone() }
+}
+
+/// Feeds one demuxed packet into the segmenter, returning any completed init/media/manifest files.
+pub fn DashSegmenter.push_packet(mut s: DashSegmenter, packet: media.core.Packet) -> DashSegmentBatch fails { media.core.Error } {
+    s.push_packet_owned(packet.clone())?
+}
+
+/// Feeds an owned demuxed packet into the segmenter without cloning its payload buffer.
+pub fn DashSegmenter.push_packet_owned(mut s: DashSegmenter, move packet: media.core.Packet) -> DashSegmentBatch fails { media.core.Error } {
+    if s.finished {
+        fail .InvalidArgument
+    }
+    let sc = s.tracks.len().to_u32()
+    validate_packet(packet, sc, s.config.limits)?
+    let batch = DashSegmentBatch { files: [], expired: [] }
+    if packet.data.is_empty() {
+        return batch
+    }
+    let ti = packet.stream_index.to_u64()
+    let is_video = s.tracks[ti].is_video
+    let is_aac = s.tracks[ti].is_aac
+    let is_key = packet.keyframe
+
+    if is_video {
+        if move std.mem.replace(mut s.tracks[ti].video_cache, .None) is .Some(vc) {
+            let insp = try hls_inspect_video_packet(mut vc, packet.data, packet.keyframe, s.config.limits)
+            s.tracks[ti].video_cache = .Some(move vc)
+            match insp {
+                .Ok((_, key_found)) => { is_key = key_found }
+                .Err(e) => fail e
+            }
+        }
+        if !s.tracks[ti].started_on_keyframe {
+            if !is_key {
+                return batch
+            }
+            s.tracks[ti].started_on_keyframe = true
+        }
+    }
+
+    let unwrapped = dash_unwrap_packet_ts(mut s.tracks[ti], move packet)
+    let src_tb = if unwrapped.timing.time_base.is_positive() {
+        unwrapped.timing.time_base
+    } else {
+        s.tracks[ti].info.time_base
+    }
+    let dst_tb = s.tracks[ti].time_base
+    let raw_pts: Option<i64> = match unwrapped.timing.pts {
+        .Some(v) => .Some(media.core.rescale_ts(v, src_tb, dst_tb, .NearHalfUp)?)
+        .None => .None
+    }
+    let raw_dts: Option<i64> = match unwrapped.timing.dts {
+        .Some(v) => .Some(media.core.rescale_ts(v, src_tb, dst_tb, .NearHalfUp)?)
+        .None => .None
+    }
+    let dts_tb: i64 = match hls_opt_or(raw_dts, raw_pts) {
+        .Some(d) => d
+        .None => match s.tracks[ti].last_dts_tb {
+            .Some(prev) => hls_shift_timestamp(prev, s.tracks[ti].last_dur_tb.to_i64())?
+            .None => 0i64
+        }
+    }
+    let pts_tb = raw_pts ?? dts_tb
+    let dur_opt: Option<u32> = match unwrapped.timing.duration {
+        .Some(dv) => {
+            let scaled = media.core.rescale_ts(dv, src_tb, dst_tb, .NearHalfUp)?
+            if scaled < 0i64 || scaled > std.u32.MAX.to_i64() { fail .LimitExceeded }
+            .Some(scaled.to_u32())
+        }
+        .None => .None
+    }
+
+    // Split concatenated ADTS AAC frames into individual raw AAC samples.
+    if is_aac && hls_has_adts_sync(unwrapped.data) {
+        if (try hls_split_adts_to_raw(unwrapped.data, s.config.limits)) is .Ok((raw_frames, asc)) && !raw_frames.is_empty() {
+            if s.tracks[ti].audio_asc.is_empty() && !asc.is_empty() {
+                s.tracks[ti].audio_asc = asc.clone()
+            }
+            let sr: u32 = match hls_audio_params_from_asc(s.tracks[ti].audio_asc) {
+                .Some((r, _)) => r
+                .None => match s.tracks[ti].info.params {
+                    .Audio(ap) if ap.sample_rate > 0u32 => ap.sample_rate
+                    _ => 48_000u32
+                }
+            }
+            let sr_tb = media.core.Rational { num: 1, den: sr.to_i64() }
+            let flushed_any = false
+            let fi: u64 = 0u64
+            for raw_f in move raw_frames {
+                let off0 = media.core.rescale_ts((fi * 1_024u64).to_i64(), sr_tb, dst_tb, .NearHalfUp)?
+                let off1 = media.core.rescale_ts(((fi + 1u64) * 1_024u64).to_i64(), sr_tb, dst_tb, .NearHalfUp)?
+                let fd_i = off1 - off0
+                let fd_u: u32 = if fd_i > 0i64 && fd_i <= std.u32.MAX.to_i64() { fd_i.to_u32() } else { 1u32 }
+                let sp = hls_shift_timestamp(pts_tb, off0)?
+                let sd = hls_shift_timestamp(dts_tb, off0)?
+                let sub = media.core.Packet {
+                    stream_index: unwrapped.stream_index
+                    timing: media.core.Timestamp { pts: .Some(sp), dts: .Some(sd), duration: .Some(fd_u.to_i64()), time_base: dst_tb }
+                    pos: unwrapped.pos
+                    keyframe: true
+                    corrupt: unwrapped.corrupt
+                    discard: unwrapped.discard
+                    data: move raw_f
+                    side_data: if fi == 0u64 { unwrapped.side_data.clone() } else { [] }
+                }
+                if dash_push_normalized(mut s, ti, move sub, sp, sd, .Some(fd_u), true, mut batch)? {
+                    flushed_any = true
+                }
+                fi += 1u64
+            }
+            if flushed_any && (s.config.window_size > 0u64 || s.config.write_manifest_on_flush) {
+                dash_append_manifest_file(s, mut batch)?
+            }
+            return batch
+        }
+    }
+
+    let flushed = dash_push_normalized(mut s, ti, move unwrapped, pts_tb, dts_tb, dur_opt, is_key, mut batch)?
+    if flushed && (s.config.window_size > 0u64 || s.config.write_manifest_on_flush) {
+        dash_append_manifest_file(s, mut batch)?
+    }
+    batch
+}
+
+/// Flushes all open track segments and emits the finalized `DashManifest`.
+pub fn DashSegmenter.finish(mut s: DashSegmenter) -> DashSegmentBatch fails { media.core.Error } {
+    if s.finished {
+        return DashSegmentBatch { files: [], expired: [] }
+    }
+    s.finished = true
+    let batch = DashSegmentBatch { files: [], expired: [] }
+    let has_any = for i in 0u64..s.tracks.len() {
+        if !s.tracks[i].pending.is_empty() || s.tracks[i].total_segments > 0u64 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_any {
+        return batch
+    }
+    dash_ensure_common_shift(mut s)?
+    for i in 0u64..s.tracks.len() {
+        if !s.tracks[i].pending.is_empty() {
+            dash_flush_track(mut s, i, .None, mut batch)?
+        }
+    }
+    dash_append_manifest_file(s, mut batch)?
+    batch
+}
+
+/// Builds the current ISO/IEC 23009-1 `DashManifest` snapshot.
+pub fn DashSegmenter.manifest(s: DashSegmenter) -> DashManifest {
+    let m = DashManifest.new()
+    m.profiles = DASH_PROFILE_LIVE.clone()
+    let is_static = s.config.window_size == 0u64 || s.finished
+    m.mpd_type = if is_static { .Static } else { .Dynamic }
+
+    let max_total_us: u64 = 0u64
+    let max_seg_us: u64 = 0u64
+    let period = DashPeriod { id: "0", start_us: .Some(0i64), base_urls: [], adaptation_sets: [] }
+
+    for ti in 0u64..s.tracks.len() {
+        let tr = s.tracks[ti]
+        let st = tr.info
+        let ts = tr.timescale.to_u64()
+        let content_type = if tr.is_video { "video" } else if tr.is_audio { "audio" } else { "application" }
+        let mime_type = if tr.is_video { "video/mp4" } else if tr.is_audio { "audio/mp4" } else { "application/mp4" }
+        let codecs = dash_track_codec_string(tr, s.config.video_codec_tag)
+        let bw: u64 = if tr.total_dur_ticks > 0u64 {
+            let num = (tr.total_bytes * 8u64)
+            let est = (num * ts) / tr.total_dur_ticks
+            if est > 0u64 { est } else { st.bit_rate ?? 128_000u64 }
+        } else {
+            st.bit_rate ?? (if tr.is_video { 2_000_000u64 } else { 128_000u64 })
+        }
+
+        let timeline: Vec<DashTimelineEntry> = []
+        let prev_end: Option<u64> = .None
+        for wi in 0u64..tr.window.len() {
+            let e = tr.window[wi]
+            let seg_us = (e.dur_ts * 1_000_000u64) / ts
+            if seg_us > max_seg_us { max_seg_us = seg_us }
+            let contiguous = match prev_end {
+                .Some(pe) => pe == e.start_ts
+                .None => false
+            }
+            if !timeline.is_empty() && contiguous && timeline[timeline.len() - 1u64].duration == e.dur_ts {
+                let last = timeline.len() - 1u64
+                timeline[last].repeat += 1i64
+            } else {
+                let t_opt: Option<u64> = if timeline.is_empty() || !contiguous {
+                    .Some(e.start_ts)
+                } else {
+                    .None
+                }
+                timeline.push(DashTimelineEntry { start: t_opt, duration: e.dur_ts, repeat: 0i64 })
+            }
+            prev_end = .Some(e.start_ts + e.dur_ts)
+        }
+        let track_total_us = (tr.total_dur_ticks * 1_000_000u64) / ts
+        if track_total_us > max_total_us { max_total_us = track_total_us }
+
+        let seg_tmpl = DashSegmentTemplate {
+            timescale: .Some(ts)
+            initialization: s.config.init_template.clone()
+            media: s.config.media_template.clone()
+            start_number: .Some(tr.start_number)
+            timeline: move timeline
+        }
+        let rep = DashRepresentation {
+            id: "${ti}"
+            bandwidth: bw
+            mime_type: mime_type.clone()
+            codecs: move codecs
+            base_urls: []
+            audio_channel_configs: []
+            supplemental_properties: []
+            essential_properties: []
+            segment_template: .Some(move seg_tmpl)
+        }
+        let aset = DashAdaptationSet {
+            id: "${ti}"
+            content_type: content_type.clone()
+            lang: if st.language.is_empty() { "und" } else { st.language.clone() }
+            segment_alignment: "true"
+            bitstream_switching: .Some(true)
+            start_with_sap: .Some(1u8)
+            base_urls: []
+            roles: []
+            accessibility: []
+            audio_channel_configs: []
+            supplemental_properties: []
+            essential_properties: []
+            representations: []
+        }
+        if tr.is_video {
+            let (w, h, color, sar, fr) = dash_track_video_meta(tr)
+            if w > 0u32 && h > 0u32 {
+                rep.width = .Some(w)
+                rep.height = .Some(h)
+                aset.max_width = .Some(w)
+                aset.max_height = .Some(h)
+            }
+            if fr.is_positive() {
+                let fr_s = "${fr.num}/${fr.den}"
+                aset.frame_rate = fr_s.clone()
+                rep.frame_rate = move fr_s
+            }
+            if sar.is_positive() {
+                rep.sar = "${sar.num}:${sar.den}"
+            }
+            if mp4_color_is_specified(color) {
+                dash_append_cicp_props(color, mut aset.supplemental_properties)
+            }
+        } else if tr.is_audio && st.params is .Audio(ap) {
+            if ap.sample_rate > 0u32 {
+                rep.audio_sampling_rate = "${ap.sample_rate}"
+            }
+            let ch = ap.layout.channels_checked()
+            if ch > 0u32 {
+                rep.audio_channel_configs.push(DashDescriptor {
+                    scheme_id_uri: DASH_AUDIO_CH_SCHEME.clone()
+                    value: "${ch}"
+                })
+            }
+        }
+        aset.representations.push(move rep)
+        period.adaptation_sets.push(move aset)
+    }
+
+    if is_static {
+        if max_total_us <= std.i64.MAX.to_u64() {
+            m.media_presentation_duration_us = .Some(max_total_us.to_i64())
+        }
+        m.min_buffer_time_us = .Some((s.config.seg_duration_us * 2u64).to_i64())
+    } else {
+        m.min_buffer_time_us = .Some((s.config.seg_duration_us * 2u64).to_i64())
+        m.minimum_update_period_us = .Some(s.config.seg_duration_us.to_i64())
+    }
+    if max_seg_us > 0u64 && max_seg_us <= std.i64.MAX.to_u64() {
+        m.max_segment_duration_us = .Some(max_seg_us.to_i64())
+    }
+    m.periods.push(move period)
+    m
+}
+
+// --- Internal DASH segmenter helpers ---
+
+priv fn dash_append_manifest_file(s: DashSegmenter, mut batch: DashSegmentBatch) fails { media.core.Error } {
+    let m = s.manifest()
+    let xml = dash_write_mpd(m, s.config.limits)?
+    batch.files.push(DashOutputFile {
+        kind: .Manifest
+        stream_index: 0u32
+        filename: s.config.manifest_filename.clone()
+        data: move xml
+    })
+}
+
+priv fn dash_push_normalized(
+    mut s: DashSegmenter,
+    ti: u64,
+    move pkt: media.core.Packet,
+    pts_tb: i64,
+    dts_tb: i64,
+    dur_tb: Option<u32>,
+    is_key: bool,
+    mut batch: DashSegmentBatch,
+) -> bool fails { media.core.Error } {
+    let tb = s.tracks[ti].time_base
+    let pts_us = media.core.rescale_ts(pts_tb, tb, HLS_TIME_BASE_US, .NearHalfUp)?
+    let dts_us = media.core.rescale_ts(dts_tb, tb, HLS_TIME_BASE_US, .NearHalfUp)?
+    let target_us = s.config.seg_duration_us.to_i64()
+    let cut_ts_us = if s.tracks[ti].is_video { pts_us } else { dts_us }
+
+    if s.cut_origin_us.is_none() {
+        let is_primary = match s.primary_video {
+            .Some(pv) => pv == ti
+            .None => ti == 0u64
+        }
+        if is_primary {
+            s.cut_origin_us = .Some(cut_ts_us)
+        }
+    }
+    if s.tracks[ti].next_cut_us.is_none() {
+        let anchor = s.cut_origin_us ?? cut_ts_us
+        let due = hls_shift_timestamp(anchor, target_us)?
+        while !s.tracks[ti].is_video && due <= cut_ts_us && s.tracks[ti].pending.is_empty() {
+            due = hls_shift_timestamp(due, target_us)?
+        }
+        s.tracks[ti].next_cut_us = .Some(due)
+    }
+
+    let can_cut = if s.tracks[ti].is_video { is_key } else { true }
+    let flushed = false
+    if can_cut && !s.tracks[ti].pending.is_empty() {
+        let due = s.tracks[ti].next_cut_us ?? hls_shift_timestamp(cut_ts_us, target_us)?
+        if cut_ts_us >= due {
+            dash_ensure_common_shift(mut s)?
+            dash_flush_track(mut s, ti, .Some(dts_tb), mut batch)?
+            let next_due = hls_shift_timestamp(due, target_us)?
+            s.tracks[ti].next_cut_us = .Some(next_due)
+            flushed = true
+        }
+    }
+
+    if dur_tb is .Some(d) && d > 0u32 {
+        s.tracks[ti].last_dur_tb = d
+    } else if s.tracks[ti].last_dts_tb is .Some(prev) && dts_tb > prev {
+        let diff = dts_tb - prev
+        if diff <= std.u32.MAX.to_i64() {
+            s.tracks[ti].last_dur_tb = diff.to_u32()
+        }
+    }
+    s.tracks[ti].last_dts_tb = .Some(dts_tb)
+
+    let next_bytes = hls_bs_checked_add(s.tracks[ti].pending_bytes, pkt.data.len(), s.config.limits.max_output_bytes)?
+    if s.tracks[ti].pending.len() >= s.config.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    s.tracks[ti].pending_bytes = next_bytes
+    s.tracks[ti].pending.push(DashBufferedSample {
+        pkt: move pkt
+        pts_tb
+        dts_tb
+        dur_tb
+        pts_us
+        dts_us
+        is_keyframe: is_key
+    })
+    flushed
+}
+
+priv fn dash_ensure_common_shift(mut s: DashSegmenter) fails { media.core.Error } {
+    if s.common_shift_us.is_some() {
+        return
+    }
+    let min_dts: Option<i64> = .None
+    for i in 0u64..s.tracks.len() {
+        if !s.tracks[i].pending.is_empty() {
+            let d = s.tracks[i].pending[0].dts_us
+            min_dts = match min_dts {
+                .Some(cur) => if d < cur { .Some(d) } else { .Some(cur) }
+                .None => .Some(d)
+            }
+        }
+    }
+    let lo = min_dts ?? 0i64
+    if lo == std.i64.MIN {
+        fail .LimitExceeded
+    }
+    s.common_shift_us = .Some(-lo)
+}
+
+priv fn dash_init_track_muxer(mut s: DashSegmenter, ti: u64, mut batch: DashSegmentBatch) fails { media.core.Error } {
+    let st = s.tracks[ti].info.clone()
+    st.index = 0u32
+    st.time_base = s.tracks[ti].time_base
+    if s.tracks[ti].is_video {
+        if s.config.video_codec_tag != 0u32 {
+            st.codec_tag = s.config.video_codec_tag
+        } else if st.codec is .Hevc {
+            st.codec_tag = MP4_HVC1
+        } else if st.codec is .H264 {
+            st.codec_tag = MP4_AVC1
+        }
+        if s.tracks[ti].video_cache is .Some(vc) {
+            hls_populate_video_stream_from_cache(mut st, vc, s.config.limits)?
+        }
+    } else if s.tracks[ti].is_aac {
+        if st.extradata.is_empty() && !s.tracks[ti].audio_asc.is_empty() {
+            st.extradata = s.tracks[ti].audio_asc.clone()
+        }
+        if !st.extradata.is_empty() {
+            if hls_audio_params_from_asc(st.extradata) is .Some((sr, layout)) {
+                let ap = match st.params { .Audio(a) => a, _ => media.core.AudioParams {} }
+                if ap.sample_rate == 0u32 { ap.sample_rate = sr }
+                if ap.layout.channels_checked() == 0u32 { ap.layout = layout }
+                if ap.frame_size == 0u32 { ap.frame_size = 1_024u32 }
+                st.params = .Audio(ap)
+            }
+        }
+    } else if s.tracks[ti].is_audio && (st.codec is .Ac3 | .Eac3 | .Eac3Joc) && !s.tracks[ti].pending.is_empty() {
+        let _ = mp4_apply_ac3_or_eac3_config(mut st, s.tracks[ti].pending[0].pkt.data, true, s.config.limits)
+    }
+    s.tracks[ti].info = st.clone()
+
+    let mp4_info = Info.new(.Fmp4, "fmp4", if s.tracks[ti].is_video { "video/mp4" } else { "audio/mp4" })
+    mp4_info.streams.push(move st)
+    for t in s.tags {
+        mp4_info.tags.push(t.clone())
+    }
+    let mux = Mp4Muxer.from_options(MuxOptions {
+        fragmented: true
+        strict_side_data: false
+        limits: s.config.limits.clone()
+    })?
+    mux.write_header(mp4_info)?
+    let init_bytes = mux.take_bytes()
+    s.tracks[ti].init_bytes = .Some(init_bytes.clone())
+    s.tracks[ti].muxer = .Some(move mux)
+    let init_name = dash_expand_template(s.config.init_template, ti.to_u32(), .None)?
+    batch.files.push(DashOutputFile {
+        kind: .InitSegment
+        stream_index: ti.to_u32()
+        filename: move init_name
+        data: move init_bytes
+    })
+}
+
+priv fn dash_flush_track(
+    mut s: DashSegmenter,
+    ti: u64,
+    next_dts_tb: Option<i64>,
+    mut batch: DashSegmentBatch,
+) fails { media.core.Error } {
+    if s.tracks[ti].pending.is_empty() {
+        return
+    }
+    if s.tracks[ti].next_number == std.u64.MAX {
+        fail .LimitExceeded
+    }
+    if s.tracks[ti].muxer.is_none() {
+        dash_init_track_muxer(mut s, ti, mut batch)?
+    }
+    let tb = s.tracks[ti].time_base
+    let ts = s.tracks[ti].timescale.to_u64()
+    let shift_us = s.common_shift_us ?? 0i64
+    let shift_tb = if shift_us != 0i64 {
+        media.core.rescale_ts(shift_us, HLS_TIME_BASE_US, tb, .NearHalfUp)?
+    } else {
+        0i64
+    }
+    let pending = std.mem.replace(mut s.tracks[ti].pending, [])
+    s.tracks[ti].pending_bytes = 0u64
+    let n = pending.len()
+    let fallback_dur = s.tracks[ti].last_dur_tb
+    let durs: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let d_u: u32 = match pending[i].dur_tb {
+            .Some(d) => d
+            .None => {
+                let next_d: Option<i64> = if i + 1u64 < n { .Some(pending[i + 1u64].dts_tb) } else { next_dts_tb }
+                match next_d {
+                    .Some(nd) if nd > pending[i].dts_tb && (nd - pending[i].dts_tb) <= std.u32.MAX.to_i64() => (nd - pending[i].dts_tb).to_u32()
+                    _ => fallback_dur
+                }
+            }
+        }
+        durs.push(d_u)
+    }
+
+    let .Some(mux) = move std.mem.replace(mut s.tracks[ti].muxer, .None) else {
+        fail .InvalidArgument
+    }
+    let first_shifted_dts: Option<i64> = .None
+    let total_seg_dur: u64 = 0u64
+    let is_video = s.tracks[ti].is_video
+    let res: Result<Vec<u8>, media.core.Error> = try {
+        let idx: u64 = 0u64
+        for bs in move pending {
+            let dur_u = durs[idx]
+            idx += 1u64
+            let out_pkt = move bs.pkt
+            out_pkt.stream_index = 0u32
+            out_pkt.keyframe = bs.is_keyframe
+            if is_video {
+                if s.tracks[ti].video_cache is .Some(vc) {
+                    out_pkt.data = hls_prepare_fmp4_video_payload(vc, out_pkt.data, s.config.limits)?
+                }
+                if out_pkt.data.is_empty() {
+                    continue
+                }
+            }
+            let sd = hls_shift_timestamp(bs.dts_tb, shift_tb)?
+            let sp = hls_shift_timestamp(bs.pts_tb, shift_tb)?
+            out_pkt.timing = media.core.Timestamp {
+                pts: .Some(sp)
+                dts: .Some(sd)
+                duration: .Some(dur_u.to_i64())
+                time_base: tb
+            }
+            if first_shifted_dts.is_none() {
+                first_shifted_dts = .Some(sd)
+            }
+            total_seg_dur = hls_bs_checked_add(total_seg_dur, dur_u.to_u64(), std.i64.MAX.to_u64())?
+            mux.write_packet(out_pkt)?
+        }
+        mux.flush()?
+        mux.take_bytes()
+    }
+    s.tracks[ti].muxer = .Some(move mux)
+    let seg_bytes = match move res {
+        .Ok(b) => move b
+        .Err(e) => fail e
+    }
+    if seg_bytes.is_empty() {
+        return
+    }
+    let fsd = first_shifted_dts ?? 0i64
+    let extra_shift: i64 = match s.tracks[ti].extra_shift_tb {
+        .Some(es) => es
+        .None => {
+            let es: i64 = if fsd < 0i64 { -fsd } else { 0i64 }
+            s.tracks[ti].extra_shift_tb = .Some(es)
+            es
+        }
+    }
+    let start_ts_i = hls_shift_timestamp(fsd, extra_shift)?
+    let start_ts: u64 = if start_ts_i < 0i64 { 0u64 } else { start_ts_i.to_u64() }
+    let num = s.tracks[ti].next_number
+    let seg_name = dash_expand_template(s.config.media_template, ti.to_u32(), .Some(num))?
+    let seg_len = seg_bytes.len()
+    s.tracks[ti].next_number += 1u64
+    s.tracks[ti].total_segments += 1u64
+    s.tracks[ti].total_bytes = hls_bs_checked_add(s.tracks[ti].total_bytes, seg_len, std.u64.MAX)?
+    s.tracks[ti].total_dur_ticks = hls_bs_checked_add(s.tracks[ti].total_dur_ticks, total_seg_dur, std.u64.MAX)?
+    s.tracks[ti].window.push(DashWindowEntry {
+        number: num
+        filename: seg_name.clone()
+        start_ts
+        dur_ts: total_seg_dur
+        bytes: seg_len
+    })
+
+    if s.config.window_size > 0u64 && s.tracks[ti].window.len() > s.config.window_size {
+        let drop_n = s.tracks[ti].window.len() - s.config.window_size
+        let kept: Vec<DashWindowEntry> = Vec.with_capacity(s.config.window_size)
+        for i in 0u64..s.tracks[ti].window.len() {
+            let e = s.tracks[ti].window[i]
+            if i < drop_n {
+                s.tracks[ti].start_number += 1u64
+                s.tracks[ti].retained_expired.push(e.filename.clone())
+            } else {
+                kept.push(DashWindowEntry {
+                    number: e.number
+                    filename: e.filename.clone()
+                    start_ts: e.start_ts
+                    dur_ts: e.dur_ts
+                    bytes: e.bytes
+                })
+            }
+        }
+        s.tracks[ti].window = move kept
+        let extra = s.config.extra_window_size
+        if s.tracks[ti].retained_expired.len() > extra {
+            let exp_n = s.tracks[ti].retained_expired.len() - extra
+            let remain: Vec<str> = Vec.with_capacity(extra)
+            for i in 0u64..s.tracks[ti].retained_expired.len() {
+                if i < exp_n {
+                    batch.expired.push(s.tracks[ti].retained_expired[i].clone())
+                } else {
+                    remain.push(s.tracks[ti].retained_expired[i].clone())
+                }
+            }
+            s.tracks[ti].retained_expired = move remain
+        }
+    }
+
+    batch.files.push(DashOutputFile {
+        kind: .MediaSegment
+        stream_index: ti.to_u32()
+        filename: move seg_name
+        data: move seg_bytes
+        number: num
+        duration_us: (total_seg_dur * 1_000_000u64) / ts
+    })
+}
+
+priv fn dash_unwrap_packet_ts(mut tr: DashStreamTrack, move pkt: media.core.Packet) -> media.core.Packet {
+    let tb = if pkt.timing.time_base.is_positive() { pkt.timing.time_base } else { tr.info.time_base }
+    if tb.num != 1 || tb.den != 90_000 {
+        return pkt
+    }
+    if hls_opt_or(pkt.timing.dts, pkt.timing.pts) is .Some(raw) {
+        if tr.last_raw_ts is .Some(prev) && raw < prev && (prev - raw) > HLS_TS_WRAP_HALF {
+            tr.unwrap_offset += HLS_TS_WRAP_PERIOD
+        }
+        tr.last_raw_ts = .Some(raw)
+        if tr.unwrap_offset != 0i64 {
+            if pkt.timing.pts is .Some(p) {
+                let off = if p < raw && (raw - p) > HLS_TS_WRAP_HALF {
+                    tr.unwrap_offset + HLS_TS_WRAP_PERIOD
+                } else {
+                    tr.unwrap_offset
+                }
+                pkt.timing.pts = .Some(p + off)
+            }
+            if pkt.timing.dts is .Some(d) {
+                pkt.timing.dts = .Some(d + tr.unwrap_offset)
+            }
+        }
+    }
+    pkt
+}
+
+priv fn dash_track_video_meta(tr: DashStreamTrack) -> (u32, u32, media.core.ColorDescriptor, media.core.Rational, media.core.Rational) {
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let color = media.core.ColorDescriptor {}
+    let sar = media.core.Rational { num: 0, den: 1 }
+    let fr = media.core.Rational { num: 0, den: 1 }
+    if tr.info.params is .Video(vp) {
+        w = vp.width
+        h = vp.height
+        color = vp.color
+        sar = vp.sample_aspect_ratio
+        fr = vp.frame_rate
+    }
+    if tr.video_cache is .Some(vc) {
+        if vc.h264_sps is .Some(si) {
+            if w == 0u32 { w = si.width }
+            if h == 0u32 { h = si.height }
+            if !mp4_color_is_specified(color) && si.has_color { color = si.color }
+            if !sar.is_positive() { sar = si.sar }
+        } else if vc.hevc_sps is .Some(si) {
+            if w == 0u32 { w = si.width }
+            if h == 0u32 { h = si.height }
+            if !mp4_color_is_specified(color) && si.has_color { color = si.color }
+            if !sar.is_positive() { sar = si.sar }
+        }
+    }
+    (w, h, color, sar, fr)
+}
+
+priv fn dash_track_codec_string(tr: DashStreamTrack, video_tag_override: u32) -> str {
+    if tr.is_video {
+        let tag = if video_tag_override != 0u32 { video_tag_override } else { tr.info.codec_tag }
+        match tr.video_cache {
+            .Some(vc) => hls_video_codec_string(vc, tr.info.codec, tag)
+            .None => ""
+        }
+    } else if tr.is_audio {
+        hls_audio_codec_string(tr.info.codec)
+    } else {
+        ""
+    }
+}
+
+priv fn dash_append_cicp_props(color: media.core.ColorDescriptor, mut out: Vec<DashDescriptor>) {
+    let p = color.primaries.to_cicp()
+    let t = color.transfer.to_cicp()
+    let m = color.space.to_cicp()
+    if p != 0u8 && p != 2u8 {
+        out.push(DashDescriptor { scheme_id_uri: "urn:mpeg:mpegB:cicp:ColourPrimaries", value: "${p}" })
+    }
+    if t != 0u8 && t != 2u8 {
+        out.push(DashDescriptor { scheme_id_uri: "urn:mpeg:mpegB:cicp:TransferCharacteristics", value: "${t}" })
+    }
+    if m != 2u8 {
+        out.push(DashDescriptor { scheme_id_uri: "urn:mpeg:mpegB:cicp:MatrixCoefficients", value: "${m}" })
+    }
+}
+
+/// Validates a DASH `SegmentTemplate` URL pattern and returns `(has_rep_id, has_number)`.
+priv fn dash_validate_template(tmpl: str, allow_number: bool) -> (bool, bool) fails { media.core.Error } {
+    let has_rep = false
+    let has_num = false
+    let n = tmpl.len()
+    let i: u64 = 0u64
+    while i < n {
+        if tmpl.byte(i) != '$' {
+            i += 1u64
+            continue
+        }
+        let close: Option<u64> = for j in (i + 1u64)..n {
+            if tmpl.byte(j) == '$' { break .Some(j) }
+        } else {
+            .None
+        }
+        let .Some(c) = close else { fail .InvalidArgument }
+        let tok: view str = tmpl[(i + 1u64)..c]
+        if tok.is_empty() {
+            // Escaped `$$`.
+        } else if tok == "RepresentationID" {
+            has_rep = true
+        } else if tok == "Number" {
+            if !allow_number { fail .InvalidArgument }
+            has_num = true
+        } else if tok.starts_with("Number%") {
+            if !allow_number { fail .InvalidArgument }
+            let _ = dash_parse_number_width(tok[6u64..tok.len()])?
+            has_num = true
+        } else {
+            fail .InvalidArgument
+        }
+        i = c + 1u64
+    }
+    (has_rep, has_num)
+}
+
+priv fn dash_parse_number_width(fmt: view str) -> u64 fails { media.core.Error } {
+    if fmt.len() < 2u64 || fmt.byte(0) != '%' || fmt.byte(fmt.len() - 1u64) != 'd' {
+        fail .InvalidArgument
+    }
+    let pos: u64 = 1u64
+    let end = fmt.len() - 1u64
+    if pos < end && fmt.byte(pos) == '0' {
+        pos += 1u64
+        if pos >= end { fail .InvalidArgument }
+    }
+    let width: u64 = 0u64
+    while pos < end {
+        let b = fmt.byte(pos)
+        if b < '0' || b > '9' { fail .InvalidArgument }
+        width = width * 10u64 + (b - '0').to_u64()
+        if width > 20u64 { fail .InvalidArgument }
+        pos += 1u64
+    }
+    width
+}
+
+/// Expands `$$`, `$RepresentationID$`, `$Number$`, and `$Number%0Nd$` inside a DASH template.
+priv fn dash_expand_template(tmpl: str, rep_id: u32, number: Option<u64>) -> str fails { media.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(tmpl.len() + 16u64)
+    let n = tmpl.len()
+    let i: u64 = 0u64
+    let pad = "00000000000000000000"
+    while i < n {
+        let b = tmpl.byte(i)
+        if b != '$' {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        let close: Option<u64> = for j in (i + 1u64)..n {
+            if tmpl.byte(j) == '$' { break .Some(j) }
+        } else {
+            .None
+        }
+        let .Some(c) = close else { fail .InvalidArgument }
+        let tok: view str = tmpl[(i + 1u64)..c]
+        if tok.is_empty() {
+            out.push_byte('$')
+        } else if tok == "RepresentationID" {
+            out.push_u64(rep_id.to_u64())
+        } else if tok == "Number" {
+            let .Some(num) = number else { fail .InvalidArgument }
+            out.push_u64(num)
+        } else if tok.starts_with("Number%") {
+            let .Some(num) = number else { fail .InvalidArgument }
+            let width = dash_parse_number_width(tok[6u64..tok.len()])?
+            let digits = "${num}"
+            let zeros = if width > digits.len() { width - digits.len() } else { 0u64 }
+            out.push_str(pad[0u64..zeros])
+            out.push_str(digits)
+        } else {
+            fail .InvalidArgument
+        }
+        i = c + 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

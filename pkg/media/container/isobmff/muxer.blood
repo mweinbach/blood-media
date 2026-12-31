@@ -36,6 +36,12 @@ priv struct Mp4MuxTrack {
     pub last_dts: Option<i64> = .None
     pub last_duration: u32 = 1
     pub frag_dts_shift: Option<i64> = .None
+    pub convert_annexb: bool = false
+    pub annexb_locked: bool = false
+    pub strip_adts: bool = false
+    pub adts_locked: bool = false
+    pub needs_audio_config: bool = false
+    pub video_cache: Option<HlsVideoParamCache> = .None
 }
 
 /// Pure-Blood ISOBMFF muxer supporting standard, `fast_start`, and `fragmented` (fMP4/CMAF) layouts.
@@ -49,6 +55,9 @@ pub struct Mp4Muxer {
     priv attachments: Vec<media.core.Attachment>
     priv tracks: Vec<Mp4MuxTrack>
     priv header_written: bool = false
+    priv init_pending: bool = false
+    priv estimated_init_bytes: u64 = 0
+    priv deferred_init_error: Option<media.core.Error> = .None
     priv finalized: bool = false
     priv mdat_free_pos: u64 = 0
     priv mdat_hdr_pos: u64 = 0
@@ -74,6 +83,12 @@ pub fn Mp4Muxer.new() -> Mp4Muxer {
 /// Drains and returns all currently emitted bytes without discarding muxer state
 /// (useful for streaming fragmented MP4 segments after `write_header` or `flush`).
 pub fn Mp4Muxer.take_bytes(mut m: Mp4Muxer) -> Vec<u8> {
+    if m.init_pending && m.header_written && !m.finalized {
+        match (try mp4_mux_ensure_init(mut m)) {
+            .Ok(_) => {}
+            .Err(e) => { m.deferred_init_error = .Some(e) }
+        }
+    }
     let taken = std.mem.take(mut m.out)
     std.bytes.Bytes.into_vec(move taken)
 }
@@ -82,6 +97,7 @@ pub fn Mp4Muxer.take_bytes(mut m: Mp4Muxer) -> Vec<u8> {
 /// clearing the internal output buffer (primarily for `fragmented` streaming).
 pub fn Mp4Muxer.flush_to_sink(mut m: Mp4Muxer) needs { media.io.Sink } fails { media.core.Error } {
     if m.options.fragmented && m.header_written && !m.finalized {
+        mp4_mux_ensure_init(mut m)?
         mp4_mux_flush_fragment(mut m)?
     }
     if !m.out.is_empty() {
@@ -137,8 +153,9 @@ impl Muxer for Mp4Muxer {
             fail .Unsupported
         }
         let tracks: Vec<Mp4MuxTrack> = Vec.with_capacity(info.streams.len())
+        let needs_defer = false
         for i in 0..info.streams.len() {
-            let s = info.streams[i]
+            let s = info.streams[i].clone()
             if !s.time_base.is_positive() {
                 fail .InvalidArgument
             }
@@ -151,6 +168,33 @@ impl Muxer for Mp4Muxer {
             let tag = mp4_resolve_codec_tag(s)?
             if m.options.strict_side_data {
                 mp4_validate_stream_side_data(s, tag)?
+            }
+            let convert_annexb = false
+            let annexb_locked = false
+            let strip_adts = false
+            let needs_audio_config = false
+            let video_cache: Option<HlsVideoParamCache> = .None
+            if (s.codec is .H264 | .Hevc) && (s.extradata.is_empty() || hls_is_annexb(s.extradata)) {
+                let vc = HlsVideoParamCache { codec: s.codec }
+                if !s.extradata.is_empty() {
+                    hls_seed_video_cache_from_extradata(mut vc, s.extradata, m.options.limits)?
+                    if vc.ready {
+                        hls_populate_video_stream_from_cache(mut s, vc, m.options.limits)?
+                    }
+                    annexb_locked = true
+                }
+                convert_annexb = true
+                if s.extradata.is_empty() || hls_is_annexb(s.extradata) {
+                    needs_defer = true
+                }
+                video_cache = .Some(move vc)
+            } else if (s.codec is .Aac | .HeAac | .HeAacV2) && s.extradata.is_empty() {
+                strip_adts = true
+                needs_audio_config = true
+                needs_defer = true
+            } else if (s.codec is .Ac3 | .Eac3 | .Eac3Joc) && s.extradata.is_empty() {
+                needs_audio_config = true
+                needs_defer = true
             }
             let default_dur: u32 = match s.params {
                 .Video(vp) => if vp.frame_rate.is_positive() {
@@ -165,10 +209,15 @@ impl Muxer for Mp4Muxer {
                 track_id: (i + 1).to_u32()
                 timescale: ts
                 codec_tag: tag
-                stream: s.clone()
+                stream: move s
                 samples: []
                 frag_samples: []
                 last_duration: default_dur
+                convert_annexb
+                annexb_locked
+                strip_adts
+                needs_audio_config
+                video_cache: move video_cache
             })
         }
         m.format = info.format
@@ -178,10 +227,14 @@ impl Muxer for Mp4Muxer {
         m.tracks = move tracks
 
         if m.options.fragmented {
-            mp4_write_ftyp(mut m.out, m.format, true, m.tracks)?
-            let moov = mp4_build_moov(m.tracks, m.tags, m.chapters, m.attachments, m.options, 1_000, 0, false, true)?
-            m.out.push_bytes(moov)
-            mp4_mux_check_output(m)?
+            let init = mp4_mux_build_init(m)?
+            media.core.check_byte_limit(init.len(), m.options.limits.max_output_bytes)?
+            if needs_defer {
+                m.init_pending = true
+                m.estimated_init_bytes = init.len()
+            } else {
+                m.out.push_bytes(init)
+            }
         } else if !m.options.fast_start {
             mp4_write_ftyp(mut m.out, m.format, false, m.tracks)?
             // Reserve an 8-byte `free` box directly before `mdat` so `mdat` can upgrade to
@@ -247,86 +300,99 @@ impl Muxer for Mp4Muxer {
             }
             .None => (m.tracks[si].last_duration, false)
         }
-        if has_dur {
-            m.tracks[si].last_duration = dur
-        }
-        m.tracks[si].last_dts = .Some(dts)
 
-        if m.options.fragmented {
-            if m.tracks[si].frag_samples.len() >= m.options.limits.max_index_entries {
-                fail .LimitExceeded
+        // Convert in-band Annex-B H.264/HEVC to 4-byte length-prefixed NALUs and populate avcC/hvcC.
+        if m.tracks[si].convert_annexb {
+            let cache_opt = std.mem.replace(mut m.tracks[si].video_cache, .None)
+            let conv = m.tracks[si].convert_annexb
+            let locked = m.tracks[si].annexb_locked
+            let norm_r = try mp4_normalize_track_video_packet(
+                mut cache_opt, mut conv, mut locked, mut m.tracks[si].stream,
+                packet.data, packet.keyframe, m.options.limits,
+            )
+            m.tracks[si].video_cache = move cache_opt
+            m.tracks[si].convert_annexb = conv
+            m.tracks[si].annexb_locked = locked
+            match move norm_r {
+                .Err(e) => fail e
+                .Ok(.Some((payload, is_key, _))) => {
+                    if payload.is_empty() {
+                        return
+                    }
+                    mp4_mux_append_sample(mut m, si, pts, dts, dur, has_dur, is_key, payload)?
+                    return
+                }
+                .Ok(.None) => {}
             }
-            let next_pending = mp4_checked_add_u64(m.pending_frag_bytes, packet.data.len())?
-            let next_buffered = mp4_checked_add_u64(m.out.len(), next_pending)?
-            media.core.check_byte_limit(next_buffered, m.options.limits.max_output_bytes)?
-            // Backfill previous sample's inferred duration when omitted.
-            let fn_len = m.tracks[si].frag_samples.len()
-            if fn_len > 0 && !m.tracks[si].frag_samples[fn_len - 1].has_duration {
-                let prev_dts = m.tracks[si].frag_samples[fn_len - 1].dts
-                let diff = mp4_checked_sub_i64(dts, prev_dts)?
-                if diff >= 0 && diff <= std.u32.MAX.to_i64() {
-                    m.tracks[si].frag_samples[fn_len - 1].duration = diff.to_u32()
-                    m.tracks[si].frag_samples[fn_len - 1].has_duration = true
-                    m.tracks[si].last_duration = diff.to_u32()
-                    if !has_dur {
-                        dur = diff.to_u32()
+        }
+
+        // Split concatenated ADTS AAC frames into raw AAC samples and synthesize AudioSpecificConfig.
+        if m.tracks[si].strip_adts {
+            let locked = m.tracks[si].adts_locked
+            if hls_has_adts_sync(packet.data) {
+                match (try hls_split_adts_to_raw(packet.data, m.options.limits)) {
+                    .Ok((raw_frames, asc)) if !raw_frames.is_empty() => {
+                        m.tracks[si].adts_locked = true
+                        m.tracks[si].needs_audio_config = false
+                        if m.tracks[si].stream.extradata.is_empty() && !asc.is_empty() {
+                            m.tracks[si].stream.extradata = asc.clone()
+                        }
+                        if hls_audio_params_from_asc(m.tracks[si].stream.extradata) is .Some((sr_asc, layout_asc)) {
+                            let (had_ap, ap): (bool, media.core.AudioParams) = match m.tracks[si].stream.params {
+                                .Audio(a) => (true, a)
+                                _ => (false, media.core.AudioParams {})
+                            }
+                            if !had_ap || ap.sample_rate == 0u32 { ap.sample_rate = sr_asc }
+                            if !had_ap || ap.layout.channels_checked() == 0u32 { ap.layout = layout_asc }
+                            if ap.frame_size == 0u32 { ap.frame_size = 1_024u32 }
+                            m.tracks[si].stream.params = .Audio(ap)
+                        }
+                        let sr: u32 = match m.tracks[si].stream.params {
+                            .Audio(ap) if ap.sample_rate > 0u32 => ap.sample_rate
+                            _ => 48_000u32
+                        }
+                        let sr_tb = media.core.Rational { num: 1, den: sr.to_i64() }
+                        let fi: u64 = 0u64
+                        for raw_f in move raw_frames {
+                            let off0 = media.core.rescale_ts((fi * 1_024u64).to_i64(), sr_tb, dst_tb, .NearHalfUp)?
+                            let off1 = media.core.rescale_ts(((fi + 1u64) * 1_024u64).to_i64(), sr_tb, dst_tb, .NearHalfUp)?
+                            let fd_i = off1 - off0
+                            let fd_u: u32 = if fd_i > 0i64 && fd_i <= std.u32.MAX.to_i64() { fd_i.to_u32() } else { 1u32 }
+                            let sp = mp4_checked_add_i64(pts, off0)?
+                            let sd = mp4_checked_add_i64(dts, off0)?
+                            mp4_mux_append_sample(mut m, si, sp, sd, fd_u, true, true, raw_f)?
+                            fi += 1u64
+                        }
+                        return
+                    }
+                    _ => {
+                        if !locked {
+                            m.tracks[si].strip_adts = false
+                            m.tracks[si].needs_audio_config = false
+                        }
                     }
                 }
+            } else if !locked {
+                m.tracks[si].strip_adts = false
+                m.tracks[si].needs_audio_config = false
             }
-            m.pending_frag_bytes = next_pending
-            m.tracks[si].frag_samples.push(Mp4FragSample {
-                dts
-                pts
-                duration: dur
-                has_duration: has_dur
-                keyframe: packet.keyframe
-                data: packet.data.clone()
-            })
-            return
         }
 
-        if m.tracks[si].samples.len() >= m.options.limits.max_index_entries {
-            fail .LimitExceeded
+        // Synthesize dac3/dec3 box and channel/sample-rate metadata on first AC-3/E-AC-3 packet.
+        if m.tracks[si].needs_audio_config && (m.tracks[si].stream.codec is .Ac3 | .Eac3 | .Eac3Joc) {
+            let _ = mp4_apply_ac3_or_eac3_config(mut m.tracks[si].stream, packet.data, true, m.options.limits)
+            m.tracks[si].needs_audio_config = false
         }
-        let sn_len = m.tracks[si].samples.len()
-        if sn_len > 0 && !m.tracks[si].samples[sn_len - 1].has_duration {
-            let prev_dts = m.tracks[si].samples[sn_len - 1].dts
-            let diff = mp4_checked_sub_i64(dts, prev_dts)?
-            if diff >= 0 && diff <= std.u32.MAX.to_i64() {
-                m.tracks[si].samples[sn_len - 1].duration = diff.to_u32()
-                m.tracks[si].samples[sn_len - 1].has_duration = true
-                m.tracks[si].last_duration = diff.to_u32()
-                if !has_dur {
-                    dur = diff.to_u32()
-                }
-            }
-        }
-        let payload_len = packet.data.len()
-        let rel_offset = m.mdat_payload_bytes
-        if m.options.fast_start {
-            let next_sz = mp4_checked_add_u64(m.mdat_buf.len(), payload_len)?
-            media.core.check_byte_limit(next_sz, m.options.limits.max_output_bytes)?
-            m.mdat_buf.push_bytes(packet.data)
-        } else {
-            let next_sz = mp4_checked_add_u64(m.out.len(), payload_len)?
-            media.core.check_byte_limit(next_sz, m.options.limits.max_output_bytes)?
-            m.out.push_bytes(packet.data)
-        }
-        m.mdat_payload_bytes = mp4_checked_add_u64(m.mdat_payload_bytes, payload_len)?
-        m.tracks[si].samples.push(Mp4MuxSample {
-            rel_offset
-            size: payload_len.to_u32()
-            dts
-            pts
-            duration: dur
-            has_duration: has_dur
-            keyframe: packet.keyframe
-        })
+
+        mp4_mux_append_sample(mut m, si, pts, dts, dur, has_dur, packet.keyframe, packet.data)?
     }
 
     fn flush(mut m: Mp4Muxer) fails { media.core.Error } {
         if m.finalized {
             fail .InvalidArgument
+        }
+        if m.deferred_init_error is .Some(e) {
+            fail e
         }
         if m.options.fragmented && m.header_written {
             mp4_mux_flush_fragment(mut m)?
@@ -337,7 +403,11 @@ impl Muxer for Mp4Muxer {
         if !m.header_written || m.finalized {
             fail .InvalidArgument
         }
+        if m.deferred_init_error is .Some(e) {
+            fail e
+        }
         if m.options.fragmented {
+            mp4_mux_ensure_init(mut m)?
             mp4_mux_flush_fragment(mut m)?
         } else if m.options.fast_start {
             mp4_mux_finalize_fast_start(mut m)?
@@ -347,6 +417,119 @@ impl Muxer for Mp4Muxer {
         mp4_mux_check_output(m)?
         m.finalized = true
     }
+}
+
+priv fn mp4_mux_build_init(m: Mp4Muxer) -> std.bytes.Bytes fails { media.core.Error } {
+    let init = std.bytes.Bytes.new()
+    mp4_write_ftyp(mut init, m.format, true, m.tracks)?
+    let moov = mp4_build_moov(m.tracks, m.tags, m.chapters, m.attachments, m.options, 1_000, 0, false, true)?
+    init.push_bytes(moov)
+    init
+}
+
+priv fn mp4_mux_ensure_init(mut m: Mp4Muxer) fails { media.core.Error } {
+    if !m.init_pending || !m.options.fragmented {
+        return
+    }
+    let init = mp4_mux_build_init(m)?
+    let next_len = mp4_checked_add_u64(m.out.len(), init.len())?
+    media.core.check_byte_limit(next_len, m.options.limits.max_output_bytes)?
+    m.out.push_bytes(init)
+    m.init_pending = false
+    m.estimated_init_bytes = 0u64
+}
+
+priv fn mp4_mux_append_sample(
+    mut m: Mp4Muxer,
+    si: u64,
+    pts: i64,
+    dts: i64,
+    dur_in: u32,
+    has_dur: bool,
+    keyframe: bool,
+    payload: [u8],
+) fails { media.core.Error } {
+    if payload.len() > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let dur = dur_in
+    if has_dur {
+        m.tracks[si].last_duration = dur
+    }
+    m.tracks[si].last_dts = .Some(dts)
+
+    if m.options.fragmented {
+        if m.tracks[si].frag_samples.len() >= m.options.limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let next_pending = mp4_checked_add_u64(m.pending_frag_bytes, payload.len())?
+        let init_est = if m.init_pending { m.estimated_init_bytes } else { 0u64 }
+        let base_out = mp4_checked_add_u64(m.out.len(), init_est)?
+        let next_buffered = mp4_checked_add_u64(base_out, next_pending)?
+        media.core.check_byte_limit(next_buffered, m.options.limits.max_output_bytes)?
+        // Backfill previous sample's inferred duration when omitted.
+        let fn_len = m.tracks[si].frag_samples.len()
+        if fn_len > 0 && !m.tracks[si].frag_samples[fn_len - 1].has_duration {
+            let prev_dts = m.tracks[si].frag_samples[fn_len - 1].dts
+            let diff = mp4_checked_sub_i64(dts, prev_dts)?
+            if diff >= 0 && diff <= std.u32.MAX.to_i64() {
+                m.tracks[si].frag_samples[fn_len - 1].duration = diff.to_u32()
+                m.tracks[si].frag_samples[fn_len - 1].has_duration = true
+                m.tracks[si].last_duration = diff.to_u32()
+                if !has_dur {
+                    dur = diff.to_u32()
+                }
+            }
+        }
+        m.pending_frag_bytes = next_pending
+        m.tracks[si].frag_samples.push(Mp4FragSample {
+            dts
+            pts
+            duration: dur
+            has_duration: has_dur
+            keyframe
+            data: hls_copy_slice(payload)
+        })
+        return
+    }
+
+    if m.tracks[si].samples.len() >= m.options.limits.max_index_entries {
+        fail .LimitExceeded
+    }
+    let sn_len = m.tracks[si].samples.len()
+    if sn_len > 0 && !m.tracks[si].samples[sn_len - 1].has_duration {
+        let prev_dts = m.tracks[si].samples[sn_len - 1].dts
+        let diff = mp4_checked_sub_i64(dts, prev_dts)?
+        if diff >= 0 && diff <= std.u32.MAX.to_i64() {
+            m.tracks[si].samples[sn_len - 1].duration = diff.to_u32()
+            m.tracks[si].samples[sn_len - 1].has_duration = true
+            m.tracks[si].last_duration = diff.to_u32()
+            if !has_dur {
+                dur = diff.to_u32()
+            }
+        }
+    }
+    let payload_len = payload.len()
+    let rel_offset = m.mdat_payload_bytes
+    if m.options.fast_start {
+        let next_sz = mp4_checked_add_u64(m.mdat_buf.len(), payload_len)?
+        media.core.check_byte_limit(next_sz, m.options.limits.max_output_bytes)?
+        m.mdat_buf.push_bytes(payload)
+    } else {
+        let next_sz = mp4_checked_add_u64(m.out.len(), payload_len)?
+        media.core.check_byte_limit(next_sz, m.options.limits.max_output_bytes)?
+        m.out.push_bytes(payload)
+    }
+    m.mdat_payload_bytes = mp4_checked_add_u64(m.mdat_payload_bytes, payload_len)?
+    m.tracks[si].samples.push(Mp4MuxSample {
+        rel_offset
+        size: payload_len.to_u32()
+        dts
+        pts
+        duration: dur
+        has_duration: has_dur
+        keyframe
+    })
 }
 
 priv fn mp4_mux_check_output(m: Mp4Muxer) fails { media.core.Error } {
@@ -461,6 +644,7 @@ priv fn mp4_mux_finalize_fast_start(mut m: Mp4Muxer) fails { media.core.Error } 
     let final_moov = mp4_build_moov(m.tracks, m.tags, m.chapters, m.attachments, m.options, movie_ts, data_start, use_co64, false)?
     let total_len = mp4_checked_add_u64(mp4_checked_add_u64(ftyp_len, final_moov.len())?, mp4_checked_add_u64(mdat_hdr_len, m.mdat_buf.len())?)?
     media.core.check_byte_limit(total_len, m.options.limits.max_output_bytes)?
+    m.out.reserve(total_len)
     m.out.push_bytes(ftyp)
     m.out.push_bytes(final_moov)
     if mdat_large {
@@ -535,7 +719,7 @@ priv fn mp4_mux_flush_fragment(mut m: Mp4Muxer) fails { media.core.Error } {
     }
     let seq_num = m.frag_seq.to_u32()
     // Concatenate each track's payload sequentially and record relative offsets inside `mdat`.
-    let mdat_payload = std.bytes.Bytes.new()
+    let mdat_payload = std.bytes.Bytes.with_capacity(m.pending_frag_bytes)
     let track_rel_offs: Vec<u64> = Vec.with_capacity(m.tracks.len())
     for i in 0..m.tracks.len() {
         track_rel_offs.push(mdat_payload.len())
@@ -640,9 +824,24 @@ priv fn mp4_mux_flush_fragment(mut m: Mp4Muxer) fails { media.core.Error } {
         moof.put_u32_be(patch_positions[i].0, doff.to_u32())
     }
     let add_len = mp4_checked_add_u64(moof_len, mp4_checked_add_u64(mdat_hdr_len, mdat_payload.len())?)?
-    let next_out = mp4_checked_add_u64(m.out.len(), add_len)?
+    let init_opt: Option<std.bytes.Bytes> = if m.init_pending {
+        .Some(mp4_mux_build_init(m)?)
+    } else {
+        .None
+    }
+    let init_len: u64 = match init_opt {
+        .Some(ref_init) => ref_init.len()
+        .None => 0u64
+    }
+    let total_add = mp4_checked_add_u64(init_len, add_len)?
+    let next_out = mp4_checked_add_u64(m.out.len(), total_add)?
     media.core.check_byte_limit(next_out, m.options.limits.max_output_bytes)?
-    let next_total = mp4_checked_add_u64(m.total_written_bytes, add_len)?
+    let next_total = mp4_checked_add_u64(m.total_written_bytes, total_add)?
+    if move init_opt is .Some(init_bytes) {
+        m.out.push_bytes(init_bytes)
+        m.init_pending = false
+        m.estimated_init_bytes = 0u64
+    }
     m.out.push_bytes(moof)
     if mdat_large {
         m.out.push_u32_be(1)

@@ -946,8 +946,51 @@ priv fn mp4_parse_other_entry(
 
 // --- Muxer `stsd` serialization ---
 
+priv fn mp4_is_valid_tag_for_codec(stream: media.core.StreamInfo, tag: u32) -> bool {
+    if stream.codec is .Unknown {
+        return true
+    }
+    match stream.kind {
+        .Video | .Image => {
+            let mapped = mp4_video_tag_to_codec(tag)
+            if mapped == stream.codec {
+                return true
+            }
+            tag == MP4_MP4V && (stream.codec is .Mpeg1Video | .Mpeg2Video | .Mpeg4Part2
+                | .Jpeg | .Jpeg2000 | .Vc1 | .H264 | .Hevc)
+        }
+        .Audio => {
+            let mapped = mp4_audio_tag_to_codec(tag, 16)
+            if mapped == stream.codec {
+                return true
+            }
+            if tag == MP4_MP4A {
+                return stream.codec is .Aac | .HeAac | .HeAacV2 | .XheAac | .Mp1 | .Mp2 | .Mp3 | .Vorbis
+            }
+            if tag == MP4_EC3_ && (stream.codec is .Eac3Joc) { return true }
+            if tag == MP4_MLPA && (stream.codec is .TrueHdAtmos | .Mlp) { return true }
+            if tag == MP4_TWOS && (stream.codec is .PcmS8) { return true }
+            if tag == MP4_IN24 && (stream.codec is .PcmS24Le) { return true }
+            if tag == MP4_IN32 && (stream.codec is .PcmS32Le) { return true }
+            if tag == MP4_FL32 && (stream.codec is .PcmF32Le) { return true }
+            if tag == MP4_FL64 && (stream.codec is .PcmF64Le) { return true }
+            (tag == MP4_LPCM || tag == MP4_IPCM || tag == MP4_FPCM) && mp4_is_pcm_codec(stream.codec)
+        }
+        .Subtitle => match stream.codec {
+            .Tx3g => tag == MP4_TX3G
+            .WebVtt => tag == MP4_WVTT
+            .Ttml | .Imsc1 => tag == MP4_STPP
+            .VobSub => tag == MP4_MP4S
+            .Cea608 => tag == MP4_C608
+            .Cea708 => tag == MP4_C708
+            _ => false
+        }
+        _ => true
+    }
+}
+
 priv fn mp4_resolve_codec_tag(stream: media.core.StreamInfo) -> u32 fails { media.core.Error } {
-    if stream.codec_tag != 0 {
+    if stream.codec_tag != 0 && mp4_is_valid_tag_for_codec(stream, stream.codec_tag) {
         return stream.codec_tag
     }
     if find_side_data(stream.side_data, .IamfConfig).is_some() {
@@ -1255,4 +1298,339 @@ priv fn mp4_write_audio_config_boxes(
             wrote_enda = true
         }
     }
+}
+
+// --- Shared in-band framing normalization (MP4 / fMP4 / MKV) ---
+
+/// True when `data` parses cleanly as a sequence of non-empty 4-byte length-prefixed NAL units.
+/// Used on empty-extradata tracks to avoid misclassifying a 1-byte AVCC NAL (`00 00 00 01 xx`)
+/// as an Annex-B start code.
+priv fn mp4_is_valid_lp4(data: [u8]) -> bool {
+    let n = data.len()
+    if n < 5 {
+        return false
+    }
+    let at: u64 = 0
+    while at < n {
+        if n - at < 4 {
+            return false
+        }
+        let nal_len = std.bytes.load_u32_be(data, at).to_u64()
+        at += 4
+        if nal_len == 0 || nal_len > n - at {
+            return false
+        }
+        at += nal_len
+    }
+    true
+}
+
+/// Converts an Annex-B H.264/HEVC packet into 4-byte length-prefixed NALUs in a single pass,
+/// stripping in-band VPS/SPS/PPS/AUD NALUs while updating `cache` and `stream` (extradata `avcC`/
+/// `hvcC`, dimensions, VUI color, SAR, and HDR10 `mdcv`/`clli` SEI side data).
+/// Returns `.None` when the track carries non-Annex-B payloads (and clears `convert_annexb` on the
+/// first packet so subsequent packets take the zero-overhead passthrough path).
+/// Returns `.Some((payload, is_keyframe, stream_updated))` when converted; `payload` may be empty
+/// for standalone parameter-set/AUD packets.
+priv fn mp4_normalize_track_video_packet(
+    mut cache_opt: Option<HlsVideoParamCache>,
+    mut convert_annexb: bool,
+    mut annexb_locked: bool,
+    mut stream: media.core.StreamInfo,
+    data: [u8],
+    keyframe: bool,
+    limits: media.core.Limits,
+) -> Option<(Vec<u8>, bool, bool)> fails { media.core.Error } {
+    if !convert_annexb || !(stream.codec is .H264 | .Hevc) || data.is_empty() {
+        return .None
+    }
+    if !annexb_locked {
+        let is_ab = hls_is_annexb(data)
+        let ambiguous_lp4 = is_ab
+            && data.len() >= 4
+            && data[0] == 0u8 && data[1] == 0u8 && data[2] == 0u8 && data[3] == 1u8
+            && mp4_is_valid_lp4(data)
+        if !is_ab || ambiguous_lp4 {
+            convert_annexb = false
+            return .None
+        }
+        annexb_locked = true
+    } else if !hls_is_annexb(data) {
+        return .None
+    }
+    let cache = match move std.mem.replace(mut cache_opt, .None) {
+        .Some(c) => move c
+        .None => HlsVideoParamCache { codec: stream.codec }
+    }
+    let res = try mp4_normalize_annexb_inner(mut cache, mut stream, data, keyframe, limits)
+    cache_opt = .Some(move cache)
+    match move res {
+        .Ok(tuple) => .Some(move tuple)
+        .Err(e) => fail e
+    }
+}
+
+priv fn mp4_normalize_annexb_inner(
+    mut cache: HlsVideoParamCache,
+    mut stream: media.core.StreamInfo,
+    data: [u8],
+    keyframe: bool,
+    limits: media.core.Limits,
+) -> (Vec<u8>, bool, bool) fails { media.core.Error } {
+    media.core.check_byte_limit(data.len(), limits.max_packet_bytes)?
+    let was_ready = cache.ready
+    let had_extradata = !stream.extradata.is_empty() && !hls_is_annexb(stream.extradata)
+    let had_mdcv = cache.mdcv.is_some()
+    let had_clli = cache.clli.is_some()
+    let changed = false
+    let is_key = keyframe
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let nal_count: u64 = 0u64
+    let i = hls_find_annexb_start(data, 0u64)
+    while i + 2u64 < n {
+        let sc_len: u64 = if i + 3u64 < n && data[i] == 0u8 && data[i + 1u64] == 0u8
+            && data[i + 2u64] == 0u8 && data[i + 3u64] == 1u8
+        {
+            4u64
+        } else {
+            3u64
+        }
+        let nal_start = i + sc_len
+        let j = hls_find_annexb_start(data, nal_start)
+        let nal_end = if j + 2u64 < n { j } else { n }
+        while nal_end > nal_start && data[nal_end - 1u64] == 0u8 && j + 2u64 < n {
+            nal_end -= 1u64
+        }
+        if nal_end > nal_start {
+            if nal_count >= limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            nal_count += 1u64
+            let nal = data[nal_start..nal_end]
+            if !is_key && hls_nal_is_keyframe(cache.codec, nal) {
+                is_key = true
+            }
+            if hls_update_video_cache_nal(mut cache, nal, limits) {
+                changed = true
+            }
+            let strip = match cache.codec {
+                .H264 => {
+                    let t = hls_h264_nal_type(nal)
+                    t == 7u8 || t == 8u8 || t == 9u8
+                }
+                .Hevc => {
+                    let t = hls_hevc_nal_type(nal)
+                    t == 32u8 || t == 33u8 || t == 34u8 || t == 35u8
+                }
+                _ => false
+            }
+            if !strip {
+                if nal.len() > std.u32.MAX.to_u64() {
+                    fail .LimitExceeded
+                }
+                let _ = hls_bs_checked_add(out.len(), 4u64 + nal.len(), limits.max_packet_bytes)?
+                out.push_u32_be(nal.len().to_u32())
+                out.push_bytes(nal)
+            }
+        }
+        i = if j + 2u64 < n { j } else { n }
+    }
+    cache.ready = match cache.codec {
+        .H264 => !cache.sps.is_empty() && !cache.pps.is_empty()
+        .Hevc => !cache.vps.is_empty() && !cache.sps.is_empty() && !cache.pps.is_empty()
+        _ => true
+    }
+    let updated = false
+    if cache.ready && (!was_ready || !had_extradata || changed
+        || (!had_mdcv && cache.mdcv.is_some())
+        || (!had_clli && cache.clli.is_some()))
+    {
+        hls_populate_video_stream_from_cache(mut stream, cache, limits)?
+        updated = true
+    } else if (!had_mdcv && cache.mdcv.is_some()) || (!had_clli && cache.clli.is_some()) {
+        hls_populate_video_stream_from_cache(mut stream, cache, limits)?
+        updated = true
+    }
+    (std.bytes.Bytes.into_vec(move out), is_key, updated)
+}
+
+/// Maps an E-AC-3 dependent-substream 16-bit `chanmap` (ETSI TS 102 366 §E.1.3.1.8) into the
+/// 9-bit `chan_loc` mask used in `dec3` (`EC3SpecificBox`, §F.6.2.10).
+priv fn mp4_eac3_chanmap_to_chan_loc(chanmap: u16) -> u16 {
+    let loc: u16 = 0u16
+    if (chanmap & (1u16 << 10)) != 0u16 { loc = loc | (1u16 << 8) } // Lc/Rc
+    if (chanmap & (1u16 << 9)) != 0u16 { loc = loc | (1u16 << 7) }  // Lrs/Rrs
+    if (chanmap & (1u16 << 8)) != 0u16 { loc = loc | (1u16 << 6) }  // Cs
+    if (chanmap & (1u16 << 7)) != 0u16 { loc = loc | (1u16 << 5) }  // Ts
+    if (chanmap & (1u16 << 6)) != 0u16 { loc = loc | (1u16 << 4) }  // Lsd/Rsd
+    if (chanmap & (1u16 << 5)) != 0u16 { loc = loc | (1u16 << 3) }  // Lw/Rw
+    if (chanmap & (1u16 << 4)) != 0u16 { loc = loc | (1u16 << 2) }  // Lvh/Rvh
+    if (chanmap & (1u16 << 3)) != 0u16 { loc = loc | (1u16 << 1) }  // Cvh
+    if (chanmap & (1u16 << 1)) != 0u16 { loc = loc | 1u16 }         // LFE2
+    loc
+}
+
+/// Synthesizes an ISOBMFF `dac3` (AC-3, 3 bytes) or `dec3` (E-AC-3, 5+ bytes) payload plus
+/// `(sample_rate, channel_layout)` from an ATSC A/52 / ETSI TS 102 366 syncframe packet.
+priv fn mp4_build_ac3_or_eac3_config(
+    data: [u8],
+    codec: media.core.CodecId,
+    limits: media.core.Limits,
+) -> Option<(Vec<u8>, u32, media.core.ChannelLayout)> {
+    if data.len() < 8 || data[0] != 0x0Bu8 || data[1] != 0x77u8 {
+        return .None
+    }
+    if (try media.core.check_byte_limit(data.len(), limits.max_packet_bytes)) is .Err(_) {
+        return .None
+    }
+    let bsid = (data[5] >> 3) & 0x1Fu8
+    if codec is .Ac3 {
+        if bsid > 8u8 {
+            return .None
+        }
+        let fscod = (data[4] >> 6) & 0x03u8
+        let frmsizecod = data[4] & 0x3Fu8
+        let sr = media.bitstream.ac3_sample_rate_for_fscod(fscod)
+        if sr == 0u32 || sr > limits.max_sample_rate {
+            return .None
+        }
+        let bsmod = data[5] & 0x07u8
+        let acmod = (data[6] >> 5) & 0x07u8
+        let pos = media.bitstream.BitPos { bit_offset: 51u64 }
+        if (acmod & 1u8) != 0u8 && acmod != 1u8 { pos.bit_offset += 2u64 }
+        if (acmod & 4u8) != 0u8 { pos.bit_offset += 2u64 }
+        if acmod == 2u8 { pos.bit_offset += 2u64 }
+        let .Ok(lfe_u) = (try media.bitstream.read_bits_be(data, mut pos, 1u8)) else { return .None }
+        let lfe_bit = lfe_u.to_u8() & 1u8
+        let br_code = (frmsizecod >> 1) & 0x1Fu8
+        let b0 = (fscod << 6) | (bsid << 1) | ((bsmod >> 2) & 1u8)
+        let b1 = ((bsmod & 3u8) << 6) | (acmod << 3) | (lfe_bit << 2) | ((br_code >> 3) & 3u8)
+        let b2 = (br_code & 7u8) << 5
+        return .Some(([b0, b1, b2], sr, media.bitstream.ac3_channel_layout(acmod, lfe_bit != 0u8)))
+    }
+    if !(codec is .Eac3 | .Eac3Joc) || bsid <= 10u8 || bsid > 16u8 {
+        return .None
+    }
+    let strmtyp = (data[2] >> 6) & 0x03u8
+    if strmtyp == 1u8 || strmtyp == 3u8 {
+        return .None
+    }
+    let first_size = ((std.bytes.load_u16_be(data, 2u64) & 0x07FFu16).to_u64() + 1u64) * 2u64
+    if first_size < 8u64 || first_size > data.len() {
+        return .None
+    }
+    let fscod_raw = (data[4] >> 6) & 0x03u8
+    let code2 = (data[4] >> 4) & 0x03u8
+    let (fscod_out, sr, blocks): (u8, u32, u32) = if fscod_raw == 3u8 {
+        (code2, media.bitstream.eac3_sample_rate_for_fscod2(code2), 6u32)
+    } else {
+        let blks: u32 = match code2 { 0u8 => 1u32, 1u8 => 2u32, 2u8 => 3u32, _ => 6u32 }
+        (fscod_raw, media.bitstream.ac3_sample_rate_for_fscod(fscod_raw), blks)
+    }
+    if sr == 0u32 || sr > limits.max_sample_rate {
+        return .None
+    }
+    let acmod = (data[4] >> 1) & 0x07u8
+    let lfe_bit = data[4] & 0x01u8
+    let total_bytes = first_size
+    let num_dep: u8 = 0u8
+    let chan_loc: u16 = 0u16
+    let off = first_size
+    while off + 8u64 <= data.len() && num_dep < 8u8 {
+        if data[off] != 0x0Bu8 || data[off + 1u64] != 0x77u8 {
+            break
+        }
+        let sub_bsid = (data[off + 5u64] >> 3) & 0x1Fu8
+        let sub_typ = (data[off + 2u64] >> 6) & 0x03u8
+        if sub_bsid <= 10u8 || sub_bsid > 16u8 || sub_typ != 1u8 {
+            break
+        }
+        let sub_size = ((std.bytes.load_u16_be(data, off + 2u64) & 0x07FFu16).to_u64() + 1u64) * 2u64
+        if sub_size < 8u64 || sub_size > data.len() - off {
+            break
+        }
+        if total_bytes > 1_048_576u64 - sub_size {
+            break
+        }
+        total_bytes += sub_size
+        num_dep += 1u8
+        let sub_acmod = (data[off + 4u64] >> 1) & 0x07u8
+        let sub_pos = media.bitstream.BitPos { bit_offset: 48u64 }
+        let programs: u64 = if sub_acmod == 0u8 { 2u64 } else { 1u64 }
+        let sub_slice = data[off..off + sub_size]
+        let ok_hdr = for _ in 0..programs {
+            if (try media.bitstream.read_bits_be(sub_slice, mut sub_pos, 5u8)) is .Err(_) {
+                break false
+            }
+            match (try media.bitstream.read_bits_be(sub_slice, mut sub_pos, 1u8)) {
+                .Ok(v) if v != 0u64 => {
+                    if (try media.bitstream.read_bits_be(sub_slice, mut sub_pos, 8u8)) is .Err(_) {
+                        break false
+                    }
+                }
+                .Ok(_) => {}
+                .Err(_) => break false
+            }
+        } else {
+            true
+        }
+        if ok_hdr {
+            if (try media.bitstream.read_bits_be(sub_slice, mut sub_pos, 1u8)) is .Ok(cm_flag) && cm_flag != 0u64 {
+                if (try media.bitstream.read_bits_be(sub_slice, mut sub_pos, 16u8)) is .Ok(cm_val) {
+                    chan_loc = chan_loc | mp4_eac3_chanmap_to_chan_loc(cm_val.to_u16())
+                }
+            }
+        }
+        off += sub_size
+    }
+    let denom = blocks.to_u64() * 256u64 * 1_000u64
+    let dr_raw = if denom > 0u64 && total_bytes <= 1_048_576u64 {
+        (total_bytes * 8u64 * sr.to_u64()) / denom
+    } else {
+        0u64
+    }
+    let dr: u16 = if dr_raw > 8_191u64 { 8_191u16 } else { dr_raw.to_u16() }
+    let hdr = (dr << 3) // num_ind_sub = 0 (1 independent substream)
+    let b0 = ((fscod_out & 3u8) << 6) | (bsid << 1)
+    let b1 = (acmod << 1) | lfe_bit
+    let cfg: Vec<u8> = if num_dep > 0u8 {
+        let b2 = ((num_dep & 0x0Fu8) << 1) | ((chan_loc >> 8) & 1u16).to_u8()
+        let b3 = (chan_loc & 0xFFu16).to_u8()
+        [((hdr >> 8) & 0xFFu16).to_u8(), (hdr & 0xFFu16).to_u8(), b0, b1, b2, b3]
+    } else {
+        [((hdr >> 8) & 0xFFu16).to_u8(), (hdr & 0xFFu16).to_u8(), b0, b1, 0u8]
+    }
+    .Some((move cfg, sr, media.bitstream.ac3_channel_layout(acmod, lfe_bit != 0u8)))
+}
+
+/// Populates missing AC-3/E-AC-3 `extradata` (`dac3`/`dec3`), sample rate, and channel layout
+/// from `data`. When `write_extradata` is `false` (e.g. Matroska), only `AudioParams` are updated.
+priv fn mp4_apply_ac3_or_eac3_config(
+    mut stream: media.core.StreamInfo,
+    data: [u8],
+    write_extradata: bool,
+    limits: media.core.Limits,
+) -> bool {
+    let .Some((cfg, sr, layout)) = mp4_build_ac3_or_eac3_config(data, stream.codec, limits) else {
+        return false
+    }
+    let updated = false
+    if write_extradata && stream.extradata.is_empty() {
+        if (try media.core.check_byte_limit(cfg.len(), limits.max_extradata_bytes)) is .Ok(_) {
+            stream.extradata = move cfg
+            updated = true
+        }
+    }
+    let (had_params, ap): (bool, media.core.AudioParams) = match stream.params {
+        .Audio(a) => (true, a)
+        _ => (false, media.core.AudioParams {})
+    }
+    if !had_params || ap.sample_rate == 0u32 || ap.layout.channels_checked() == 0u32 {
+        if ap.sample_rate == 0u32 { ap.sample_rate = sr }
+        if !had_params || ap.layout.channels_checked() == 0u32 { ap.layout = layout }
+        stream.params = .Audio(ap)
+        updated = true
+    }
+    updated
 }

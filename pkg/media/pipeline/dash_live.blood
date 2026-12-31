@@ -1,0 +1,361 @@
+/// Bounded-RAM pure-Blood (`caps: []`, zero `unsafe`) live MPEG-DASH streaming pipeline.
+///
+/// Connects `media.container.AnyStreamDemuxer` -> video stream copy (stream 0) +
+/// optional audio copy or decode/remix/resample/encode (stream 1, honoring stream-level
+/// `DownmixInfo`) -> `media.container.DashSegmenter`, emitting unmuxed CMAF init segments,
+/// keyframe-aligned media chunks, and `manifest.mpd` as each segment closes.
+namespace media.pipeline
+
+/// Audio handling mode for `DashLiveSession`.
+@derive(Copy, Eq, Show)
+pub enum DashAudioMode {
+    /// Copy the selected audio stream without re-encoding.
+    Copy
+    /// Decode, remix/resample as requested, and re-encode audio (e.g. E-AC-3 -> stereo AAC).
+    Transcode {
+        codec: media.core.CodecId
+        sample_rate: u32 = 48_000
+        channels: u32 = 2
+        bitrate_bps: u32 = 160_000
+    }
+    /// Omit audio streams (video-only presentation).
+    None
+}
+
+/// Configuration for `DashLiveSession`.
+pub struct DashLiveConfig {
+    /// Input container format (e.g. `.Mp4`, `.MpegTs`).
+    pub input_format: media.core.ContainerId = .Mp4
+    /// DASH segmenter configuration (segment duration, sliding window size, templates, etc.).
+    pub segmenter: media.container.DashSegmenterConfig = media.container.DashSegmenterConfig {}
+    /// Optional explicit input video stream index (`.None` selects the first video stream).
+    pub video_stream: Option<u32> = .None
+    /// Optional explicit input audio stream index (`.None` selects the first audio stream).
+    pub audio_stream: Option<u32> = .None
+    /// Optional MPEG-TS elementary PID for audio selection (checked when `audio_stream` is `.None`).
+    pub audio_pid: Option<i64> = .None
+    /// Omit video streams (audio-only presentation).
+    pub disable_video: bool = false
+    /// Audio copy / transcode / disable policy.
+    pub audio_mode: DashAudioMode = .Copy
+    /// Optional input duration cap in microseconds (`.None` runs until input EOF).
+    pub max_duration_us: Option<i64> = .None
+    /// Zero-trust resource limits.
+    pub limits: media.core.Limits = media.core.Limits.default()
+}
+
+/// Cumulative counters reported by `DashLiveSession.stats`.
+@derive(Copy, Eq, Show)
+pub struct DashLiveStats {
+    pub packets_read: u64 = 0
+    pub video_packets_out: u64 = 0
+    pub audio_packets_out: u64 = 0
+    pub audio_frames_decoded: u64 = 0
+    pub audio_frames_encoded: u64 = 0
+    pub corrupt_packets_skipped: u64 = 0
+    pub segments_emitted: u64 = 0
+    pub bytes_written: u64 = 0
+}
+
+/// Streaming pure-Blood live/VOD MPEG-DASH pipeline session (`caps: []`).
+pub struct DashLiveSession {
+    priv config: DashLiveConfig
+    priv demuxer: media.container.AnyStreamDemuxer
+    priv input_info: media.container.Info
+    priv input_video_index: Option<u32>
+    priv input_audio_index: Option<u32>
+    priv output_video_index: Option<u32>
+    priv output_audio_index: Option<u32>
+    priv segmenter: Option<media.container.DashSegmenter> = .None
+    priv audio_transcoder: Option<HlsAudioTranscoder> = .None
+    priv deferred_video: Vec<media.core.Packet>
+    priv deferred_video_bytes: u64 = 0
+    priv first_ts_us: Option<i64> = .None
+    priv finished: bool = false
+    priv stats: DashLiveStats = DashLiveStats {}
+}
+
+/// Opens a live/VOD MPEG-DASH session over the ambient `media.io.Source`.
+pub fn DashLiveSession.open(
+    config: DashLiveConfig,
+) -> DashLiveSession needs { media.io.Source } fails { media.core.Error } {
+    if !media.container.can_stream_demux(config.input_format) {
+        fail .Unsupported
+    }
+    let limits = config.limits
+    let demuxer = media.container.AnyStreamDemuxer.open_as(
+        config.input_format,
+        media.container.DemuxOptions { limits: limits.clone() },
+    )?
+    let input_info = demuxer.info().to_owned()
+
+    let input_video_index: Option<u32> = if config.disable_video {
+        .None
+    } else if config.video_stream is .Some(vi) {
+        if vi.to_u64() >= input_info.streams.len() { fail .InvalidArgument }
+        .Some(vi)
+    } else {
+        hls_live_find_first_stream(input_info.streams, .Video)
+    }
+
+    let input_audio_index: Option<u32> = match config.audio_mode {
+        .None => .None
+        _ => if config.audio_stream is .Some(ai) {
+            if ai.to_u64() >= input_info.streams.len() { fail .InvalidArgument }
+            .Some(ai)
+        } else if config.audio_pid is .Some(pid) {
+            hls_live_find_stream_by_pid(input_info.streams, pid)
+        } else {
+            hls_live_find_first_stream(input_info.streams, .Audio)
+        }
+    }
+
+    if input_video_index.is_none() && input_audio_index.is_none() {
+        fail .InvalidArgument
+    }
+
+    // Keep representation 0 = video and representation 1 = audio whenever video is present.
+    let output_video_index: Option<u32> = if input_video_index.is_some() { .Some(0u32) } else { .None }
+    let output_audio_index: Option<u32> = if input_audio_index.is_some() {
+        .Some(if output_video_index.is_some() { 1u32 } else { 0u32 })
+    } else {
+        .None
+    }
+
+    let audio_transcoder: Option<HlsAudioTranscoder> = .None
+    let segmenter: Option<media.container.DashSegmenter> = .None
+
+    match config.audio_mode {
+        .Transcode { codec, sample_rate, channels, bitrate_bps } => {
+            if input_audio_index is .Some(ai) {
+                let src_audio = input_info.streams[ai.to_u64()]
+                let out_ai = output_audio_index ?? 0u32
+                audio_transcoder = .Some(hls_live_open_audio_transcoder(
+                    src_audio, config.input_format, codec, sample_rate, channels, bitrate_bps, out_ai, limits.clone(),
+                )?)
+            } else {
+                let out_info = hls_live_build_out_info(input_info, input_video_index, .None, .None, .Fmp4)
+                segmenter = .Some(media.container.DashSegmenter.new(out_info, config.segmenter)?)
+            }
+        }
+        .Copy | .None => {
+            let out_info = hls_live_build_out_info(input_info, input_video_index, input_audio_index, .None, .Fmp4)
+            segmenter = .Some(media.container.DashSegmenter.new(out_info, config.segmenter)?)
+        }
+    }
+
+    DashLiveSession {
+        config: config.clone()
+        demuxer: move demuxer
+        input_info: move input_info
+        input_video_index
+        input_audio_index
+        output_video_index
+        output_audio_index
+        segmenter: move segmenter
+        audio_transcoder: move audio_transcoder
+        deferred_video: []
+        deferred_video_bytes: 0
+    }
+}
+
+/// Returns cumulative processing statistics.
+pub fn DashLiveSession.stats(session: DashLiveSession) -> DashLiveStats { session.stats }
+
+/// Advances the stream until the next DASH segment batch is ready (or EOF completes).
+/// Returns `.None` once all segments and the final manifest have been emitted.
+pub fn DashLiveSession.next_batch(
+    mut session: DashLiveSession,
+) -> Option<media.container.DashSegmentBatch> needs { media.io.Source } fails { media.core.Error } {
+    if session.finished {
+        return .None
+    }
+    let pending_batch = media.container.DashSegmentBatch { files: [], expired: [] }
+    loop {
+        if !pending_batch.files.is_empty() || !pending_batch.expired.is_empty() {
+            dash_live_record_batch(mut session.stats, pending_batch)
+            return .Some(move pending_batch)
+        }
+        let packet_option = session.demuxer.read_packet()?
+        let .Some(packet) = move packet_option else {
+            return dash_live_finish(mut session, move pending_batch)?
+        }
+        session.stats.packets_read += 1
+
+        if session.config.max_duration_us is .Some(max_us) && max_us >= 0 {
+            if hls_live_packet_us(session.input_info, packet) is .Some(pu) {
+                let base = match session.first_ts_us {
+                    .Some(b) => b
+                    .None => {
+                        session.first_ts_us = .Some(pu)
+                        pu
+                    }
+                }
+                if pu >= base && (pu - base) >= max_us {
+                    return dash_live_finish(mut session, move pending_batch)?
+                }
+            }
+        }
+
+        if session.input_video_index == .Some(packet.stream_index) {
+            if packet.corrupt {
+                session.stats.corrupt_packets_skipped += 1
+                continue
+            }
+            packet.stream_index = session.output_video_index ?? 0u32
+            if session.segmenter.is_none() {
+                if session.deferred_video.len() < HLS_LIVE_MAX_DEFERRED_VIDEO
+                    && packet.data.len() <= session.config.limits.max_output_bytes
+                    && session.deferred_video_bytes <= session.config.limits.max_output_bytes - packet.data.len()
+                {
+                    session.deferred_video_bytes += packet.data.len()
+                    session.deferred_video.push(move packet)
+                    continue
+                }
+                dash_live_open_segmenter_fallback(mut session, mut pending_batch)?
+            }
+            dash_live_push_to_segmenter(mut session, move packet, true, mut pending_batch)?
+        } else if session.input_audio_index == .Some(packet.stream_index) {
+            if session.audio_transcoder.is_some() {
+                if packet.corrupt {
+                    session.stats.corrupt_packets_skipped += 1
+                }
+                dash_live_handle_transcode_audio(mut session, packet, mut pending_batch)?
+            } else {
+                if packet.corrupt {
+                    session.stats.corrupt_packets_skipped += 1
+                    continue
+                }
+                packet.stream_index = session.output_audio_index ?? 0u32
+                dash_live_push_to_segmenter(mut session, move packet, false, mut pending_batch)?
+            }
+        }
+    }
+}
+
+priv fn dash_live_merge_batch(
+    mut dst: media.container.DashSegmentBatch,
+    move src: media.container.DashSegmentBatch,
+) {
+    for file in move src.files { dst.files.push(move file) }
+    for name in move src.expired { dst.expired.push(move name) }
+}
+
+priv fn dash_live_record_batch(mut stats: DashLiveStats, batch: media.container.DashSegmentBatch) {
+    for i in 0u64..batch.files.len() {
+        let file = batch.files[i]
+        stats.bytes_written += file.data.len()
+        if file.kind is .MediaSegment {
+            stats.segments_emitted += 1
+        }
+    }
+}
+
+priv fn dash_live_push_to_segmenter(
+    mut session: DashLiveSession,
+    move packet: media.core.Packet,
+    is_video: bool,
+    mut batch: media.container.DashSegmentBatch,
+) fails { media.core.Error } {
+    let seg_option = std.mem.replace(mut session.segmenter, .None)
+    let .Some(seg) = move seg_option else { fail .InvalidArgument }
+    let push_res = try seg.push_packet_owned(move packet)
+    session.segmenter = .Some(move seg)
+    let emitted = cd_unwrap(move push_res)?
+    if is_video {
+        session.stats.video_packets_out += 1
+    } else {
+        session.stats.audio_packets_out += 1
+    }
+    dash_live_merge_batch(mut batch, move emitted)
+}
+
+priv fn dash_live_open_segmenter_fallback(
+    mut session: DashLiveSession,
+    mut batch: media.container.DashSegmentBatch,
+) fails { media.core.Error } {
+    if session.segmenter.is_some() { return }
+    let out_info = hls_live_build_out_info(session.input_info, session.input_video_index, .None, .None, .Fmp4)
+    let seg = media.container.DashSegmenter.new(out_info, session.config.segmenter)?
+    session.segmenter = .Some(move seg)
+    let deferred = std.mem.replace(mut session.deferred_video, [])
+    session.deferred_video_bytes = 0
+    for vp in move deferred {
+        dash_live_push_to_segmenter(mut session, move vp, true, mut batch)?
+    }
+}
+
+priv fn dash_live_handle_transcode_audio(
+    mut session: DashLiveSession,
+    packet: media.core.Packet,
+    mut batch: media.container.DashSegmentBatch,
+) fails { media.core.Error } {
+    let tx_option = std.mem.replace(mut session.audio_transcoder, .None)
+    let .Some(transcoder) = move tx_option else { return }
+
+    let proc_res = try hls_live_process_audio_packet(
+        mut transcoder,
+        packet,
+        false,
+        mut session.stats.audio_frames_decoded,
+        mut session.stats.audio_frames_encoded,
+    )
+    session.audio_transcoder = .Some(move transcoder)
+    let (newly_opened_stream, encoded_packets) = cd_unwrap(move proc_res)?
+
+    if session.segmenter.is_none() {
+        if move newly_opened_stream is .Some(audio_stream) {
+            let out_info = hls_live_build_out_info(
+                session.input_info,
+                session.input_video_index,
+                .None,
+                .Some(move audio_stream),
+                .Fmp4,
+            )
+            let seg = media.container.DashSegmenter.new(out_info, session.config.segmenter)?
+            session.segmenter = .Some(move seg)
+            let deferred = std.mem.replace(mut session.deferred_video, [])
+            session.deferred_video_bytes = 0
+            for vp in move deferred {
+                dash_live_push_to_segmenter(mut session, move vp, true, mut batch)?
+            }
+        }
+    }
+
+    if session.segmenter.is_some() {
+        for ep in move encoded_packets {
+            dash_live_push_to_segmenter(mut session, move ep, false, mut batch)?
+        }
+    }
+}
+
+priv fn dash_live_finish(
+    mut session: DashLiveSession,
+    move batch: media.container.DashSegmentBatch,
+) -> Option<media.container.DashSegmentBatch> fails { media.core.Error } {
+    session.finished = true
+    if move std.mem.replace(mut session.audio_transcoder, .None) is .Some(transcoder) {
+        let flushed = hls_live_flush_audio_transcoder(mut transcoder, mut session.stats.audio_frames_encoded)?
+        if session.segmenter.is_none() && !session.deferred_video.is_empty() {
+            dash_live_open_segmenter_fallback(mut session, mut batch)?
+        }
+        if session.segmenter.is_some() {
+            for ep in move flushed {
+                dash_live_push_to_segmenter(mut session, move ep, false, mut batch)?
+            }
+        }
+    } else if session.segmenter.is_none() && !session.deferred_video.is_empty() {
+        dash_live_open_segmenter_fallback(mut session, mut batch)?
+    }
+
+    if move std.mem.replace(mut session.segmenter, .None) is .Some(seg) {
+        let end_batch = seg.finish()?
+        dash_live_merge_batch(mut batch, move end_batch)
+    }
+
+    if batch.files.is_empty() && batch.expired.is_empty() {
+        return .None
+    }
+    dash_live_record_batch(mut session.stats, batch)
+    .Some(move batch)
+}
