@@ -1,0 +1,709 @@
+/// Bounded-RAM, zero-trust ISOBMFF (`mp4`/`mov`/`m4a`/`3gp`) fast-start helpers:
+/// - `mp4_estimate_moov_bytes`: estimates `moov` headroom from container/stream duration for
+///   single-pass streaming fast-start (`StreamMp4Muxer`).
+/// - `mp4_moov_before_mdat`: checks whether `moov` precedes the first `mdat` using bounded
+///   top-level box header reads.
+/// - `mp4_faststart_relocate_in_place` and `mp4_faststart_copy`: relocate a trailing `moov`
+///   immediately after `ftyp` in bounded chunked RAM (default 2 MiB), patching `stco`/`co64`
+///   chunk offsets and automatically promoting `stco` to `co64` across the 4 GiB boundary.
+/// Pure Blood, `caps: []`, zero `unsafe`.
+namespace media.container
+
+/// Default streaming relocation chunk size (2 MiB), capped further by caller `Limits`.
+priv const MP4_FASTSTART_CHUNK_BYTES: u64 = 2_097_152
+
+/// Maximum `moov` headroom reserved automatically by `mp4_estimate_moov_bytes` (16 MiB).
+priv const MP4_FASTSTART_MAX_RESERVE_BYTES: u64 = 16_777_216
+
+/// Minimum non-zero `moov` reservation size (512 bytes) covering small multi-track headers.
+priv const MP4_FASTSTART_MIN_RESERVE_BYTES: u64 = 512
+
+priv fn mp4_fs_default_audio_frame_samples(codec: media.core.CodecId) -> u64 {
+    match codec {
+        .Ac3 | .Eac3 | .Eac3Joc => 1_536u64
+        .Mp3 | .Mp2 => 1_152u64
+        .Opus => 960u64
+        .Alac | .Flac => 4_096u64
+        _ => 1_024u64
+    }
+}
+
+priv fn mp4_fs_sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn mp4_fs_sat_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+/// Estimates a safe `moov` box byte budget for `info` when duration is known, returning `0`
+/// if duration is absent or non-positive (or if estimated padding would be disproportionate
+/// for a tiny low-bitrate file with known `bit_rate`).
+pub fn mp4_estimate_moov_bytes(info: Info) -> u64 {
+    let tc = info.streams.len()
+    if tc == 0u64 {
+        return 0u64
+    }
+    let dur_us: u64 = match info.duration_us {
+        .Some(d) if d > 0i64 => d.to_u64()
+        _ => {
+            let best: u64 = 0u64
+            for i in 0u64..tc {
+                let st = info.streams[i]
+                if st.duration is .Some(sd) && sd > 0i64 && st.time_base.is_positive() {
+                    if (try media.core.rescale_ts(sd, st.time_base, TIME_BASE_US, .Up)) is .Ok(u) {
+                        if u > 0i64 && u.to_u64() > best {
+                            best = u.to_u64()
+                        }
+                    }
+                }
+            }
+            best
+        }
+    }
+    if dur_us == 0u64 {
+        return 0u64
+    }
+    let dur_secs_up = (dur_us + 999_999u64) / 1_000_000u64
+    let multi = tc > 1u64
+    let est: u64 = 512u64
+    for i in 0u64..info.tags.len() {
+        est = mp4_fs_sat_add(est, 40u64 + info.tags[i].key.len() + info.tags[i].value.len())
+    }
+    for i in 0u64..info.chapters.len() {
+        est = mp4_fs_sat_add(est, 32u64)
+        for ti in 0u64..info.chapters[i].tags.len() {
+            est = mp4_fs_sat_add(est, 16u64 + info.chapters[i].tags[ti].value.len())
+        }
+    }
+    for i in 0u64..info.attachments.len() {
+        est = mp4_fs_sat_add(est, 64u64 + info.attachments[i].data.len() + info.attachments[i].name.len())
+    }
+    let has_video = false
+    let sample_est_total: u64 = 0u64
+    for i in 0u64..tc {
+        let st = info.streams[i]
+        est = mp4_fs_sat_add(est, 768u64 + st.extradata.len())
+        for si in 0u64..st.side_data.len() {
+            est = mp4_fs_sat_add(est, 32u64 + st.side_data[si].data.len())
+        }
+        for ti in 0u64..st.tags.len() {
+            est = mp4_fs_sat_add(est, 24u64 + st.tags[ti].key.len() + st.tags[ti].value.len())
+        }
+        let samples: u64 = match st.kind {
+            .Video | .Image => {
+                has_video = true
+                let fps_num: u64 = match st.params {
+                    .Video(vp) if vp.frame_rate.is_positive() => {
+                        let f = (vp.frame_rate.num.to_u64() + vp.frame_rate.den.to_u64() - 1u64) / vp.frame_rate.den.to_u64()
+                        if f == 0u64 { 1u64 } else { f }
+                    }
+                    _ => 60u64
+                }
+                mp4_fs_sat_mul(dur_secs_up, fps_num)
+            }
+            .Audio => {
+                let rate: u64 = match st.params {
+                    .Audio(ap) if ap.sample_rate > 0u32 => {
+                        let fsz = if ap.frame_size > 0u32 {
+                            ap.frame_size.to_u64()
+                        } else {
+                            mp4_fs_default_audio_frame_samples(st.codec)
+                        }
+                        let r = (ap.sample_rate.to_u64() + fsz - 1u64) / fsz
+                        if r == 0u64 { 1u64 } else { r }
+                    }
+                    _ => 50u64
+                }
+                mp4_fs_sat_mul(dur_secs_up, rate)
+            }
+            _ => mp4_fs_sat_mul(dur_secs_up, 10u64)
+        }
+        let bytes_per_sample: u64 = match st.kind {
+            .Video | .Image => if multi { 20u64 } else { 12u64 }
+            _ => if multi { 10u64 } else { 4u64 }
+        }
+        sample_est_total = mp4_fs_sat_add(sample_est_total, mp4_fs_sat_mul(samples, bytes_per_sample))
+    }
+    let raw = mp4_fs_sat_add(est, sample_est_total)
+    let with_margin = mp4_fs_sat_add(raw, mp4_fs_sat_add(raw / 6u64, 4_096u64))
+    let clamped = if with_margin < MP4_FASTSTART_MIN_RESERVE_BYTES {
+        MP4_FASTSTART_MIN_RESERVE_BYTES
+    } else if with_margin > MP4_FASTSTART_MAX_RESERVE_BYTES {
+        MP4_FASTSTART_MAX_RESERVE_BYTES
+    } else {
+        with_margin
+    }
+    // Avoid bloating tiny or very low-bitrate clips when container bitrate is known.
+    if info.bit_rate is .Some(bps) && bps > 0u64 {
+        let approx_bytes = mp4_fs_sat_mul(dur_secs_up, bps / 8u64)
+        let slack_cap = approx_bytes / 50u64 // 2% headroom cap
+        if approx_bytes > 0u64 && clamped > raw + slack_cap && clamped > 65_536u64 && !has_video {
+            return 0u64
+        }
+    }
+    clamped
+}
+
+@derive(Copy, Eq, Show)
+priv struct Mp4TopBox {
+    pub box_type: u32
+    pub start: u64
+    pub end: u64
+    pub is_eof_sized: bool
+}
+
+priv fn mp4_fs_read_at(
+    offset: u64,
+    len: u64,
+    mut out: std.bytes.Bytes,
+) needs { media.io.Source } fails { media.core.Error } {
+    out.clear()
+    let landed = media.io.Source.seek(.Start(offset))?
+    if landed != offset {
+        fail .Io
+    }
+    let rem = len
+    while rem > 0u64 {
+        let before = out.len()
+        let got = media.io.Source.read_some(rem, mut out)?
+        if got == 0u64 {
+            fail .Truncated
+        }
+        if got > rem || out.len() < before || out.len() - before != got {
+            fail .Io
+        }
+        rem -= got
+    }
+}
+
+priv fn mp4_fs_write_at(
+    offset: u64,
+    bytes: [u8],
+) needs { media.io.Sink } fails { media.core.Error } {
+    let landed = media.io.Sink.seek(.Start(offset))?
+    if landed != offset {
+        fail .Io
+    }
+    if !bytes.is_empty() {
+        media.io.Sink.write_all(bytes)?
+    }
+}
+
+priv fn mp4_fs_source_size() -> u64 needs { media.io.Source } fails { media.core.Error } {
+    match media.io.Source.size() {
+        .Some(sz) => sz
+        .None => media.io.Source.seek(.End(0i64))?
+    }
+}
+
+priv fn mp4_fs_scan_top_boxes(
+    file_size: u64,
+    limits: media.core.Limits,
+) -> Vec<Mp4TopBox> needs { media.io.Source } fails { media.core.Error } {
+    let out: Vec<Mp4TopBox> = []
+    let hdr = std.bytes.Bytes.with_capacity(16u64)
+    let pos: u64 = 0u64
+    while pos < file_size {
+        if out.len() >= limits.max_index_entries {
+            fail .LimitExceeded
+        }
+        let avail = file_size - pos
+        if avail < 8u64 {
+            fail .Truncated
+        }
+        mp4_fs_read_at(pos, 8u64, mut hdr)?
+        let size32 = std.bytes.load_u32_be(hdr.view_of(), 0u64)
+        let box_type = std.bytes.load_u32_be(hdr.view_of(), 4u64)
+        let total: u64 = 0u64
+        let is_eof_sized = false
+        if size32 == 0u32 {
+            total = avail
+            is_eof_sized = true
+        } else if size32 == 1u32 {
+            if avail < 16u64 {
+                fail .Truncated
+            }
+            mp4_fs_read_at(pos + 8u64, 8u64, mut hdr)?
+            total = std.bytes.load_u64_be(hdr.view_of(), 0u64)
+            if total < 16u64 {
+                fail .Malformed
+            }
+            if total > avail {
+                fail .Truncated
+            }
+        } else {
+            total = size32.to_u64()
+            if total < 8u64 {
+                fail .Malformed
+            }
+            if total > avail {
+                fail .Truncated
+            }
+        }
+        let end = mp4_checked_add_u64(pos, total)?
+        out.push(Mp4TopBox { box_type, start: pos, end, is_eof_sized })
+        pos = end
+    }
+    out
+}
+
+/// Returns `true` when the seekable ISOBMFF `Source` already contains a `moov` box strictly
+/// before the first `mdat` box (and restores `Source` to offset `0`).
+pub fn mp4_moov_before_mdat(limits: media.core.Limits) -> bool needs { media.io.Source } fails { media.core.Error } {
+    let file_size = mp4_fs_source_size()?
+    let boxes = mp4_fs_scan_top_boxes(file_size, limits)?
+    let _ = media.io.Source.seek(.Start(0u64))?
+    let moov_pos: Option<u64> = .None
+    let mdat_pos: Option<u64> = .None
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        if b.box_type == MP4_MOOV && moov_pos.is_none() {
+            moov_pos = .Some(b.start)
+        } else if b.box_type == MP4_MDAT && mdat_pos.is_none() {
+            mdat_pos = .Some(b.start)
+        }
+    }
+    match (moov_pos, mdat_pos) {
+        (.Some(mp), .Some(dp)) => mp < dp
+        _ => false
+    }
+}
+
+priv fn mp4_fs_is_chunk_container(box_type: u32) -> bool {
+    box_type == MP4_MOOV
+        || box_type == MP4_TRAK
+        || box_type == MP4_MDIA
+        || box_type == MP4_MINF
+        || box_type == MP4_STBL
+        || box_type == MP4_TRAF
+}
+
+@derive(Copy, Eq, Show)
+priv struct Mp4ChunkTableLoc {
+    pub is_co64: bool
+    pub box_start: u64
+    pub box_end: u64
+    pub entries_off: u64
+    pub entry_count: u64
+}
+
+priv fn mp4_fs_collect_chunk_tables(
+    moov: [u8],
+    limits: media.core.Limits,
+) -> Vec<Mp4ChunkTableLoc> fails { media.core.Error } {
+    let out: Vec<Mp4ChunkTableLoc> = []
+    if moov.len() < 8u64 {
+        fail .Truncated
+    }
+    let root = mp4_read_box_header(moov, 0u64, moov.len())?
+    if root.box_type != MP4_MOOV || root.end != moov.len() {
+        fail .Malformed
+    }
+    let stack: Vec<(u64, u64, u32)> = [(root.body_start(), root.end, 1u32)]
+    let visited: u64 = 0u64
+    while !stack.is_empty() {
+        let top = match (try stack.pop()) {
+            .Ok(v) => v
+            .Err(_) => break
+        }
+        let pos = top.0
+        let end = top.1
+        let depth = top.2
+        if depth > limits.max_depth {
+            fail .LimitExceeded
+        }
+        while pos < end {
+            if visited >= limits.max_index_entries {
+                fail .LimitExceeded
+            }
+            visited += 1u64
+            let h = mp4_read_box_header(moov, pos, end)?
+            let bstart = h.body_start()
+            let blen = h.body_len()
+            if h.box_type == MP4_STCO || h.box_type == MP4_CO64 {
+                if blen < 8u64 {
+                    fail .Truncated
+                }
+                let count = std.bytes.load_u32_be(moov, bstart + 4u64).to_u64()
+                if count > limits.max_index_entries {
+                    fail .LimitExceeded
+                }
+                let elem_sz: u64 = if h.box_type == MP4_CO64 { 8u64 } else { 4u64 }
+                let need = mp4_checked_mul_u64(count, elem_sz)?
+                if blen - 8u64 < need {
+                    fail .Truncated
+                }
+                out.push(Mp4ChunkTableLoc {
+                    is_co64: h.box_type == MP4_CO64
+                    box_start: h.start
+                    box_end: h.end
+                    entries_off: bstart + 8u64
+                    entry_count: count
+                })
+            } else if mp4_fs_is_chunk_container(h.box_type) {
+                stack.push((bstart, h.end, depth + 1u32))
+            }
+            pos = h.end
+        }
+    }
+    out
+}
+
+priv fn mp4_fs_shifted_offset(
+    off: u64,
+    insert_pos: u64,
+    moov_start: u64,
+    moov_end: u64,
+    mid_delta: u64,
+    tail_delta: u64,
+) -> u64 fails { media.core.Error } {
+    if off >= insert_pos && off < moov_start {
+        mp4_checked_add_u64(off, mid_delta)?
+    } else if off >= moov_end {
+        mp4_checked_add_u64(off, tail_delta)?
+    } else {
+        off
+    }
+}
+
+/// Adds `delta` in-place to every `stco`/`co64` chunk offset in a `moov` byte buffer.
+/// Returns `true` if all entries fit without promoting any `stco` to `co64`, or `false`
+/// if at least one `stco` entry would overflow `u32.MAX`.
+priv fn mp4_patch_moov_chunk_offsets_in_place(
+    mut moov: std.bytes.Bytes,
+    insert_pos: u64,
+    moov_start: u64,
+    moov_end: u64,
+    mid_delta: u64,
+    tail_delta: u64,
+    limits: media.core.Limits,
+) -> bool fails { media.core.Error } {
+    let tables = mp4_fs_collect_chunk_tables(moov.view_of(), limits)?
+    // Verify no `stco` overflows before mutating any byte.
+    for ti in 0u64..tables.len() {
+        let t = tables[ti]
+        if !t.is_co64 {
+            let p = t.entries_off
+            for _ in 0u64..t.entry_count {
+                let raw = std.bytes.load_u32_be(moov.view_of(), p).to_u64()
+                let shifted = mp4_fs_shifted_offset(raw, insert_pos, moov_start, moov_end, mid_delta, tail_delta)?
+                if shifted > std.u32.MAX.to_u64() {
+                    return false
+                }
+                p += 4u64
+            }
+        }
+    }
+    for ti in 0u64..tables.len() {
+        let t = tables[ti]
+        let p = t.entries_off
+        if t.is_co64 {
+            for _ in 0u64..t.entry_count {
+                let raw = std.bytes.load_u64_be(moov.view_of(), p)
+                let shifted = mp4_fs_shifted_offset(raw, insert_pos, moov_start, moov_end, mid_delta, tail_delta)?
+                moov.put_u64_be(p, shifted)
+                p += 8u64
+            }
+        } else {
+            for _ in 0u64..t.entry_count {
+                let raw = std.bytes.load_u32_be(moov.view_of(), p).to_u64()
+                let shifted = mp4_fs_shifted_offset(raw, insert_pos, moov_start, moov_end, mid_delta, tail_delta)?
+                moov.put_u32_be(p, shifted.to_u32())
+                p += 4u64
+            }
+        }
+    }
+    true
+}
+
+priv fn mp4_fs_promote_stco_box_rec(
+    src: [u8],
+    pos: u64,
+    end: u64,
+    insert_pos: u64,
+    moov_start: u64,
+    moov_end: u64,
+    mid_delta: u64,
+    tail_delta: u64,
+    depth: u32,
+    limits: media.core.Limits,
+    mut out: std.bytes.Bytes,
+) fails { media.core.Error } {
+    if depth > limits.max_depth {
+        fail .LimitExceeded
+    }
+    let h = mp4_read_box_header(src, pos, end)?
+    let bstart = h.body_start()
+    let blen = h.body_len()
+    if h.box_type == MP4_STCO {
+        if blen < 8u64 {
+            fail .Truncated
+        }
+        let count = std.bytes.load_u32_be(src, bstart + 4u64).to_u64()
+        let extra_tail = blen - 8u64 - count * 4u64
+        let new_body = mp4_checked_add_u64(8u64, mp4_checked_add_u64(mp4_checked_mul_u64(count, 8u64)?, extra_tail)?)?
+        let new_total = mp4_checked_add_u64(8u64, new_body)?
+        if new_total > std.u32.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+        media.core.check_byte_limit(mp4_checked_add_u64(out.len(), new_total)?, limits.max_output_bytes)?
+        out.push_u32_be(new_total.to_u32())
+        out.push_u32_be(MP4_CO64)
+        out.push_bytes(src[bstart..(bstart + 8u64)])
+        let ep = bstart + 8u64
+        for _ in 0u64..count {
+            let raw = std.bytes.load_u32_be(src, ep).to_u64()
+            let shifted = mp4_fs_shifted_offset(raw, insert_pos, moov_start, moov_end, mid_delta, tail_delta)?
+            out.push_u64_be(shifted)
+            ep += 4u64
+        }
+        if extra_tail > 0u64 {
+            out.push_bytes(src[ep..h.end])
+        }
+    } else if h.box_type == MP4_CO64 {
+        if blen < 8u64 {
+            fail .Truncated
+        }
+        let count = std.bytes.load_u32_be(src, bstart + 4u64).to_u64()
+        let total = h.end - h.start
+        media.core.check_byte_limit(mp4_checked_add_u64(out.len(), total)?, limits.max_output_bytes)?
+        out.push_bytes(src[h.start..(bstart + 8u64)])
+        let ep = bstart + 8u64
+        for _ in 0u64..count {
+            let raw = std.bytes.load_u64_be(src, ep)
+            let shifted = mp4_fs_shifted_offset(raw, insert_pos, moov_start, moov_end, mid_delta, tail_delta)?
+            out.push_u64_be(shifted)
+            ep += 8u64
+        }
+        if ep < h.end {
+            out.push_bytes(src[ep..h.end])
+        }
+    } else if mp4_fs_is_chunk_container(h.box_type) {
+        if h.is_large() || h.has_uuid() {
+            fail .Unsupported
+        }
+        let box_out_start = mp4_begin_box(mut out, h.box_type)
+        let cp = bstart
+        while cp < h.end {
+            let ch = mp4_read_box_header(src, cp, h.end)?
+            mp4_fs_promote_stco_box_rec(
+                src, ch.start, ch.end, insert_pos, moov_start, moov_end,
+                mid_delta, tail_delta, depth + 1u32, limits, mut out,
+            )?
+            cp = ch.end
+        }
+        mp4_end_box(mut out, box_out_start)?
+    } else {
+        let total = h.end - h.start
+        media.core.check_byte_limit(mp4_checked_add_u64(out.len(), total)?, limits.max_output_bytes)?
+        out.push_bytes(src[h.start..h.end])
+    }
+}
+
+/// Builds a relocated `moov` buffer with `stco`/`co64` offsets updated for moving `moov` from
+/// `[moov_start, moov_end)` to `insert_pos`. Automatically promotes all `stco` tables to `co64`
+/// if any updated 32-bit chunk offset would exceed `u32.MAX`.
+priv fn mp4_fs_prepare_relocated_moov(
+    move raw_moov: std.bytes.Bytes,
+    insert_pos: u64,
+    moov_start: u64,
+    moov_end: u64,
+    limits: media.core.Limits,
+) -> std.bytes.Bytes fails { media.core.Error } {
+    let old_len = raw_moov.len()
+    let tables = mp4_fs_collect_chunk_tables(raw_moov.view_of(), limits)?
+    let stco_growth: u64 = 0u64
+    for ti in 0u64..tables.len() {
+        if !tables[ti].is_co64 {
+            stco_growth = mp4_checked_add_u64(stco_growth, mp4_checked_mul_u64(tables[ti].entry_count, 4u64)?)?
+        }
+    }
+    if mp4_patch_moov_chunk_offsets_in_place(mut raw_moov, insert_pos, moov_start, moov_end, old_len, 0u64, limits)? {
+        return raw_moov
+    }
+    // Promote every `stco` to `co64` in one pass (exact growth is `stco_growth`).
+    let new_len = mp4_checked_add_u64(old_len, stco_growth)?
+    media.core.check_byte_limit(new_len, limits.max_output_bytes)?
+    let promoted = std.bytes.Bytes.with_capacity(new_len)
+    mp4_fs_promote_stco_box_rec(
+        raw_moov.view_of(), 0u64, old_len, insert_pos, moov_start, moov_end,
+        new_len, stco_growth, 0u32, limits, mut promoted,
+    )?
+    if promoted.len() != new_len {
+        fail .Malformed
+    }
+    promoted
+}
+
+@derive(Copy, Eq, Show)
+priv struct Mp4FastStartPlan {
+    pub already_fast: bool
+    pub file_size: u64
+    pub insert_pos: u64
+    pub moov_start: u64
+    pub moov_end: u64
+}
+
+priv fn mp4_fs_plan(limits: media.core.Limits) -> Mp4FastStartPlan needs { media.io.Source } fails { media.core.Error } {
+    let file_size = mp4_fs_source_size()?
+    let boxes = mp4_fs_scan_top_boxes(file_size, limits)?
+    let moov_idx: Option<u64> = .None
+    let first_mdat_idx: Option<u64> = .None
+    let insert_pos: u64 = 0u64
+    let saw_ftyp = false
+    for i in 0u64..boxes.len() {
+        let b = boxes[i]
+        if b.box_type == MP4_FTYP && !saw_ftyp {
+            saw_ftyp = true
+            insert_pos = b.end
+        }
+        if b.box_type == MP4_MOOV && moov_idx.is_none() {
+            moov_idx = .Some(i)
+        }
+        if b.box_type == MP4_MDAT && first_mdat_idx.is_none() {
+            first_mdat_idx = .Some(i)
+        }
+    }
+    let .Some(mi) = moov_idx else {
+        fail .NotFound
+    }
+    let .Some(di) = first_mdat_idx else {
+        return Mp4FastStartPlan {
+            already_fast: true, file_size, insert_pos,
+            moov_start: boxes[mi].start, moov_end: boxes[mi].end,
+        }
+    }
+    let mb = boxes[mi]
+    if mi < di {
+        return Mp4FastStartPlan {
+            already_fast: true, file_size, insert_pos,
+            moov_start: mb.start, moov_end: mb.end,
+        }
+    }
+    if insert_pos > mb.start {
+        fail .Malformed
+    }
+    if mb.is_eof_sized {
+        // Explicit `size == 0` on `moov` would swallow `mdat` once moved earlier; disallow.
+        fail .Unsupported
+    }
+    Mp4FastStartPlan {
+        already_fast: false, file_size, insert_pos,
+        moov_start: mb.start, moov_end: mb.end,
+    }
+}
+
+priv fn mp4_fs_chunk_cap(limits: media.core.Limits) -> u64 {
+    let lim = if limits.max_output_bytes == 0u64 { 1u64 } else { limits.max_output_bytes }
+    if MP4_FASTSTART_CHUNK_BYTES < lim { MP4_FASTSTART_CHUNK_BYTES } else { lim }
+}
+
+priv fn mp4_fs_copy_range_backward(
+    src_start: u64,
+    src_end: u64,
+    delta: u64,
+    chunk_cap: u64,
+    mut buf: std.bytes.Bytes,
+) needs { media.io.Source, media.io.Sink } fails { media.core.Error } {
+    let pos = src_end
+    while pos > src_start {
+        let rem = pos - src_start
+        let n = if rem < chunk_cap { rem } else { chunk_cap }
+        pos -= n
+        mp4_fs_read_at(pos, n, mut buf)?
+        let dst = mp4_checked_add_u64(pos, delta)?
+        mp4_fs_write_at(dst, buf.view_of())?
+    }
+}
+
+priv fn mp4_fs_copy_range_forward(
+    src_start: u64,
+    src_end: u64,
+    mut dst_pos: u64,
+    chunk_cap: u64,
+    mut buf: std.bytes.Bytes,
+) needs { media.io.Source, media.io.Sink } fails { media.core.Error } {
+    let pos = src_start
+    while pos < src_end {
+        let rem = src_end - pos
+        let n = if rem < chunk_cap { rem } else { chunk_cap }
+        mp4_fs_read_at(pos, n, mut buf)?
+        mp4_fs_write_at(dst_pos, buf.view_of())?
+        pos += n
+        dst_pos += n
+    }
+}
+
+/// Relocates a trailing `moov` box immediately after `ftyp` **in place** when `Source` and
+/// `Sink` refer to the same seekable file (or shared in-memory buffer) with independent cursors.
+///
+/// Uses a bounded `min(2 MiB, limits.max_output_bytes)` transfer buffer (plus the `moov` box
+/// itself) and shifts `[insert_pos, moov_start)` backward so unread bytes are never overwritten.
+/// Returns `true` if `moov` was relocated, or `false` if the file was already fast-start
+/// (leaving `Source`/`Sink` untouched).
+pub fn mp4_faststart_relocate_in_place(
+    limits: media.core.Limits,
+) -> bool needs { media.io.Source, media.io.Sink } fails { media.core.Error } {
+    let plan = mp4_fs_plan(limits)?
+    if plan.already_fast {
+        return false
+    }
+    let old_moov_len = plan.moov_end - plan.moov_start
+    media.core.check_byte_limit(old_moov_len, limits.max_output_bytes)?
+    let raw_moov = std.bytes.Bytes.with_capacity(old_moov_len)
+    mp4_fs_read_at(plan.moov_start, old_moov_len, mut raw_moov)?
+    let new_moov = mp4_fs_prepare_relocated_moov(
+        move raw_moov, plan.insert_pos, plan.moov_start, plan.moov_end, limits,
+    )?
+    let new_moov_len = new_moov.len()
+    let growth = new_moov_len - old_moov_len
+    let chunk_cap = mp4_fs_chunk_cap(limits)
+    let buf = std.bytes.Bytes.with_capacity(if chunk_cap < 65_536u64 { chunk_cap } else { 65_536u64 })
+    if growth > 0u64 && plan.moov_end < plan.file_size {
+        mp4_fs_copy_range_backward(plan.moov_end, plan.file_size, growth, chunk_cap, mut buf)?
+    }
+    mp4_fs_copy_range_backward(plan.insert_pos, plan.moov_start, new_moov_len, chunk_cap, mut buf)?
+    mp4_fs_write_at(plan.insert_pos, new_moov.view_of())?
+    let final_size = mp4_checked_add_u64(plan.file_size, growth)?
+    let landed = media.io.Sink.seek(.Start(final_size))?
+    if landed != final_size {
+        fail .Io
+    }
+    media.io.Sink.flush()?
+    true
+}
+
+/// Copies an ISOBMFF stream from seekable `Source` into a **separate** `Sink` with `moov`
+/// placed immediately after `ftyp`, streaming all payload boxes in bounded 2 MiB chunks.
+/// Returns the total byte count written to `Sink`.
+pub fn mp4_faststart_copy(
+    limits: media.core.Limits,
+) -> u64 needs { media.io.Source, media.io.Sink } fails { media.core.Error } {
+    let plan = mp4_fs_plan(limits)?
+    let chunk_cap = mp4_fs_chunk_cap(limits)
+    let buf = std.bytes.Bytes.with_capacity(if chunk_cap < 65_536u64 { chunk_cap } else { 65_536u64 })
+    let dst: u64 = 0u64
+    if plan.already_fast {
+        mp4_fs_copy_range_forward(0u64, plan.file_size, mut dst, chunk_cap, mut buf)?
+        media.io.Sink.flush()?
+        return dst
+    }
+    let old_moov_len = plan.moov_end - plan.moov_start
+    media.core.check_byte_limit(old_moov_len, limits.max_output_bytes)?
+    let raw_moov = std.bytes.Bytes.with_capacity(old_moov_len)
+    mp4_fs_read_at(plan.moov_start, old_moov_len, mut raw_moov)?
+    let new_moov = mp4_fs_prepare_relocated_moov(
+        move raw_moov, plan.insert_pos, plan.moov_start, plan.moov_end, limits,
+    )?
+    mp4_fs_copy_range_forward(0u64, plan.insert_pos, mut dst, chunk_cap, mut buf)?
+    mp4_fs_write_at(dst, new_moov.view_of())?
+    dst += new_moov.len()
+    mp4_fs_copy_range_forward(plan.insert_pos, plan.moov_start, mut dst, chunk_cap, mut buf)?
+    if plan.moov_end < plan.file_size {
+        mp4_fs_copy_range_forward(plan.moov_end, plan.file_size, mut dst, chunk_cap, mut buf)?
+    }
+    media.io.Sink.flush()?
+    dst
+}

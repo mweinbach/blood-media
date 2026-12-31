@@ -974,6 +974,31 @@ priv fn cstm_mp4_flush_fragment_checked(mut m: StreamMp4Muxer) needs { media.io.
     cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
 }
 
+priv fn cstm_mp4_emit_zeros(
+    count: u64,
+    flush_at: u64,
+    mut buf: std.bytes.Bytes,
+    mut written: u64,
+) needs { media.io.Sink } fails { media.core.Error } {
+    if count == 0u64 {
+        return
+    }
+    let chunk_len = cstm_min_u64(count, cstm_min_u64(65_536u64, cstm_max_u64(flush_at, 64u64)))
+    let zeros = Vec.zeroed_u8(chunk_len)
+    let rem = count
+    while rem > 0u64 {
+        let take = cstm_min_u64(rem, chunk_len)
+        if buf.len() > 0u64 && buf.len() + take > flush_at {
+            cstm_drain_to_sink(mut buf, mut written)?
+        }
+        buf.push_bytes(zeros[0u64..take])
+        rem -= take
+    }
+    if buf.len() >= flush_at {
+        cstm_drain_to_sink(mut buf, mut written)?
+    }
+}
+
 /// Bounded-RAM streaming ISOBMFF / MP4 / fMP4 muxer backed by `media.io.Sink`.
 pub struct StreamMp4Muxer {
     priv options: MuxOptions
@@ -981,6 +1006,11 @@ pub struct StreamMp4Muxer {
     priv seekable: bool = false
     priv fragmented: bool = false
     priv frag_threshold: u64 = CSTM_MP4_DEFAULT_FRAG_BYTES
+    priv write_buf_bytes: u64 = CSTM_MP4_WRITE_BUF_BYTES
+    priv explicit_moov_reserve: u64 = 0
+    priv reserved_moov_pos: u64 = 0
+    priv reserved_moov_bytes: u64 = 0
+    priv fast_start_applied: bool = false
     priv bytes_written: u64 = 0
     priv track_missing_dts: Vec<bool> = []
     priv track_all_explicit_dur: Vec<bool> = []
@@ -992,15 +1022,36 @@ pub fn StreamMp4Muxer.from_options(options: MuxOptions) -> StreamMp4Muxer fails 
     let inner = Mp4Muxer.from_options(options.clone())?
     let half_lim = options.limits.max_output_bytes / 2
     let thresh = cstm_min_u64(CSTM_MP4_DEFAULT_FRAG_BYTES, cstm_max_u64(half_lim, 1))
+    let wbuf = cstm_min_u64(CSTM_MP4_WRITE_BUF_BYTES, cstm_max_u64(half_lim, 1))
     StreamMp4Muxer {
         options: options.clone()
         inner: move inner
         frag_threshold: thresh
+        write_buf_bytes: wbuf
     }
+}
+
+/// Creates a `StreamMp4Muxer` configured for single-pass fast-start with an explicit `free`-box
+/// headroom of `reserve_bytes` after `ftyp` (rounded up to 8 bytes when non-zero; `0` selects
+/// automatic estimation from `Info` duration via `mp4_estimate_moov_bytes`).
+pub fn StreamMp4Muxer.with_reserved_moov(
+    options: MuxOptions,
+    reserve_bytes: u64,
+) -> StreamMp4Muxer fails { media.core.Error } {
+    if reserve_bytes > std.u32.MAX.to_u64() - 32u64 {
+        fail .LimitExceeded
+    }
+    let fs_opts = MuxOptions { fast_start: true, ..options.clone() }
+    let m = StreamMp4Muxer.from_options(fs_opts)?
+    m.explicit_moov_reserve = if reserve_bytes > 0u64 && reserve_bytes < 8u64 { 8u64 } else { reserve_bytes }
+    m
 }
 
 /// True when the muxer is emitting fragmented MP4 (`moof` + `mdat`).
 pub fn StreamMp4Muxer.is_fragmented(m: StreamMp4Muxer) -> bool { m.fragmented }
+
+/// True when `write_trailer` placed `moov` before `mdat` inside the reserved fast-start slot.
+pub fn StreamMp4Muxer.is_fast_start_applied(m: StreamMp4Muxer) -> bool { m.fast_start_applied }
 
 /// Total bytes emitted to `media.io.Sink` so far.
 pub fn StreamMp4Muxer.bytes_written(m: StreamMp4Muxer) -> u64 { m.bytes_written }
@@ -1011,19 +1062,42 @@ pub fn StreamMp4Muxer.set_audio_trailing_padding(mut m: StreamMp4Muxer, stream_i
 }
 
 /// Validates `info` and writes the initial ISOBMFF header to `media.io.Sink`.
-/// Fails `.Unsupported` if `options.fast_start` is explicitly requested on a non-fragmented
-/// seekable sink (single-pass streaming cannot prepend `moov` without buffering all media).
+///
+/// When `options.fast_start` is requested on a non-fragmented seekable sink, reserves a leading
+/// `free` box (from `with_reserved_moov` or `mp4_estimate_moov_bytes(info)`) so `write_trailer`
+/// can place `moov` before `mdat` in a single pass. Fails `.Unsupported` when no duration/reserve
+/// is available (callers can instead stream standard MP4 and run `mp4_faststart_relocate_in_place`
+/// or `mp4_faststart_copy`).
 pub fn StreamMp4Muxer.write_header(mut m: StreamMp4Muxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
     if m.inner.header_written || m.inner.finalized {
         fail .InvalidArgument
     }
     let seekable = cstm_sink_seekable_at_zero()?
     let want_frag = m.options.fragmented || (info.format is .Fmp4) || !seekable
+    let reserve: u64 = 0u64
     if !want_frag && m.options.fast_start {
-        fail .Unsupported
+        let est = if m.explicit_moov_reserve > 0u64 {
+            m.explicit_moov_reserve
+        } else {
+            mp4_estimate_moov_bytes(info)
+        }
+        if est < 8u64 || est > std.u32.MAX.to_u64() - 32u64 {
+            fail .Unsupported
+        }
+        let max_res = cstm_min_u64(MP4_FASTSTART_MAX_RESERVE_BYTES, m.options.limits.max_output_bytes / 2u64)
+        if m.explicit_moov_reserve == 0u64 && est > max_res {
+            fail .Unsupported
+        }
+        if m.explicit_moov_reserve > 0u64 && est > m.options.limits.max_output_bytes {
+            fail .LimitExceeded
+        }
+        reserve = est
     }
     m.seekable = seekable
     m.fragmented = want_frag
+    m.reserved_moov_pos = 0u64
+    m.reserved_moov_bytes = 0u64
+    m.fast_start_applied = false
     m.inner.options.fragmented = want_frag
     m.inner.options.fast_start = false
     m.inner.write_header(info)?
@@ -1034,7 +1108,36 @@ pub fn StreamMp4Muxer.write_header(mut m: StreamMp4Muxer, info: Info) needs { me
     for _ in 0..tc {
         m.track_last_flushed_dts.push(.None)
     }
-    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+    if !want_frag && reserve > 0u64 {
+        // Replace the trailing `free(8) + mdat(8)` with `free(reserve) + free(8) + free(8) + mdat(8)`.
+        // The extra 8-byte `free` pad guard ensures any `0..=7`-byte slack after `moov` merges into
+        // a valid `>= 8`-byte `free` box even when `mdat` upgrades to a 16-byte `largesize` header.
+        let ftyp_end = m.inner.mdat_free_pos
+        m.inner.out.truncate(ftyp_end)
+        let lim = m.options.limits.max_output_bytes
+        if ftyp_end + 8u64 > lim {
+            cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+        }
+        m.inner.out.push_u32_be(reserve.to_u32())
+        m.inner.out.push_u32_be(MP4_FREE)
+        cstm_mp4_emit_zeros(reserve - 8u64, m.write_buf_bytes, mut m.inner.out, mut m.bytes_written)?
+        if m.inner.out.len() + 24u64 > lim {
+            cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+        }
+        m.inner.out.push_u32_be(8u32)
+        m.inner.out.push_u32_be(MP4_FREE)
+        m.inner.mdat_free_pos = ftyp_end + reserve + 8u64
+        m.inner.out.push_u32_be(8u32)
+        m.inner.out.push_u32_be(MP4_FREE)
+        m.inner.mdat_hdr_pos = ftyp_end + reserve + 16u64
+        m.inner.out.push_u32_be(8u32)
+        m.inner.out.push_u32_be(MP4_MDAT)
+        m.reserved_moov_pos = ftyp_end
+        m.reserved_moov_bytes = reserve
+    }
+    if want_frag || m.inner.out.len() >= m.write_buf_bytes {
+        cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+    }
 }
 
 /// Streams one packet to `media.io.Sink` (or flushes a bounded `moof` + `mdat` fragment).
@@ -1051,11 +1154,11 @@ pub fn StreamMp4Muxer.write_packet(mut m: StreamMp4Muxer, packet: media.core.Pac
             m.track_all_explicit_dur[si] = false
         }
     }
+    let lim = m.options.limits.max_output_bytes
     if m.fragmented {
         let is_video_kf = si < m.inner.tracks.len()
             && (m.inner.tracks[si].stream.kind is .Video | .Image)
             && packet.keyframe
-        let lim = m.options.limits.max_output_bytes
         let would_exceed = packet.data.len() > lim || m.inner.pending_frag_bytes > lim - packet.data.len()
         if m.inner.pending_frag_bytes > 0
             && (is_video_kf || m.inner.pending_frag_bytes >= m.frag_threshold || would_exceed)
@@ -1068,18 +1171,37 @@ pub fn StreamMp4Muxer.write_packet(mut m: StreamMp4Muxer, packet: media.core.Pac
         }
         return
     }
-    // Standard seekable mode: validate & record sample metadata, then stream payload directly to Sink.
+    // Standard seekable mode: coalesce payload bytes in `m.inner.out` up to `write_buf_bytes`
+    // (draining earlier if the next packet could exceed `max_output_bytes`).
+    let plen = packet.data.len()
+    let is_annexb = si < m.inner.tracks.len() && m.inner.tracks[si].convert_annexb
+    let est_add = if is_annexb {
+        cstm_add_u64(plen, (plen / 3u64) + 16u64)?
+    } else {
+        plen
+    }
+    if !m.inner.out.is_empty()
+        && (est_add > lim || m.inner.out.len() > lim - est_add || m.inner.out.len() + est_add > m.write_buf_bytes)
+    {
+        cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+    }
     m.inner.write_packet(packet)?
-    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+    if m.inner.out.len() >= m.write_buf_bytes {
+        cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+    }
 }
 
-/// Flushes any pending fragment and the ambient `media.io.Sink`.
+/// Flushes any pending fragment or buffered payload and the ambient `media.io.Sink`.
 pub fn StreamMp4Muxer.flush(mut m: StreamMp4Muxer) needs { media.io.Sink } fails { media.core.Error } {
     if m.inner.finalized {
         fail .InvalidArgument
     }
-    if m.fragmented && m.inner.header_written {
-        cstm_mp4_flush_fragment_checked(mut m)?
+    if m.inner.header_written {
+        if m.fragmented {
+            cstm_mp4_flush_fragment_checked(mut m)?
+        } else {
+            cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
+        }
     }
     media.io.Sink.flush()?
 }
@@ -1087,6 +1209,11 @@ pub fn StreamMp4Muxer.flush(mut m: StreamMp4Muxer) needs { media.io.Sink } fails
 /// Finalizes the stream: flushes the last fragment (in fragmented mode), or writes `moov`
 /// (with `co64` if `> 4 GiB`) and patches the `mdat` header in place (upgrading to 16-byte
 /// `largesize` if `> u32.MAX - 8`) in standard seekable mode.
+///
+/// When `fast_start` reserved a leading `free` box and the final `moov` exceeds that reservation,
+/// `moov` is still written cleanly at EOF (producing a valid finalized MP4) and this function
+/// fails with `media.core.Error.BufferTooSmall` so the caller can relocate it in place via
+/// `mp4_faststart_relocate_in_place` without re-muxing.
 pub fn StreamMp4Muxer.write_trailer(mut m: StreamMp4Muxer) needs { media.io.Sink } fails { media.core.Error } {
     if !m.inner.header_written || m.inner.finalized {
         fail .InvalidArgument
@@ -1097,6 +1224,7 @@ pub fn StreamMp4Muxer.write_trailer(mut m: StreamMp4Muxer) needs { media.io.Sink
         media.io.Sink.flush()?
         return
     }
+    cstm_drain_to_sink(mut m.inner.out, mut m.bytes_written)?
     for si in 0..m.inner.tracks.len() {
         if si < m.track_missing_dts.len() && m.track_missing_dts[si] {
             cstm_mp4_synthesize_track_dts(mut m.inner.tracks[si].samples, m.track_all_explicit_dur[si])
@@ -1119,15 +1247,40 @@ pub fn StreamMp4Muxer.write_trailer(mut m: StreamMp4Muxer) needs { media.io.Sink
         false,
     )?
     media.core.check_byte_limit(moov.len(), m.options.limits.max_output_bytes)?
-    cstm_write_to_sink(moov.view_of(), mut m.bytes_written)?
+    let overflowed_reserve = false
+    if m.reserved_moov_bytes > 0u64 && moov.len() <= m.reserved_moov_bytes {
+        cstm_patch_sink(m.reserved_moov_pos, moov.view_of())?
+        let mdat_start = if total_mdat_8 <= std.u32.MAX.to_u64() {
+            m.inner.mdat_hdr_pos
+        } else {
+            m.inner.mdat_free_pos
+        }
+        let pad_pos = m.reserved_moov_pos + moov.len()
+        let pad_len = mdat_start - pad_pos
+        let pad_hdr: [u8; 8] = [0; 8]
+        std.bytes.store_u32_be_slice(mut pad_hdr, 0u64, pad_len.to_u32())
+        std.bytes.store_u32_be_slice(mut pad_hdr, 4u64, MP4_FREE)
+        cstm_patch_sink(pad_pos, pad_hdr)?
+        m.fast_start_applied = true
+    } else {
+        cstm_write_to_sink(moov.view_of(), mut m.bytes_written)?
+        if m.reserved_moov_bytes > 0u64 {
+            overflowed_reserve = true
+        }
+    }
     if total_mdat_8 <= std.u32.MAX.to_u64() {
         cstm_patch_sink_u32_be(m.inner.mdat_hdr_pos, total_mdat_8.to_u32())?
     } else {
         let total_mdat_16 = cstm_add_u64(16, m.inner.mdat_payload_bytes)?
-        cstm_patch_sink_u32_be(m.inner.mdat_free_pos, 1)?
-        cstm_patch_sink_u32_be(m.inner.mdat_free_pos + 4, MP4_MDAT)?
-        cstm_patch_sink_u64_be(m.inner.mdat_free_pos + 8, total_mdat_16)?
+        let hdr16: [u8; 16] = [0; 16]
+        std.bytes.store_u32_be_slice(mut hdr16, 0u64, 1u32)
+        std.bytes.store_u32_be_slice(mut hdr16, 4u64, MP4_MDAT)
+        std.bytes.store_u64_be_slice(mut hdr16, 8u64, total_mdat_16)
+        cstm_patch_sink(m.inner.mdat_free_pos, hdr16)?
     }
     m.inner.finalized = true
     cstm_finish_sink_seek(m.bytes_written)?
+    if overflowed_reserve {
+        fail .BufferTooSmall
+    }
 }

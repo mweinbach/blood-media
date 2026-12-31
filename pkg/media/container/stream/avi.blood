@@ -1,0 +1,1163 @@
+/// Bounded-RAM streaming AVI 1.0 and OpenDML 1.02 (`AVIX`, `indx`/`ix##`, `idx1`, `odml`/`dmlh`)
+/// demuxer and muxer over `media.io.{Source,Sink}` (`caps: []`, zero `unsafe`).
+///
+/// - `StreamAviDemuxer` reads only bounded header/metadata/index chunks (`hdrl`, `INFO`, `idx1`,
+///   `indx`/`ix##`) during `open`, seeks past `LIST movi` without allocating media payloads,
+///   supports `> 4 GiB` OpenDML streams, keeps the 256 KiB `BufferedReader` hot on sequential
+///   forward reads (consuming in-buffer instead of seeking), and supports sequential streaming
+///   on non-seekable sources when `LIST hdrl` precedes `LIST movi`.
+/// - `StreamAviMuxer` reuses `AviMuxer` to build and patch the initial `RIFF AVI ` + `LIST hdrl`
+///   + optional `LIST INFO` + `LIST movi` header buffer, streams chunks through a 2 MiB coalescing
+///   write buffer, and rotates into OpenDML `AVIX` chunks on seekable sinks.
+namespace media.container
+
+// --- StreamAviDemuxer ---
+
+@derive(Copy, Eq, Show)
+priv struct CstmAviChunkHead {
+    pub id: RiffFourCc
+    pub size: u64
+    pub data_offset: u64
+    pub next_offset: u64
+}
+
+/// Bounded-RAM streaming AVI 1.0 / OpenDML 1.02 demuxer backed by `media.io.Source`.
+pub struct StreamAviDemuxer {
+    priv options: DemuxOptions
+    priv reader: media.io.BufferedReader
+    priv seekable: bool
+    priv origin: u64
+    priv file_size: u64
+    priv meta: Info
+    priv stream_meta: Vec<RiffAviStreamMeta>
+    priv movi_regions: Vec<RiffAviMoviRegion>
+    priv packets: Vec<RiffAviPacketEntry>
+    priv packet_cursor: u64 = 0
+    priv use_index: bool
+    priv seek_table: SeekTable
+    priv scan_region_idx: u64 = 0
+    priv scan_pos: u64 = 0
+    priv scan_in_rec: bool = false
+    priv scan_rec_end: u64 = 0
+    priv scan_next_pts: Vec<i64>
+    priv is_opendml: bool
+    priv odml_total_frames: Option<u32>
+}
+
+priv fn cstm_avi_seek_buf(
+    mut r: media.io.BufferedReader,
+    seekable: bool,
+    target: u64,
+    max_drain: u64,
+) needs { media.io.Source } fails { media.core.Error } {
+    let cur = r.position()
+    if target == cur {
+        return
+    }
+    if target > cur && target - cur <= r.buffered() {
+        r.consume(target - cur)?
+        return
+    }
+    cstm_move_to(mut r, seekable, target, max_drain)?
+}
+
+priv fn cstm_avi_read_u32_at(
+    mut r: media.io.BufferedReader,
+    abs_pos: u64,
+) -> u32 needs { media.io.Source } fails { media.core.Error } {
+    cstm_avi_seek_buf(mut r, true, abs_pos, 0u64)?
+    r.read_u32_le()?
+}
+
+/// Reads an 8-byte RIFF chunk header at stream-relative position `pos` inside `pos..parent_end`.
+/// Returns `.None` at `pos == parent_end`. Validates `size` and odd-byte pad against `parent_end`.
+priv fn cstm_avi_read_chunk_hdr(
+    mut r: media.io.BufferedReader,
+    seekable: bool,
+    origin: u64,
+    pos: u64,
+    parent_end: u64,
+    max_drain: u64,
+) -> Option<CstmAviChunkHead> needs { media.io.Source } fails { media.core.Error } {
+    if pos == parent_end {
+        return .None
+    }
+    if pos > parent_end || parent_end - pos < RIFF_CHUNK_HEADER_LEN {
+        fail .Truncated
+    }
+    let abs_pos = cstm_add_u64(origin, pos)?
+    cstm_avi_seek_buf(mut r, seekable, abs_pos, max_drain)?
+    let id = RiffFourCc { value: r.read_u32_le()? }
+    let raw_size = r.read_u32_le()?
+    if raw_size == RIFF_SIZE_PLACEHOLDER {
+        fail .Malformed
+    }
+    let size = raw_size.to_u64()
+    let data_offset = cstm_add_u64(pos, RIFF_CHUNK_HEADER_LEN)?
+    let avail = parent_end - data_offset
+    if size > avail {
+        fail .Truncated
+    }
+    let pad = size & 1u64
+    if pad == 1u64 && avail - size < 1u64 {
+        fail .Truncated
+    }
+    let next_offset = data_offset + size + pad
+    .Some(CstmAviChunkHead { id, size, data_offset, next_offset })
+}
+
+priv fn cstm_avi_resolve_deferred_odml(
+    mut r: media.io.BufferedReader,
+    origin: u64,
+    file_size: u64,
+    deferred: [RiffAviDeferredIndx],
+    mut stream_meta: Vec<RiffAviStreamMeta>,
+    effective_idx_cap: u64,
+    buf_lim: u64,
+    lim: media.core.Limits,
+    mut odml_entries: Vec<RiffAviPacketEntry>,
+) -> bool needs { media.io.Source } fails { media.core.Error } {
+    let any_odml = false
+    let scanned: u64 = 0u64
+    for di in 0u64..deferred.len() {
+        let si = deferred[di].stream_index
+        let indx = deferred[di].data
+        let isz = indx.len()
+        if isz < 24u64 {
+            fail .Truncated
+        }
+        let longs_per_entry = std.bytes.load_u16_le(indx, 0u64).to_u64()
+        let idx_type = indx[3]
+        let entries_in_use = std.bytes.load_u32_le(indx, 4u64).to_u64()
+        if entries_in_use > lim.max_index_entries {
+            fail .LimitExceeded
+        }
+        if longs_per_entry == 0u64 {
+            fail .Malformed
+        }
+        let entry_bytes = cstm_mul_u64(longs_per_entry, 4u64)?
+        let total_entry_bytes = cstm_mul_u64(entries_in_use, entry_bytes)?
+        if isz - 24u64 < total_entry_bytes {
+            fail .Truncated
+        }
+        let smeta = stream_meta[si.to_u64()]
+        let before = odml_entries.len()
+        let next_pts = smeta.start.to_i64()
+        if idx_type == RIFF_AVI_INDEX_OF_INDEXES {
+            if scanned > effective_idx_cap || entries_in_use > effective_idx_cap - scanned {
+                fail .LimitExceeded
+            }
+            scanned += entries_in_use
+            if longs_per_entry != 4u64 {
+                fail .Malformed
+            }
+            for i in 0u64..entries_in_use {
+                let eoff = 24u64 + i * 16u64
+                let qw_offset = std.bytes.load_u64_le(indx, eoff)
+                if qw_offset > file_size || file_size - qw_offset < RIFF_CHUNK_HEADER_LEN {
+                    fail .Truncated
+                }
+                let abs_sub = cstm_add_u64(origin, qw_offset)?
+                cstm_avi_seek_buf(mut r, true, abs_sub, 0u64)?
+                let _ = r.read_u32_le()?
+                let sub_raw = r.read_u32_le()?
+                if sub_raw == RIFF_SIZE_PLACEHOLDER {
+                    fail .Malformed
+                }
+                let sub_sz = sub_raw.to_u64()
+                media.core.check_byte_limit(sub_sz, buf_lim)?
+                let sub_data = qw_offset + RIFF_CHUNK_HEADER_LEN
+                if sub_sz > file_size - sub_data {
+                    fail .Truncated
+                }
+                let sub_buf = cstm_read_exact_vec(mut r, sub_sz, buf_lim)?
+                riff_avi_parse_odml_std_chunks(
+                    sub_buf, 0u64, sub_sz, file_size, si, smeta,
+                    mut odml_entries, mut next_pts, mut scanned, effective_idx_cap, lim,
+                )?
+            }
+        } else if idx_type == RIFF_AVI_INDEX_OF_CHUNKS {
+            riff_avi_parse_odml_std_chunks(
+                indx, 0u64, isz, file_size, si, smeta,
+                mut odml_entries, mut next_pts, mut scanned, effective_idx_cap, lim,
+            )?
+        } else {
+            fail .Malformed
+        }
+        if odml_entries.len() > before {
+            stream_meta[si.to_u64()].has_odml_index = true
+            any_odml = true
+        }
+    }
+    any_odml
+}
+
+priv fn cstm_avi_detect_idx1_base_mode(
+    mut r: media.io.BufferedReader,
+    origin: u64,
+    file_size: u64,
+    idx1: [u8],
+    count: u64,
+    movi: RiffAviMoviRegion,
+) -> Option<u8> needs { media.io.Source } fails { media.core.Error } {
+    for i in 0u64..count {
+        let off = i * 16u64
+        let ckid = RiffFourCc.from_slice(idx1, off)?
+        let flags = std.bytes.load_u32_le(idx1, off + 4u64)
+        if (flags & RIFF_AVIIF_LIST) != 0u32 || ckid == RIFF_CC_REC {
+            continue
+        }
+        let raw_off = std.bytes.load_u32_le(idx1, off + 8u64).to_u64()
+        let rel_fourcc = cstm_add_u64(movi.fourcc_offset, raw_off)?
+        if rel_fourcc <= file_size && file_size - rel_fourcc >= 4u64
+            && cstm_avi_read_u32_at(mut r, cstm_add_u64(origin, rel_fourcc)?)? == ckid.value
+        {
+            return .Some(0u8)
+        }
+        if raw_off >= movi.data_start && raw_off <= file_size && file_size - raw_off >= 4u64
+            && cstm_avi_read_u32_at(mut r, cstm_add_u64(origin, raw_off)?)? == ckid.value
+        {
+            return .Some(1u8)
+        }
+        let rel_start = cstm_add_u64(movi.data_start, raw_off)?
+        if rel_start <= file_size && file_size - rel_start >= 4u64
+            && cstm_avi_read_u32_at(mut r, cstm_add_u64(origin, rel_start)?)? == ckid.value
+        {
+            return .Some(2u8)
+        }
+        return .None
+    }
+    .Some(0u8)
+}
+
+priv fn cstm_avi_scan_movi_seekable(
+    mut r: media.io.BufferedReader,
+    origin: u64,
+    regions: [RiffAviMoviRegion],
+    stream_meta: [RiffAviStreamMeta],
+    cap: u64,
+    lim: media.core.Limits,
+) -> Vec<RiffAviPacketEntry> needs { media.io.Source } fails { media.core.Error } {
+    let next_pts: Vec<i64> = Vec.with_capacity(stream_meta.len())
+    for i in 0u64..stream_meta.len() {
+        next_pts.push(stream_meta[i].start.to_i64())
+    }
+    let out: Vec<RiffAviPacketEntry> = []
+    let chunks_seen: u64 = 0u64
+    let max_chunks = if lim.max_index_entries > std.u64.MAX / 4u64 { std.u64.MAX } else { lim.max_index_entries * 4u64 + 64u64 }
+    for ri in 0u64..regions.len() {
+        let reg = regions[ri]
+        let pos = reg.data_start
+        while pos < reg.data_end {
+            if chunks_seen >= max_chunks {
+                fail .LimitExceeded
+            }
+            chunks_seen += 1u64
+            let .Some(ch) = cstm_avi_read_chunk_hdr(mut r, true, origin, pos, reg.data_end, 0u64)? else {
+                break
+            }
+            pos = ch.next_offset
+            if riff_is_filler_cc(ch.id) || riff_avi_is_ix_cc(ch.id) {
+                continue
+            }
+            if ch.id == RIFF_CC_LIST {
+                if ch.size < 4u64 {
+                    fail .Truncated
+                }
+                let lt = RiffFourCc { value: r.read_u32_le()? }
+                if lt == RIFF_CC_REC {
+                    let rpos = ch.data_offset + 4u64
+                    let rend = ch.data_offset + ch.size
+                    while rpos < rend {
+                        if chunks_seen >= max_chunks {
+                            fail .LimitExceeded
+                        }
+                        chunks_seen += 1u64
+                        let .Some(sub) = cstm_avi_read_chunk_hdr(mut r, true, origin, rpos, rend, 0u64)? else {
+                            break
+                        }
+                        rpos = sub.next_offset
+                        if riff_is_filler_cc(sub.id) || riff_avi_is_ix_cc(sub.id) || sub.id == RIFF_CC_LIST {
+                            continue
+                        }
+                        let rch = RiffChunkHeader {
+                            id: sub.id, size: sub.size, raw_size: sub.size.to_u32(),
+                            header_offset: sub.data_offset - RIFF_CHUNK_HEADER_LEN,
+                            data_offset: sub.data_offset, next_offset: sub.next_offset,
+                            is_64bit: false,
+                        }
+                        riff_avi_append_scanned(rch, stream_meta, mut next_pts, mut out, cap, lim)?
+                    }
+                }
+                continue
+            }
+            let rch = RiffChunkHeader {
+                id: ch.id, size: ch.size, raw_size: ch.size.to_u32(),
+                header_offset: ch.data_offset - RIFF_CHUNK_HEADER_LEN,
+                data_offset: ch.data_offset, next_offset: ch.next_offset,
+                is_64bit: false,
+            }
+            riff_avi_append_scanned(rch, stream_meta, mut next_pts, mut out, cap, lim)?
+        }
+    }
+    out
+}
+
+/// Opens a `StreamAviDemuxer` from the ambient `media.io.Source`.
+///
+/// Seekable sources support AVI 1.0 (`idx1` or header-only `movi` scan), OpenDML 1.02
+/// (`AVIX`, `indx`/`ix##`, `dmlh`), `> 4 GiB` offsets, and `seek`. Non-seekable sources
+/// support sequential single-`RIFF` playback when `LIST hdrl` precedes `LIST movi`
+/// (failing `.Unsupported` otherwise).
+pub fn StreamAviDemuxer.open(options: DemuxOptions) -> StreamAviDemuxer needs { media.io.Source } fails { media.core.Error } {
+    let lim = options.limits.clone()
+    let seekable = cstm_source_seekable()?
+    let reader = cstm_make_reader(lim)?
+    let origin = reader.position()
+    let buf_lim = cstm_min_u64(lim.max_frame_bytes, lim.max_output_bytes)
+    let effective_idx_cap = riff_avi_effective_idx_cap(lim)
+
+    let file_size: u64 = if seekable {
+        let abs_end: u64 = match media.io.Source.size() {
+            .Some(sz) => sz
+            .None => {
+                let end = media.io.Source.seek(.End(0i64))?
+                let _ = media.io.Source.seek(.Start(origin))?
+                end
+            }
+        }
+        if abs_end < origin {
+            fail .Truncated
+        }
+        abs_end - origin
+    } else {
+        0u64
+    }
+    if seekable && file_size < RIFF_LIST_HEADER_LEN {
+        fail .Truncated
+    }
+
+    let has_hdrl = false
+    let avih_total_frames: u32 = 0u32
+    let avih_max_bps: u32 = 0u32
+    let avih_width: u32 = 0u32
+    let avih_height: u32 = 0u32
+    let odml_total_frames: Option<u32> = .None
+    let is_opendml = false
+    let has_avix = false
+    let streams: Vec<media.core.StreamInfo> = []
+    let stream_meta: Vec<RiffAviStreamMeta> = []
+    let tags: Vec<media.core.Tag> = []
+    let tag_bytes: u64 = 0u64
+    let movi_regions: Vec<RiffAviMoviRegion> = []
+    let idx1_span: Option<RiffAviIdx1Span> = .None
+    let odml_entries: Vec<RiffAviPacketEntry> = []
+    let deferred_indx: Vec<RiffAviDeferredIndx> = []
+    let any_odml_stream = false
+    let riff_count: u64 = 0u64
+    let max_chunks = if lim.max_index_entries > std.u64.MAX / 4u64 { std.u64.MAX } else { lim.max_index_entries * 4u64 + 64u64 }
+
+    if seekable {
+        let top_pos: u64 = 0u64
+        let top_seen: u64 = 0u64
+        while top_pos < file_size {
+            if top_seen >= max_chunks {
+                fail .LimitExceeded
+            }
+            top_seen += 1u64
+            let .Some(root) = cstm_avi_read_chunk_hdr(mut reader, true, origin, top_pos, file_size, 0u64)? else {
+                break
+            }
+            top_pos = root.next_offset
+            if riff_is_filler_cc(root.id) {
+                continue
+            }
+            if root.id != RIFF_CC_RIFF {
+                if riff_count == 0u64 {
+                    fail .Malformed
+                }
+                continue
+            }
+            if root.size < 4u64 {
+                fail .Truncated
+            }
+            let form = RiffFourCc { value: reader.read_u32_le()? }
+            if riff_count == 0u64 {
+                if form != RIFF_CC_AVI {
+                    fail .Malformed
+                }
+            } else {
+                if form != RIFF_CC_AVIX {
+                    fail .Malformed
+                }
+                has_avix = true
+                is_opendml = true
+            }
+            riff_count += 1u64
+            let in_pos = root.data_offset + 4u64
+            let in_end = root.data_offset + root.size
+            let in_seen: u64 = 0u64
+            while in_pos < in_end {
+                if in_seen >= max_chunks {
+                    fail .LimitExceeded
+                }
+                in_seen += 1u64
+                let .Some(ch) = cstm_avi_read_chunk_hdr(mut reader, true, origin, in_pos, in_end, 0u64)? else {
+                    break
+                }
+                in_pos = ch.next_offset
+                if riff_is_filler_cc(ch.id) {
+                    continue
+                }
+                if ch.id == RIFF_CC_LIST {
+                    if ch.size < 4u64 {
+                        fail .Truncated
+                    }
+                    let lt = RiffFourCc { value: reader.read_u32_le()? }
+                    let body_len = ch.size - 4u64
+                    if lt == RIFF_CC_HDRL {
+                        if has_hdrl || riff_count != 1u64 {
+                            fail .Malformed
+                        }
+                        has_hdrl = true
+                        let hdrl_buf = cstm_read_exact_vec(mut reader, body_len, buf_lim)?
+                        let child = RiffScanner.with_limit(0u64, hdrl_buf.len(), lim.max_depth, buf_lim)?
+                        let (tf, _, mbps, w, h, odml_tf, saw_odml) = riff_avi_parse_hdrl(
+                            hdrl_buf, mut child, mut streams, mut stream_meta, mut odml_entries,
+                            mut any_odml_stream, true, mut deferred_indx, effective_idx_cap, lim,
+                        )?
+                        avih_total_frames = tf
+                        avih_max_bps = mbps
+                        avih_width = w
+                        avih_height = h
+                        odml_total_frames = odml_tf
+                        if saw_odml {
+                            is_opendml = true
+                        }
+                    } else if lt == RIFF_CC_MOVI {
+                        if movi_regions.len() >= lim.max_index_entries {
+                            fail .LimitExceeded
+                        }
+                        movi_regions.push(RiffAviMoviRegion {
+                            fourcc_offset: ch.data_offset
+                            data_start: ch.data_offset + 4u64
+                            data_end: ch.data_offset + ch.size
+                        })
+                    } else if lt == RIFF_CC_INFO && options.read_tags {
+                        let info_buf = cstm_read_exact_vec(mut reader, body_len, buf_lim)?
+                        let child = RiffScanner.with_limit(0u64, info_buf.len(), lim.max_depth, buf_lim)?
+                        riff_parse_info_list(info_buf, mut child, mut tags, mut tag_bytes, lim)?
+                    }
+                } else if ch.id == RIFF_CC_IDX1 {
+                    let count = ch.size / 16u64
+                    if count > lim.max_index_entries {
+                        fail .LimitExceeded
+                    }
+                    if idx1_span.is_none() {
+                        idx1_span = .Some(RiffAviIdx1Span { data_offset: ch.data_offset, size: ch.size })
+                    }
+                }
+            }
+        }
+    } else {
+        // Non-seekable single-RIFF sequential open: read `RIFF AVI ` and child chunks up to `LIST movi`.
+        let head12 = std.bytes.Bytes.with_capacity(RIFF_LIST_HEADER_LEN)
+        if !cstm_read_exact_or_eof(mut reader, RIFF_LIST_HEADER_LEN, RIFF_LIST_HEADER_LEN, mut head12)? {
+            fail .Truncated
+        }
+        let hv = head12.view_of()
+        let root_id = RiffFourCc.from_slice(hv, 0u64)?
+        let root_raw = std.bytes.load_u32_le(hv, 4u64)
+        let form = RiffFourCc.from_slice(hv, 8u64)?
+        if root_id != RIFF_CC_RIFF || form != RIFF_CC_AVI || root_raw == RIFF_SIZE_PLACEHOLDER {
+            fail .Malformed
+        }
+        if root_raw < 4u32 {
+            fail .Truncated
+        }
+        riff_count = 1u64
+        let in_end = RIFF_CHUNK_HEADER_LEN + root_raw.to_u64()
+        let in_pos = RIFF_LIST_HEADER_LEN
+        let in_seen: u64 = 0u64
+        while in_pos < in_end {
+            if in_seen >= max_chunks {
+                fail .LimitExceeded
+            }
+            in_seen += 1u64
+            let .Some(ch) = cstm_avi_read_chunk_hdr(mut reader, false, origin, in_pos, in_end, buf_lim)? else {
+                break
+            }
+            if ch.id == RIFF_CC_LIST {
+                if ch.size < 4u64 {
+                    fail .Truncated
+                }
+                let lt = RiffFourCc { value: reader.read_u32_le()? }
+                let body_len = ch.size - 4u64
+                if lt == RIFF_CC_HDRL {
+                    if has_hdrl {
+                        fail .Malformed
+                    }
+                    has_hdrl = true
+                    let hdrl_buf = cstm_read_exact_vec(mut reader, body_len, buf_lim)?
+                    let child = RiffScanner.with_limit(0u64, hdrl_buf.len(), lim.max_depth, buf_lim)?
+                    let (tf, _, mbps, w, h, odml_tf, saw_odml) = riff_avi_parse_hdrl(
+                        hdrl_buf, mut child, mut streams, mut stream_meta, mut odml_entries,
+                        mut any_odml_stream, true, mut deferred_indx, effective_idx_cap, lim,
+                    )?
+                    avih_total_frames = tf
+                    avih_max_bps = mbps
+                    avih_width = w
+                    avih_height = h
+                    odml_total_frames = odml_tf
+                    if saw_odml {
+                        is_opendml = true
+                    }
+                } else if lt == RIFF_CC_MOVI {
+                    if !has_hdrl || streams.is_empty() {
+                        fail .Unsupported
+                    }
+                    movi_regions.push(RiffAviMoviRegion {
+                        fourcc_offset: ch.data_offset
+                        data_start: ch.data_offset + 4u64
+                        data_end: ch.data_offset + ch.size
+                    })
+                    break
+                } else if lt == RIFF_CC_INFO && options.read_tags {
+                    let info_buf = cstm_read_exact_vec(mut reader, body_len, buf_lim)?
+                    let child = RiffScanner.with_limit(0u64, info_buf.len(), lim.max_depth, buf_lim)?
+                    riff_parse_info_list(info_buf, mut child, mut tags, mut tag_bytes, lim)?
+                }
+            }
+            in_pos = ch.next_offset
+        }
+    }
+
+    if riff_count == 0u64 || !has_hdrl || streams.is_empty() || movi_regions.is_empty() {
+        fail .Malformed
+    }
+
+    let packets: Vec<RiffAviPacketEntry> = []
+    let use_index = false
+    if seekable && options.build_index {
+        if !deferred_indx.is_empty() {
+            let got_odml = cstm_avi_resolve_deferred_odml(
+                mut reader, origin, file_size, deferred_indx, mut stream_meta,
+                effective_idx_cap, buf_lim, lim, mut odml_entries,
+            )?
+            if got_odml {
+                any_odml_stream = true
+                is_opendml = true
+            }
+        }
+        let all_odml = any_odml_stream && riff_avi_all_have_odml(stream_meta)
+        if all_odml && !odml_entries.is_empty() {
+            packets = move odml_entries
+            packets.sort_by { a, b => riff_avi_cmp_pkt_by_pos(a, b) }
+            use_index = true
+        } else if !has_avix && idx1_span is .Some(span) && span.size >= 16u64 {
+            let count = span.size / 16u64
+            if count > effective_idx_cap {
+                fail .LimitExceeded
+            }
+            media.core.check_byte_limit(span.size, buf_lim)?
+            cstm_avi_seek_buf(mut reader, true, cstm_add_u64(origin, span.data_offset)?, 0u64)?
+            let idx1_buf = cstm_read_exact_vec(mut reader, span.size, buf_lim)?
+            if cstm_avi_detect_idx1_base_mode(mut reader, origin, file_size, idx1_buf, count, movi_regions[0])? is .Some(mode) {
+                packets = riff_avi_parse_idx1_entries(idx1_buf, count, mode, movi_regions[0], file_size, stream_meta, lim)?
+                if !packets.is_empty() {
+                    packets.sort_by { a, b => riff_avi_cmp_pkt_by_pos(a, b) }
+                    use_index = true
+                }
+            }
+        }
+        if !use_index {
+            packets = cstm_avi_scan_movi_seekable(mut reader, origin, movi_regions, stream_meta, effective_idx_cap, lim)?
+            use_index = true
+        }
+        if !packets.is_empty() {
+            cstm_avi_seek_buf(mut reader, true, cstm_add_u64(origin, packets[0].data_pos)?, 0u64)?
+        }
+    } else if seekable {
+        cstm_avi_seek_buf(mut reader, true, cstm_add_u64(origin, movi_regions[0].data_start)?, 0u64)?
+    }
+
+    let seek_table = if use_index && options.build_index {
+        riff_avi_build_seek_table(packets, effective_idx_cap)?
+    } else {
+        SeekTable.with_max_entries(effective_idx_cap)
+    }
+    let meta_seekable = seekable && use_index && options.build_index && !packets.is_empty()
+    let meta = riff_avi_build_meta(
+        move streams, stream_meta, move tags,
+        avih_total_frames, avih_max_bps, avih_width, avih_height, odml_total_frames,
+        meta_seekable, lim,
+    )?
+
+    let scan_next_pts: Vec<i64> = Vec.with_capacity(stream_meta.len())
+    for i in 0u64..stream_meta.len() {
+        scan_next_pts.push(stream_meta[i].start.to_i64())
+    }
+    let first_start = movi_regions[0].data_start
+
+    StreamAviDemuxer {
+        options: options.clone()
+        reader: move reader
+        seekable
+        origin
+        file_size
+        meta: move meta
+        stream_meta: move stream_meta
+        movi_regions: move movi_regions
+        packets: move packets
+        use_index
+        seek_table: move seek_table
+        scan_pos: first_start
+        scan_next_pts: move scan_next_pts
+        is_opendml
+        odml_total_frames
+    }
+}
+
+/// Borrows the parsed container metadata and stream catalog.
+pub fn StreamAviDemuxer.info(d: StreamAviDemuxer) -> view Info { d.meta }
+
+/// True when the container uses OpenDML extensions (`AVIX`, `dmlh`, or `indx`/`ix##`).
+pub fn StreamAviDemuxer.is_opendml(d: StreamAviDemuxer) -> bool { d.is_opendml }
+
+/// Returns the `odml`/`dmlh` `dwTotalFrames` value when present.
+pub fn StreamAviDemuxer.odml_total_frames(d: StreamAviDemuxer) -> Option<u32> { d.odml_total_frames }
+
+/// Reads the next media packet from `media.io.Source`, returning `.None` at clean EOF.
+pub fn StreamAviDemuxer.read_packet(mut d: StreamAviDemuxer) -> Option<media.core.Packet> needs { media.io.Source } fails { media.core.Error } {
+    let lim = d.options.limits
+    let pkt_cap = cstm_min_u64(lim.max_packet_bytes, lim.max_output_bytes)
+    let buf_lim = cstm_min_u64(lim.max_frame_bytes, lim.max_output_bytes)
+    if d.use_index {
+        if d.packet_cursor >= d.packets.len() {
+            return .None
+        }
+        let e = d.packets[d.packet_cursor]
+        let sz = e.size.to_u64()
+        media.core.check_byte_limit(sz, pkt_cap)?
+        if e.data_pos > d.file_size || d.file_size - e.data_pos < sz {
+            fail .Truncated
+        }
+        cstm_avi_seek_buf(mut d.reader, true, cstm_add_u64(d.origin, e.data_pos)?, 0u64)?
+        let payload = cstm_read_exact_vec(mut d.reader, sz, pkt_cap)?
+        d.packet_cursor += 1u64
+        let tb = d.meta.streams[e.stream_index.to_u64()].time_base
+        return .Some(media.core.Packet {
+            stream_index: e.stream_index
+            timing: media.core.Timestamp {
+                pts: .Some(e.pts)
+                dts: .Some(e.pts)
+                duration: .Some(e.duration)
+                time_base: tb
+            }
+            pos: .Some(e.data_pos)
+            keyframe: e.is_keyframe
+            data: move payload
+            side_data: []
+        })
+    }
+    loop {
+        if d.scan_region_idx >= d.movi_regions.len() {
+            return .None
+        }
+        let reg = d.movi_regions[d.scan_region_idx]
+        let cur_end = if d.scan_in_rec { d.scan_rec_end } else { reg.data_end }
+        if d.scan_pos >= cur_end {
+            if d.scan_in_rec {
+                d.scan_pos = d.scan_rec_end + (d.scan_rec_end & 1u64)
+                d.scan_in_rec = false
+                continue
+            }
+            d.scan_region_idx += 1u64
+            if d.scan_region_idx < d.movi_regions.len() {
+                d.scan_pos = d.movi_regions[d.scan_region_idx].data_start
+            }
+            continue
+        }
+        let .Some(ch) = cstm_avi_read_chunk_hdr(mut d.reader, d.seekable, d.origin, d.scan_pos, cur_end, buf_lim)? else {
+            d.scan_pos = cur_end
+            continue
+        }
+        d.scan_pos = ch.next_offset
+        if riff_is_filler_cc(ch.id) || riff_avi_is_ix_cc(ch.id) {
+            continue
+        }
+        if ch.id == RIFF_CC_LIST && !d.scan_in_rec {
+            if ch.size < 4u64 {
+                fail .Truncated
+            }
+            let lt = RiffFourCc { value: d.reader.read_u32_le()? }
+            if lt == RIFF_CC_REC {
+                d.scan_in_rec = true
+                d.scan_pos = ch.data_offset + 4u64
+                d.scan_rec_end = ch.data_offset + ch.size
+            }
+            continue
+        }
+        let .Some(si) = riff_avi_parse_stream_cc(ch.id, d.stream_meta.len().to_u32()) else {
+            continue
+        }
+        media.core.check_byte_limit(ch.size, pkt_cap)?
+        let sz = ch.size.to_u32()
+        let sm = d.stream_meta[si.to_u64()]
+        let dur = riff_avi_chunk_duration(sm, sz)
+        let pts = d.scan_next_pts[si.to_u64()]
+        if dur > std.i64.MAX - pts {
+            fail .LimitExceeded
+        }
+        d.scan_next_pts[si.to_u64()] = pts + dur
+        if sz == 0u32 {
+            continue
+        }
+        let payload = cstm_read_exact_vec(mut d.reader, ch.size, pkt_cap)?
+        let tb = d.meta.streams[si.to_u64()].time_base
+        let is_kf = riff_avi_unindexed_keyframe(ch.id, sm, pts == sm.start.to_i64())
+        return .Some(media.core.Packet {
+            stream_index: si
+            timing: media.core.Timestamp { pts: .Some(pts), dts: .Some(pts), duration: .Some(dur), time_base: tb }
+            pos: .Some(ch.data_offset)
+            keyframe: is_kf
+            data: move payload
+            side_data: []
+        })
+    }
+}
+
+/// Seeks using the same contract as `Demuxer.seek` (requires a seekable indexed stream).
+pub fn StreamAviDemuxer.seek(
+    mut d: StreamAviDemuxer,
+    stream_index: Option<u32>,
+    timestamp: i64,
+    flags: SeekFlags,
+) fails { media.core.Error } {
+    if !d.meta.seekable || !d.use_index {
+        fail .Unsupported
+    }
+    d.packet_cursor = riff_avi_resolve_seek(d.seek_table, d.packets, d.meta, stream_index, timestamp, flags)?
+}
+
+// --- StreamAviMuxer ---
+
+/// Bounded-RAM streaming AVI 1.0 / OpenDML 1.02 muxer backed by a seekable `media.io.Sink`.
+pub struct StreamAviMuxer {
+    priv header: AviMuxer
+    priv out: std.bytes.Bytes
+    priv write_buf_bytes: u64
+    priv bytes_written: u64 = 0
+    priv logical_pos: u64 = 0
+}
+
+/// Creates a `StreamAviMuxer` with default `AviConfig`.
+pub fn StreamAviMuxer.from_options(options: MuxOptions) -> StreamAviMuxer {
+    StreamAviMuxer.with_config(options, AviConfig.default())
+}
+
+/// Creates a `StreamAviMuxer` with explicit `AviConfig`.
+pub fn StreamAviMuxer.with_config(options: MuxOptions, config: AviConfig) -> StreamAviMuxer {
+    let half_lim = options.limits.max_output_bytes / 2u64
+    let wbuf = cstm_min_u64(CSTM_AVI_WRITE_BUF_BYTES, cstm_max_u64(half_lim, 1u64))
+    StreamAviMuxer {
+        header: AviMuxer.with_config(options, config)
+        out: std.bytes.Bytes.new()
+        write_buf_bytes: wbuf
+    }
+}
+
+/// True when at least one OpenDML `AVIX` extended RIFF chunk was emitted.
+pub fn StreamAviMuxer.used_avix(m: StreamAviMuxer) -> bool {
+    m.header.used_avix
+}
+
+/// Total bytes flushed to `media.io.Sink` so far.
+pub fn StreamAviMuxer.bytes_written(m: StreamAviMuxer) -> u64 {
+    m.bytes_written
+}
+
+priv fn cstm_avi_drain(mut m: StreamAviMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    cstm_drain_to_sink(mut m.out, mut m.bytes_written)?
+}
+
+priv fn cstm_avi_emit(mut m: StreamAviMuxer, bytes: [u8]) needs { media.io.Sink } fails { media.core.Error } {
+    let n = bytes.len()
+    if n == 0u64 {
+        return
+    }
+    let next_pos = cstm_add_u64(m.logical_pos, n)?
+    if n >= m.write_buf_bytes {
+        cstm_avi_drain(mut m)?
+        cstm_write_to_sink(bytes, mut m.bytes_written)?
+        m.logical_pos = next_pos
+        return
+    }
+    if !m.out.is_empty() && m.out.len() + n > m.write_buf_bytes {
+        cstm_avi_drain(mut m)?
+    }
+    m.out.push_bytes(bytes)
+    m.logical_pos = next_pos
+    if m.out.len() >= m.write_buf_bytes {
+        cstm_avi_drain(mut m)?
+    }
+}
+
+priv fn cstm_avi_write_chunk(
+    mut m: StreamAviMuxer,
+    id: RiffFourCc,
+    payload: [u8],
+) needs { media.io.Sink } fails { media.core.Error } {
+    let plen = payload.len()
+    if plen > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let hdr: [u8; 8] = [0; 8]
+    std.bytes.store_u32_le_slice(mut hdr, 0u64, id.value)
+    std.bytes.store_u32_le_slice(mut hdr, 4u64, plen.to_u32())
+    cstm_avi_emit(mut m, hdr)?
+    if plen > 0u64 {
+        cstm_avi_emit(mut m, payload)?
+    }
+    if (plen & 1u64) == 1u64 {
+        cstm_avi_emit(mut m, [0u8])?
+    }
+}
+
+priv fn cstm_avi_write_list_open(
+    mut m: StreamAviMuxer,
+    outer: RiffFourCc,
+    form: RiffFourCc,
+) needs { media.io.Sink } fails { media.core.Error } {
+    let hdr: [u8; 12] = [0; 12]
+    std.bytes.store_u32_le_slice(mut hdr, 0u64, outer.value)
+    std.bytes.store_u32_le_slice(mut hdr, 4u64, 0u32)
+    std.bytes.store_u32_le_slice(mut hdr, 8u64, form.value)
+    cstm_avi_emit(mut m, hdr)?
+}
+
+priv fn cstm_avi_close_list(
+    mut m: StreamAviMuxer,
+    header_offset: u64,
+) needs { media.io.Sink } fails { media.core.Error } {
+    cstm_avi_drain(mut m)?
+    let end = m.bytes_written
+    let sz = end - header_offset - 8u64
+    if sz > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let sz_u32 = sz.to_u32()
+    if header_offset + 8u64 <= m.header.sink.len() {
+        // Mirror inside `m.header.sink` so the final single-shot header patch preserves it.
+        riff_sink_patch_u32_le(mut m.header.sink, header_offset + 4u64, sz_u32)?
+    } else {
+        cstm_patch_sink_u32_le(header_offset + 4u64, sz_u32)?
+        let landed = media.io.Sink.seek(.Start(end))?
+        if landed != end {
+            fail .Io
+        }
+    }
+    if (sz & 1u64) == 1u64 {
+        cstm_avi_emit(mut m, [0u8])?
+        cstm_avi_drain(mut m)?
+    }
+}
+
+priv fn cstm_avi_flush_std_indexes(mut m: StreamAviMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    let lim = m.header.options.limits
+    for i in 0u64..m.header.streams.len() {
+        if m.header.streams[i].cur_std.is_empty() {
+            continue
+        }
+        let base_offset = m.header.streams[i].cur_std[0].data_offset
+        let count = m.header.streams[i].cur_std.len()
+        let payload_len = cstm_add_u64(24u64, cstm_mul_u64(count, 8u64)?)?
+        if payload_len > std.u32.MAX.to_u64() {
+            fail .LimitExceeded
+        }
+        let ix_offset = m.logical_pos
+        let chdr: [u8; 8] = [0; 8]
+        std.bytes.store_u32_le_slice(mut chdr, 0u64, m.header.streams[i].ix_cc.value)
+        std.bytes.store_u32_le_slice(mut chdr, 4u64, payload_len.to_u32())
+        cstm_avi_emit(mut m, chdr)?
+        let ihdr: [u8; 24] = [0; 24]
+        std.bytes.store_u16_le_slice(mut ihdr, 0u64, 2u16)
+        ihdr[2] = 0u8
+        ihdr[3] = RIFF_AVI_INDEX_OF_CHUNKS
+        std.bytes.store_u32_le_slice(mut ihdr, 4u64, count.to_u32())
+        std.bytes.store_u32_le_slice(mut ihdr, 8u64, m.header.streams[i].chunk_cc.value)
+        std.bytes.store_u64_le_slice(mut ihdr, 12u64, base_offset)
+        std.bytes.store_u32_le_slice(mut ihdr, 20u64, 0u32)
+        cstm_avi_emit(mut m, ihdr)?
+        let dur_sum: u64 = 0u64
+        let entry: [u8; 8] = [0; 8]
+        for j in 0u64..count {
+            let e = m.header.streams[i].cur_std[j]
+            let rel = e.data_offset - base_offset
+            if rel > std.u32.MAX.to_u64() {
+                fail .LimitExceeded
+            }
+            std.bytes.store_u32_le_slice(mut entry, 0u64, rel.to_u32())
+            std.bytes.store_u32_le_slice(mut entry, 4u64, e.raw_size)
+            cstm_avi_emit(mut m, entry)?
+            dur_sum += e.duration.to_u64()
+        }
+        let total_ix_sz = cstm_add_u64(8u64, payload_len)?
+        if m.header.streams[i].super_entries.len() >= lim.max_index_entries {
+            fail .LimitExceeded
+        }
+        m.header.streams[i].super_entries.push(RiffAviSuperIndexEntry {
+            ix_offset
+            ix_size: total_ix_sz.to_u32()
+            duration: if dur_sum > std.u32.MAX.to_u64() { std.u32.MAX } else { dur_sum.to_u32() }
+        })
+        m.header.streams[i].cur_std.clear()
+    }
+}
+
+priv fn cstm_avi_write_idx1(mut m: StreamAviMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    let count = m.header.idx1_entries.len()
+    let payload_len = cstm_mul_u64(count, 16u64)?
+    if payload_len > std.u32.MAX.to_u64() {
+        fail .LimitExceeded
+    }
+    let chdr: [u8; 8] = [0; 8]
+    std.bytes.store_u32_le_slice(mut chdr, 0u64, RIFF_CC_IDX1.value)
+    std.bytes.store_u32_le_slice(mut chdr, 4u64, payload_len.to_u32())
+    cstm_avi_emit(mut m, chdr)?
+    let entry: [u8; 16] = [0; 16]
+    for i in 0u64..count {
+        let e = m.header.idx1_entries[i]
+        std.bytes.store_u32_le_slice(mut entry, 0u64, e.ckid.value)
+        std.bytes.store_u32_le_slice(mut entry, 4u64, e.flags)
+        std.bytes.store_u32_le_slice(mut entry, 8u64, e.rel_offset)
+        std.bytes.store_u32_le_slice(mut entry, 12u64, e.size)
+        cstm_avi_emit(mut m, entry)?
+    }
+}
+
+priv fn cstm_avi_rotate_avix(mut m: StreamAviMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    if m.header.config.write_odml_index || m.header.config.force_odml {
+        cstm_avi_flush_std_indexes(mut m)?
+    }
+    cstm_avi_close_list(mut m, m.header.cur_movi_offset)?
+    if !m.header.used_avix {
+        cstm_avi_write_idx1(mut m)?
+        m.header.idx1_entries.clear()
+    }
+    cstm_avi_close_list(mut m, m.header.cur_riff_offset)?
+    m.header.used_avix = true
+    m.header.cur_riff_offset = m.logical_pos
+    cstm_avi_write_list_open(mut m, RIFF_CC_RIFF, RIFF_CC_AVIX)?
+    m.header.cur_movi_offset = m.logical_pos
+    cstm_avi_write_list_open(mut m, RIFF_CC_LIST, RIFF_CC_MOVI)?
+    m.header.cur_movi_packets = 0u64
+}
+
+priv fn cstm_avi_maybe_rotate(
+    mut m: StreamAviMuxer,
+    pkt_len: u64,
+    reserve_indx: bool,
+) needs { media.io.Sink } fails { media.core.Error } {
+    let chunk_wire = 8u64 + pkt_len + (pkt_len & 1u64)
+    let cur_riff_bytes = m.logical_pos - m.header.cur_riff_offset
+    let threshold = if m.header.config.avix_threshold_bytes > 0xFFFF_FFF0u64 {
+        0xFFFF_FFF0u64
+    } else {
+        m.header.config.avix_threshold_bytes
+    }
+    let idx1_est: u64 = if !m.header.used_avix { 8u64 + m.header.idx1_entries.len() * 16u64 } else { 0u64 }
+    let can_roll = m.header.cur_movi_packets > 0u64
+        && (!reserve_indx || riff_avi_has_super_room(m.header.streams))
+    if can_roll && cstm_add_u64(cur_riff_bytes + idx1_est, chunk_wire)? > threshold {
+        cstm_avi_rotate_avix(mut m)?
+    }
+}
+
+priv fn cstm_avi_record_chunk(
+    mut m: StreamAviMuxer,
+    si: u64,
+    hdr_pos: u64,
+    pkt_len: u64,
+    keyframe: bool,
+    reserve_indx: bool,
+) fails { media.core.Error } {
+    let lim = m.header.options.limits
+    let cc = m.header.streams[si].chunk_cc
+    let sz_u32 = pkt_len.to_u32()
+    let ticks: u64 = if m.header.streams[si].sample_size > 0u32 {
+        (sz_u32 / m.header.streams[si].sample_size).to_u64()
+    } else {
+        1u64
+    }
+    m.header.streams[si].total_ticks = cstm_add_u64(m.header.streams[si].total_ticks, ticks)?
+    if !m.header.used_avix {
+        m.header.streams[si].first_riff_ticks = m.header.streams[si].total_ticks
+    }
+    if sz_u32 > m.header.streams[si].max_chunk_size {
+        m.header.streams[si].max_chunk_size = sz_u32
+    }
+    if !m.header.used_avix {
+        let rel = hdr_pos - m.header.first_movi_fourcc_offset
+        if rel <= std.u32.MAX.to_u64() {
+            if m.header.idx1_entries.len() >= lim.max_index_entries {
+                fail .LimitExceeded
+            }
+            let flags: u32 = if keyframe { RIFF_AVIIF_KEYFRAME } else { 0u32 }
+            m.header.idx1_entries.push(RiffAviIdx1Entry {
+                ckid: cc
+                flags
+                rel_offset: rel.to_u32()
+                size: sz_u32
+            })
+        }
+    }
+    if reserve_indx {
+        if m.header.streams[si].cur_std.len() >= lim.max_index_entries {
+            fail .LimitExceeded
+        }
+        let raw_sz = if keyframe { sz_u32 } else { sz_u32 | RIFF_AVI_STD_KEYFRAME_BIT }
+        let dur_u32 = if ticks > std.u32.MAX.to_u64() { std.u32.MAX } else { ticks.to_u32() }
+        m.header.streams[si].cur_std.push(RiffAviStdIndexEntry {
+            data_offset: hdr_pos + 8u64
+            raw_size: raw_sz
+            duration: dur_u32
+        })
+    }
+    m.header.cur_movi_packets += 1u64
+}
+
+priv fn cstm_avi_write_raw_chunk(
+    mut m: StreamAviMuxer,
+    si: u64,
+    payload: [u8],
+    keyframe: bool,
+    reserve_indx: bool,
+) needs { media.io.Sink } fails { media.core.Error } {
+    let pkt_len = payload.len()
+    cstm_avi_maybe_rotate(mut m, pkt_len, reserve_indx)?
+    let hdr_pos = m.logical_pos
+    let cc = m.header.streams[si].chunk_cc
+    cstm_avi_write_chunk(mut m, cc, payload)?
+    cstm_avi_record_chunk(mut m, si, hdr_pos, pkt_len, keyframe, reserve_indx)?
+}
+
+/// Validates `info` and writes the initial AVI `RIFF` + `hdrl` + optional `INFO` + `movi` header.
+/// Fails `.Unsupported` when the ambient `media.io.Sink` is not seekable at offset 0.
+pub fn StreamAviMuxer.write_header(mut m: StreamAviMuxer, info: Info) needs { media.io.Sink } fails { media.core.Error } {
+    if m.header.header_written || m.header.finalized {
+        fail .InvalidArgument
+    }
+    if !cstm_sink_seekable_at_zero()? {
+        fail .Unsupported
+    }
+    m.header.write_header(info)?
+    m.out.clear()
+    m.bytes_written = 0u64
+    cstm_write_to_sink(m.header.sink.as_slice(), mut m.bytes_written)?
+    m.logical_pos = m.bytes_written
+}
+
+/// Writes one packet chunk into the active `LIST movi` (rotating to OpenDML `AVIX` as needed).
+pub fn StreamAviMuxer.write_packet(mut m: StreamAviMuxer, packet: media.core.Packet) needs { media.io.Sink } fails { media.core.Error } {
+    if !m.header.header_written || m.header.finalized {
+        fail .InvalidArgument
+    }
+    validate_packet(packet, m.header.streams.len().to_u32(), m.header.options.limits)?
+    if m.header.options.strict_side_data && !packet.side_data.is_empty() {
+        fail .Unsupported
+    }
+    if packet.data.len() > 0x7FFF_FFFFu64 {
+        fail .LimitExceeded
+    }
+    let si = packet.stream_index.to_u64()
+    let reserve_indx = m.header.config.write_odml_index || m.header.config.force_odml
+    if m.header.streams[si].is_video && m.header.streams[si].sample_size == 0u32 {
+        if packet.timing.pts is .Some(raw_pts) {
+            let st_tb = m.header.streams[si].time_base
+            let pkt_pts = if packet.timing.time_base.is_positive() && packet.timing.time_base != st_tb {
+                media.core.rescale_ts(raw_pts, packet.timing.time_base, st_tb, .Down)?
+            } else {
+                raw_pts
+            }
+            if pkt_pts > 0i64 {
+                let want = pkt_pts.to_u64()
+                if want > m.header.streams[si].total_ticks && want - m.header.streams[si].total_ticks <= 1_024u64 {
+                    let gap = want - m.header.streams[si].total_ticks
+                    for _ in 0u64..gap {
+                        cstm_avi_write_raw_chunk(mut m, si, [], false, reserve_indx)?
+                    }
+                }
+            }
+        }
+    }
+    cstm_avi_write_raw_chunk(mut m, si, packet.data, packet.keyframe, reserve_indx)?
+}
+
+/// Writes one raw `VideoFrame`'s packed plane rows directly to `media.io.Sink` for single-stream video AVI.
+pub fn StreamAviMuxer.write_raw_frame(
+    mut m: StreamAviMuxer,
+    frame: media.core.VideoFrame,
+    row_bytes: [u64],
+    rows: [u64],
+    side_data: [media.core.SideData],
+) needs { media.io.Sink } fails { media.core.Error } {
+    if !m.header.header_written || m.header.finalized {
+        fail .InvalidArgument
+    }
+    if m.header.streams.len() != 1u64 || !m.header.streams[0].is_video {
+        fail .Unsupported
+    }
+    if m.header.options.strict_side_data && !side_data.is_empty() {
+        fail .Unsupported
+    }
+    let n = cstm_raw_size(frame, row_bytes, rows)?
+    media.core.check_byte_limit(n, m.header.options.limits.max_packet_bytes)?
+    if n > 0x7FFF_FFFFu64 {
+        fail .LimitExceeded
+    }
+    let reserve_indx = m.header.config.write_odml_index || m.header.config.force_odml
+    cstm_avi_maybe_rotate(mut m, n, reserve_indx)?
+    let hdr_pos = m.logical_pos
+    let chdr: [u8; 8] = [0; 8]
+    std.bytes.store_u32_le_slice(mut chdr, 0u64, m.header.streams[0].chunk_cc.value)
+    std.bytes.store_u32_le_slice(mut chdr, 4u64, n.to_u32())
+    cstm_avi_emit(mut m, chdr)?
+    cstm_avi_drain(mut m)?
+    cstm_write_planes(frame, row_bytes, rows, mut m.bytes_written)?
+    m.logical_pos = m.bytes_written
+    if (n & 1u64) == 1u64 {
+        cstm_avi_emit(mut m, [0u8])?
+    }
+    cstm_avi_record_chunk(mut m, 0u64, hdr_pos, n, true, reserve_indx)?
+}
+
+/// Flushes buffered chunk bytes and the ambient `media.io.Sink`.
+pub fn StreamAviMuxer.flush(mut m: StreamAviMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    if m.header.finalized {
+        return
+    }
+    cstm_avi_drain(mut m)?
+    media.io.Sink.flush()?
+}
+
+/// Closes the active `LIST movi` and `RIFF`, writes `ix##` / `idx1` indexes, patches `avih`,
+/// per-stream `strh`, optional OpenDML `indx`, and `dmlh` in place, and flushes `media.io.Sink`.
+pub fn StreamAviMuxer.write_trailer(mut m: StreamAviMuxer) needs { media.io.Sink } fails { media.core.Error } {
+    if !m.header.header_written || m.header.finalized {
+        fail .InvalidArgument
+    }
+    let emit_odml = (m.header.config.write_odml_index && m.header.used_avix) || m.header.config.force_odml
+    if emit_odml {
+        cstm_avi_flush_std_indexes(mut m)?
+    }
+    cstm_avi_close_list(mut m, m.header.cur_movi_offset)?
+    if !m.header.used_avix {
+        cstm_avi_write_idx1(mut m)?
+    }
+    cstm_avi_close_list(mut m, m.header.cur_riff_offset)?
+    riff_avi_patch_header(mut m.header, emit_odml)?
+    cstm_patch_sink(0u64, m.header.sink.as_slice())?
+    m.header.finalized = true
+    cstm_finish_sink_seek(m.bytes_written)?
+}
