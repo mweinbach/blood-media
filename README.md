@@ -128,3 +128,7 @@ The [live studio guide](docs/LIVE_STUDIO.md) covers masks, scopes, live curves, 
 
 - Blood itself is pre-alpha (`0.x`) with no backward-compatibility guarantees before 1.0, and its built-in cryptography/TLS is unaudited (`std.crypto.md5` is used here strictly for non-security media integrity checks like `framemd5` and FLAC MD5).
 - Each format in `media.registry` and [docs/FORMATS.md](docs/FORMATS.md) carries an explicit `LicenseClass` (`open-royalty-free`, `open-standard`, `patent-encumbered`, `proprietary-spec`) so users know the exact specification and patent status of any codec they ship.
+
+## License
+
+blood-media is available under the [MIT License](LICENSE).
